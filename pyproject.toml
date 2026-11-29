@@ -13,19 +13,19 @@ dependencies = [
     "pydantic==2.14.4",
     "pydantic-settings==2.16.3",
     "python-multipart==0.0.34",
-    "pyyaml==6.0.3",
-    "redis==8.1.0",
+    "pyyaml==6.0.4",
+    "redis==8.2.0",
     "sqlalchemy[asyncio]==2.1.9",
     "structlog==26.1.0",
     "telegramify-markdown==1.4.2",
-    "typer==0.29.2",
+    "typer==0.29.3",
     "uvicorn==0.54.0",
     "uvloop==0.23.0",
 ]
 
 [project.optional-dependencies]
-anthropic = ["anthropic==2.10.0"]
-openai = ["openai==3.55.1"]
+anthropic = ["anthropic==2.14.0"]
+openai = ["openai==3.60.0"]
 documents = [
     "openpyxl==3.1.5",
     "pypdf==7.1.1",
