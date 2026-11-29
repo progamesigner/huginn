@@ -49,7 +49,7 @@ dev = [
     "pytest-asyncio==1.5.0",
     "ruff==0.17.6",
     "testcontainers==4.15.0",
-    "ty==0.0.107",
+    "ty==0.0.111",
     "watchfiles==1.3.0",
 ]
 
