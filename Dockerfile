@@ -9,7 +9,7 @@ FROM python:3.15.2-slim-bookworm AS base
 FROM ghcr.io/astral-sh/uv:0.13.9 AS uv
 
 # ffmpeg
-FROM mwader/static-ffmpeg:9.0.2-1@sha256:f5d100184884eb3e82b0eb14bb5ebf98da99826ac824989720297fb9ef21c822 AS ffmpeg
+FROM mwader/static-ffmpeg:9.1@sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9 AS ffmpeg
 
 # builder
 FROM base AS builder
