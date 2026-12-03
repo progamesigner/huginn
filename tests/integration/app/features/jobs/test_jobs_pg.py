@@ -27,7 +27,7 @@ from tests.unit.app.features.messages.test_native_chat import api_key, make_conf
 pytestmark = pytest.mark.integration
 
 _RUNNER = {'Authorization': 'Bearer runner-key'}
-_EXECUTOR = 'raccoon/codex/main'
+_EXECUTOR = 'workstation/codex/main'
 _MCP = {'accept': 'application/json, text/event-stream'}
 
 
@@ -49,7 +49,7 @@ def _config() -> HuginnConfig:
         config,
         sections={
             **config.sections,
-            RUNNERS.key: RunnerConfigList({'raccoon': runner}),
+            RUNNERS.key: RunnerConfigList({'workstation': runner}),
         },
     )
 
@@ -235,14 +235,14 @@ async def test_an_idempotency_key_names_one_job(database_url: str) -> None:
             [_EXECUTOR],
             {},
             timeout_s=60,
-            idempotency_key='dream:raccoon:test-key',
+            idempotency_key='dream:workstation:test-key',
         )
         again = await jobs.create(
             'dream',
             [_EXECUTOR],
             {'changed': True},
             timeout_s=60,
-            idempotency_key='dream:raccoon:test-key',
+            idempotency_key='dream:workstation:test-key',
         )
 
     assert again.id == first.id

@@ -478,12 +478,12 @@ Each job names its executors as `machine/harness/account`, in order of preferenc
 
 ```yaml
 runners:
-  raccoon:
+  workstation:
     token:
       value_from:
-        env: HUGINN_RUNNER_RACCOON
+        env: HUGINN_RUNNER_WORKSTATION
     executors:
-    - raccoon/codex/main
+    - workstation/codex/main
 ```
 
 A runner token reaches only the jobs API. It cannot chat with an agent.

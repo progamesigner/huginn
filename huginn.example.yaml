@@ -216,12 +216,12 @@ agents:
 
 # Machines that claim queued jobs; see "Jobs for runners" in the README.
 runners:
-  raccoon:
+  workstation:
     token:
       value_from:
-        env: HUGINN_RUNNER_RACCOON
+        env: HUGINN_RUNNER_WORKSTATION
     executors:
-    - raccoon/codex/main
+    - workstation/codex/main
 
 api_keys:
   web-frontend:
