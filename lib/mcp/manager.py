@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import override
@@ -50,7 +50,25 @@ def _describe(error: BaseException | None) -> str:
     return f'{type(error).__name__}: {error}'
 
 
-def _render(result: CallToolResult, *, structured: bool = False) -> str:
+def _leaves(value: JsonValue) -> Iterator[str]:
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _leaves(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _leaves(item)
+    elif isinstance(value, str):
+        yield value
+    elif value is not None:
+        yield json.dumps(value)
+
+
+def _render(
+    result: CallToolResult,
+    *,
+    structured: bool = False,
+    complete: bool = False,
+) -> str:
     if result.is_error:
         payload = result.structured_content
         code = payload.get('code') if isinstance(payload, dict) else None
@@ -62,6 +80,14 @@ def _render(result: CallToolResult, *, structured: bool = False) -> str:
     )
     if not text and result.structured_content is not None:
         return json.dumps(result.structured_content)
+    # NOTE: append only what the text omits, so mirrored or wrapped payloads stay quiet
+    if (
+        complete
+        and result.structured_content is not None
+        and not all(leaf in text for leaf in _leaves(result.structured_content))
+    ):
+        payload = json.dumps(result.structured_content, ensure_ascii=False)
+        return f'{text}\n\n{payload}'
     return text
 
 
@@ -137,9 +163,10 @@ class _Connection:
         arguments: Mapping[str, JsonValue],
         *,
         structured: bool = False,
+        complete: bool = False,
     ) -> str:
         result = await self._require().call_tool(tool, dict(arguments))
-        return _render(result, structured=structured)
+        return _render(result, structured=structured, complete=complete)
 
     async def list_tools(self) -> tuple[MCPToolInfo, ...]:
         result = await self._require().list_tools()
@@ -267,6 +294,17 @@ class MCPManager(MCPClientContract):
         connection = self._connection(server)
         await connection.ensure()
         return await connection.call_tool(tool, arguments, structured=True)
+
+    @override
+    async def call_tool_for_model(
+        self,
+        server: str,
+        tool: str,
+        arguments: Mapping[str, JsonValue],
+    ) -> str:
+        connection = self._connection(server)
+        await connection.ensure()
+        return await connection.call_tool(tool, arguments, complete=True)
 
     @override
     async def list_tools(self, server: str) -> tuple[MCPToolInfo, ...]:

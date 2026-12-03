@@ -159,3 +159,19 @@ async def test_brief_properties_are_managed_but_replacement_text_is_content() ->
         )
         == 'called'
     )
+
+
+async def test_invoke_gives_the_model_the_full_tool_result() -> None:
+    class StructuredClient(FakeClient):
+        @override
+        async def call_tool_for_model(
+            self,
+            server: str,
+            tool: str,
+            arguments: Mapping[str, JsonValue],
+        ) -> str:
+            return 'body\n\n{"version": "opaque"}'
+
+    tool = MCPTool(StructuredClient(), 'memory', _info('read'), {})
+
+    assert await tool.invoke('{}') == 'body\n\n{"version": "opaque"}'

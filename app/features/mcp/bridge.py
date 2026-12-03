@@ -70,7 +70,7 @@ class MCPTool(Tool):
             return (
                 'AGENTS.md is managed; use update_brief with an explicit user request'
             )
-        return await self.client.call_tool(self.server, self.tool, payload)
+        return await self.client.call_tool_for_model(self.server, self.tool, payload)
 
     @override
     def schema(self) -> JsonValue:

@@ -6,6 +6,7 @@ import pytest
 from mcp import Client, ClientSession
 from mcp.server import mcpserver
 from mcp.types import CallToolResult, TextContent
+from pydantic import JsonValue
 
 from lib.mcp import (
     Connector,
@@ -402,5 +403,52 @@ async def test_machine_calls_use_structured_payloads_and_text_calls_stay_compati
         assert json.loads(
             await manager.call_tool_result('memory', 'echo', {'text': 'hi'}),
         ) == {'result': 'echoed: hi'}
+    finally:
+        await manager.dispose()
+
+
+def test_model_calls_keep_structured_fields_the_text_leaves_out() -> None:
+    import json
+
+    from lib.mcp.manager import _render
+
+    result = CallToolResult(
+        content=[TextContent(type='text', text='brief body')],
+        structured_content={'content': 'brief body', 'version': 'opaque'},
+    )
+    text, _, payload = _render(result, complete=True).partition('\n\n')
+    assert text == 'brief body'
+    assert json.loads(payload) == {'content': 'brief body', 'version': 'opaque'}
+
+
+@pytest.mark.parametrize(
+    'structured',
+    [{'result': 'echoed: hi'}, {'items': ['echoed', 'hi'], 'count': 2}],
+)
+def test_model_calls_skip_structured_payloads_the_text_already_says(
+    structured: dict[str, JsonValue],
+) -> None:
+    from lib.mcp.manager import _render
+
+    text = 'echoed: hi (2 items)'
+    result = CallToolResult(
+        content=[TextContent(type='text', text=text)],
+        structured_content=structured,
+    )
+    assert _render(result, complete=True) == text
+
+
+async def test_model_calls_answer_plain_text_tools_without_noise() -> None:
+    manager = MCPManager(
+        [MCPServer('memory', 'http://memory.test')],
+        _memory_connector(_echo_server()),
+        logger=make_logger(),
+    )
+    await manager.start()
+    try:
+        assert (
+            await manager.call_tool_for_model('memory', 'echo', {'text': 'hi'})
+            == 'echoed: hi'
+        )
     finally:
         await manager.dispose()

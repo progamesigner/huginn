@@ -27,6 +27,15 @@ class MCPClientContract(ABC):
         """Prefer structured JSON when available; text-only clients remain valid."""
         return await self.call_tool(server, tool, arguments)
 
+    async def call_tool_for_model(
+        self,
+        server: str,
+        tool: str,
+        arguments: Mapping[str, JsonValue],
+    ) -> str:
+        """Text plus any structured fields the text leaves out."""
+        return await self.call_tool(server, tool, arguments)
+
     @abstractmethod
     async def list_tools(self, server: str) -> tuple[MCPToolInfo, ...]: ...
 
