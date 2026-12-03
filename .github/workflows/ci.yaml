@@ -30,8 +30,10 @@ jobs:
       env:
         ANTHROPIC_API_KEY: dummy-anthropic-token
         BIFROST_API_KEY: dummy-bifrost-token
+        BROWSER_CDP_ENDPOINT: http://localhost:9222
         FELO_API_KEY: dummy-felo-token
         HUGINN_KEY_WEB: dummy-web-frontend-key
+        HUGINN_RUNNER_WORKSTATION: dummy-workstation-runner-token
         MEMORY_MCP_TOKEN: dummy-memory-token
         MEMORY_MCP_URL: https://memory.example.internal
         OPENAI_API_KEY: dummy-openai-token
