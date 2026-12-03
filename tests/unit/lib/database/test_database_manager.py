@@ -74,13 +74,14 @@ async def test_dispose_without_engine_is_a_noop() -> None:
     await DatabaseManager({None: _URL}).dispose()
 
 
-async def test_a_listener_wakes_once_per_notification_and_times_out_otherwise() -> None:
+async def test_a_listener_hands_over_payloads_and_times_out_otherwise() -> None:
     connection = MagicMock()
     connection.is_closed.return_value = False
     listener = Listener(connection)
 
-    listener.wake(connection, 1, 'jobs', '')
+    listener.wake(connection, 1, 'jobs', 'queued')
+    listener.wake(connection, 1, 'jobs', 'finished')
 
-    assert await listener.wait(1) is True
-    assert await listener.wait(0.01) is False
+    assert await listener.wait(1) == ['queued', 'finished']
+    assert await listener.wait(0.01) == []
     assert listener.closed is False
