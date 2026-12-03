@@ -44,6 +44,11 @@ COPY --from=ffmpeg /ffmpeg /usr/local/bin/ffmpeg
 COPY --from=ffmpeg /doc /usr/local/share/doc/ffmpeg
 COPY --from=ffmpeg /versions.json /usr/local/share/doc/ffmpeg/versions.json
 
+# Playwright's bundled node driver links against libatomic
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 COPY --chown=nobody:nogroup --from=builder /app /app
@@ -55,6 +60,8 @@ import asyncio
 from lib.media.encoding import encode_opus
 assert asyncio.run(encode_opus(bytes(4800))).startswith(b'OggS')
 PYTHON
+
+RUN /app/.venv/lib/python*/site-packages/playwright/driver/node --version
 
 EXPOSE 8000
 
