@@ -74,6 +74,11 @@ tools:
     api_key:
       value_from:
         env: FELO_API_KEY
+  fetch:
+    kind: fetch
+    # Plain HTTP, no browser; private and cluster addresses are always refused.
+    # Defaults: timeout 20 seconds, max_bytes 2000000, max_chars 40000.
+    max_chars: 20000
   supersearch:
     kind: websearch
     description: Deep web search with broader, paid access; prefer for hard questions.
@@ -149,13 +154,14 @@ agents:
     tool_timeout: 120
     instructions: |
       You are scout, a research assistant.
-      Use websearch for anything time-sensitive.
+      Use websearch for anything time-sensitive, and fetch to read a page it found.
       Use memory to recall prior context before answering.
     tools:
     - name: read_document
     - name: websearch
       params:
         max_results: 5
+    - name: fetch
     - name: supersearch
       inject:
         max_results: 3

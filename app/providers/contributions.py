@@ -60,6 +60,8 @@ from app.features.tools.artifacts import ArtifactWriter
 from app.features.tools.config import build_sections as tool_sections
 from app.features.tools.document.config import DocumentToolConfig
 from app.features.tools.document.tool import ReadDocumentTool, build_read_document
+from app.features.tools.fetch.config import FetchToolConfig
+from app.features.tools.fetch.tool import FetchTool, build_fetch
 from app.features.tools.images.config import ImageToolConfig
 from app.features.tools.images.repositories import ImageRepository
 from app.features.tools.images.tool import ImageTool, build_images
@@ -76,6 +78,7 @@ from app.features.tools.writing.config import WritingToolConfig
 from app.features.tools.writing.tool import WriteDocumentTool, build_write_document
 from lib.container import ContainerContract, ProviderContract
 from lib.guid import GUIDContract
+from lib.http import HTTPClientContract
 from lib.mcp import MCPClientContract
 from lib.observability import Logger
 from lib.temporal import ClockContract
@@ -234,6 +237,17 @@ class ToolContributions(ProviderContract):
                 WebSearchToolConfig,
                 builder=lambda config, _scope: build_websearch(
                     c.resolve(WebSearchRepository),
+                    config,
+                ),
+            ),
+        )
+        container.contribute(
+            ToolKind,
+            lambda c: ToolKind(
+                FetchTool,
+                FetchToolConfig,
+                builder=lambda config, _scope: build_fetch(
+                    c.resolve(HTTPClientContract),
                     config,
                 ),
             ),
