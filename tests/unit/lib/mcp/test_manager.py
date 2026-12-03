@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from typing import cast
 
 import pytest
 from mcp import Client, ClientSession
@@ -450,5 +451,70 @@ async def test_model_calls_answer_plain_text_tools_without_noise() -> None:
             await manager.call_tool_for_model('memory', 'echo', {'text': 'hi'})
             == 'echoed: hi'
         )
+    finally:
+        await manager.dispose()
+
+
+class _ClosedSession:
+    # NOTE: what a session looks like after its server restarts: the object lives on,
+    # but every request fails with the transport's CONNECTION_CLOSED error
+    async def list_tools(self, *_: object) -> None:
+        from mcp.shared.exceptions import MCPError as TransportError
+        from mcp.types import CONNECTION_CLOSED
+
+        raise TransportError(CONNECTION_CLOSED, 'Connection closed')
+
+    call_tool = list_tools
+
+
+class _ClosedThenLiveConnector:
+    attempts: int
+    server: mcpserver.MCPServer
+
+    def __init__(self, server: mcpserver.MCPServer) -> None:
+        self.attempts = 0
+        self.server = server
+
+    @asynccontextmanager
+    async def __call__(self, _: MCPServer) -> AsyncGenerator[ClientSession]:
+        self.attempts += 1
+        if self.attempts == 1:
+            yield cast(ClientSession, _ClosedSession())
+            return
+        async with Client(self.server) as client:
+            yield client.session
+
+
+async def test_listing_tools_on_a_closed_session_reconnects_instead_of_failing() -> (
+    None
+):
+    connector = _ClosedThenLiveConnector(_echo_server())
+    manager = MCPManager(
+        [MCPServer('memory', 'http://memory.test')],
+        connector,
+        logger=make_logger(),
+    )
+    await manager.start()
+    try:
+        tools = await manager.list_tools('memory')
+    finally:
+        await manager.dispose()
+
+    assert [tool.name for tool in tools] == ['echo']
+    assert connector.attempts == 2
+
+
+async def test_calling_a_tool_on_a_closed_session_is_a_connection_error() -> None:
+    connector = _ClosedThenLiveConnector(_echo_server())
+    manager = MCPManager(
+        [MCPServer('memory', 'http://memory.test')],
+        connector,
+        logger=make_logger(),
+    )
+    await manager.start()
+    try:
+        with pytest.raises(MCPConnectionError):
+            await manager.call_tool('memory', 'echo', {'text': 'hi'})
+        assert await manager.call_tool('memory', 'echo', {'text': 'hi'}) == 'echoed: hi'
     finally:
         await manager.dispose()

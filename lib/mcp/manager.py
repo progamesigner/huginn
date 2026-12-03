@@ -7,7 +7,8 @@ from typing import override
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from mcp.types import CallToolResult, TextContent
+from mcp.shared.exceptions import MCPError as TransportError
+from mcp.types import CONNECTION_CLOSED, CallToolResult, TextContent
 from pydantic import JsonValue
 from structlog.stdlib import BoundLogger
 
@@ -165,11 +166,23 @@ class _Connection:
         structured: bool = False,
         complete: bool = False,
     ) -> str:
-        result = await self._require().call_tool(tool, dict(arguments))
+        try:
+            result = await self._require().call_tool(tool, dict(arguments))
+        except TransportError as error:
+            # NOTE: never replayed, since the server may already have run the tool
+            await self._discard(error)
+            raise MCPConnectionError(
+                f'{self.server.name}: connection closed',
+            ) from error
         return _render(result, structured=structured, complete=complete)
 
     async def list_tools(self) -> tuple[MCPToolInfo, ...]:
-        result = await self._require().list_tools()
+        try:
+            result = await self._require().list_tools()
+        except TransportError as error:
+            await self._discard(error)
+            await self.ensure()
+            result = await self._require().list_tools()
         return tuple(
             MCPToolInfo(
                 name=tool.name,
@@ -178,6 +191,12 @@ class _Connection:
             )
             for tool in result.tools
         )
+
+    async def _discard(self, error: TransportError) -> None:
+        if error.code != CONNECTION_CLOSED:
+            raise error
+        async with self.lock:
+            await self.aclose()
 
     def _announce(self, error: MCPConnectionError) -> None:
         if self.announced:
