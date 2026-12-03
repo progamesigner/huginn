@@ -36,6 +36,7 @@ def _client(name: str, key: ApiKeyConfig) -> ApiClient:
             )
         ),
         denied_tools=frozenset(() if key.tools is None else key.tools.deny),
+        job_executors=None if key.jobs is None else frozenset(key.jobs.executors),
     )
 
 

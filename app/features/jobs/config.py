@@ -3,13 +3,13 @@ from typing import Annotated
 
 from pydantic import BaseModel, Field, RootModel, SecretStr
 
+from app.contracts.jobs import EXECUTOR_PATTERN
 from app.core.config.registry import HuginnConfig, SectionSpec
 from app.core.config.schema import ConfigValue
 
 from .exceptions import InvalidRunnerConfigError
 
-# NOTE: <machine>/<harness>/<account>; the machine is the runner that may claim it
-EXECUTOR = re.compile(r'^([a-z0-9-]+)/[a-z0-9-]+/[a-z0-9._-]+$')
+EXECUTOR = re.compile(EXECUTOR_PATTERN)
 
 
 class RunnerConfig(ConfigValue):

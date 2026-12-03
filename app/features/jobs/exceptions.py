@@ -27,5 +27,15 @@ class AttemptConflictError(AppError):
     code = Code.ATTEMPT_CONFLICT
 
 
+class InvalidJobError(AppError):
+    status = 400
+    code = Code.INVALID_JOB
+
+
+class ForbiddenJobsError(AppError):
+    status = 403
+    code = Code.FORBIDDEN_JOBS
+
+
 class InvalidRunnerConfigError(ConfigError):
     pass

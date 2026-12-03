@@ -1,10 +1,10 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import Field, JsonValue
 
-from app.core.schema import AppEntity
+from app.core.schema import AppEntity, AppValue
 
 type JobStatus = Literal['queued', 'running', 'succeeded', 'failed', 'cancelled']
 JOB_STATUSES = (
@@ -24,6 +24,10 @@ ATTEMPT_STATUSES = (
     'timed_out',
 )
 
+# NOTE: what the origin chat hears when a job ends; success is quiet unless asked
+type JobNotify = Literal['none', 'failure', 'finish']
+JOB_NOTIFY = ('none', 'failure', 'finish')
+
 
 class Job(AppEntity):
     id: Annotated[UUID, Field()]
@@ -39,9 +43,11 @@ class Job(AppEntity):
     not_before: Annotated[datetime, Field()]
     expires_at: Annotated[datetime | None, Field()] = None
     idempotency_key: Annotated[str | None, Field()] = None
+    created_by: Annotated[str, Field()]
     origin_channel: Annotated[str | None, Field()] = None
     origin_chat: Annotated[str | None, Field()] = None
-    result: Annotated[JsonValue, Field()] = None
+    notify: Annotated[JobNotify, Field()] = 'failure'
+    output: Annotated[JsonValue, Field()] = None
     error: Annotated[str | None, Field()] = None
     created_at: Annotated[datetime | None, Field()] = None
     finished_at: Annotated[datetime | None, Field()] = None
@@ -61,6 +67,17 @@ class Attempt(AppEntity):
     finished_at: Annotated[datetime | None, Field()] = None
 
 
+class JobDetail(AppEntity):
+    job: Annotated[Job, Field()]
+    attempts: Annotated[tuple[Attempt, ...], Field()]
+
+
+class JobPage(AppEntity):
+    jobs: Annotated[tuple[Job, ...], Field()]
+    # NOTE: opaque; pass it back as `cursor` for the next page, absent on the last one
+    next_cursor: Annotated[str | None, Field()] = None
+
+
 class ClaimedAttempt(AppEntity):
     attempt: Annotated[Attempt, Field()]
     job: Annotated[Job, Field()]
@@ -76,3 +93,35 @@ class Lease(AppEntity):
 class Outcome(AppEntity):
     attempt: Annotated[AttemptStatus, Field()]
     job: Annotated[JobStatus, Field()]
+
+
+class JobScope(AppValue):
+    """Who is asking: which jobs they see and which executors they may queue for."""
+
+    creator: Annotated[str, Field()]
+    # NOTE: None means any executor (the CLI); empty means read and cancel only
+    executors: Annotated[frozenset[str] | None, Field()]
+    channel: Annotated[str | None, Field()] = None
+    channel_prefix: Annotated[str | None, Field()] = None
+    chat: Annotated[str | None, Field()] = None
+
+    @property
+    def unrestricted(self) -> bool:
+        return self.channel is None and self.channel_prefix is None
+
+
+ADMIN = JobScope(creator='cli', executors=None)
+
+
+class JobSpec(AppValue):
+    kind: Annotated[str, Field()]
+    executors: Annotated[tuple[str, ...], Field()]
+    payload: Annotated[JsonValue, Field()]
+    timeout_s: Annotated[int, Field()] = 1800
+    max_attempts: Annotated[int, Field()] = 2
+    priority: Annotated[int, Field()] = 0
+    not_before: Annotated[datetime | None, Field()] = None
+    expires_after: Annotated[timedelta | None, Field()] = timedelta(days=1)
+    idempotency_key: Annotated[str | None, Field()] = None
+    origin: Annotated[tuple[str, str | None] | None, Field()] = None
+    notify: Annotated[JobNotify, Field()] = 'failure'

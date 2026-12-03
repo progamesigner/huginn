@@ -3,6 +3,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, Field, RootModel, SecretStr
 
+from app.contracts.jobs import Executor
 from app.core.config.registry import HuginnConfig, SectionSpec
 from app.core.config.schema import ConfigValue
 from app.features.agents.config import (
@@ -28,12 +29,17 @@ class ApiKeyToolsConfig(ConfigValue):
     deny: Annotated[tuple[str, ...], Field()] = ()
 
 
+class ApiKeyJobsConfig(ConfigValue):
+    executors: Annotated[tuple[Executor, ...], Field()] = ()
+
+
 class ApiKeyConfig(ConfigValue):
     token: Annotated[SecretStr, Field()]
     agents: Annotated[tuple[str, ...], Field()] = ()
     agent: Annotated[str | None, Field()] = None
     router: Annotated[RouterConfig | None, Field()] = None
     tools: Annotated[ApiKeyToolsConfig | None, Field()] = None
+    jobs: Annotated[ApiKeyJobsConfig | None, Field()] = None
 
 
 class ApiKeyConfigList(RootModel[dict[str, ApiKeyConfig]]):

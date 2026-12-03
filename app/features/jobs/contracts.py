@@ -1,30 +1,46 @@
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Literal
 from uuid import UUID
 
 from pydantic import JsonValue
 
-from .entities import ClaimedAttempt, Job, Lease, Outcome
+from .entities import (
+    ClaimedAttempt,
+    Job,
+    JobDetail,
+    JobPage,
+    JobScope,
+    JobSpec,
+    JobStatus,
+    Lease,
+    Outcome,
+)
 
 
 class JobServiceContract(ABC):
     @abstractmethod
-    async def create(
+    async def create(self, scope: JobScope, spec: JobSpec) -> tuple[Job, bool]:
+        """The job, and whether this call created it rather than found it."""
+
+    @abstractmethod
+    async def list(
         self,
-        kind: str,
-        executors: Sequence[str],
-        payload: JsonValue,
+        scope: JobScope,
         *,
-        timeout_s: int,
-        max_attempts: int = 2,
-        priority: int = 0,
-        not_before: datetime | None = None,
-        expires_after: timedelta | None = None,
-        idempotency_key: str | None = None,
-        origin: tuple[str, str] | None = None,
-    ) -> Job: ...
+        statuses: Sequence[JobStatus] = (),
+        kind: str | None = None,
+        limit: int = 20,
+        cursor: str | None = None,
+    ) -> JobPage: ...
+
+    @abstractmethod
+    async def get(self, scope: JobScope, id: UUID, wait: float = 0) -> JobDetail:
+        """The job; with wait, held until it finishes or the seconds pass."""
+
+    @abstractmethod
+    async def cancel(self, scope: JobScope, id: UUID) -> Job: ...
 
     @abstractmethod
     def runner(self, token: str) -> str | None:
@@ -48,7 +64,7 @@ class JobServiceContract(ABC):
         token: str,
         status: Literal['succeeded', 'failed'],
         *,
-        result: JsonValue = None,
+        output: JsonValue = None,
         error: str | None = None,
         retry_after: timedelta | None = None,
     ) -> Outcome: ...
@@ -56,12 +72,6 @@ class JobServiceContract(ABC):
     @abstractmethod
     async def sweep(self) -> None:
         """End overdue attempts and expired jobs, and tell their chats."""
-
-    @abstractmethod
-    async def cancel(self, id: UUID) -> Job: ...
-
-    @abstractmethod
-    async def recent(self, limit: int = 20) -> list[Job]: ...
 
     @abstractmethod
     async def running(self, token: str) -> Job | None:

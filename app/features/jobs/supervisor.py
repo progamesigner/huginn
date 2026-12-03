@@ -9,17 +9,17 @@ from lib.observability import Logger
 from .config import RUNNERS
 from .contracts import JobServiceContract
 from .repositories.repository import CHANNEL
-from .services import POLL, Wakeup
+from .services import POLL, Signals
 
 SWEEP = 15.0
 
 
 class JobSupervisor:
-    """Wakes waiting claims on NOTIFY and sweeps overdue work in the background."""
+    """Wakes waiters on NOTIFY and sweeps overdue work in the background."""
 
     service: Callable[[], JobServiceContract]
     database: Callable[[], DatabaseContract]
-    wakeup: Wakeup
+    signals: Signals
     config: Callable[[], HuginnConfig]
     logger: Logger
     tasks: list[asyncio.Task[None]]
@@ -29,13 +29,13 @@ class JobSupervisor:
         self,
         service: Callable[[], JobServiceContract],
         database: Callable[[], DatabaseContract],
-        wakeup: Wakeup,
+        signals: Signals,
         config: Callable[[], HuginnConfig],
         logger: Logger,
     ) -> None:
         self.service = service
         self.database = database
-        self.wakeup = wakeup
+        self.signals = signals
         self.config = config
         self.logger = logger
         self.tasks = []
@@ -64,10 +64,14 @@ class JobSupervisor:
             try:
                 async with self.database().listen(CHANNEL) as listener:
                     # NOTE: notifications sent while disconnected are gone; look once
-                    self.wakeup.fire()
+                    self.signals.queued.fire()
+                    self.signals.finished.fire()
                     while not listener.closed:
-                        if await listener.wait(POLL):
-                            self.wakeup.fire()
+                        payloads = await listener.wait(POLL)
+                        if 'queued' in payloads:
+                            self.signals.queued.fire()
+                        if 'finished' in payloads:
+                            self.signals.finished.fire()
             except Exception:
                 self.logger.exception('Job listener lost its connection; retrying')
             await asyncio.sleep(POLL)

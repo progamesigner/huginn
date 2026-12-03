@@ -47,9 +47,16 @@ def upgrade() -> None:
         ),
         sa.Column('expires_at', Timestamp(), nullable=True),
         sa.Column('idempotency_key', sa.Text(), nullable=True),
+        sa.Column('created_by', sa.Text(), nullable=False),
         sa.Column('origin_channel', sa.Text(), nullable=True),
         sa.Column('origin_chat', sa.Text(), nullable=True),
-        sa.Column('result', Json(), nullable=True),
+        sa.Column(
+            'notify',
+            sa.Text(),
+            server_default=sa.text("'failure'"),
+            nullable=False,
+        ),
+        sa.Column('output', Json(), nullable=True),
         sa.Column('error', sa.Text(), nullable=True),
         sa.Column(
             'created_at',
@@ -68,14 +75,28 @@ def upgrade() -> None:
             "status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')",
             name='ck_jobs_status_known',
         ),
+        sa.CheckConstraint(
+            "notify IN ('none', 'failure', 'finish')",
+            name='ck_jobs_notify_known',
+        ),
         sa.PrimaryKeyConstraint('id', name='pk_jobs'),
-        sa.UniqueConstraint('idempotency_key', name='uq_jobs_idempotency_key'),
+        sa.UniqueConstraint(
+            'created_by',
+            'idempotency_key',
+            name='uq_jobs_created_by',
+        ),
         schema=SCHEMA,
     )
     op.create_index(
         'ix_jobs_status_not_before',
         'jobs',
         ['status', 'not_before'],
+        schema=SCHEMA,
+    )
+    op.create_index(
+        'ix_jobs_origin',
+        'jobs',
+        ['origin_channel', 'origin_chat'],
         schema=SCHEMA,
     )
     op.create_table(

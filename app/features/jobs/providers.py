@@ -20,7 +20,7 @@ from lib.router import Router, RouterContract
 from lib.temporal import ClockContract
 
 from .contracts import JobServiceContract
-from .services import JobService, Wakeup
+from .services import JobService, Signals
 from .supervisor import JobSupervisor
 from .worker import PATH, WorkerMCP
 
@@ -36,7 +36,7 @@ def _service(container: ContainerContract) -> JobService:
         if container.bound(ChannelNotifierContract)
         else None,
         container.resolve(Logger).bind(component='jobs'),
-        container.resolve(Wakeup),
+        container.resolve(Signals),
     )
 
 
@@ -44,7 +44,7 @@ def _supervisor(container: ContainerContract) -> JobSupervisor:
     return JobSupervisor(
         lambda: container.resolve(JobServiceContract),
         lambda: container.resolve(DatabaseContract),
-        container.resolve(Wakeup),
+        container.resolve(Signals),
         lambda: container.resolve(HuginnConfig),
         container.resolve(Logger).bind(component='jobs'),
     )
@@ -61,7 +61,7 @@ class JobProvider(ProviderContract):
 
     @override
     def __call__(self, container: ContainerContract) -> None:
-        container.bind(Wakeup, constructor=Wakeup, shared=True)
+        container.bind(Signals, constructor=Signals, shared=True)
         container.bind(JobServiceContract, factory=_service, shared=True)
         container.bind(JobSupervisor, factory=_supervisor, shared=True, eager=True)
         container.bind(

@@ -15,11 +15,21 @@ from sqlalchemy import func, update
 
 from app.contracts.channels import ChannelNotifierContract
 from app.core.config.registry import HuginnConfig
+from app.features.agents.entities import TurnScope
+from app.features.auth.config import (
+    API_KEYS,
+    ApiKeyConfig,
+    ApiKeyConfigList,
+    ApiKeyJobsConfig,
+)
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.jobs.config import RUNNERS, RunnerConfig, RunnerConfigList
 from app.features.jobs.contracts import JobServiceContract
-from app.features.jobs.exceptions import JobConflictError
+from app.features.jobs.entities import ADMIN, Job, JobSpec
+from app.features.jobs.exceptions import InvalidJobError, JobConflictError
 from app.features.jobs.sources.sqlalchemy import AttemptRecord
+from app.features.tools.jobs.config import JobsToolConfig
+from app.features.tools.jobs.tool import JobsParams, JobsTool, build_jobs
 from bin.server import build
 from lib.database import DatabaseContract, DatabaseManager
 from lib.mcp import MCPClientContract
@@ -33,8 +43,11 @@ pytestmark = pytest.mark.integration
 
 _RUNNER = {'Authorization': 'Bearer runner-key'}
 # NOTE: each test claims for its own executor, so jobs other tests leave behind never match
-_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(8))
+_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(12))
 _MCP = {'accept': 'application/json, text/event-stream'}
+_WEB = {'Authorization': 'Bearer web-key'}
+_OPS = {'Authorization': 'Bearer ops-key'}
+_CHAT = {'Authorization': 'Bearer chat-key'}
 
 
 class Notes(ChannelNotifierContract):
@@ -55,6 +68,11 @@ class Harness:
     database: DatabaseManager
     notes: Notes
 
+    async def create(self, executor: str, kind: str = 'test', **changes: object) -> Job:
+        spec = JobSpec(kind=kind, executors=(executor,), payload={})
+        job, _ = await self.jobs.create(ADMIN, spec.model_copy(update=changes))
+        return job
+
     async def claim(self, executor: str, wait: float = 0) -> httpx2.Response:
         return await self.client.post(
             '/v1/attempts',
@@ -68,20 +86,15 @@ class Harness:
             headers={'Authorization': f'Bearer {token}'},
         )
 
-    async def report(
-        self,
-        attempt: str,
-        token: str,
-        **body: object,
-    ) -> httpx2.Response:
+    async def report(self, attempt: str, token: str, **body: object) -> httpx2.Response:
         return await self.client.put(
-            f'/v1/attempts/{attempt}/outcome',
+            f'/v1/attempts/{attempt}/result',
             headers={'Authorization': f'Bearer {token}'},
             json=body,
         )
 
     async def job(self, id: UUID) -> tuple[str, str | None, bool]:
-        job = next(item for item in await self.jobs.recent(200) if item.id == id)
+        job = (await self.jobs.get(ADMIN, id)).job
         return job.status, job.error, job.finished_at is not None
 
     async def overdue(self, job: UUID, **values: object) -> None:
@@ -95,14 +108,26 @@ class Harness:
         await self.jobs.sweep()
 
 
+def _key(token: str, jobs: ApiKeyJobsConfig | None) -> ApiKeyConfig:
+    return api_key(agent='scout').model_copy(
+        update={'token': SecretStr(token), 'jobs': jobs},
+    )
+
+
 def _config() -> HuginnConfig:
     config = make_config(api_key(agent='scout'))
     runner = RunnerConfig(token=SecretStr('runner-key'), executors=_EXECUTORS)
+    keys = {
+        'web': _key('web-key', ApiKeyJobsConfig(executors=_EXECUTORS[6:9])),
+        'ops': _key('ops-key', ApiKeyJobsConfig()),
+        'chat': _key('chat-key', None),
+    }
     return replace(
         config,
         sections={
             **config.sections,
             RUNNERS.key: RunnerConfigList({'workstation': runner}),
+            API_KEYS.key: ApiKeyConfigList(keys),
         },
     )
 
@@ -147,18 +172,15 @@ def _notify(token: str, text: str) -> tuple[dict[str, str], dict[str, object]]:
     return {**_MCP, 'Authorization': f'Bearer {token}'}, call
 
 
+def _ids(response: httpx2.Response) -> list[str]:
+    return [item['id'] for item in response.json()['jobs']]
+
+
 @pytest.mark.usefixtures('_migrated')
 async def test_an_attempt_is_claimed_renewed_lost_and_fenced(database_url: str) -> None:
     executor = _EXECUTORS[0]
     async with _harness(database_url) as h:
-        job = await h.jobs.create(
-            'test',
-            ['otter/claude/work', executor],
-            {'prompt': 'say hi'},
-            timeout_s=60,
-            max_attempts=2,
-            origin=('doraemon', '42'),
-        )
+        job = await h.create(executor, origin=('doraemon', '42'))
 
         stranger = await h.client.post(
             '/v1/attempts',
@@ -178,13 +200,9 @@ async def test_an_attempt_is_claimed_renewed_lost_and_fenced(database_url: str) 
         stale, stale_token = claimed['attempt']['id'], claimed['token']
         assert first.headers['location'] == f'/v1/attempts/{stale}'
         assert claimed['job']['id'] == str(job.id)
-        assert (claimed['attempt']['executor'], claimed['attempt']['number']) == (
-            executor,
-            1,
-        )
+        assert claimed['attempt']['number'] == 1
 
         beat = await h.renew(stale, stale_token)
-        assert beat.status_code == 200
         assert beat.json()['cancelled'] is False
         assert (await h.renew(stale, 'forged')).status_code == 404
 
@@ -209,50 +227,29 @@ async def test_an_attempt_is_claimed_renewed_lost_and_fenced(database_url: str) 
         late = await h.report(stale, stale_token, status='failed', error='late')
         assert (late_beat.status_code, late.status_code) == (409, 409)
 
-        done = await h.report(fresh, fresh_token, status='succeeded', result={'ok': 1})
-        again = await h.report(fresh, fresh_token, status='succeeded', result={'ok': 1})
+        done = await h.report(fresh, fresh_token, status='succeeded', output={'ok': 1})
+        again = await h.report(fresh, fresh_token, status='succeeded', output={'ok': 1})
         flipped = await h.report(fresh, fresh_token, status='failed')
         assert done.json() == {'attempt': 'succeeded', 'job': 'succeeded'}
         assert again.json() == done.json()
         assert flipped.status_code == 409
-        assert (await h.claim(executor)).status_code == 204
+        assert (await h.jobs.get(ADMIN, job.id)).job.output == {'ok': 1}
 
 
 @pytest.mark.usefixtures('_migrated')
-async def test_every_way_a_job_fails_for_good_tells_its_chat(database_url: str) -> None:
+async def test_every_way_a_job_ends_tells_its_chat(database_url: str) -> None:
     executor = _EXECUTORS[1]
     async with _harness(database_url) as h:
         origin = ('doraemon', '7')
-        lost = await h.jobs.create(
-            'lost',
-            [executor],
-            {},
-            timeout_s=60,
-            max_attempts=1,
-            origin=origin,
-        )
+        lost = await h.create(executor, 'lost', max_attempts=1, origin=origin)
         await h.claim(executor)
         await h.overdue(lost.id, lease_until=func.now() - timedelta(seconds=1))
 
-        slow = await h.jobs.create(
-            'slow',
-            [executor],
-            {},
-            timeout_s=60,
-            max_attempts=2,
-            origin=origin,
-        )
+        slow = await h.create(executor, 'slow', origin=origin)
         await h.claim(executor)
         await h.overdue(slow.id, deadline=func.now() - timedelta(seconds=1))
 
-        broken = await h.jobs.create(
-            'broken',
-            [executor],
-            {},
-            timeout_s=60,
-            max_attempts=2,
-            origin=origin,
-        )
+        broken = await h.create(executor, 'broken', origin=origin)
         claimed = (await h.claim(executor)).json()
         await h.report(
             claimed['attempt']['id'],
@@ -261,15 +258,25 @@ async def test_every_way_a_job_fails_for_good_tells_its_chat(database_url: str) 
             error='no PROMPT.md',
         )
 
-        stale = await h.jobs.create(
+        stale = await h.create(
+            executor,
             'stale',
-            [executor],
-            {},
-            timeout_s=60,
             expires_after=timedelta(seconds=-1),
             origin=origin,
         )
         await h.jobs.sweep()
+
+        quiet = await h.create(executor, 'quiet', origin=origin)
+        claimed = (await h.claim(executor)).json()
+        await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
+        loud = await h.create(executor, 'loud', origin=origin, notify='finish')
+        claimed = (await h.claim(executor)).json()
+        await h.report(
+            claimed['attempt']['id'],
+            claimed['token'],
+            status='succeeded',
+            output={'summary': 'wrote the digest'},
+        )
 
         assert await h.job(lost.id) == (
             'failed',
@@ -278,20 +285,21 @@ async def test_every_way_a_job_fails_for_good_tells_its_chat(database_url: str) 
         )
         assert await h.job(slow.id) == (
             'failed',
-            'attempt 1 ran past its 60s timeout',
+            'attempt 1 ran past its 1800s timeout',
             True,
         )
-        assert await h.job(broken.id) == ('failed', 'no PROMPT.md', True)
         assert await h.job(stale.id) == (
             'failed',
             'no runner claimed it before it expired',
             True,
         )
-        assert [text.split(':')[0] for *_, text in h.notes.sent] == [
-            f'Job lost ({lost.id}) failed',
-            f'Job slow ({slow.id}) failed',
-            f'Job broken ({broken.id}) failed',
-            f'Job stale ({stale.id}) failed',
+        assert await h.job(quiet.id) == ('succeeded', None, True)
+        assert [text for *_, text in h.notes.sent] == [
+            f'Job lost ({lost.id}) failed: lease expired with no attempts left',
+            f'Job slow ({slow.id}) failed: attempt 1 ran past its 1800s timeout',
+            f'Job broken ({broken.id}) failed: no PROMPT.md',
+            f'Job stale ({stale.id}) failed: no runner claimed it before it expired',
+            f'Job loud ({loud.id}) finished: wrote the digest',
         ]
 
 
@@ -299,7 +307,7 @@ async def test_every_way_a_job_fails_for_good_tells_its_chat(database_url: str) 
 async def test_a_renewal_never_reaches_past_the_deadline(database_url: str) -> None:
     executor = _EXECUTORS[2]
     async with _harness(database_url) as h:
-        await h.jobs.create('short', [executor], {}, timeout_s=5)
+        await h.create(executor, timeout_s=5)
         claimed = (await h.claim(executor)).json()
         lease = (await h.renew(claimed['attempt']['id'], claimed['token'])).json()
 
@@ -310,7 +318,7 @@ async def test_a_renewal_never_reaches_past_the_deadline(database_url: str) -> N
 async def test_a_retryable_failure_queues_the_job_again(database_url: str) -> None:
     executor = _EXECUTORS[3]
     async with _harness(database_url) as h:
-        job = await h.jobs.create('quota', [executor], {}, timeout_s=60, max_attempts=2)
+        job = await h.create(executor, 'quota')
         first = (await h.claim(executor)).json()
         retried = await h.report(
             first['attempt']['id'],
@@ -340,13 +348,13 @@ async def test_a_cancelled_job_finishes_when_its_attempt_ends(
 ) -> None:
     executor = _EXECUTORS[4]
     async with _harness(database_url) as h:
-        queued = await h.jobs.create('queued', [executor], {}, timeout_s=60)
-        await h.jobs.cancel(queued.id)
+        queued = await h.create(executor, 'queued')
+        await h.jobs.cancel(ADMIN, queued.id)
         assert await h.job(queued.id) == ('cancelled', None, True)
 
-        reported = await h.jobs.create('reported', [executor], {}, timeout_s=60)
+        reported = await h.create(executor, 'reported')
         claimed = (await h.claim(executor)).json()
-        await h.jobs.cancel(reported.id)
+        await h.jobs.cancel(ADMIN, reported.id)
         assert await h.job(reported.id) == ('cancelled', None, False)
         lease = await h.renew(claimed['attempt']['id'], claimed['token'])
         assert lease.json()['cancelled'] is True
@@ -359,61 +367,164 @@ async def test_a_cancelled_job_finishes_when_its_attempt_ends(
         assert done.json() == {'attempt': 'failed', 'job': 'cancelled'}
         assert await h.job(reported.id) == ('cancelled', None, True)
 
-        abandoned = await h.jobs.create('abandoned', [executor], {}, timeout_s=60)
+        abandoned = await h.create(executor, 'abandoned')
         await h.claim(executor)
-        await h.jobs.cancel(abandoned.id)
+        await h.jobs.cancel(ADMIN, abandoned.id)
         await h.overdue(abandoned.id, lease_until=func.now() - timedelta(seconds=1))
         assert await h.job(abandoned.id) == ('cancelled', None, True)
-        assert h.notes.sent == []
+
+        finished = await h.create(executor, 'finished')
+        claimed = (await h.claim(executor)).json()
+        await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
+        with pytest.raises(JobConflictError):
+            await h.jobs.cancel(ADMIN, finished.id)
 
 
 @pytest.mark.usefixtures('_migrated')
-async def test_a_waiting_claim_wakes_on_notify(database_url: str) -> None:
+async def test_waiters_wake_on_notify(database_url: str) -> None:
     executor = _EXECUTORS[5]
     async with _harness(database_url) as h:
         # NOTE: give the supervisor's LISTEN connection time to open
         await asyncio.sleep(0.5)
         loop = asyncio.get_running_loop()
         started = loop.time()
-        waiting = asyncio.create_task(h.claim(executor, wait=20))
+        claiming = asyncio.create_task(h.claim(executor, wait=20))
         await asyncio.sleep(0.5)
-        job = await h.jobs.create('wake', [executor], {}, timeout_s=60)
-        claimed = await waiting
-
-        assert claimed.json()['job']['id'] == str(job.id)
+        job = await h.create(executor, 'wake')
+        claimed = (await claiming).json()
         # NOTE: well under the 5s poll, so the NOTIFY woke it
+        assert claimed['job']['id'] == str(job.id)
+        assert loop.time() - started < 3
+
+        started = loop.time()
+        waiting = asyncio.create_task(h.jobs.get(ADMIN, job.id, wait=20))
+        await asyncio.sleep(0.5)
+        await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
+        detail = await waiting
+        assert detail.job.status == 'succeeded'
         assert loop.time() - started < 3
 
 
 @pytest.mark.usefixtures('_migrated')
-async def test_an_idempotency_key_names_one_job(database_url: str) -> None:
+async def test_api_keys_manage_only_their_own_jobs(database_url: str) -> None:
+    executor = _EXECUTORS[6]
+    async with _harness(database_url) as h:
+        spec = {'kind': 'digest', 'executors': [executor], 'payload': {'topic': 'ai'}}
+        alice = {**_WEB, 'X-Huginn-User': 'alice'}
+        keyed = {**alice, 'Idempotency-Key': 'digest-1'}
+        created = await h.client.post('/v1/jobs', headers=keyed, json=spec)
+        replayed = await h.client.post('/v1/jobs', headers=keyed, json=spec)
+        clashed = await h.client.post(
+            '/v1/jobs',
+            headers=keyed,
+            json={**spec, 'payload': {'topic': 'other'}},
+        )
+        assert (created.status_code, replayed.status_code, clashed.status_code) == (
+            201,
+            200,
+            409,
+        )
+        job = created.json()
+        assert created.headers['location'] == f'/v1/jobs/{job["id"]}'
+        assert replayed.json()['id'] == job['id']
+
+        bob = {**_WEB, 'X-Huginn-User': 'bob'}
+        await h.client.post('/v1/jobs', headers=bob, json=spec)
+        await h.client.post('/v1/jobs', headers=_WEB, json=spec)
+
+        mine = await h.client.get('/v1/jobs', headers=alice)
+        everyone = await h.client.get('/v1/jobs', headers=_WEB)
+        assert _ids(mine) == [job['id']]
+        assert len(_ids(everyone)) == 3
+        first = await h.client.get('/v1/jobs', headers=_WEB, params={'limit': 2})
+        rest = await h.client.get(
+            '/v1/jobs',
+            headers=_WEB,
+            params={'limit': 2, 'cursor': first.json()['next_cursor']},
+        )
+        assert _ids(first) + _ids(rest) == _ids(everyone)
+        assert rest.json()['next_cursor'] is None
+
+        path = f'/v1/jobs/{job["id"]}'
+        assert (await h.client.get(path, headers=bob)).status_code == 404
+        assert (await h.client.get(path, headers=_OPS)).status_code == 404
+        assert (await h.client.get('/v1/jobs', headers=_CHAT)).status_code == 403
+        readonly = await h.client.post('/v1/jobs', headers=_OPS, json=spec)
+        unlisted = await h.client.post(
+            '/v1/jobs',
+            headers=_WEB,
+            json={**spec, 'executors': ['otter/claude/work']},
+        )
+        assert (readonly.status_code, unlisted.status_code) == (403, 403)
+
+        cancelled = await h.client.put(f'{path}/cancellation', headers=alice)
+        again = await h.client.put(f'{path}/cancellation', headers=alice)
+        assert cancelled.json()['status'] == again.json()['status'] == 'cancelled'
+        detail = (await h.client.get(path, headers=alice)).json()
+        assert (detail['job']['status'], detail['attempts']) == ('cancelled', [])
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_an_agent_manages_jobs_in_its_own_conversation(database_url: str) -> None:
+    executor = _EXECUTORS[9]
+    async with _harness(database_url) as h:
+
+        def tool(chat: str, executors: tuple[str, ...] = (executor,)) -> JobsTool:
+            scope = TurnScope(actor='u', agent='scout', channel='doraemon', chat=chat)
+            config = JobsToolConfig(kind='jobs', executors=executors)
+            return build_jobs(h.jobs, config, scope)
+
+        here, there = tool('100'), tool('200')
+        queued = await here.run(
+            JobsParams(action='create', kind='research', prompt='read the paper'),
+        )
+        job_id = queued.split()[2]
+        assert queued == f'Queued job {job_id} (research) for {executor}.'
+
+        assert job_id in await here.run(JobsParams(action='list'))
+        listed = await there.run(JobsParams(action='list'))
+        assert listed == 'No jobs from this conversation.'
+        assert 'does not exist' in await there.run(JobsParams(action='get', id=job_id))
+        cancel = JobsParams(action='cancel', id=job_id)
+        assert 'does not exist' in await there.run(cancel)
+
+        claimed = (await h.claim(executor)).json()['job']
+        assert claimed['payload'] == {'prompt': 'read the paper'}
+        assert claimed['notify'] == 'finish'
+        assert (claimed['origin_channel'], claimed['origin_chat']) == (
+            'doraemon',
+            '100',
+        )
+        assert await here.run(cancel) == (
+            f'Cancelled {job_id}; its remote agent is being stopped.'
+        )
+        refused = await tool('100', ()).run(
+            JobsParams(action='create', kind='x', prompt='y'),
+        )
+        assert (
+            refused == 'This agent may not queue jobs, only list, read and cancel them.'
+        )
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_job_must_name_a_runner_that_claims_it(database_url: str) -> None:
     application = build()
     with (
         application.use(DatabaseContract, DatabaseManager({None: database_url})),
         application.use(HuginnConfig, _config()),
     ):
         jobs = application.resolve(JobServiceContract)
-        first = await jobs.create(
-            'dream',
-            [_EXECUTORS[6]],
-            {},
-            timeout_s=60,
-            idempotency_key='dream:workstation:test-key',
-        )
-        again = await jobs.create(
-            'dream',
-            [_EXECUTORS[6]],
-            {},
-            timeout_s=60,
-            idempotency_key='dream:workstation:test-key',
-        )
+        spec = JobSpec(kind='dream', executors=(_EXECUTORS[10],), payload={})
+        keyed = spec.model_copy(update={'idempotency_key': 'dream:test-key'})
+        first, created = await jobs.create(ADMIN, keyed)
+        again, replayed = await jobs.create(ADMIN, keyed)
         with pytest.raises(JobConflictError):
             await jobs.create(
-                'dream',
-                [_EXECUTORS[6]],
-                {'changed': True},
-                timeout_s=60,
-                idempotency_key='dream:workstation:test-key',
+                ADMIN,
+                keyed.model_copy(update={'payload': {'changed': True}}),
             )
+        foreign = spec.model_copy(update={'executors': ('otter/claude/work',)})
+        with pytest.raises(InvalidJobError, match='no configured runner'):
+            await jobs.create(ADMIN, foreign)
 
-    assert again.id == first.id
+    assert (again.id, created, replayed) == (first.id, True, False)

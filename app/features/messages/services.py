@@ -1,4 +1,3 @@
-import hashlib
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -6,6 +5,7 @@ from datetime import timedelta
 from uuid import UUID
 
 from app.contracts.auth import ApiClient
+from app.core.channels import conversation_channel
 from app.features.agents.contracts import TurnServiceContract
 from app.features.agents.entities import (
     RoutingPolicy,
@@ -152,8 +152,7 @@ class ChatService:
                 client.key,
                 client.asserted_user,
             )
-            digest = hashlib.sha256(client.asserted_user.encode()).hexdigest()
-            channel = f'http:{len(client.key)}:{client.key}:user:{digest}'
+            channel = conversation_channel(client)
         lock = RedisLock(
             self.redis,
             f'messages:{channel}:{thread}',

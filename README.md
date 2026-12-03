@@ -486,7 +486,53 @@ runners:
     - workstation/codex/main
 ```
 
-A runner token can only claim jobs. It cannot chat with an agent.
+A runner token can only claim jobs. It cannot chat with an agent or manage jobs.
+
+### Who creates and manages jobs
+
+Agents, HTTP clients and the CLI all manage jobs. Each sees only its own:
+
+| Caller | Sees and cancels | May queue for |
+| --- | --- | --- |
+| An agent with a `jobs` tool | Jobs from the conversation it is answering | The tool's `executors` |
+| An API key with `jobs` | Jobs from its conversations; with `X-Huginn-User`, only that user's | The key's `jobs.executors` |
+| `huginn jobs` | Every job | Any executor a runner claims |
+
+An empty `executors` list lets a caller read and cancel but not queue. A key without `jobs` gets `403` on every jobs request. Huginn refuses a job whose executors no configured runner claims, so a typo fails at once instead of waiting a day to expire.
+
+```yaml
+tools:
+  jobs:
+    kind: jobs
+    executors:
+    - workstation/claude/main
+    # Defaults: timeout_s 1800, max_attempts 2, notify finish.
+
+api_keys:
+  web-frontend:
+    jobs:
+      executors:
+      - workstation/codex/main
+```
+
+The `jobs` tool takes one `action`: `create` (a `kind` and a `prompt`), `list`, `get` or `cancel`. Each job records what its chat hears when it ends: `failure` (the default for HTTP and the CLI), `finish` (the default for agents, which also reports success) or `none`.
+
+### Managing jobs over HTTP
+
+API keys send `Authorization: Bearer` as for chat.
+
+| Request | What it does |
+| --- | --- |
+| `POST /v1/jobs` | Queues a job: `kind`, `executors`, and optionally `payload`, `timeout_s`, `max_attempts`, `priority`, `not_before`, `expires_after_s` (default a day; `null` waits forever), `conversation` and `notify`. Answers `201` with `Location`. |
+| `GET /v1/jobs` | Lists jobs newest first. Filters: `status` (repeatable), `kind`. Pages with `limit` and the opaque `cursor` from the last page's `next_cursor`. |
+| `GET /v1/jobs/{id}` | The job and each of its attempts. `?wait=30` holds the answer until the job ends or the seconds pass. |
+| `PUT /v1/jobs/{id}/cancellation` | Cancels the job. Repeating it is safe; a job that already succeeded or failed answers `409`. |
+
+- `Idempotency-Key` on `POST /v1/jobs` makes a retry return the first job with `200`. The same key with a different kind, executors or payload answers `409`. Keys are scoped to the caller.
+- `conversation` ties an HTTP job to one of the key's chat conversations, so the agents answering there can see and cancel it.
+- A job another caller cannot see answers `404`, not `403`.
+
+### Running jobs
 
 Each claim creates an attempt and answers a token for that attempt only. Every later call for the attempt sends that token as `Authorization: Bearer`.
 
@@ -494,14 +540,14 @@ Each claim creates an attempt and answers a token for that attempt only. Every l
 | --- | --- |
 | `POST /v1/attempts` | `{"executors": [...], "wait": 30}` with the runner token. Waits up to `wait` seconds for a job, then answers `201` with the attempt, its job and its token, or `204`. |
 | `PUT /v1/attempts/{id}/lease` | Extends the lease and answers `lease_until` and whether the job was cancelled. |
-| `PUT /v1/attempts/{id}/outcome` | `{"status": "succeeded", "result": {...}}` or `{"status": "failed", "error": "...", "retry_after": 600}`. Sending the same outcome again is safe. |
+| `PUT /v1/attempts/{id}/result` | `{"status": "succeeded", "output": {...}}` or `{"status": "failed", "error": "...", "retry_after": 600}`. Sending the same result again is safe. An `output.summary` string is what a `finish` notification quotes. |
 
-- A waiting claim wakes on a PostgreSQL `NOTIFY` when a job is queued, and checks again every 5 seconds in case it missed one.
+- Waiting claims and `?wait` reads wake on a PostgreSQL `NOTIFY`, and check again every 5 seconds in case they missed one.
 - A lease lasts 90 seconds and never reaches past the job's `timeout_s`. An attempt that stops renewing is lost, and its job is queued again while attempts remain.
-- A job fails for good when it runs past `timeout_s`, when its last attempt is lost, when its runner reports a failure without `retry_after` (or has no attempts left), or when nobody claims it before it expires. Huginn then tells the chat the job came from.
+- A job fails for good when it runs past `timeout_s`, when its last attempt is lost, when its runner reports a failure without `retry_after` (or has no attempts left), or when nobody claims it before it expires.
 - An attempt that ended answers `409` to its token. A cancelled job tells its runner through the lease, and finishes when that attempt ends.
 - The agent running a job calls back through the worker MCP server at `/v1/worker/mcp`, with the attempt token as its bearer token. `notify_user` sends a message to the chat the job came from.
-- `huginn jobs create`, `huginn jobs list` and `huginn jobs cancel` manage the queue by hand. A job waits a day to be claimed unless `--expires` says otherwise.
+- How many jobs a runner holds at once is the runner's choice; Huginn hands out one per claim.
 
 ## Deployment
 

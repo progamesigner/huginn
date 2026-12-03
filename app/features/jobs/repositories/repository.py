@@ -2,11 +2,11 @@ import hashlib
 import secrets
 from collections.abc import Sequence
 from datetime import datetime, timedelta
-from typing import cast
+from typing import Literal, cast
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import func, or_, select
+from sqlalchemy import ColumnElement, and_, func, or_, select, true, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,6 +15,10 @@ from app.features.jobs.entities import (
     AttemptStatus,
     ClaimedAttempt,
     Job,
+    JobDetail,
+    JobNotify,
+    JobScope,
+    JobSpec,
     JobStatus,
     Lease,
     Outcome,
@@ -27,8 +31,9 @@ from app.features.jobs.exceptions import (
 from app.features.jobs.sources.sqlalchemy import AttemptRecord, JobRecord
 from lib.guid import GUIDContract
 
-# NOTE: PostgreSQL channel a waiting claim listens on for newly claimable jobs
+# NOTE: one PostgreSQL channel; the payload says whether a job queued or finished
 CHANNEL = 'huginn_jobs'
+type Signal = Literal['queued', 'finished']
 
 
 def hash_token(token: str) -> str:
@@ -49,9 +54,11 @@ def _to_job(record: JobRecord) -> Job:
         not_before=record.not_before,
         expires_at=record.expires_at,
         idempotency_key=record.idempotency_key,
+        created_by=record.created_by,
         origin_channel=record.origin_channel,
         origin_chat=record.origin_chat,
-        result=record.result,
+        notify=cast(JobNotify, record.notify),
+        output=record.output,
         error=record.error,
         created_at=record.created_at,
         finished_at=record.finished_at,
@@ -74,6 +81,22 @@ def _to_attempt(record: AttemptRecord) -> Attempt:
     )
 
 
+def _visible(scope: JobScope) -> ColumnElement[bool]:
+    if scope.unrestricted:
+        return true()
+    channels = list[ColumnElement[bool]]()
+    if scope.channel is not None:
+        channels.append(JobRecord.origin_channel == scope.channel)
+    if scope.channel_prefix is not None:
+        channels.append(
+            JobRecord.origin_channel.startswith(scope.channel_prefix, autoescape=True),
+        )
+    seen = or_(*channels)
+    if scope.chat is not None:
+        seen = and_(seen, JobRecord.origin_chat == scope.chat)
+    return seen
+
+
 class JobRepository:
     session: AsyncSession
     guid: GUIDContract
@@ -84,74 +107,136 @@ class JobRepository:
 
     async def create(
         self,
-        kind: str,
-        executors: Sequence[str],
-        payload: JsonValue,
-        *,
-        timeout_s: int,
-        max_attempts: int,
-        priority: int = 0,
-        not_before: datetime | None = None,
-        expires_at: datetime | None = None,
-        idempotency_key: str | None = None,
-        origin: tuple[str, str] | None = None,
-    ) -> Job:
+        spec: JobSpec,
+        creator: str,
+        expires_at: datetime | None,
+    ) -> tuple[Job, bool]:
+        """The job, and whether this call created it rather than found it."""
         values = {
             'id': self.guid.generate(),
-            'kind': kind,
-            'executors': list(executors),
-            'payload': payload,
-            'priority': priority,
-            'timeout_s': timeout_s,
-            'max_attempts': max_attempts,
+            'kind': spec.kind,
+            'executors': list(spec.executors),
+            'payload': spec.payload,
+            'priority': spec.priority,
+            'timeout_s': spec.timeout_s,
+            'max_attempts': spec.max_attempts,
             'expires_at': expires_at,
-            'idempotency_key': idempotency_key,
-            'origin_channel': origin[0] if origin else None,
-            'origin_chat': origin[1] if origin else None,
+            'idempotency_key': spec.idempotency_key,
+            'created_by': creator,
+            'origin_channel': spec.origin[0] if spec.origin else None,
+            'origin_chat': spec.origin[1] if spec.origin else None,
+            'notify': spec.notify,
         }
-        if not_before is not None:
-            values['not_before'] = not_before
+        if spec.not_before is not None:
+            values['not_before'] = spec.not_before
         inserted = (
             insert(JobRecord)
             .values(**values)
-            .on_conflict_do_nothing(index_elements=[JobRecord.idempotency_key])
+            .on_conflict_do_nothing(
+                index_elements=[JobRecord.created_by, JobRecord.idempotency_key],
+            )
             .returning(JobRecord)
         )
         record = (await self.session.execute(inserted)).scalar_one_or_none()
         if record is not None:
-            await self.wake()
-            return _to_job(record)
+            await self.wake('queued')
+            return _to_job(record), True
 
         existing = await self.session.scalar(
-            select(JobRecord).where(JobRecord.idempotency_key == idempotency_key),
+            select(JobRecord).where(
+                JobRecord.created_by == creator,
+                JobRecord.idempotency_key == spec.idempotency_key,
+            ),
         )
         if existing is None:
-            raise JobError(f'job {idempotency_key!r} vanished while being created')
+            raise JobError(f'job {spec.idempotency_key!r} vanished while being created')
         # NOTE: the same key with the same request is a retry; anything else is a mistake
         if (existing.kind, list(existing.executors), existing.payload) != (
-            kind,
-            list(executors),
-            payload,
+            spec.kind,
+            list(spec.executors),
+            spec.payload,
         ):
             raise JobConflictError(
-                f'idempotency key {idempotency_key!r} already names job {existing.id}'
-                ' with a different kind, executors or payload',
+                f'idempotency key {spec.idempotency_key!r} already names job'
+                f' {existing.id} with a different kind, executors or payload',
             )
-        return _to_job(existing)
+        return _to_job(existing), False
 
-    async def wake(self) -> None:
-        # NOTE: delivered on commit, so a woken claim sees the row
-        await self.session.execute(select(func.pg_notify(CHANNEL, '')))
+    async def wake(self, signal: Signal) -> None:
+        # NOTE: delivered on commit, so a woken waiter sees the row
+        await self.session.execute(select(func.pg_notify(CHANNEL, signal)))
 
-    async def get(self, id: UUID) -> Job | None:
-        record = await self.session.get(JobRecord, id)
-        return None if record is None else _to_job(record)
-
-    async def recent(self, limit: int) -> list[Job]:
-        records = await self.session.scalars(
-            select(JobRecord).order_by(JobRecord.created_at.desc()).limit(limit),
+    async def page(
+        self,
+        scope: JobScope,
+        *,
+        statuses: Sequence[JobStatus] = (),
+        kind: str | None = None,
+        limit: int = 20,
+        before: UUID | None = None,
+    ) -> tuple[list[Job], UUID | None]:
+        """A page of jobs, newest first, and the cursor for the next page."""
+        query = select(JobRecord).where(_visible(scope))
+        if statuses:
+            query = query.where(JobRecord.status.in_(statuses))
+        if kind is not None:
+            query = query.where(JobRecord.kind == kind)
+        if before is not None:
+            cursor = (
+                select(JobRecord.created_at, JobRecord.id)
+                .where(JobRecord.id == before)
+                .subquery()
+            )
+            query = query.where(
+                tuple_(JobRecord.created_at, JobRecord.id)
+                < select(cursor.c.created_at, cursor.c.id).scalar_subquery(),
+            )
+        records = list(
+            await self.session.scalars(
+                query.order_by(JobRecord.created_at.desc(), JobRecord.id.desc()).limit(
+                    limit + 1,
+                ),
+            ),
         )
-        return [_to_job(record) for record in records]
+        more = len(records) > limit
+        jobs = [_to_job(record) for record in records[:limit]]
+        return jobs, jobs[-1].id if more else None
+
+    async def detail(self, scope: JobScope, id: UUID) -> JobDetail | None:
+        job = await self.session.scalar(
+            select(JobRecord).where(JobRecord.id == id, _visible(scope)),
+        )
+        if job is None:
+            return None
+        attempts = await self.session.scalars(
+            select(AttemptRecord)
+            .where(AttemptRecord.job_id == id)
+            .order_by(AttemptRecord.number),
+        )
+        return JobDetail(
+            job=_to_job(job),
+            attempts=tuple(_to_attempt(attempt) for attempt in attempts),
+        )
+
+    async def cancel(self, scope: JobScope, id: UUID, now: datetime) -> Job | None:
+        record = await self.session.scalar(
+            select(JobRecord)
+            .where(JobRecord.id == id, _visible(scope))
+            .with_for_update(),
+        )
+        if record is None:
+            return None
+        if record.status in {'succeeded', 'failed'}:
+            raise JobConflictError(f'job {id} already {record.status}')
+        if record.status == 'queued':
+            record.status = 'cancelled'
+            record.finished_at = now
+            await self.wake('finished')
+        elif record.status == 'running':
+            # NOTE: finished once the runner reports or its attempt ends
+            record.status = 'cancelled'
+        await self.session.flush()
+        return _to_job(record)
 
     async def claim(
         self,
@@ -232,17 +317,17 @@ class JobRepository:
         status: AttemptStatus,
         now: datetime,
         *,
-        result: JsonValue = None,
+        output: JsonValue = None,
         error: str | None = None,
         retry_after: timedelta | None = None,
     ) -> tuple[Outcome, Job | None] | None:
-        """The outcome, and the job if this report failed it for good."""
+        """The outcome, and the job if this report ended it."""
         held = await self._held(id, token)
         if held is None:
             return None
         attempt, job = held
         if attempt.status != 'running':
-            # NOTE: a runner that lost the answer may send the same outcome again
+            # NOTE: a runner that lost the answer may send the same result again
             if attempt.status == status:
                 return Outcome(attempt=status, job=cast(JobStatus, job.status)), None
             raise AttemptConflictError(
@@ -252,32 +337,35 @@ class JobRepository:
         attempt.status = status
         attempt.error = error
         attempt.finished_at = now
-        failed = None
+        ended = True
         if job.status == 'cancelled':
+            job.output = output
             job.finished_at = now
         elif status == 'succeeded':
             job.status = 'succeeded'
-            job.result = result
+            job.output = output
             job.error = None
             job.finished_at = now
         elif retry_after is not None and job.attempt < job.max_attempts:
             job.status = 'queued'
             job.not_before = now + retry_after
             job.error = error
-            await self.wake()
+            ended = False
+            await self.wake('queued')
         else:
             job.status = 'failed'
-            job.result = result
+            job.output = output
             job.error = error
             job.finished_at = now
-            failed = job
+        if ended:
+            await self.wake('finished')
         await self.session.flush()
         outcome = Outcome(attempt=status, job=cast(JobStatus, job.status))
-        return outcome, None if failed is None else _to_job(failed)
+        return outcome, _to_job(job) if ended else None
 
     async def sweep(self, now: datetime) -> list[Job]:
-        """End overdue attempts and stale queued jobs; answer the jobs that failed."""
-        failed = list[Job]()
+        """End overdue attempts and stale queued jobs; answer the jobs that ended."""
+        ended = list[Job]()
 
         overdue = await self.session.scalars(
             select(AttemptRecord)
@@ -288,13 +376,11 @@ class JobRepository:
             job = await self._job(attempt.job_id)
             error = f'attempt {attempt.number} ran past its {job.timeout_s}s timeout'
             self._end(attempt, 'timed_out', error, now)
-            if job.status == 'cancelled':
-                job.finished_at = now
-                continue
-            job.status = 'failed'
-            job.error = error
+            if job.status != 'cancelled':
+                job.status = 'failed'
+                job.error = error
             job.finished_at = now
-            failed.append(_to_job(job))
+            ended.append(_to_job(job))
 
         lapsed = await self.session.scalars(
             select(AttemptRecord)
@@ -307,15 +393,16 @@ class JobRepository:
             self._end(attempt, 'lost', error, now)
             if job.status == 'cancelled':
                 job.finished_at = now
+                ended.append(_to_job(job))
             elif job.attempt < job.max_attempts:
                 job.status = 'queued'
                 job.error = error
-                await self.wake()
+                await self.wake('queued')
             else:
                 job.status = 'failed'
                 job.error = 'lease expired with no attempts left'
                 job.finished_at = now
-                failed.append(_to_job(job))
+                ended.append(_to_job(job))
 
         stale = await self.session.scalars(
             select(JobRecord)
@@ -326,10 +413,12 @@ class JobRepository:
             job.status = 'failed'
             job.error = 'no runner claimed it before it expired'
             job.finished_at = now
-            failed.append(_to_job(job))
+            ended.append(_to_job(job))
 
+        if ended:
+            await self.wake('finished')
         await self.session.flush()
-        return failed
+        return ended
 
     async def running(self, token: str) -> Job | None:
         job = await self.session.scalar(
@@ -341,19 +430,6 @@ class JobRepository:
             ),
         )
         return None if job is None else _to_job(job)
-
-    async def cancel(self, id: UUID, now: datetime) -> Job | None:
-        record = await self.session.get(JobRecord, id, with_for_update=True)
-        if record is None:
-            return None
-        if record.status == 'queued':
-            record.status = 'cancelled'
-            record.finished_at = now
-        elif record.status == 'running':
-            # NOTE: finished once the runner reports or its attempt ends
-            record.status = 'cancelled'
-        await self.session.flush()
-        return _to_job(record)
 
     async def _held(
         self,

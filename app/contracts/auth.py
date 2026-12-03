@@ -27,6 +27,8 @@ class ApiClient:
     routing: ApiRouting | None = None
     denied_tools: frozenset[str] = field(default_factory=frozenset)
     asserted_user: str | None = None
+    # NOTE: None means the key may not touch jobs; empty means it may only read them
+    job_executors: frozenset[str] | None = None
 
 
 class AuthContract(ABC):

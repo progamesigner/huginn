@@ -1,15 +1,30 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from app.core.dependencies import Provide
+from app.contracts.auth import ApiClient
+from app.contracts.jobs import Executor
+from app.core.channels import conversation_channel, user_channel_prefix
+from app.core.dependencies import Authenticated, Provide
 from app.core.exceptions import UnauthorizedError
-from lib.router import Depends, Request, Response, Router
+from lib.router import Depends, Header, Query, Request, Response, Router
 
 from .contracts import JobServiceContract
-from .entities import ClaimedAttempt, Lease, Outcome
+from .entities import (
+    ClaimedAttempt,
+    Job,
+    JobDetail,
+    JobNotify,
+    JobPage,
+    JobScope,
+    JobSpec,
+    JobStatus,
+    Lease,
+    Outcome,
+)
+from .exceptions import ForbiddenJobsError
 
 router = Router()
 
@@ -21,14 +36,29 @@ class _Body(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
 
+class CreateJobRequest(_Body):
+    kind: Annotated[str, Field(min_length=1, max_length=64, pattern=r'^[a-z0-9._:-]+$')]
+    executors: Annotated[list[Executor], Field(min_length=1, max_length=8)]
+    payload: Annotated[dict[str, JsonValue], Field()] = {}
+    timeout_s: Annotated[int, Field(ge=1, le=86400)] = 1800
+    max_attempts: Annotated[int, Field(ge=1, le=10)] = 2
+    priority: Annotated[int, Field(ge=-100, le=100)] = 0
+    not_before: Annotated[datetime | None, Field()] = None
+    # NOTE: how long it may wait unclaimed; null waits forever
+    expires_after_s: Annotated[int | None, Field(ge=1)] = 86400
+    # NOTE: lets the agents in this conversation see and cancel the job too
+    conversation: Annotated[str | None, Field(min_length=1, max_length=256)] = None
+    notify: Annotated[JobNotify, Field()] = 'failure'
+
+
 class ClaimRequest(_Body):
     executors: Annotated[list[str], Field(min_length=1)]
     wait: Annotated[float, Field(ge=0, le=_MAX_WAIT)] = 0
 
 
-class OutcomeRequest(_Body):
+class ResultRequest(_Body):
     status: Annotated[Literal['succeeded', 'failed'], Field()]
-    result: Annotated[JsonValue, Field()] = None
+    output: Annotated[JsonValue, Field()] = None
     error: Annotated[str | None, Field(max_length=4000)] = None
     # NOTE: a failure that may pass, such as a spent quota; omitted means final
     retry_after: Annotated[int | None, Field(ge=0, le=7 * 86400)] = None
@@ -53,9 +83,92 @@ def _attempt_token(request: Request) -> str:
     return token
 
 
+def _scope(client: Annotated[ApiClient, Depends(Authenticated())]) -> JobScope:
+    if client.job_executors is None:
+        raise ForbiddenJobsError(f'API key {client.key!r} has no access to jobs')
+    channel = conversation_channel(client)
+    # NOTE: a key speaking for no one user sees every user's jobs under it
+    prefix = user_channel_prefix(client.key) if client.asserted_user is None else None
+    return JobScope(
+        creator=f'http:{channel}',
+        executors=client.job_executors,
+        channel=channel,
+        channel_prefix=prefix,
+    )
+
+
 type Runner = Annotated[str, Depends(_runner)]
 type AttemptToken = Annotated[str, Depends(_attempt_token)]
+type Caller = Annotated[JobScope, Depends(_scope)]
 type Jobs = Annotated[JobServiceContract, Depends(Provide(JobServiceContract))]
+
+
+@router.post('/v1/jobs', status_code=201)
+async def create(
+    body: CreateJobRequest,
+    scope: Caller,
+    jobs: Jobs,
+    response: Response,
+    idempotency_key: Annotated[
+        str | None,
+        Header(alias='Idempotency-Key', min_length=1, max_length=255),
+    ] = None,
+) -> Job:
+    job, created = await jobs.create(
+        scope,
+        JobSpec(
+            kind=body.kind,
+            executors=tuple(body.executors),
+            payload=body.payload,
+            timeout_s=body.timeout_s,
+            max_attempts=body.max_attempts,
+            priority=body.priority,
+            not_before=body.not_before,
+            expires_after=None
+            if body.expires_after_s is None
+            else timedelta(seconds=body.expires_after_s),
+            idempotency_key=idempotency_key,
+            origin=(scope.channel or '', body.conversation),
+            notify=body.notify,
+        ),
+    )
+    response.headers['Location'] = f'/v1/jobs/{job.id}'
+    if not created:
+        response.status_code = 200
+    return job
+
+
+@router.get('/v1/jobs')
+async def list_jobs(
+    scope: Caller,
+    jobs: Jobs,
+    status: Annotated[list[JobStatus] | None, Query()] = None,
+    kind: Annotated[str | None, Query(max_length=64)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    cursor: Annotated[str | None, Query(max_length=64)] = None,
+) -> JobPage:
+    return await jobs.list(
+        scope,
+        statuses=status or (),
+        kind=kind,
+        limit=limit,
+        cursor=cursor,
+    )
+
+
+@router.get('/v1/jobs/{job}')
+async def get_job(
+    job: UUID,
+    scope: Caller,
+    jobs: Jobs,
+    wait: Annotated[float, Query(ge=0, le=_MAX_WAIT)] = 0,
+) -> JobDetail:
+    return await jobs.get(scope, job, wait)
+
+
+@router.put('/v1/jobs/{job}/cancellation')
+async def cancel(job: UUID, scope: Caller, jobs: Jobs) -> Job:
+    return await jobs.cancel(scope, job)
 
 
 @router.post('/v1/attempts', status_code=201, response_model=None)
@@ -77,10 +190,10 @@ async def renew(attempt: UUID, token: AttemptToken, jobs: Jobs) -> Lease:
     return await jobs.renew(attempt, token)
 
 
-@router.put('/v1/attempts/{attempt}/outcome')
+@router.put('/v1/attempts/{attempt}/result')
 async def report(
     attempt: UUID,
-    body: OutcomeRequest,
+    body: ResultRequest,
     token: AttemptToken,
     jobs: Jobs,
 ) -> Outcome:
@@ -88,7 +201,7 @@ async def report(
         attempt,
         token,
         body.status,
-        result=body.result,
+        output=body.output,
         error=body.error,
         retry_after=None
         if body.retry_after is None
