@@ -76,3 +76,14 @@ class TelegramWebhookRepository:
         client = TelegramClient(http=self.http, bot_token=token)
 
         return await client.delete_webhook(drop_pending_updates=drop_pending_updates)
+
+
+class TelegramNotifyRepository:
+    http: HTTPClientContract
+
+    def __init__(self, http: HTTPClientContract) -> None:
+        self.http = http
+
+    async def send(self, token: SecretStr, chat: str, text: str) -> None:
+        client = TelegramClient(http=self.http, bot_token=token)
+        await client.send_long_message(chat, text)

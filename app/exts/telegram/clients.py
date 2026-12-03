@@ -9,6 +9,7 @@ from lib.http import HTTPClientContract
 
 from .exceptions import MediaTooLargeError, MediaUnavailableError
 from .types import (
+    MESSAGE,
     WEBHOOK,
     BotCommand,
     File,
@@ -177,6 +178,12 @@ class TelegramClient:
             Message,
             attempts=attempts,
         )
+
+    async def send_long_message(self, chat_id: int | str, text: str) -> None:
+        """Send plain text, split into as many messages as Telegram's limit needs."""
+        limit = MESSAGE.length_limit
+        for start in range(0, len(text), limit):
+            await self.send_message(chat_id, text[start : start + limit])
 
     # NOTE: a draft is an ephemeral preview that only private chats show; the reply
     # still has to go out through `send_message` to stay in the chat

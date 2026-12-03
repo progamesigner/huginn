@@ -4,6 +4,7 @@ from typing import override
 from app.contracts.channels import (
     ChannelGatewayFactoryContract,
     ChannelMessageHandlerContract,
+    ChannelNotifierContract,
 )
 from app.core.config.registry import HuginnConfig
 from app.core.providers.command import CommandProvider
@@ -24,12 +25,15 @@ from app.features.identities.providers import IdentityProvider
 from lib.command import CommandContract
 from lib.concurrency import TaskSupervisor, TaskSupervisorContract
 from lib.container import ContainerContract, ProviderContract
+from lib.http import HTTPClientContract
 from lib.observability import Logger
 from lib.redis import RedisContract
 from lib.temporal import ClockContract
 
 from .actor import TelegramChatActor
 from .menus import TelegramMenuService
+from .notifier import TelegramNotifier
+from .repositories import TelegramNotifyRepository
 from .service import TelegramMessageHandler
 from .turns import TelegramTurnProcessor
 
@@ -111,6 +115,14 @@ class TelegramProvider(ProviderContract):
         container.bind(TelegramChatActor, factory=_actor)
         container.bind(TelegramMessageHandler, factory=_handler)
         container.bind(ChannelMessageHandlerContract, factory=_handler)
+        container.bind(
+            ChannelNotifierContract,
+            factory=lambda c: TelegramNotifier(
+                c.resolve(HuginnConfig),
+                TelegramNotifyRepository(c.resolve(HTTPClientContract)),
+            ),
+            shared=True,
+        )
 
 
 class TelegramCommandProvider(ProviderContract):

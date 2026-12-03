@@ -136,3 +136,10 @@ class ChannelMenuContract(ABC):
         member: str | None,
         language: str = '',
     ) -> None: ...
+
+
+class ChannelNotifierContract(ABC):
+    """Start a message in a chat, unprompted, rather than answer one."""
+
+    @abstractmethod
+    async def notify(self, channel: str, chat: str, text: str) -> None: ...
