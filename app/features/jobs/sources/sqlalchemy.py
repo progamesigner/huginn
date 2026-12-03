@@ -1,13 +1,14 @@
 from datetime import datetime
 from typing import Annotated
+from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import CheckConstraint, Index, Text, column, func, text
+from sqlalchemy import CheckConstraint, ForeignKey, Index, Text, column, func, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.records import AppRecord
-from app.features.jobs.entities import JOB_STATUSES
+from app.features.jobs.entities import ATTEMPT_STATUSES, JOB_STATUSES
 
 
 class JobRecord(AppRecord):
@@ -31,12 +32,10 @@ class JobRecord(AppRecord):
     attempt: Mapped[Annotated[int, mapped_column(server_default=text('0'))]]
     max_attempts: Mapped[int]
     not_before: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
+    expires_at: Mapped[Annotated[datetime | None, mapped_column(default=None)]]
     idempotency_key: Mapped[
         Annotated[str | None, mapped_column(unique=True, default=None)]
     ]
-    claimed_by: Mapped[Annotated[str | None, mapped_column(default=None)]]
-    lease_until: Mapped[Annotated[datetime | None, mapped_column(default=None)]]
-    token_hash: Mapped[Annotated[str | None, mapped_column(default=None)]]
     origin_channel: Mapped[Annotated[str | None, mapped_column(default=None)]]
     origin_chat: Mapped[Annotated[str | None, mapped_column(default=None)]]
     result: Mapped[Annotated[JsonValue, mapped_column(nullable=True, default=None)]]
@@ -48,4 +47,29 @@ class JobRecord(AppRecord):
             mapped_column(server_default=func.now(), onupdate=func.now()),
         ]
     ]
+    finished_at: Mapped[Annotated[datetime | None, mapped_column(default=None)]]
+
+
+class AttemptRecord(AppRecord):
+    __tablename__ = 'job_attempts'
+    __table_args__ = (
+        CheckConstraint(column('status').in_(ATTEMPT_STATUSES), name='status_known'),
+        Index('ix_job_attempts_status_lease_until', 'status', 'lease_until'),
+    )
+
+    job_id: Mapped[
+        Annotated[
+            UUID,
+            mapped_column(ForeignKey(JobRecord.id, ondelete='CASCADE'), index=True),
+        ]
+    ]
+    number: Mapped[int]
+    runner: Mapped[str]
+    executor: Mapped[str]
+    status: Mapped[Annotated[str, mapped_column(server_default=text("'running'"))]]
+    token_hash: Mapped[Annotated[str | None, mapped_column(unique=True)]]
+    lease_until: Mapped[datetime]
+    deadline: Mapped[datetime]
+    error: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    started_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
     finished_at: Mapped[Annotated[datetime | None, mapped_column(default=None)]]

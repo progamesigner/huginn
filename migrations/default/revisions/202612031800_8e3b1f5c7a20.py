@@ -45,10 +45,8 @@ def upgrade() -> None:
             server_default=sa.func.now(),
             nullable=False,
         ),
+        sa.Column('expires_at', Timestamp(), nullable=True),
         sa.Column('idempotency_key', sa.Text(), nullable=True),
-        sa.Column('claimed_by', sa.Text(), nullable=True),
-        sa.Column('lease_until', Timestamp(), nullable=True),
-        sa.Column('token_hash', sa.Text(), nullable=True),
         sa.Column('origin_channel', sa.Text(), nullable=True),
         sa.Column('origin_chat', sa.Text(), nullable=True),
         sa.Column('result', Json(), nullable=True),
@@ -80,7 +78,58 @@ def upgrade() -> None:
         ['status', 'not_before'],
         schema=SCHEMA,
     )
+    op.create_table(
+        'job_attempts',
+        sa.Column('id', GUID(), nullable=False),
+        sa.Column('job_id', GUID(), nullable=False),
+        sa.Column('number', sa.Integer(), nullable=False),
+        sa.Column('runner', sa.Text(), nullable=False),
+        sa.Column('executor', sa.Text(), nullable=False),
+        sa.Column(
+            'status',
+            sa.Text(),
+            server_default=sa.text("'running'"),
+            nullable=False,
+        ),
+        sa.Column('token_hash', sa.Text(), nullable=True),
+        sa.Column('lease_until', Timestamp(), nullable=False),
+        sa.Column('deadline', Timestamp(), nullable=False),
+        sa.Column('error', sa.Text(), nullable=True),
+        sa.Column(
+            'started_at',
+            Timestamp(),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
+        sa.Column('finished_at', Timestamp(), nullable=True),
+        sa.CheckConstraint(
+            "status IN ('running', 'succeeded', 'failed', 'lost', 'timed_out')",
+            name='ck_job_attempts_status_known',
+        ),
+        sa.ForeignKeyConstraint(
+            ['job_id'],
+            [f'{SCHEMA}.jobs.id'],
+            name='fk_job_attempts_job_id_jobs',
+            ondelete='CASCADE',
+        ),
+        sa.PrimaryKeyConstraint('id', name='pk_job_attempts'),
+        sa.UniqueConstraint('token_hash', name='uq_job_attempts_token_hash'),
+        schema=SCHEMA,
+    )
+    op.create_index(
+        'ix_job_attempts_job_id',
+        'job_attempts',
+        ['job_id'],
+        schema=SCHEMA,
+    )
+    op.create_index(
+        'ix_job_attempts_status_lease_until',
+        'job_attempts',
+        ['status', 'lease_until'],
+        schema=SCHEMA,
+    )
 
 
 def downgrade() -> None:
+    op.drop_table('job_attempts', schema=SCHEMA)
     op.drop_table('jobs', schema=SCHEMA)

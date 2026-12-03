@@ -1,11 +1,12 @@
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
+from typing import Literal
 from uuid import UUID
 
 from pydantic import JsonValue
 
-from .entities import ClaimedJob, Job
+from .entities import ClaimedAttempt, Job, Lease, Outcome
 
 
 class JobServiceContract(ABC):
@@ -20,6 +21,7 @@ class JobServiceContract(ABC):
         max_attempts: int = 2,
         priority: int = 0,
         not_before: datetime | None = None,
+        expires_after: timedelta | None = None,
         idempotency_key: str | None = None,
         origin: tuple[str, str] | None = None,
     ) -> Job: ...
@@ -34,21 +36,26 @@ class JobServiceContract(ABC):
         runner: str,
         executors: Sequence[str],
         wait: float,
-    ) -> ClaimedJob | None: ...
+    ) -> ClaimedAttempt | None: ...
 
     @abstractmethod
-    async def heartbeat(self, id: UUID, token: str) -> Job: ...
+    async def renew(self, attempt: UUID, token: str) -> Lease: ...
 
     @abstractmethod
-    async def finish(
+    async def report(
         self,
-        id: UUID,
+        attempt: UUID,
         token: str,
+        status: Literal['succeeded', 'failed'],
         *,
-        succeeded: bool,
         result: JsonValue = None,
         error: str | None = None,
-    ) -> Job: ...
+        retry_after: timedelta | None = None,
+    ) -> Outcome: ...
+
+    @abstractmethod
+    async def sweep(self) -> None:
+        """End overdue attempts and expired jobs, and tell their chats."""
 
     @abstractmethod
     async def cancel(self, id: UUID) -> Job: ...
@@ -58,7 +65,7 @@ class JobServiceContract(ABC):
 
     @abstractmethod
     async def running(self, token: str) -> Job | None:
-        """The running job a worker token was issued for."""
+        """The job whose running attempt holds this token."""
 
     @abstractmethod
     async def notify(self, token: str, text: str) -> None: ...

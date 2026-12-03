@@ -8,17 +8,20 @@ from app.core.providers.command import CommandProvider
 from app.core.providers.config import ConfigProvider
 from app.core.providers.database import DatabaseProvider
 from app.core.providers.guid import GUIDProvider
+from app.core.providers.logging import LoggingProvider
 from app.core.providers.router import RouterProvider
 from app.core.providers.temporal import ClockProvider
 from lib.command import CommandContract
 from lib.container import ContainerContract, ProviderContract
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
+from lib.observability import Logger
 from lib.router import Router, RouterContract
 from lib.temporal import ClockContract
 
 from .contracts import JobServiceContract
-from .services import JobService
+from .services import JobService, Wakeup
+from .supervisor import JobSupervisor
 from .worker import PATH, WorkerMCP
 
 
@@ -32,15 +35,35 @@ def _service(container: ContainerContract) -> JobService:
         container.resolve(ChannelNotifierContract)
         if container.bound(ChannelNotifierContract)
         else None,
+        container.resolve(Logger).bind(component='jobs'),
+        container.resolve(Wakeup),
+    )
+
+
+def _supervisor(container: ContainerContract) -> JobSupervisor:
+    return JobSupervisor(
+        lambda: container.resolve(JobServiceContract),
+        lambda: container.resolve(DatabaseContract),
+        container.resolve(Wakeup),
+        lambda: container.resolve(HuginnConfig),
+        container.resolve(Logger).bind(component='jobs'),
     )
 
 
 class JobProvider(ProviderContract):
-    dependencies = (ClockProvider, ConfigProvider, DatabaseProvider, GUIDProvider)
+    dependencies = (
+        ClockProvider,
+        ConfigProvider,
+        DatabaseProvider,
+        GUIDProvider,
+        LoggingProvider,
+    )
 
     @override
     def __call__(self, container: ContainerContract) -> None:
+        container.bind(Wakeup, constructor=Wakeup, shared=True)
         container.bind(JobServiceContract, factory=_service, shared=True)
+        container.bind(JobSupervisor, factory=_supervisor, shared=True, eager=True)
         container.bind(
             WorkerMCP,
             factory=lambda c: WorkerMCP(lambda: c.resolve(JobServiceContract)),

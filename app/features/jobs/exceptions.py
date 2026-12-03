@@ -17,5 +17,15 @@ class ForbiddenExecutorError(AppError):
     code = Code.FORBIDDEN_EXECUTOR
 
 
+class JobConflictError(AppError):
+    status = 409
+    code = Code.JOB_CONFLICT
+
+
+class AttemptConflictError(AppError):
+    status = 409
+    code = Code.ATTEMPT_CONFLICT
+
+
 class InvalidRunnerConfigError(ConfigError):
     pass

@@ -1,4 +1,5 @@
-from typing import Annotated
+from datetime import timedelta
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -8,7 +9,7 @@ from app.core.exceptions import UnauthorizedError
 from lib.router import Depends, Request, Response, Router
 
 from .contracts import JobServiceContract
-from .entities import ClaimedJob
+from .entities import ClaimedAttempt, Lease, Outcome
 
 router = Router()
 
@@ -25,71 +26,71 @@ class ClaimRequest(_Body):
     wait: Annotated[float, Field(ge=0, le=_MAX_WAIT)] = 0
 
 
-class HeldRequest(_Body):
-    token: Annotated[str, Field(min_length=1)]
-
-
-class FinishRequest(HeldRequest):
-    succeeded: Annotated[bool, Field()]
+class OutcomeRequest(_Body):
+    status: Annotated[Literal['succeeded', 'failed'], Field()]
     result: Annotated[JsonValue, Field()] = None
     error: Annotated[str | None, Field(max_length=4000)] = None
+    # NOTE: a failure that may pass, such as a spent quota; omitted means final
+    retry_after: Annotated[int | None, Field(ge=0, le=7 * 86400)] = None
 
 
-class HeartbeatResponse(BaseModel):
-    status: str
-    cancelled: bool
-
-
-class FinishResponse(BaseModel):
-    status: str
+def _bearer(request: Request) -> str:
+    scheme, _, credential = (request.headers.get('authorization') or '').partition(' ')
+    return credential.strip() if scheme.lower() == 'bearer' else ''
 
 
 def _runner(request: Request) -> str:
-    scheme, _, credential = (request.headers.get('authorization') or '').partition(' ')
-    jobs = Provide(JobServiceContract)(request)
-    runner = jobs.runner(credential.strip()) if scheme.lower() == 'bearer' else None
+    runner = Provide(JobServiceContract)(request).runner(_bearer(request))
     if runner is None:
         raise UnauthorizedError('a valid runner token is required', headers=_CHALLENGE)
     return runner
 
 
+def _attempt_token(request: Request) -> str:
+    token = _bearer(request)
+    if not token:
+        raise UnauthorizedError('an attempt token is required', headers=_CHALLENGE)
+    return token
+
+
 type Runner = Annotated[str, Depends(_runner)]
+type AttemptToken = Annotated[str, Depends(_attempt_token)]
 type Jobs = Annotated[JobServiceContract, Depends(Provide(JobServiceContract))]
 
 
-@router.post('/v1/jobs/claim', response_model=None)
+@router.post('/v1/attempts', status_code=201, response_model=None)
 async def claim(
     body: ClaimRequest,
     runner: Runner,
     jobs: Jobs,
-) -> ClaimedJob | Response:
+    response: Response,
+) -> ClaimedAttempt | Response:
     claimed = await jobs.claim(runner, body.executors, body.wait)
-    return claimed if claimed is not None else Response(status_code=204)
+    if claimed is None:
+        return Response(status_code=204)
+    response.headers['Location'] = f'/v1/attempts/{claimed.attempt.id}'
+    return claimed
 
 
-@router.post('/v1/jobs/{job}/heartbeat')
-async def heartbeat(
-    job: UUID,
-    body: HeldRequest,
-    _runner: Runner,
+@router.put('/v1/attempts/{attempt}/lease')
+async def renew(attempt: UUID, token: AttemptToken, jobs: Jobs) -> Lease:
+    return await jobs.renew(attempt, token)
+
+
+@router.put('/v1/attempts/{attempt}/outcome')
+async def report(
+    attempt: UUID,
+    body: OutcomeRequest,
+    token: AttemptToken,
     jobs: Jobs,
-) -> HeartbeatResponse:
-    held = await jobs.heartbeat(job, body.token)
-    return HeartbeatResponse(status=held.status, cancelled=held.status == 'cancelled')
-
-
-@router.post('/v1/jobs/{job}/finish')
-async def finish(
-    job: UUID,
-    body: FinishRequest,
-    _runner: Runner,
-    jobs: Jobs,
-) -> FinishResponse:
-    done = await jobs.finish(
-        job,
-        body.token,
-        succeeded=body.succeeded,
+) -> Outcome:
+    return await jobs.report(
+        attempt,
+        token,
+        body.status,
         result=body.result,
         error=body.error,
+        retry_after=None
+        if body.retry_after is None
+        else timedelta(seconds=body.retry_after),
     )
-    return FinishResponse(status=done.status)

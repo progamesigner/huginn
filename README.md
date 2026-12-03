@@ -486,18 +486,22 @@ runners:
     - workstation/codex/main
 ```
 
-A runner token reaches only the jobs API. It cannot chat with an agent.
+A runner token can only claim jobs. It cannot chat with an agent.
+
+Each claim creates an attempt and answers a token for that attempt only. Every later call for the attempt sends that token as `Authorization: Bearer`.
 
 | Request | What it does |
 | --- | --- |
-| `POST /v1/jobs/claim` | `{"executors": [...], "wait": 30}` long-polls for up to `wait` seconds. Answers the job, the executor that claimed it and a job token, or `204`. |
-| `POST /v1/jobs/{id}/heartbeat` | `{"token": "..."}` extends the lease and reports whether the job was cancelled. |
-| `POST /v1/jobs/{id}/finish` | `{"token": "...", "succeeded": true, "result": {...}}` or `"error"` for a failure. |
+| `POST /v1/attempts` | `{"executors": [...], "wait": 30}` with the runner token. Waits up to `wait` seconds for a job, then answers `201` with the attempt, its job and its token, or `204`. |
+| `PUT /v1/attempts/{id}/lease` | Extends the lease and answers `lease_until` and whether the job was cancelled. |
+| `PUT /v1/attempts/{id}/outcome` | `{"status": "succeeded", "result": {...}}` or `{"status": "failed", "error": "...", "retry_after": 600}`. Sending the same outcome again is safe. |
 
-- A claim holds a 90-second lease. A runner that stops sending heartbeats loses the job to the next claim. The job fails once its `max_attempts` are spent.
-- Every claim issues a new job token. An attempt that lost its lease cannot heartbeat or finish over a newer one.
-- The agent running a job calls back through the worker MCP server at `/v1/worker/mcp`, with the job token as its bearer token. `notify_user` sends a message to the chat the job came from.
-- `huginn jobs create`, `huginn jobs list` and `huginn jobs cancel` manage the queue by hand.
+- A waiting claim wakes on a PostgreSQL `NOTIFY` when a job is queued, and checks again every 5 seconds in case it missed one.
+- A lease lasts 90 seconds and never reaches past the job's `timeout_s`. An attempt that stops renewing is lost, and its job is queued again while attempts remain.
+- A job fails for good when it runs past `timeout_s`, when its last attempt is lost, when its runner reports a failure without `retry_after` (or has no attempts left), or when nobody claims it before it expires. Huginn then tells the chat the job came from.
+- An attempt that ended answers `409` to its token. A cancelled job tells its runner through the lease, and finishes when that attempt ends.
+- The agent running a job calls back through the worker MCP server at `/v1/worker/mcp`, with the attempt token as its bearer token. `notify_user` sends a message to the chat the job came from.
+- `huginn jobs create`, `huginn jobs list` and `huginn jobs cancel` manage the queue by hand. A job waits a day to be claimed unless `--expires` says otherwise.
 
 ## Deployment
 

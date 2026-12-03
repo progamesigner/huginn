@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import timedelta
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID
@@ -36,6 +37,10 @@ def create(
         Option('--timeout', help='Seconds the job may run.'),
     ] = 1800,
     attempts: Annotated[int, Option('--attempts', help='Claims allowed in total.')] = 2,
+    expires: Annotated[
+        int,
+        Option('--expires', help='Seconds it may wait unclaimed; 0 waits forever.'),
+    ] = 86400,
     key: Annotated[str | None, Option('--key', help='Idempotency key.')] = None,
 ) -> None:
     for name in executor:
@@ -60,6 +65,7 @@ def create(
             body,
             timeout_s=timeout,
             max_attempts=attempts,
+            expires_after=timedelta(seconds=expires) if expires else None,
             idempotency_key=key,
             origin=origin,
         ),
@@ -74,7 +80,7 @@ def list_jobs(
     for job in asyncio.run(resolve(JobServiceContract).recent(limit)):
         echo(
             f'{job.id} {job.kind} {job.status} attempt={job.attempt}/{job.max_attempts}'
-            f' by={job.claimed_by or "-"} {job.error or ""}'.rstrip(),
+            f' {job.error or ""}'.rstrip(),
         )
 
 
