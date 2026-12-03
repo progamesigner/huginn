@@ -47,6 +47,8 @@ from app.features.identities.contracts import (
     IdentityResolutionServiceContract,
 )
 from app.features.identities.providers import IdentityProvider
+from app.features.jobs.config import build_sections as job_sections
+from app.features.jobs.providers import JobProvider
 from app.features.mcp.config import MCP_SERVERS
 from app.features.mcp.providers import MCPProvider
 from app.features.mcp.sources import MCPToolSource
@@ -120,6 +122,15 @@ class AuthContributions(ProviderContract):
     @override
     def __call__(self, container: ContainerContract) -> None:
         for spec in auth_sections():
+            _section(container, spec)
+
+
+class JobContributions(ProviderContract):
+    dependencies = (JobProvider,)
+
+    @override
+    def __call__(self, container: ContainerContract) -> None:
+        for spec in job_sections():
             _section(container, spec)
 
 

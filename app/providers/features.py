@@ -8,6 +8,7 @@ from app.features.channels.providers import ChannelProvider
 from app.features.channels.telegram.providers import TelegramProvider
 from app.features.conversations.providers import ConversationProvider
 from app.features.identities.providers import IdentityProvider
+from app.features.jobs.providers import JobProvider
 from app.features.mcp.providers import MCPProvider
 from app.features.messages.providers import MessageProvider
 from app.features.skills.providers import SkillsProvider
@@ -23,6 +24,7 @@ from .contributions import (
     ConversationContributions,
     CoreContributions,
     HookContributions,
+    JobContributions,
     MCPContributions,
     SkillContributions,
     SubagentContributions,
@@ -42,6 +44,7 @@ class HuginnProvider(ProviderContract):
         ConversationProvider,
         IdentityProvider,
         IdentityTargetsProvider,
+        JobProvider,
         MCPProvider,
         MessageProvider,
         SkillsProvider,
@@ -55,6 +58,7 @@ class HuginnProvider(ProviderContract):
         ConversationContributions,
         CoreContributions,
         HookContributions,
+        JobContributions,
         MCPContributions,
         SkillContributions,
         SubagentContributions,

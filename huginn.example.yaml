@@ -214,6 +214,15 @@ agents:
       You are concierge. Greet the user and hand off to scout for
       research questions; answer simple questions yourself.
 
+# Machines that claim queued jobs; see "Jobs for runners" in the README.
+runners:
+  raccoon:
+    token:
+      value_from:
+        env: HUGINN_RUNNER_RACCOON
+    executors:
+    - raccoon/codex/main
+
 api_keys:
   web-frontend:
     token:

@@ -22,6 +22,7 @@ Configuration and secrets, including agent names and instructions, never live in
   - [Constrained subagents](#constrained-subagents)
   - [Collaboration brief](#collaboration-brief)
 - [HTTP chat API](#http-chat-api)
+- [Jobs for runners](#jobs-for-runners)
 - [Deployment](#deployment)
   - [Releasing](#releasing)
 - [Identity administration](#identity-administration)
@@ -468,6 +469,35 @@ A file a tool produced (an image, a voice note, a document) never travels inside
 - A keepalive comment goes out every 15 seconds so an idle proxy does not close the connection during a long tool call.
 - `Cache-Control: no-cache` and `X-Accel-Buffering: no` keep an ingress from buffering the stream back into one late answer.
 - A client that hangs up cancels the turn it was reading, so the turn does not keep spending tokens on nobody's behalf.
+
+## Jobs for runners
+
+Huginn queues work that runs elsewhere, on machines that hold the agent subscriptions. A runner on such a machine pulls jobs over HTTP; Huginn never connects to it.
+
+Each job names its executors as `machine/harness/account`, in order of preference. A runner claims only jobs that list one of its own executors, and there is no implicit fallback. The `runners` config section gives each machine a token and the executors it may claim for:
+
+```yaml
+runners:
+  raccoon:
+    token:
+      value_from:
+        env: HUGINN_RUNNER_RACCOON
+    executors:
+    - raccoon/codex/main
+```
+
+A runner token reaches only the jobs API. It cannot chat with an agent.
+
+| Request | What it does |
+| --- | --- |
+| `POST /v1/jobs/claim` | `{"executors": [...], "wait": 30}` long-polls for up to `wait` seconds. Answers the job, the executor that claimed it and a job token, or `204`. |
+| `POST /v1/jobs/{id}/heartbeat` | `{"token": "..."}` extends the lease and reports whether the job was cancelled. |
+| `POST /v1/jobs/{id}/finish` | `{"token": "...", "succeeded": true, "result": {...}}` or `"error"` for a failure. |
+
+- A claim holds a 90-second lease. A runner that stops sending heartbeats loses the job to the next claim. The job fails once its `max_attempts` are spent.
+- Every claim issues a new job token. An attempt that lost its lease cannot heartbeat or finish over a newer one.
+- The agent running a job calls back through the worker MCP server at `/v1/worker/mcp`, with the job token as its bearer token. `notify_user` sends a message to the chat the job came from.
+- `huginn jobs create`, `huginn jobs list` and `huginn jobs cancel` manage the queue by hand.
 
 ## Deployment
 
