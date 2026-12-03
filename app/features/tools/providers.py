@@ -10,6 +10,7 @@ from app.features.blobs.providers import BlobProvider
 from lib.container import ContainerContract, ProviderContract
 
 from .artifacts import ArtifactWriter
+from .browser.sessions import BrowserSessions
 from .images.repositories import ImageRepository
 from .registry import ToolKind, ToolRegistry
 from .speech.repositories import SpeechRepository
@@ -52,3 +53,8 @@ class ToolProvider(ProviderContract):
         container.bind(ImageRepository, constructor=ImageRepository, shared=True)
         container.bind(SpeechRepository, constructor=SpeechRepository, shared=True)
         container.bind(ArtifactWriter, factory=_writer, shared=True)
+        container.bind(
+            BrowserSessions,
+            factory=lambda _: BrowserSessions(),
+            shared=True,
+        )

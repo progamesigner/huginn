@@ -57,6 +57,9 @@ from app.features.skills.tools import SkillToolSource
 from app.features.subagents.providers import SubagentsProvider
 from app.features.subagents.tools import SubagentToolSource
 from app.features.tools.artifacts import ArtifactWriter
+from app.features.tools.browser.config import BrowserToolConfig
+from app.features.tools.browser.sessions import BrowserSessions
+from app.features.tools.browser.tool import BrowserTool, build_browser
 from app.features.tools.config import build_sections as tool_sections
 from app.features.tools.document.config import DocumentToolConfig
 from app.features.tools.document.tool import ReadDocumentTool, build_read_document
@@ -238,6 +241,18 @@ class ToolContributions(ProviderContract):
                 builder=lambda config, _scope: build_websearch(
                     c.resolve(WebSearchRepository),
                     config,
+                ),
+            ),
+        )
+        container.contribute(
+            ToolKind,
+            lambda c: ToolKind(
+                BrowserTool,
+                BrowserToolConfig,
+                builder=lambda config, scope: build_browser(
+                    c.resolve(BrowserSessions),
+                    config,
+                    scope,
                 ),
             ),
         )

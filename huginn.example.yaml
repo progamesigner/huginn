@@ -79,6 +79,13 @@ tools:
     # Plain HTTP, no browser; private and cluster addresses are always refused.
     # Defaults: timeout 20 seconds, max_bytes 2000000, max_chars 40000.
     max_chars: 20000
+  browser:
+    kind: browser
+    # One context per conversation, closed after `idle` seconds; public addresses
+    # only, never signed in. Defaults: timeout 30, idle 600, max_chars 20000.
+    endpoint:
+      value_from:
+        env: BROWSER_CDP_ENDPOINT
   supersearch:
     kind: websearch
     description: Deep web search with broader, paid access; prefer for hard questions.
@@ -162,6 +169,7 @@ agents:
       params:
         max_results: 5
     - name: fetch
+    - name: browser
     - name: supersearch
       inject:
         max_results: 3
