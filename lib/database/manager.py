@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import (
 
 from .contracts import DatabaseContract
 from .exceptions import DatabaseError
+from .listeners import Listener
 
 
 class DatabaseManager(DatabaseContract):
@@ -41,6 +42,26 @@ class DatabaseManager(DatabaseContract):
     ) -> AsyncGenerator[AsyncSession]:
         async with self.session(alias) as session, session.begin():
             yield session
+
+    @asynccontextmanager
+    @override
+    async def listen(
+        self,
+        channel: str,
+        alias: str | None = None,
+    ) -> AsyncGenerator[Listener]:
+        self._async_session(alias)
+        async with self.engines[alias].connect() as connection:
+            raw = (await connection.get_raw_connection()).driver_connection
+            if raw is None:
+                raise DatabaseError(f'database alias {alias!r} has no open connection')
+            listener = Listener(raw)
+            await raw.add_listener(channel, listener.wake)
+            try:
+                yield listener
+            finally:
+                if not raw.is_closed():
+                    await raw.remove_listener(channel, listener.wake)
 
     @override
     async def ping(self, alias: str | None = None) -> None:

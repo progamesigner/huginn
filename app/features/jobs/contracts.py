@@ -1,0 +1,81 @@
+from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from datetime import timedelta
+from typing import Literal
+from uuid import UUID
+
+from pydantic import JsonValue
+
+from .entities import (
+    ClaimedAttempt,
+    Job,
+    JobDetail,
+    JobPage,
+    JobScope,
+    JobSpec,
+    JobStatus,
+    Lease,
+    Outcome,
+)
+
+
+class JobServiceContract(ABC):
+    @abstractmethod
+    async def create(self, scope: JobScope, spec: JobSpec) -> tuple[Job, bool]:
+        """The job, and whether this call created it rather than found it."""
+
+    @abstractmethod
+    async def list(
+        self,
+        scope: JobScope,
+        *,
+        statuses: Sequence[JobStatus] = (),
+        kind: str | None = None,
+        limit: int = 20,
+        cursor: str | None = None,
+    ) -> JobPage: ...
+
+    @abstractmethod
+    async def get(self, scope: JobScope, id: UUID, wait: float = 0) -> JobDetail:
+        """The job; with wait, held until it finishes or the seconds pass."""
+
+    @abstractmethod
+    async def cancel(self, scope: JobScope, id: UUID) -> Job: ...
+
+    @abstractmethod
+    def runner(self, token: str) -> str | None:
+        """The runner a bearer token belongs to, if any."""
+
+    @abstractmethod
+    async def claim(
+        self,
+        runner: str,
+        executors: Sequence[str],
+        wait: float,
+    ) -> ClaimedAttempt | None: ...
+
+    @abstractmethod
+    async def renew(self, attempt: UUID, token: str) -> Lease: ...
+
+    @abstractmethod
+    async def report(
+        self,
+        attempt: UUID,
+        token: str,
+        status: Literal['succeeded', 'failed'],
+        *,
+        output: JsonValue = None,
+        error: str | None = None,
+        retry_after: timedelta | None = None,
+    ) -> Outcome: ...
+
+    @abstractmethod
+    async def sweep(self) -> None:
+        """End overdue attempts and expired jobs, and tell their chats."""
+
+    @abstractmethod
+    async def running(self, token: str) -> Job | None:
+        """The job whose running attempt holds this token."""
+
+    @abstractmethod
+    async def notify(self, token: str, text: str) -> None: ...

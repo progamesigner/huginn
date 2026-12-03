@@ -1,0 +1,320 @@
+import asyncio
+import base64
+import binascii
+import hmac
+import json
+from collections.abc import Sequence
+from contextlib import suppress
+from datetime import timedelta
+from typing import Literal, override
+from uuid import UUID
+
+from pydantic import JsonValue
+
+from app.contracts.channels import ChannelNotifierContract
+from app.core.config.registry import HuginnConfig
+from lib.database import DatabaseContract
+from lib.guid import GUIDContract
+from lib.observability import Logger
+from lib.temporal import ClockContract
+
+from .config import EXECUTOR, RUNNERS
+from .contracts import JobServiceContract
+from .entities import (
+    ClaimedAttempt,
+    Job,
+    JobDetail,
+    JobPage,
+    JobScope,
+    JobSpec,
+    JobStatus,
+    Lease,
+    Outcome,
+)
+from .exceptions import ForbiddenExecutorError, InvalidJobError, JobNotFoundError
+from .repositories import JobRepository
+
+LEASE = timedelta(seconds=90)
+# NOTE: a missed NOTIFY or a job whose not_before just passed waits at most this long
+POLL = 5.0
+_SUMMARY = 1000
+
+
+class Wakeup:
+    """Lets waiters sleep until something they wait for may have happened."""
+
+    event: asyncio.Event
+
+    def __init__(self) -> None:
+        self.event = asyncio.Event()
+
+    def current(self) -> asyncio.Event:
+        return self.event
+
+    def fire(self) -> None:
+        self.event.set()
+        self.event = asyncio.Event()
+
+
+class Signals:
+    """One wakeup for jobs that became claimable and one for jobs that ended."""
+
+    queued: Wakeup
+    finished: Wakeup
+
+    def __init__(self) -> None:
+        self.queued = Wakeup()
+        self.finished = Wakeup()
+
+
+def _encode_cursor(id: UUID) -> str:
+    return base64.urlsafe_b64encode(id.bytes).decode().rstrip('=')
+
+
+def _decode_cursor(cursor: str) -> UUID:
+    try:
+        return UUID(bytes=base64.urlsafe_b64decode(cursor + '=' * (-len(cursor) % 4)))
+    except (binascii.Error, ValueError) as error:
+        raise InvalidJobError(
+            f'cursor {cursor!r} is not one this API gave out',
+        ) from error
+
+
+def _summary(output: JsonValue) -> str:
+    if isinstance(output, str):
+        text = output
+    elif isinstance(output, dict) and isinstance(output.get('summary'), str):
+        text = str(output['summary'])
+    elif output is None:
+        return ''
+    else:
+        text = json.dumps(output, ensure_ascii=False)
+    return text if len(text) <= _SUMMARY else f'{text[:_SUMMARY]}…'
+
+
+class JobService(JobServiceContract):
+    def __init__(
+        self,
+        database: DatabaseContract,
+        guid: GUIDContract,
+        clock: ClockContract,
+        config: HuginnConfig,
+        notifier: ChannelNotifierContract | None,
+        logger: Logger,
+        signals: Signals,
+    ) -> None:
+        self.database = database
+        self.guid = guid
+        self.clock = clock
+        self.config = config
+        self.notifier = notifier
+        self.logger = logger
+        self.signals = signals
+
+    @override
+    async def create(self, scope: JobScope, spec: JobSpec) -> tuple[Job, bool]:
+        self._check(scope, spec)
+        expires_at = None
+        if spec.expires_after is not None:
+            expires_at = (spec.not_before or self.clock.now()) + spec.expires_after
+        async with self.database.transaction() as transaction:
+            return await JobRepository(transaction, self.guid).create(
+                spec,
+                scope.creator,
+                expires_at,
+            )
+
+    @override
+    async def list(
+        self,
+        scope: JobScope,
+        *,
+        statuses: Sequence[JobStatus] = (),
+        kind: str | None = None,
+        limit: int = 20,
+        cursor: str | None = None,
+    ) -> JobPage:
+        before = None if cursor is None else _decode_cursor(cursor)
+        async with self.database.session() as session:
+            jobs, last = await JobRepository(session, self.guid).page(
+                scope,
+                statuses=statuses,
+                kind=kind,
+                limit=limit,
+                before=before,
+            )
+        return JobPage(
+            jobs=tuple(jobs),
+            next_cursor=None if last is None else _encode_cursor(last),
+        )
+
+    @override
+    async def get(self, scope: JobScope, id: UUID, wait: float = 0) -> JobDetail:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait
+        while True:
+            # NOTE: taken before the query, so a NOTIFY during it is not lost
+            woken = self.signals.finished.current()
+            async with self.database.session() as session:
+                detail = await JobRepository(session, self.guid).detail(scope, id)
+            if detail is None:
+                raise JobNotFoundError(f'job {id} does not exist')
+            remaining = deadline - loop.time()
+            if detail.job.finished_at is not None or remaining <= 0:
+                return detail
+            with suppress(TimeoutError):
+                await asyncio.wait_for(woken.wait(), min(remaining, POLL))
+
+    @override
+    async def cancel(self, scope: JobScope, id: UUID) -> Job:
+        async with self.database.transaction() as transaction:
+            job = await JobRepository(transaction, self.guid).cancel(
+                scope,
+                id,
+                self.clock.now(),
+            )
+        if job is None:
+            raise JobNotFoundError(f'job {id} does not exist')
+        return job
+
+    @override
+    def runner(self, token: str) -> str | None:
+        for name, runner in self.config.section(RUNNERS).root.items():
+            if hmac.compare_digest(runner.token.get_secret_value(), token):
+                return name
+        return None
+
+    @override
+    async def claim(
+        self,
+        runner: str,
+        executors: Sequence[str],
+        wait: float,
+    ) -> ClaimedAttempt | None:
+        allowed = set(self.config.section(RUNNERS).root[runner].executors)
+        if not executors or not set(executors) <= allowed:
+            raise ForbiddenExecutorError(
+                f'runner {runner!r} may only claim for {sorted(allowed)}',
+            )
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait
+        while True:
+            woken = self.signals.queued.current()
+            async with self.database.transaction() as transaction:
+                claimed = await JobRepository(transaction, self.guid).claim(
+                    runner,
+                    executors,
+                    self.clock.now(),
+                    LEASE,
+                )
+            remaining = deadline - loop.time()
+            if claimed is not None or remaining <= 0:
+                return claimed
+            with suppress(TimeoutError):
+                await asyncio.wait_for(woken.wait(), min(remaining, POLL))
+
+    @override
+    async def renew(self, attempt: UUID, token: str) -> Lease:
+        async with self.database.transaction() as transaction:
+            lease = await JobRepository(transaction, self.guid).renew(
+                attempt,
+                token,
+                self.clock.now(),
+                LEASE,
+            )
+        if lease is None:
+            raise JobNotFoundError(f'attempt {attempt} is not held with this token')
+        return lease
+
+    @override
+    async def report(
+        self,
+        attempt: UUID,
+        token: str,
+        status: Literal['succeeded', 'failed'],
+        *,
+        output: JsonValue = None,
+        error: str | None = None,
+        retry_after: timedelta | None = None,
+    ) -> Outcome:
+        async with self.database.transaction() as transaction:
+            reported = await JobRepository(transaction, self.guid).report(
+                attempt,
+                token,
+                status,
+                self.clock.now(),
+                output=output,
+                error=error,
+                retry_after=retry_after,
+            )
+        if reported is None:
+            raise JobNotFoundError(f'attempt {attempt} is not held with this token')
+        outcome, ended = reported
+        if ended is not None:
+            await self._tell(ended)
+        return outcome
+
+    @override
+    async def sweep(self) -> None:
+        async with self.database.transaction() as transaction:
+            ended = await JobRepository(transaction, self.guid).sweep(
+                self.clock.now(),
+            )
+        for job in ended:
+            await self._tell(job)
+
+    @override
+    async def running(self, token: str) -> Job | None:
+        async with self.database.session() as session:
+            return await JobRepository(session, self.guid).running(token)
+
+    @override
+    async def notify(self, token: str, text: str) -> None:
+        job = await self.running(token)
+        if job is None:
+            raise JobNotFoundError('no running attempt holds this token')
+        if job.origin_channel is None or job.origin_chat is None:
+            raise JobNotFoundError(f'job {job.id} has no conversation to notify')
+        if self.notifier is None:
+            raise JobNotFoundError('no channel can deliver notifications')
+        await self.notifier.notify(job.origin_channel, job.origin_chat, text)
+
+    def _check(self, scope: JobScope, spec: JobSpec) -> None:
+        if not spec.kind.strip():
+            raise InvalidJobError('a job needs a kind')
+        if not spec.executors:
+            raise InvalidJobError('a job needs at least one executor')
+        runners = self.config.section(RUNNERS).root
+        for executor in spec.executors:
+            match = EXECUTOR.fullmatch(executor)
+            if match is None:
+                raise InvalidJobError(f'{executor!r} is not machine/harness/account')
+            if scope.executors is not None and executor not in scope.executors:
+                raise ForbiddenExecutorError(
+                    f'{scope.creator} may not queue jobs for {executor!r}',
+                )
+            # NOTE: refused now, rather than left queued until it expires unclaimed
+            runner = runners.get(match.group(1))
+            if runner is None or executor not in runner.executors:
+                raise InvalidJobError(f'no configured runner claims for {executor!r}')
+
+    async def _tell(self, job: Job) -> None:
+        if job.notify == 'none' or job.status == 'cancelled':
+            return
+        if job.status == 'succeeded' and job.notify != 'finish':
+            return
+        if job.origin_channel is None or job.origin_chat is None or not self.notifier:
+            return
+        if job.status == 'succeeded':
+            summary = _summary(job.output)
+            text = f'Job {job.kind} ({job.id}) finished' + (
+                f': {summary}' if summary else '.'
+            )
+        else:
+            text = f'Job {job.kind} ({job.id}) failed: {job.error or "no reason given"}'
+        # NOTE: the job's end is already recorded; a lost message must not undo it
+        try:
+            await self.notifier.notify(job.origin_channel, job.origin_chat, text)
+        except Exception:
+            self.logger.exception('Could not report the end of job %s', job.id)

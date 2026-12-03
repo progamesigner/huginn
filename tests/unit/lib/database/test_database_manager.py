@@ -1,7 +1,9 @@
+from unittest.mock import MagicMock
+
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from lib.database import DatabaseError, DatabaseManager
+from lib.database import DatabaseError, DatabaseManager, Listener
 
 _URL = 'postgresql+asyncpg://user:pass@localhost/huginn'
 
@@ -70,3 +72,16 @@ def test_empty_urls_raise_database_error() -> None:
 
 async def test_dispose_without_engine_is_a_noop() -> None:
     await DatabaseManager({None: _URL}).dispose()
+
+
+async def test_a_listener_hands_over_payloads_and_times_out_otherwise() -> None:
+    connection = MagicMock()
+    connection.is_closed.return_value = False
+    listener = Listener(connection)
+
+    listener.wake(connection, 1, 'jobs', 'queued')
+    listener.wake(connection, 1, 'jobs', 'finished')
+
+    assert await listener.wait(1) == ['queued', 'finished']
+    assert await listener.wait(0.01) == []
+    assert listener.closed is False

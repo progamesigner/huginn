@@ -47,6 +47,9 @@ from app.features.identities.contracts import (
     IdentityResolutionServiceContract,
 )
 from app.features.identities.providers import IdentityProvider
+from app.features.jobs.config import build_sections as job_sections
+from app.features.jobs.contracts import JobServiceContract
+from app.features.jobs.providers import JobProvider
 from app.features.mcp.config import MCP_SERVERS
 from app.features.mcp.providers import MCPProvider
 from app.features.mcp.sources import MCPToolSource
@@ -68,6 +71,8 @@ from app.features.tools.fetch.tool import FetchTool, build_fetch
 from app.features.tools.images.config import ImageToolConfig
 from app.features.tools.images.repositories import ImageRepository
 from app.features.tools.images.tool import ImageTool, build_images
+from app.features.tools.jobs.config import JobsToolConfig
+from app.features.tools.jobs.tool import JobsTool, build_jobs
 from app.features.tools.providers import ToolProvider
 from app.features.tools.registry import ToolKind, ToolRegistry
 from app.features.tools.sources import ConfiguredToolSource
@@ -120,6 +125,15 @@ class AuthContributions(ProviderContract):
     @override
     def __call__(self, container: ContainerContract) -> None:
         for spec in auth_sections():
+            _section(container, spec)
+
+
+class JobContributions(ProviderContract):
+    dependencies = (JobProvider,)
+
+    @override
+    def __call__(self, container: ContainerContract) -> None:
+        for spec in job_sections():
             _section(container, spec)
 
 
@@ -226,7 +240,7 @@ class SkillContributions(ProviderContract):
 
 
 class ToolContributions(ProviderContract):
-    dependencies = (AgentProvider, BlobProvider, ToolProvider)
+    dependencies = (AgentProvider, BlobProvider, JobProvider, ToolProvider)
 
     @override
     def __call__(self, container: ContainerContract) -> None:
@@ -264,6 +278,18 @@ class ToolContributions(ProviderContract):
                 builder=lambda config, _scope: build_fetch(
                     c.resolve(HTTPClientContract),
                     config,
+                ),
+            ),
+        )
+        container.contribute(
+            ToolKind,
+            lambda c: ToolKind(
+                JobsTool,
+                JobsToolConfig,
+                builder=lambda config, scope: build_jobs(
+                    c.resolve(JobServiceContract),
+                    config,
+                    scope,
                 ),
             ),
         )

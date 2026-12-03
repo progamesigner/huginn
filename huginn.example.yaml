@@ -74,6 +74,11 @@ tools:
     api_key:
       value_from:
         env: FELO_API_KEY
+  jobs:
+    kind: jobs
+    # Where this agent may queue work; see "Jobs for runners" in the README.
+    executors:
+    - workstation/codex/main
   fetch:
     kind: fetch
     # Plain HTTP, no browser; private and cluster addresses are always refused.
@@ -214,6 +219,15 @@ agents:
       You are concierge. Greet the user and hand off to scout for
       research questions; answer simple questions yourself.
 
+# Machines that claim queued jobs; see "Jobs for runners" in the README.
+runners:
+  workstation:
+    token:
+      value_from:
+        env: HUGINN_RUNNER_WORKSTATION
+    executors:
+    - workstation/codex/main
+
 api_keys:
   web-frontend:
     token:
@@ -223,6 +237,9 @@ api_keys:
     - scout
     - concierge
     agent: scout
+    jobs:
+      executors:
+      - workstation/codex/main
 
 # kind: openai | gemini | elevenlabs. gemini also reads `mode` (smart, verbatim) and
 # `language_codes`; elevenlabs reads the first language code. Unset `base_url` means
