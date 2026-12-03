@@ -3,6 +3,8 @@ from contextlib import AbstractAsyncContextManager
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .listeners import Listener
+
 
 class DatabaseContract(ABC):
     @abstractmethod
@@ -20,3 +22,11 @@ class DatabaseContract(ABC):
 
     @abstractmethod
     async def ping(self, alias: str | None = None) -> None: ...
+
+    # NOTE: holds one connection for as long as the context is open
+    @abstractmethod
+    def listen(
+        self,
+        channel: str,
+        alias: str | None = None,
+    ) -> AbstractAsyncContextManager[Listener]: ...
