@@ -1,4 +1,7 @@
 import asyncio
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, cast, override
 
 import pytest
@@ -474,3 +477,28 @@ async def test_a_cancelled_dispose_is_not_collected() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await container.dispose()
+
+
+def test_threads_resolving_at_once_share_one_instance() -> None:
+    container = Container()
+    entered = threading.Event()
+    built = []
+
+    def slow(c: ContainerContract) -> Farewell:
+        entered.set()
+        time.sleep(0.2)
+        built.append(1)
+        return Farewell(c.resolve(Greeter))
+
+    container.bind(Greeter, constructor=Greeter, shared=True)
+    container.bind(Farewell, factory=slow, shared=True)
+    container.bind(Ceremony, constructor=Ceremony)
+
+    with ThreadPoolExecutor(2) as pool:
+        early = pool.submit(container.resolve, Ceremony)
+        assert entered.wait(timeout=1)
+        late = pool.submit(container.resolve, Ceremony)
+        first, second = early.result(), late.result()
+
+    assert first.farewell is second.farewell
+    assert built == [1]

@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -57,14 +58,21 @@ class Container(ContainerContract):
     instances: Instances
     overrides: Instances
     registry: Registry
-    resolving: Resolving
 
     def __init__(self) -> None:
         self.contributions = {}
         self.instances = {}
         self.overrides = {}
         self.registry = {}
-        self.resolving = []
+        # NOTE: sync request dependencies resolve from worker threads at the same time
+        self.chains = threading.local()
+        self.lock = threading.RLock()
+
+    @property
+    def resolving(self) -> Resolving:
+        if not hasattr(self.chains, 'resolving'):
+            self.chains.resolving = []
+        return cast(Resolving, self.chains.resolving)
 
     @override
     def bind[T](
@@ -141,10 +149,11 @@ class Container(ContainerContract):
             if not registration.shared:
                 return cast(T, registration.factory(self))
 
-            if binding not in self.instances:
-                self.instances[binding] = registration.factory(self)
+            with self.lock:
+                if binding not in self.instances:
+                    self.instances[binding] = registration.factory(self)
 
-            return cast(T, self.instances[binding])
+                return cast(T, self.instances[binding])
         finally:
             self.resolving.pop()
 

@@ -321,9 +321,6 @@ async def test_concurrent_requests_with_one_key_run_one_turn() -> None:
     ask = {'message': 'hello', 'resumable': True}
     keyed = {**headers(), 'Idempotency-Key': 'send-1'}
     async with client_for(turns, resolver) as client, asyncio.timeout(5):
-        # NOTE: the container resolves lazily and not concurrently, so it is warmed first
-        await client.post('/v1/chat', json={'message': 'warm'}, headers=headers())
-        turns.requests.clear()
         answers = await asyncio.gather(
             *(client.post('/v1/chat', json=ask, headers=keyed) for _ in range(4)),
         )
