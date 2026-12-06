@@ -4,7 +4,9 @@ from typing import Any, cast, override
 import pytest
 from pydantic import JsonValue
 
-from app.features.agents.config import AgentConfig, MCPRef
+from app.contracts.jobs import JobOrigin
+from app.core.config.registry import HuginnConfig
+from app.features.agents.config import AGENTS, AgentConfig, AgentConfigList, MCPRef
 from app.features.agents.entities import (
     RoutingPolicy,
     TurnPrompt,
@@ -12,6 +14,7 @@ from app.features.agents.entities import (
     TurnScope,
 )
 from app.features.mcp.sources import MCPToolSource
+from app.features.mcp.worker import WorkerTools
 from lib.llm import CompletionChunk, FinishChunk, TextChunk, ToolCallChunk
 from lib.mcp import (
     MCPClientContract,
@@ -215,3 +218,36 @@ async def test_two_accounts_on_one_bot_each_reach_their_own_memory_scope() -> No
     await handler.handle(_turn('account-2', 'bob'), RecordingReply())
 
     assert [arguments['user'] for _, _, arguments in client.calls] == ['alice', 'bob']
+
+
+class CountingClient(FakeClient):
+    listed: int = 0
+
+    @override
+    async def list_tools(self, server: str) -> tuple[MCPToolInfo, ...]:
+        self.listed += 1
+        return await super().list_tools(server)
+
+
+async def test_worker_tools_list_each_origins_tools_once_a_minute() -> None:
+    now = [0.0]
+    client = CountingClient({'memory': (_info('recall'),)})
+    agent = _agent(MCPRef(server='memory', allow=('recall',)))
+    config = HuginnConfig({AGENTS.key: AgentConfigList({'test': agent})})
+    tools = WorkerTools(
+        MCPToolSource(client, logger=make_logger()),
+        lambda: config,
+        clock=lambda: now[0],
+    )
+    origin = JobOrigin(agent='test', actor='user:1', channel='test', chat='1')
+    other = origin.model_copy(update={'chat': '2'})
+
+    assert [tool.name for tool in await tools.list(origin)] == ['recall']
+    await tools.call(origin, 'recall', {})
+    await tools.call(origin, 'recall', {})
+    assert client.listed == 1
+    await tools.call(other, 'recall', {})
+    assert client.listed == 2
+    now[0] = 61.0
+    await tools.call(origin, 'recall', {})
+    assert (client.listed, len(client.calls)) == (3, 4)

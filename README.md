@@ -547,7 +547,7 @@ Each claim creates an attempt and answers a token for that attempt only. Every l
 - A job fails for good when it runs past `timeout_s`, when its last attempt is lost, when its runner reports a failure without `retry_after` (or has no attempts left), or when nobody claims it before it expires.
 - An attempt that ended answers `409` to its token. A cancelled job tells its runner through the lease, and finishes when that attempt ends.
 - The agent running a job calls back through the worker MCP server at `/v1/worker/mcp`, with the attempt token as its bearer token. `notify_user` sends a message to the chat the job came from.
-- A job that an agent queued with its `jobs` tool, or a turn of an agent with the `runner` runtime, also gets that agent's MCP tools, under the servers' own tool names. Huginn applies the agent's `allow`, `inject` and `bind` exactly as in chat, so the remote agent reads and writes the same Muninn scope and cannot pick another. Jobs from the CLI or the HTTP API get only `notify_user`.
+- A job that an agent queued with its `jobs` tool, or a turn of an agent with the `runner` runtime, also gets that agent's MCP tools, under the servers' own tool names. Huginn applies the agent's `allow`, `inject` and `bind` exactly as in chat, so the remote agent reads and writes the same Muninn scope and cannot pick another. Huginn lists those tools once a minute per origin, so a burst of calls does not list every server each time. Jobs from the CLI or the HTTP API get only `notify_user`.
 - How many jobs a runner holds at once is the runner's choice; Huginn hands out one per claim.
 
 ### Agents that run on a runner
