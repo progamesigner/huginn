@@ -48,14 +48,10 @@ def _validate_runners(config: HuginnConfig) -> None:
                 f'{base}.executors: at least one is required',
             )
         for index, executor in enumerate(runner.executors):
-            match = EXECUTOR.fullmatch(executor)
-            if match is None:
+            if EXECUTOR.fullmatch(executor) is None:
                 raise InvalidRunnerConfigError(
-                    f'{base}.executors[{index}]: {executor!r} is not machine/harness/account',
-                )
-            if match.group(1) != name:
-                raise InvalidRunnerConfigError(
-                    f'{base}.executors[{index}]: {executor!r} belongs to another machine',
+                    f'{base}.executors[{index}]: {executor!r} must be 1 to 200'
+                    ' characters without spaces',
                 )
 
 

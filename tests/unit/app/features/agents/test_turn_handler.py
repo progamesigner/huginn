@@ -12,7 +12,12 @@ from app.contracts.jobs import (
     JobOrigin,
     TurnDelegateContract,
 )
-from app.features.agents.config import AgentConfig, DefaultsConfig, JobRuntimeConfig
+from app.features.agents.config import (
+    AgentConfig,
+    DefaultRuntimeConfig,
+    DefaultsConfig,
+    RunnerRuntimeConfig,
+)
 from app.features.agents.contracts import (
     NamedTool,
     Tool,
@@ -1065,7 +1070,7 @@ class FakeDelegate(TurnDelegateContract):
 
 
 def delegated_handler(store: FakeStore, delegate: FakeDelegate) -> TurnHandler:
-    runtime = JobRuntimeConfig(kind='job', executor='skirnir/codex/main')
+    runtime = RunnerRuntimeConfig(kind='runner', executor='dev-codex')
     agent = agents()['scout'].model_copy(
         update={'runtime': runtime, 'turn_timeout': 60},
     )
@@ -1100,7 +1105,7 @@ async def test_a_job_runtime_agent_answers_through_its_executor() -> None:
                 channel='support_bot',
                 chat='4242',
             ),
-            'executor': 'skirnir/codex/main',
+            'executor': 'dev-codex',
             'prompt': 'fix it\n\nnow',
             'instructions': 'be helpful',
             'resume': False,
@@ -1150,3 +1155,23 @@ async def test_a_failed_job_runtime_turn_tells_the_person_why() -> None:
     assert store.transcript.recorded == [
         (('try',), 'The remote agent failed: the runner reported: out of quota'),
     ]
+
+
+def test_an_agent_runs_the_default_runtime_unless_told_otherwise() -> None:
+    assert agents()['scout'].runtime == DefaultRuntimeConfig()
+    explicit = AgentConfig.model_validate(
+        {'description': 'd', 'instructions': 'i', 'runtime': {'kind': 'default'}},
+    )
+    assert explicit.runtime == DefaultRuntimeConfig()
+
+
+async def test_an_explicit_default_runtime_answers_with_the_model() -> None:
+    store = FakeStore()
+    reply = RecordingReply()
+
+    await configured_handler(answering(), store, runtime=DefaultRuntimeConfig()).handle(
+        request('hello'),
+        reply,
+    )
+
+    assert reply.fragments == ['answer']

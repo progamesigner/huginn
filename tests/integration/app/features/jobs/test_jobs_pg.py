@@ -33,7 +33,11 @@ from app.features.blobs.contracts import BlobServiceContract
 from app.features.jobs.config import RUNNERS, RunnerConfig, RunnerConfigList
 from app.features.jobs.contracts import JobServiceContract
 from app.features.jobs.entities import ADMIN, Job, JobSpec
-from app.features.jobs.exceptions import InvalidJobError, JobConflictError
+from app.features.jobs.exceptions import (
+    InvalidJobError,
+    InvalidRunnerConfigError,
+    JobConflictError,
+)
 from app.features.jobs.sources.sqlalchemy import AttemptRecord
 from app.features.mcp.config import MCP_SERVERS, MCPServerConfig, MCPServerConfigList
 from app.features.tools.jobs.config import JobsToolConfig
@@ -164,6 +168,8 @@ def _key(token: str, jobs: ApiKeyJobsConfig | None) -> ApiKeyConfig:
 def _config() -> HuginnConfig:
     config = make_config(api_key(agent='scout'))
     runner = RunnerConfig(token=SecretStr('runner-key'), executors=_EXECUTORS)
+    laptop = RunnerConfig(token=SecretStr('laptop-key'), executors=('dev-codex',))
+    shared = runner.model_copy(update={'executors': (*_EXECUTORS, 'dev-codex')})
     keys = {
         'web': _key('web-key', ApiKeyJobsConfig(executors=_EXECUTORS[6:9])),
         'ops': _key('ops-key', ApiKeyJobsConfig()),
@@ -190,7 +196,7 @@ def _config() -> HuginnConfig:
                     ),
                 },
             ),
-            RUNNERS.key: RunnerConfigList({'workstation': runner}),
+            RUNNERS.key: RunnerConfigList({'workstation': shared, 'laptop': laptop}),
             API_KEYS.key: ApiKeyConfigList(keys),
         },
     )
@@ -722,3 +728,63 @@ async def test_a_delegated_turn_runs_as_a_job_and_resumes_its_session(
         assert late == DelegatedTurn(text='', completed=False)
         page = await h.jobs.list(ADMIN, kind='turn', limit=1)
         assert page.jobs[0].status == 'cancelled'
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_any_runner_that_lists_an_executor_may_claim_its_jobs(
+    database_url: str,
+) -> None:
+    async with _harness(database_url) as h:
+        first = await h.create('dev-codex', 'opaque')
+        second = await h.create('dev-codex', 'opaque')
+        laptop = await h.client.post(
+            '/v1/attempts',
+            headers={'Authorization': 'Bearer laptop-key'},
+            json={'executors': ['dev-codex']},
+        )
+        workstation = await h.claim('dev-codex')
+        claimed = {laptop.json()['job']['id'], workstation.json()['job']['id']}
+        assert claimed == {str(first.id), str(second.id)}
+
+        with pytest.raises(InvalidJobError, match='no configured runner'):
+            await h.create('nobody-serves-this')
+
+
+def _validate_runners(**runners: RunnerConfig) -> None:
+    config = HuginnConfig(sections={RUNNERS.key: RunnerConfigList(runners)})
+    assert RUNNERS.validate is not None
+    RUNNERS.validate(config)
+
+
+def _runner_config(token: str, *executors: str) -> RunnerConfig:
+    return RunnerConfig(token=SecretStr(token), executors=executors)
+
+
+def test_executor_names_are_opaque_to_huginn() -> None:
+    _validate_runners(
+        skirnir=_runner_config('a', 'dev-codex', 'raccoon/claude/main', 'x.y'),
+    )
+
+
+def test_two_runners_may_serve_the_same_executor() -> None:
+    _validate_runners(
+        skirnir=_runner_config('a', 'dev-codex'),
+        laptop=_runner_config('b', 'dev-codex'),
+    )
+
+
+@pytest.mark.parametrize('executor', ['', ' dev', 'dev codex'])
+def test_an_executor_needs_a_name_without_spaces(executor: str) -> None:
+    with pytest.raises(
+        InvalidRunnerConfigError,
+        match=r'runners\.skirnir\.executors\[0\]',
+    ):
+        _validate_runners(skirnir=_runner_config('a', executor))
+
+
+def test_runner_tokens_must_differ() -> None:
+    with pytest.raises(InvalidRunnerConfigError, match='duplicates'):
+        _validate_runners(
+            skirnir=_runner_config('a', 'one'),
+            laptop=_runner_config('a', 'two'),
+        )

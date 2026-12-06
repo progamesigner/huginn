@@ -139,10 +139,20 @@ class BriefConfig(ConfigValue):
         return self
 
 
-class JobRuntimeConfig(ConfigValue):
-    kind: Annotated[Literal['job'], Field()]
+class DefaultRuntimeConfig(ConfigValue):
+    kind: Annotated[Literal['default'], Field()] = 'default'
+
+
+class RunnerRuntimeConfig(ConfigValue):
+    kind: Annotated[Literal['runner'], Field()]
     # NOTE: the turn runs there as a job; Huginn's own model and tools are not used
     executor: Annotated[Executor, Field()]
+
+
+type RuntimeConfig = Annotated[
+    DefaultRuntimeConfig | RunnerRuntimeConfig,
+    Field(discriminator='kind'),
+]
 
 
 class AgentConfig(ConfigValue):
@@ -164,7 +174,9 @@ class AgentConfig(ConfigValue):
         default_factory=SubagentsConfig,
     )
     brief: Annotated[BriefConfig, Field()] = Field(default_factory=BriefConfig)
-    runtime: Annotated[JobRuntimeConfig | None, Field()] = None
+    runtime: Annotated[RuntimeConfig, Field()] = Field(
+        default_factory=DefaultRuntimeConfig,
+    )
 
 
 class AgentConfigList(RootModel[dict[str, AgentConfig]]):
@@ -176,6 +188,10 @@ def _describe_agent(name: str, agent: AgentConfig) -> str:
     provider = agent.provider or 'any'
     tools = ', '.join(tool.name for tool in agent.tools) or 'none'
     servers = ', '.join(ref.server for ref in agent.mcp) or 'none'
+    if isinstance(agent.runtime, RunnerRuntimeConfig):
+        return (
+            f'  {name}: runtime=runner executor={agent.runtime.executor} mcp={servers}'
+        )
     return f'  {name}: provider={provider} model={model} tools={tools} mcp={servers}'
 
 

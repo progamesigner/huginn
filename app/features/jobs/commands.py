@@ -30,7 +30,11 @@ def create(
     kind: Annotated[str, Argument(help='What the job is, e.g. dream or test.')],
     executor: Annotated[
         list[str],
-        Option('--executor', '-e', help='machine/harness/account; repeat in order.'),
+        Option(
+            '--executor',
+            '-e',
+            help='An executor a runner serves; repeat in order.',
+        ),
     ],
     prompt: Annotated[
         Path | None,

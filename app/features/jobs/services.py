@@ -285,18 +285,20 @@ class JobService(JobServiceContract):
             raise InvalidJobError('a job needs a kind')
         if not spec.executors:
             raise InvalidJobError('a job needs at least one executor')
-        runners = self.config.section(RUNNERS).root
+        served = {
+            executor
+            for runner in self.config.section(RUNNERS).root.values()
+            for executor in runner.executors
+        }
         for executor in spec.executors:
-            match = EXECUTOR.fullmatch(executor)
-            if match is None:
-                raise InvalidJobError(f'{executor!r} is not machine/harness/account')
+            if EXECUTOR.fullmatch(executor) is None:
+                raise InvalidJobError(f'{executor!r} is not an executor name')
             if scope.executors is not None and executor not in scope.executors:
                 raise ForbiddenExecutorError(
                     f'{scope.creator} may not queue jobs for {executor!r}',
                 )
             # NOTE: refused now, rather than left queued until it expires unclaimed
-            runner = runners.get(match.group(1))
-            if runner is None or executor not in runner.executors:
+            if executor not in served:
                 raise InvalidJobError(f'no configured runner claims for {executor!r}')
 
     async def _tell(self, job: Job) -> None:

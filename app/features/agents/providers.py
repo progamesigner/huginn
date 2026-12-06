@@ -73,7 +73,7 @@ def _turns(container: ContainerContract) -> TurnHandler:
         defaults=defaults,
         default_max_completion_tokens=defaults.max_completion_tokens,
         logger=container.resolve(Logger),
-        # NOTE: bound by the jobs feature; without it a job runtime agent cannot answer
+        # NOTE: bound by the jobs feature; without it a runner runtime agent cannot answer
         delegate=container.resolve(TurnDelegateContract)
         if container.bound(TurnDelegateContract)
         else None,

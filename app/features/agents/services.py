@@ -40,6 +40,7 @@ from lib.temporal import ClockContract, isoformat
 from .config import (
     AgentConfig,
     DefaultsConfig,
+    RunnerRuntimeConfig,
     load_instructions,
     resolve_selection,
 )
@@ -550,8 +551,8 @@ class TurnHandler(TurnServiceContract):
             context,
         )
         await reply.on_routed(agent.name)
-        if agent.config.runtime is not None:
-            await self._delegate(request, reply, agent)
+        if isinstance(agent.config.runtime, RunnerRuntimeConfig):
+            await self._delegate(request, reply, agent, agent.config.runtime)
             return
 
         ref = resolve_selection(
@@ -692,10 +693,10 @@ class TurnHandler(TurnServiceContract):
         request: TurnRequest,
         reply: ChannelReplyContract,
         agent: RoutedAgent,
+        runtime: RunnerRuntimeConfig,
     ) -> None:
-        runtime = agent.config.runtime
-        if runtime is None or self.delegate is None:
-            raise UnservableModelError(f'agent {agent.name!r} has no job runtime here')
+        if self.delegate is None:
+            raise UnservableModelError(f'agent {agent.name!r} needs a runner here')
         scope = _turn_scope(request, agent.name, logger=self.logger)
         # NOTE: an empty transcript means a new chat or a /new, so the remote session
         # starts over too

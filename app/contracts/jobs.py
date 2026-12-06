@@ -4,8 +4,8 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-# NOTE: <machine>/<harness>/<account>; the machine is the runner that may claim it
-EXECUTOR_PATTERN = r'^([a-z0-9-]+)/[a-z0-9-]+/[a-z0-9._-]+$'
+# NOTE: opaque to Huginn; a runner names what it can run and Huginn only matches names
+EXECUTOR_PATTERN = r'^\S{1,200}$'
 
 type Executor = Annotated[str, Field(pattern=EXECUTOR_PATTERN)]
 

@@ -474,7 +474,7 @@ A file a tool produced (an image, a voice note, a document) never travels inside
 
 Huginn queues work that runs elsewhere, on machines that hold the agent subscriptions. A runner on such a machine pulls jobs over HTTP; Huginn never connects to it.
 
-Each job names its executors as `machine/harness/account`, in order of preference. A runner claims only jobs that list one of its own executors, and there is no implicit fallback. The `runners` config section gives each machine a token and the executors it may claim for:
+Each job names its executors in order of preference. An executor is an opaque name, up to 200 characters without spaces; Huginn never reads meaning into it, and the runner decides which harness and account it stands for. A runner claims only jobs that list one of its own executors, and there is no implicit fallback. Several runners may list the same executor and share its jobs. The `runners` config section gives each runner a token and the executors it may claim for:
 
 ```yaml
 runners:
@@ -483,7 +483,7 @@ runners:
       value_from:
         env: HUGINN_RUNNER_WORKSTATION
     executors:
-    - workstation/codex/main
+    - dev-codex
 ```
 
 A runner token can only claim jobs. It cannot chat with an agent or manage jobs.
@@ -505,14 +505,14 @@ tools:
   jobs:
     kind: jobs
     executors:
-    - workstation/claude/main
+    - dev-claude
     # Defaults: timeout_s 1800, max_attempts 2, notify finish.
 
 api_keys:
   web-frontend:
     jobs:
       executors:
-      - workstation/codex/main
+      - dev-codex
 ```
 
 The `jobs` tool takes one `action`: `create` (a `kind` and a `prompt`), `list`, `get` or `cancel`. Each job records what its chat hears when it ends: `failure` (the default for HTTP and the CLI), `finish` (the default for agents, which also reports success) or `none`.
@@ -547,12 +547,12 @@ Each claim creates an attempt and answers a token for that attempt only. Every l
 - A job fails for good when it runs past `timeout_s`, when its last attempt is lost, when its runner reports a failure without `retry_after` (or has no attempts left), or when nobody claims it before it expires.
 - An attempt that ended answers `409` to its token. A cancelled job tells its runner through the lease, and finishes when that attempt ends.
 - The agent running a job calls back through the worker MCP server at `/v1/worker/mcp`, with the attempt token as its bearer token. `notify_user` sends a message to the chat the job came from.
-- A job that an agent queued with its `jobs` tool, or a turn of an agent with a job runtime, also gets that agent's MCP tools, under the servers' own tool names. Huginn applies the agent's `allow`, `inject` and `bind` exactly as in chat, so the remote agent reads and writes the same Muninn scope and cannot pick another. Jobs from the CLI or the HTTP API get only `notify_user`.
+- A job that an agent queued with its `jobs` tool, or a turn of an agent with the `runner` runtime, also gets that agent's MCP tools, under the servers' own tool names. Huginn applies the agent's `allow`, `inject` and `bind` exactly as in chat, so the remote agent reads and writes the same Muninn scope and cannot pick another. Jobs from the CLI or the HTTP API get only `notify_user`.
 - How many jobs a runner holds at once is the runner's choice; Huginn hands out one per claim.
 
 ### Agents that run on a runner
 
-An agent with a `runtime` answers every turn through a runner instead of Huginn's own model and tools:
+An agent answers with Huginn's own model and tools, the `default` runtime, unless its `runtime` says `runner`. Then it answers every turn through a runner:
 
 ```yaml
 agents:
@@ -561,8 +561,8 @@ agents:
     instructions: You are dev, working for the person in this chat.
     turn_timeout: 900
     runtime:
-      kind: job
-      executor: workstation/codex/main
+      kind: runner
+      executor: dev-codex
 ```
 
 - Each turn queues a `turn` job with `max_attempts` 1 and waits for it up to the agent's `turn_timeout`. The chat's lock keeps one turn per chat running at a time. A turn that runs out of time cancels its job and says the answer is unfinished; a failed job's `error` becomes the reply.
