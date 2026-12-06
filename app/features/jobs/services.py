@@ -85,6 +85,9 @@ def _summary(output: JsonValue) -> str:
         text = output
     elif isinstance(output, dict) and isinstance(output.get('summary'), str):
         text = str(output['summary'])
+    # NOTE: a runner that answers like a turn reports {text, session}
+    elif isinstance(output, dict) and isinstance(output.get('text'), str):
+        text = str(output['text'])
     elif output is None:
         return ''
     else:

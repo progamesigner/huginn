@@ -540,7 +540,7 @@ Each claim creates an attempt and answers a token for that attempt only. Every l
 | --- | --- |
 | `POST /v1/attempts` | `{"executors": [...], "wait": 30}` with the runner token. Waits up to `wait` seconds for a job, then answers `201` with the attempt, its job and its token, or `204`. |
 | `PUT /v1/attempts/{id}/lease` | Extends the lease and answers `lease_until` and whether the job was cancelled. |
-| `PUT /v1/attempts/{id}/result` | `{"status": "succeeded", "output": {...}}` or `{"status": "failed", "error": "...", "retry_after": 600}`. Sending the same result again is safe. An `output.summary` string is what a `finish` notification quotes. |
+| `PUT /v1/attempts/{id}/result` | `{"status": "succeeded", "output": {...}}` or `{"status": "failed", "error": "...", "retry_after": 600}`. Sending the same result again is safe. A `finish` notification quotes `output.summary`, or `output.text` when there is no summary. |
 
 - Waiting claims and `?wait` reads wake on a PostgreSQL `NOTIFY`, and check again every 5 seconds in case they missed one.
 - A lease lasts 90 seconds and never reaches past the job's `timeout_s`. An attempt that stops renewing is lost, and its job is queued again while attempts remain.

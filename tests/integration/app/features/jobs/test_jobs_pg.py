@@ -38,6 +38,7 @@ from app.features.jobs.exceptions import (
     InvalidRunnerConfigError,
     JobConflictError,
 )
+from app.features.jobs.services import _summary
 from app.features.jobs.sources.sqlalchemy import AttemptRecord
 from app.features.mcp.config import MCP_SERVERS, MCPServerConfig, MCPServerConfigList
 from app.features.tools.jobs.config import JobsToolConfig
@@ -788,3 +789,19 @@ def test_runner_tokens_must_differ() -> None:
             skirnir=_runner_config('a', 'one'),
             laptop=_runner_config('a', 'two'),
         )
+
+
+@pytest.mark.parametrize(
+    ('output', 'quoted'),
+    [
+        ({'summary': 'wrote the digest', 'text': 'long answer'}, 'wrote the digest'),
+        ({'text': 'the answer', 'session': 's1'}, 'the answer'),
+        ('plain', 'plain'),
+        (None, ''),
+    ],
+)
+def test_a_finish_notice_quotes_the_summary_or_the_answer(
+    output: JsonValue,
+    quoted: str,
+) -> None:
+    assert _summary(output) == quoted
