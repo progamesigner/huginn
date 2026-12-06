@@ -5,6 +5,7 @@ from app.core.providers.config import ConfigProvider
 from app.core.providers.database import DatabaseProvider
 from app.core.providers.guid import GUIDProvider
 from app.core.providers.llm import LLMProvider
+from app.core.providers.router import RouterProvider
 from app.core.providers.temporal import ClockProvider
 from app.features.agents.contracts import TranscriptServiceContract
 from app.features.agents.providers import AgentProvider
@@ -15,6 +16,7 @@ from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.llm import LLMContract
 from lib.observability import Logger
+from lib.router import RouterContract
 from lib.temporal import ClockContract
 
 from .contracts import ConversationServiceContract
@@ -63,3 +65,13 @@ class ConversationProvider(ProviderContract):
             shared=True,
         )
         container.bind(TranscriptServiceContract, factory=_store, shared=True)
+
+
+class ConversationEndpointProvider(ProviderContract):
+    dependencies = (ConversationProvider, RouterProvider)
+
+    @override
+    def __call__(self, container: ContainerContract) -> None:
+        from .endpoints import router
+
+        container.resolve(RouterContract).include(router)

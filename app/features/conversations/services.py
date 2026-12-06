@@ -130,11 +130,14 @@ class ConversationTranscript:
         parts = []
         for prompt in prompts:
             if prompt.text:
+                payload = {'text': prompt.text, 'actor': prompt.actor}
+                if prompt.original_text is not None:
+                    payload['display_text'] = prompt.original_text
                 parts.append(
                     Part(
                         role='user',
                         kind=_TEXT,
-                        payload={'text': prompt.text, 'actor': prompt.actor},
+                        payload=payload,
                     ),
                 )
             for attachment in prompt.attachments:

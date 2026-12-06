@@ -386,6 +386,19 @@ A browser front end talks to Huginn over HTTP and receives the answer as a strea
 | OpenAI-compatible | `POST /openai/v1/chat/completions` | `data: {chat.completion.chunk}` … `data: [DONE]`, or one `chat.completion` body when `stream` is false |
 | Anthropic-compatible | `POST /anthropic/v1/messages` | `message_start` / `content_block_delta` / `message_delta` / `message_stop`, or one `message` body when `stream` is false |
 
+### Reading conversations from Gungnir
+
+Gungnir's server sends its bearer token and the signed-in user's stable ID in `X-Huginn-User`, just as it does for `POST /v1/chat`. Both read endpoints require these headers. The server is responsible for authenticating the user before asserting the ID.
+
+| Request | Response |
+| --- | --- |
+| `GET /v1/conversations` | `conversations` lists threads with visible messages, most recently active first. Each item has the original `conversation` ID, the last turn's `agent` and `last_message_at`, and a `preview` of up to 120 characters. |
+| `GET /v1/conversations/{conversation}` | `conversation` and `turns` for the ID from the chat stream's `opened` event or the list. Each turn includes its ID, agent, timestamp and ordered user/assistant parts. |
+
+Both endpoints accept `limit` (default 20, maximum 100). Pass the returned `next_cursor` back as `cursor` to load the next page. A null cursor marks the end. History starts with the most recent page, ordered oldest to newest within that page so the client can prepend older pages. URL-encode the conversation ID when building the detail URL.
+
+The read scope is the exact API key and asserted user pair used to write the chat. A missing conversation and one outside that scope both return 404. A reset hides preceding turns. Compaction retains original messages in the Web history and omits internal summaries. Attachment parts carry stored metadata; downloads retain the existing blob grant rules.
+
 ### Using the compatible surfaces
 
 Point an existing SDK at the compatible surfaces by base URL: `https://host/openai/v1` for the OpenAI client, `https://host/anthropic` for the Anthropic one.
