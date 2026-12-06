@@ -5,35 +5,35 @@ requires-python = "==3.15.*"
 dependencies = [
     "alembic==1.20.1",
     "asyncpg==0.32.0",
-    "fastapi==0.165.0",
+    "fastapi==0.165.1",
     "h2==4.4.1",
     "httptools==0.9.0",
-    "httpx2==2.16.2",
+    "httpx2==2.17.0",
     "mcp==2.3.0",
     "playwright==1.65.3",
     "pydantic==2.14.4",
-    "pydantic-settings==2.16.3",
+    "pydantic-settings==2.16.4",
     "python-multipart==0.0.34",
     "pyyaml==6.0.4",
     "redis==8.2.0",
     "sqlalchemy[asyncio]==2.1.9",
     "structlog==26.1.0",
-    "telegramify-markdown==1.4.2",
+    "telegramify-markdown==1.4.4",
     "typer==0.29.3",
     "uvicorn==0.55.0",
     "uvloop==0.23.0",
 ]
 
 [project.optional-dependencies]
-anthropic = ["anthropic==2.14.0"]
-openai = ["openai==3.60.0"]
+anthropic = ["anthropic==2.16.0"]
+openai = ["openai==3.63.0"]
 documents = [
     "openpyxl==3.1.5",
     "pypdf==7.2.0",
     "python-docx==1.2.0",
 ]
 gemini = [
-    "google-genai==3.6.1",
+    "google-genai==3.7.0",
 ]
 
 [project.scripts]
