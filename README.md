@@ -566,8 +566,9 @@ agents:
 ```
 
 - Each turn queues a `turn` job with `max_attempts` 1 and waits for it up to the agent's `turn_timeout`. The chat's lock keeps one turn per chat running at a time. A turn that runs out of time cancels its job and says the answer is unfinished; a failed job's `error` becomes the reply.
-- The payload is `{"prompt": ..., "instructions": ..., "session": ...}`. The prompt joins the turn's message texts; attachments are not passed on.
-- The runner answers with `output` `{"text": ..., "session": ...}`. `text` is the reply. `session` is handed back as the next turn's `session`, so the runner can resume the same harness session. A new chat, or one cleared with `/new`, starts with `session` `null`.
+- A job no runner claims within 60 seconds expires, so the person learns that no runner is serving the executor instead of waiting out the whole `turn_timeout`.
+- The payload is `{"prompt": ..., "instructions": ..., "session": ...}`. The prompt joins the turn's message texts. Attachments arrive as text, the way a model without vision gets them: a voice note as its transcript, any other file as its one-line description.
+- The runner answers with `output` `{"text": ..., "session": ...}`. `text` is the reply. The latest `session` any turn of the chat reported is handed back as the next turn's `session`, so the runner can resume the same harness session. A failed or cancelled turn may report its `session` too, because the session holds what that turn began. A new chat, or one cleared with `/new`, starts with `session` `null`.
 - The agent's `tools`, `skills` and `model` are not used, but the model must still resolve, because config validation applies to every agent. Its `mcp` entries are lent to the job through the worker MCP server.
 
 ## Deployment

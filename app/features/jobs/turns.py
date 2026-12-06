@@ -17,6 +17,8 @@ from .entities import JobScope, JobSpec
 from .repositories import JobRepository
 
 KIND = 'turn'
+# NOTE: a turn nobody claims by then fails, instead of holding the chat for its timeout
+CLAIM_WINDOW = timedelta(seconds=60)
 
 
 class TurnDelegate(TurnDelegateContract):
@@ -82,7 +84,7 @@ class TurnDelegate(TurnDelegateContract):
                 },
                 timeout_s=timeout_s,
                 max_attempts=1,
-                expires_after=timedelta(seconds=timeout_s),
+                expires_after=min(timedelta(seconds=timeout_s), CLAIM_WINDOW),
                 origin=(origin.channel, origin.chat),
                 origin_scope=origin,
                 # NOTE: the answer is the reply itself; a second message would repeat it

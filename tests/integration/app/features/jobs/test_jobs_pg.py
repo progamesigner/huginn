@@ -30,6 +30,7 @@ from app.features.auth.config import (
     ApiKeyJobsConfig,
 )
 from app.features.blobs.contracts import BlobServiceContract
+from app.features.jobs import turns
 from app.features.jobs.config import RUNNERS, RunnerConfig, RunnerConfigList
 from app.features.jobs.contracts import JobServiceContract
 from app.features.jobs.entities import ADMIN, Job, JobSpec
@@ -56,7 +57,7 @@ pytestmark = pytest.mark.integration
 
 _RUNNER = {'Authorization': 'Bearer runner-key'}
 # NOTE: each test claims for its own executor, so jobs other tests leave behind never match
-_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(14))
+_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(15))
 _MCP = {'accept': 'application/json, text/event-stream'}
 _WEB = {'Authorization': 'Bearer web-key'}
 _OPS = {'Authorization': 'Bearer ops-key'}
@@ -720,6 +721,7 @@ async def test_a_delegated_turn_runs_as_a_job_and_resumes_its_session(
             claimed['attempt']['id'],
             claimed['token'],
             status='failed',
+            output={'text': '', 'session': 's4'},
             error='out of quota',
         )
         with pytest.raises(DelegatedTurnError, match='out of quota'):
@@ -729,6 +731,47 @@ async def test_a_delegated_turn_runs_as_a_job_and_resumes_its_session(
         assert late == DelegatedTurn(text='', completed=False)
         page = await h.jobs.list(ADMIN, kind='turn', limit=1)
         assert page.jobs[0].status == 'cancelled'
+
+        # NOTE: a turn cut off mid-run still reports its session; the next turn resumes it
+        cut = asyncio.create_task(turn(resume=True, timeout_s=2))
+        claimed = (await h.claim(executor, wait=5)).json()
+        assert claimed['job']['payload']['session'] == 's4'
+        assert await cut == DelegatedTurn(text='', completed=False)
+        await h.report(
+            claimed['attempt']['id'],
+            claimed['token'],
+            status='failed',
+            output={'text': '', 'session': 's5'},
+            error='cancelled in Huginn',
+        )
+        after = asyncio.create_task(turn(resume=True))
+        job = await answer({'text': 'back', 'session': 's5'})
+        assert job['payload']['session'] == 's5'
+        await after
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_delegated_turn_nobody_claims_fails_after_the_claim_window(
+    database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(turns, 'CLAIM_WINDOW', timedelta(seconds=1))
+    origin = JobOrigin(agent='scout', actor='u', channel='doraemon', chat='78')
+    async with _harness(database_url) as h:
+        pending = asyncio.create_task(
+            h.turns.run(
+                origin,
+                _EXECUTORS[14],
+                'hello',
+                instructions=None,
+                resume=False,
+                timeout_s=600,
+            ),
+        )
+        await asyncio.sleep(1.5)
+        await h.jobs.sweep()
+        with pytest.raises(DelegatedTurnError, match='no runner claimed it'):
+            await asyncio.wait_for(pending, 10)
 
 
 @pytest.mark.usefixtures('_migrated')

@@ -27,6 +27,7 @@ from app.features.agents.contracts import (
     TranscriptServiceContract,
 )
 from app.features.agents.entities import (
+    PromptAttachment,
     RoutingContext,
     RoutingPolicy,
     RoutingTurn,
@@ -1175,3 +1176,40 @@ async def test_an_explicit_default_runtime_answers_with_the_model() -> None:
     )
 
     assert reply.fragments == ['answer']
+
+
+async def test_a_job_runtime_agent_reads_attachments_as_their_text() -> None:
+    def attachment(kind: str, hint: str, transcript: str | None) -> PromptAttachment:
+        return PromptAttachment.model_validate(
+            {
+                'kind': kind,
+                'mime': 'application/octet-stream',
+                'reference': 'blob-1',
+                'unique': 'u-1',
+                'data': b'',
+                'hint': hint,
+                'transcript': transcript,
+            },
+        )
+
+    delegate = FakeDelegate(DelegatedTurn(text='seen'))
+    turn = request('').model_copy(
+        update={
+            'prompts': (
+                TurnPrompt(
+                    text='',
+                    actor='user:1',
+                    attachments=(attachment('image', '[image 800x600]', None),),
+                ),
+                TurnPrompt(
+                    text='and this',
+                    actor='user:1',
+                    attachments=(attachment('audio', '[audio 3s]', 'fix the build'),),
+                ),
+            ),
+        },
+    )
+
+    await delegated_handler(FakeStore(), delegate).handle(turn, RecordingReply())
+
+    assert delegate.calls[0]['prompt'] == '[image 800x600]\n\nand this\nfix the build'

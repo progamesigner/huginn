@@ -216,6 +216,13 @@ def _prompt_segments(
             yield TextSegment(text=attachment.transcript or attachment.hint)
 
 
+def _delegated_text(prompt: TurnPrompt) -> str:
+    # NOTE: a runner takes text only; attachments go as a model without vision gets them
+    parts = [prompt.text] if prompt.text else []
+    parts.extend(item.transcript or item.hint for item in prompt.attachments)
+    return '\n'.join(parts)
+
+
 def _build_messages(turn: TurnInput, *, logger: Logger) -> Iterator[Message]:
     yield Message(
         role='system',
@@ -713,7 +720,7 @@ class TurnHandler(TurnServiceContract):
                     memory_scope=scope.memory_scope,
                 ),
                 runtime.executor,
-                '\n\n'.join(prompt.text for prompt in request.prompts if prompt.text),
+                '\n\n'.join(filter(None, map(_delegated_text, request.prompts))),
                 instructions=load_instructions(agent.config),
                 resume=bool(history),
                 timeout_s=math.ceil(

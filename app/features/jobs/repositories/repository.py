@@ -6,8 +6,17 @@ from typing import Literal, cast
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import ColumnElement, and_, func, or_, select, true, tuple_
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import (
+    ColumnElement,
+    and_,
+    func,
+    or_,
+    select,
+    true,
+    tuple_,
+    type_coerce,
+)
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.jobs import JobOrigin
@@ -434,12 +443,14 @@ class JobRepository:
         chat: str,
         executor: str,
     ) -> str | None:
-        """The session the latest finished turn of this agent and chat reported."""
+        """The session the latest turn of this agent and chat reported, however it ended."""
         output = await self.session.scalar(
             select(JobRecord.output)
             .where(
                 JobRecord.kind == 'turn',
-                JobRecord.status == 'succeeded',
+                # NOTE: a failed or cut-off turn still left its work in the session
+                func.jsonb_typeof(type_coerce(JobRecord.output, JSONB)['session'])
+                == 'string',
                 JobRecord.created_by == creator,
                 JobRecord.origin_channel == channel,
                 JobRecord.origin_chat == chat,
