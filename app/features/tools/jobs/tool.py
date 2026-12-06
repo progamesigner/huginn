@@ -5,6 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+from app.contracts.jobs import JobOrigin
 from app.core.exceptions import AppError
 from app.features.agents.contracts import ToolParams, TypedTool
 from app.features.agents.entities import TurnScope
@@ -75,16 +76,19 @@ class JobsTool(TypedTool[JobsParams]):
     service: JobServiceContract
     scope: JobScope
     config: JobsToolConfig
+    origin: JobOrigin | None
 
     def __init__(
         self,
         service: JobServiceContract,
         scope: JobScope,
         config: JobsToolConfig,
+        origin: JobOrigin | None = None,
     ) -> None:
         self.service = service
         self.scope = scope
         self.config = config
+        self.origin = origin
         if config.executors:
             self.description = (
                 f'{JobsTool.description} Executors: {", ".join(config.executors)}.'
@@ -130,6 +134,7 @@ class JobsTool(TypedTool[JobsParams]):
                 not_before=params.not_before,
                 expires_after=timedelta(days=1),
                 origin=(self.scope.channel or '', self.scope.chat),
+                origin_scope=self.origin,
                 notify=params.notify or self.config.notify,
             ),
         )
@@ -173,4 +178,13 @@ def build_jobs(
             chat=scope.chat,
         ),
         config,
+        JobOrigin(
+            agent=scope.agent,
+            actor=scope.actor,
+            channel=scope.channel,
+            chat=scope.chat,
+            account=scope.account,
+            handle=scope.handle,
+            memory_scope=scope.memory_scope,
+        ),
     )

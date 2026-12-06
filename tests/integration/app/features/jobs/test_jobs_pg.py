@@ -1,20 +1,21 @@
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from typing import override
+from typing import Any, override
 from unittest.mock import MagicMock
 from uuid import UUID
 
 import httpx2
 import pytest
 from fastapi import FastAPI
-from pydantic import SecretStr
+from pydantic import HttpUrl, JsonValue, SecretStr
 from sqlalchemy import func, update
 
 from app.contracts.channels import ChannelNotifierContract
 from app.core.config.registry import HuginnConfig
+from app.features.agents.config import AGENTS, MCPRef
 from app.features.agents.entities import TurnScope
 from app.features.auth.config import (
     API_KEYS,
@@ -28,11 +29,12 @@ from app.features.jobs.contracts import JobServiceContract
 from app.features.jobs.entities import ADMIN, Job, JobSpec
 from app.features.jobs.exceptions import InvalidJobError, JobConflictError
 from app.features.jobs.sources.sqlalchemy import AttemptRecord
+from app.features.mcp.config import MCP_SERVERS, MCPServerConfig, MCPServerConfigList
 from app.features.tools.jobs.config import JobsToolConfig
 from app.features.tools.jobs.tool import JobsParams, JobsTool, build_jobs
 from bin.server import build
 from lib.database import DatabaseContract, DatabaseManager
-from lib.mcp import MCPClientContract
+from lib.mcp import MCPClientContract, MCPToolInfo
 from lib.redis import RedisContract
 from lib.router import RouterContract
 from tests.helpers.blobs import MemoryBlobs
@@ -43,7 +45,7 @@ pytestmark = pytest.mark.integration
 
 _RUNNER = {'Authorization': 'Bearer runner-key'}
 # NOTE: each test claims for its own executor, so jobs other tests leave behind never match
-_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(12))
+_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(13))
 _MCP = {'accept': 'application/json, text/event-stream'}
 _WEB = {'Authorization': 'Bearer web-key'}
 _OPS = {'Authorization': 'Bearer ops-key'}
@@ -59,6 +61,44 @@ class Notes(ChannelNotifierContract):
     @override
     async def notify(self, channel: str, chat: str, text: str) -> None:
         self.sent.append((channel, chat, text))
+
+
+def _schema() -> dict[str, JsonValue]:
+    text = {'type': 'string'}
+    return {
+        'type': 'object',
+        'properties': {'query': text, 'agent': text, 'user': text},
+        'required': ['query', 'agent', 'user'],
+    }
+
+
+class Memory(MCPClientContract):
+    calls: list[tuple[str, str, dict[str, object]]]
+
+    def __init__(self) -> None:
+        self.calls = []
+
+    @override
+    async def call_tool(
+        self,
+        server: str,
+        tool: str,
+        arguments: Mapping[str, JsonValue],
+    ) -> str:
+        self.calls.append((server, tool, dict(arguments)))
+        return 'a note'
+
+    @override
+    async def list_tools(self, server: str) -> tuple[MCPToolInfo, ...]:
+        schema = _schema()
+        return (
+            MCPToolInfo('recall_memory_notes', 'Search notes', schema),
+            MCPToolInfo('write_memory_note', 'Write a note', schema),
+        )
+
+    @override
+    def unavailable(self) -> tuple[str, ...]:
+        return ()
 
 
 @dataclass
@@ -122,10 +162,27 @@ def _config() -> HuginnConfig:
         'ops': _key('ops-key', ApiKeyJobsConfig()),
         'chat': _key('chat-key', None),
     }
+    memory = MCPRef(
+        server='memory',
+        allow=('recall_memory_notes',),
+        inject={'agent': 'default'},
+        bind={'user': 'handle'},
+    )
+    agents = config.section(AGENTS).root
+    scout = agents['scout'].model_copy(update={'mcp': (memory,)})
     return replace(
         config,
         sections={
             **config.sections,
+            AGENTS.key: type(config.section(AGENTS))({**agents, 'scout': scout}),
+            MCP_SERVERS.key: MCPServerConfigList(
+                {
+                    'memory': MCPServerConfig(
+                        transport='http',
+                        url=HttpUrl('http://memory/mcp'),
+                    ),
+                },
+            ),
             RUNNERS.key: RunnerConfigList({'workstation': runner}),
             API_KEYS.key: ApiKeyConfigList(keys),
         },
@@ -133,7 +190,10 @@ def _config() -> HuginnConfig:
 
 
 @asynccontextmanager
-async def _harness(database_url: str) -> AsyncGenerator[Harness]:
+async def _harness(
+    database_url: str,
+    mcp: MCPClientContract | None = None,
+) -> AsyncGenerator[Harness]:
     database = DatabaseManager({None: database_url})
     notes = Notes()
     application = build()
@@ -141,7 +201,7 @@ async def _harness(database_url: str) -> AsyncGenerator[Harness]:
         application.use(DatabaseContract, database),
         application.use(BlobServiceContract, MemoryBlobs()),
         application.use(HuginnConfig, _config()),
-        application.use(MCPClientContract, MagicMock(spec=MCPClientContract)),
+        application.use(MCPClientContract, mcp or MagicMock(spec=MCPClientContract)),
         application.use(RedisContract, make_redis(FakeClient())),
         application.use(ChannelNotifierContract, notes),
     ):
@@ -528,3 +588,62 @@ async def test_a_job_must_name_a_runner_that_claims_it(database_url: str) -> Non
             await jobs.create(ADMIN, foreign)
 
     assert (again.id, created, replayed) == (first.id, True, False)
+
+
+async def _rpc(
+    client: httpx2.AsyncClient,
+    token: str,
+    method: str,
+    params: Mapping[str, object],
+) -> dict[str, Any]:
+    response = await client.post(
+        '/v1/worker/mcp',
+        headers={**_MCP, 'Authorization': f'Bearer {token}'},
+        json={'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params},
+    )
+    return response.json()['result']
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_job_reaches_memory_as_the_agent_that_queued_it(
+    database_url: str,
+) -> None:
+    executor = _EXECUTORS[12]
+    memory = Memory()
+    async with _harness(database_url, memory) as h:
+        scope = TurnScope(
+            actor='identity:1',
+            agent='scout',
+            channel='doraemon',
+            chat='42',
+            handle='hanhan',
+            memory_scope='hanhan',
+        )
+        config = JobsToolConfig(kind='jobs', executors=(executor,))
+        tool = build_jobs(h.jobs, config, scope)
+        await tool.run(JobsParams(action='create', kind='research', prompt='look'))
+        token = (await h.claim(executor)).json()['token']
+
+        listed = await _rpc(h.client, token, 'tools/list', {})
+        tools = {item['name']: item for item in listed['tools']}
+        assert set(tools) == {'notify_user', 'recall_memory_notes'}
+        schema = tools['recall_memory_notes']['inputSchema']
+        assert set(schema['properties']) == {'query'}
+
+        # NOTE: the model's scope arguments lose to the agent's own binding
+        arguments = {'query': 'plans', 'agent': 'other', 'user': 'someone'}
+        recall = {'name': 'recall_memory_notes', 'arguments': arguments}
+        called = await _rpc(h.client, token, 'tools/call', recall)
+        assert called['content'][0]['text'] == 'a note'
+        scoped = {'query': 'plans', 'agent': 'default', 'user': 'hanhan'}
+        assert memory.calls == [('memory', 'recall_memory_notes', scoped)]
+
+        write = {'name': 'write_memory_note', 'arguments': arguments}
+        hidden = await _rpc(h.client, token, 'tools/call', write)
+        assert hidden['isError'] is True
+        assert len(memory.calls) == 1
+
+        await h.create(executor, origin=('doraemon', '42'))
+        plain = (await h.claim(executor)).json()['token']
+        bare = await _rpc(h.client, plain, 'tools/list', {})
+        assert [item['name'] for item in bare['tools']] == ['notify_user']

@@ -50,6 +50,9 @@ class JobRecord(AppRecord):
     created_by: Mapped[str]
     origin_channel: Mapped[Annotated[str | None, mapped_column(default=None)]]
     origin_chat: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    origin_scope: Mapped[
+        Annotated[JsonValue, mapped_column(nullable=True, default=None)]
+    ]
     notify: Mapped[Annotated[str, mapped_column(server_default=text("'failure'"))]]
     output: Mapped[Annotated[JsonValue, mapped_column(nullable=True, default=None)]]
     error: Mapped[Annotated[str | None, mapped_column(default=None)]]

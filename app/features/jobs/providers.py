@@ -3,6 +3,7 @@ from typing import override
 from starlette.routing import Route
 
 from app.contracts.channels import ChannelNotifierContract
+from app.contracts.jobs import WorkerToolsContract
 from app.core.config.registry import HuginnConfig
 from app.core.providers.command import CommandProvider
 from app.core.providers.config import ConfigProvider
@@ -66,7 +67,15 @@ class JobProvider(ProviderContract):
         container.bind(JobSupervisor, factory=_supervisor, shared=True, eager=True)
         container.bind(
             WorkerMCP,
-            factory=lambda c: WorkerMCP(lambda: c.resolve(JobServiceContract)),
+            factory=lambda c: WorkerMCP(
+                lambda: c.resolve(JobServiceContract),
+                # NOTE: bound by the MCP feature; without it a job gets only notify_user
+                lambda: (
+                    c.resolve(WorkerToolsContract)
+                    if c.bound(WorkerToolsContract)
+                    else None
+                ),
+            ),
             shared=True,
             eager=True,
         )

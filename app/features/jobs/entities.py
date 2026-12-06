@@ -4,6 +4,7 @@ from uuid import UUID
 
 from pydantic import Field, JsonValue
 
+from app.contracts.jobs import JobOrigin
 from app.core.schema import AppEntity, AppValue
 
 type JobStatus = Literal['queued', 'running', 'succeeded', 'failed', 'cancelled']
@@ -46,6 +47,8 @@ class Job(AppEntity):
     created_by: Annotated[str, Field()]
     origin_channel: Annotated[str | None, Field()] = None
     origin_chat: Annotated[str | None, Field()] = None
+    # NOTE: set only by an agent's jobs tool; the job borrows that agent's MCP tools
+    origin_scope: Annotated[JobOrigin | None, Field()] = None
     notify: Annotated[JobNotify, Field()] = 'failure'
     output: Annotated[JsonValue, Field()] = None
     error: Annotated[str | None, Field()] = None
@@ -124,4 +127,5 @@ class JobSpec(AppValue):
     expires_after: Annotated[timedelta | None, Field()] = timedelta(days=1)
     idempotency_key: Annotated[str | None, Field()] = None
     origin: Annotated[tuple[str, str | None] | None, Field()] = None
+    origin_scope: Annotated[JobOrigin | None, Field()] = None
     notify: Annotated[JobNotify, Field()] = 'failure'

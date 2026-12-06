@@ -10,6 +10,7 @@ from sqlalchemy import ColumnElement, and_, func, or_, select, true, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.contracts.jobs import JobOrigin
 from app.features.jobs.entities import (
     Attempt,
     AttemptStatus,
@@ -57,6 +58,9 @@ def _to_job(record: JobRecord) -> Job:
         created_by=record.created_by,
         origin_channel=record.origin_channel,
         origin_chat=record.origin_chat,
+        origin_scope=None
+        if record.origin_scope is None
+        else JobOrigin.model_validate(record.origin_scope),
         notify=cast(JobNotify, record.notify),
         output=record.output,
         error=record.error,
@@ -125,6 +129,9 @@ class JobRepository:
             'created_by': creator,
             'origin_channel': spec.origin[0] if spec.origin else None,
             'origin_chat': spec.origin[1] if spec.origin else None,
+            'origin_scope': None
+            if spec.origin_scope is None
+            else spec.origin_scope.model_dump(mode='json'),
             'notify': spec.notify,
         }
         if spec.not_before is not None:

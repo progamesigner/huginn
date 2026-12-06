@@ -2,6 +2,7 @@ from typing import override
 
 from pydantic import BaseModel
 
+from app.contracts.jobs import WorkerToolsContract
 from app.core.config.providers import PROVIDERS
 from app.core.config.registry import HuginnConfig, SectionSpec
 from app.core.providers.config import ConfigProvider
@@ -53,6 +54,7 @@ from app.features.jobs.providers import JobProvider
 from app.features.mcp.config import MCP_SERVERS
 from app.features.mcp.providers import MCPProvider
 from app.features.mcp.sources import MCPToolSource
+from app.features.mcp.worker import WorkerTools
 from app.features.skills.config import SKILLS, effective_skills
 from app.features.skills.providers import SkillsProvider
 from app.features.skills.repositories import SkillRepositories
@@ -220,6 +222,14 @@ class MCPContributions(ProviderContract):
                 c.resolve(MCPClientContract),
                 logger=c.resolve(Logger),
             ),
+        )
+        container.bind(
+            WorkerToolsContract,
+            factory=lambda c: WorkerTools(
+                MCPToolSource(c.resolve(MCPClientContract), logger=c.resolve(Logger)),
+                lambda: c.resolve(HuginnConfig),
+            ),
+            shared=True,
         )
 
 
