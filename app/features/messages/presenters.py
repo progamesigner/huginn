@@ -58,13 +58,19 @@ class Presenter(ABC):
 
 
 class NativePresenter(Presenter):
+    def __init__(self, turn: str | None = None) -> None:
+        self.turn = turn
+
     @override
     def present(self, event: TurnEvent) -> Iterator[ServerSentEvent]:
         match event:
             case OpenedEvent(conversation=conversation):
                 yield ServerSentEvent(
                     event='opened',
-                    data={'conversation': conversation},
+                    data={
+                        'conversation': conversation,
+                        **({'turn': self.turn} if self.turn else {}),
+                    },
                 )
             case RoutedEvent(agent=agent):
                 yield ServerSentEvent(event='routed', data={'agent': agent})

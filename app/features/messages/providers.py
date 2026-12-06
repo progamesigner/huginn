@@ -24,6 +24,7 @@ from lib.temporal import ClockContract
 
 from .attachments import AttachmentIntake
 from .handlers import ChatHandlers
+from .replay import ReplayTurns
 from .services import ChatService
 
 
@@ -32,6 +33,7 @@ def _handlers(container: ContainerContract) -> ChatHandlers:
         container.resolve(ChatService),
         container.resolve(GUIDContract),
         container.resolve(ClockContract),
+        container.resolve(ReplayTurns),
     )
 
 
@@ -66,6 +68,11 @@ class MessageProvider(ProviderContract):
     @override
     def __call__(self, container: ContainerContract) -> None:
         container.bind(ChatService, factory=_service, shared=True)
+        container.bind(
+            ReplayTurns,
+            factory=lambda c: ReplayTurns(c.resolve(Logger)),
+            shared=True,
+        )
         container.bind(ChatHandlers, factory=_handlers, shared=True)
 
 

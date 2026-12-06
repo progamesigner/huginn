@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
@@ -25,7 +26,7 @@ from lib.router import RouterContract
 from tests.helpers.blobs import MemoryBlobs
 from tests.helpers.redis import FakeClient, make_redis
 
-from .test_native_chat import StreamingTurns, api_key, make_config
+from .test_native_chat import StreamingTurns, api_key, events, make_config
 
 _PRINCIPAL = LinkedPrincipal(
     user_id=UUID(int=31),
@@ -222,3 +223,28 @@ async def test_invalid_link_is_a_client_error_and_requires_asserted_identity() -
         'web',
         'app-user-1',
     )
+
+
+async def test_replay_budget_stops_a_busy_producer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr('app.features.messages.replay._MAX_BYTES', 512)
+    turns = StreamingTurns(*['x' * 100] * 1024)
+    resolver = MagicMock(spec=IdentityResolutionServiceContract)
+    resolver.resolve.return_value = _PRINCIPAL
+    async with client_for(turns, resolver) as client, asyncio.timeout(5):
+        ask = {'message': 'hello', 'resumable': True}
+        refused = await client.post('/v1/chat', json=ask, headers=headers(None))
+        assert refused.status_code == 400
+        first = await client.post('/v1/chat', json=ask, headers=headers())
+        assert first.status_code == 200
+        assert events(first.text)[-1] == (
+            'error',
+            '{"message": "Replay limit exceeded"}',
+        )
+        path = '/v1/chat/turns/' + first.headers['X-Huginn-Turn'] + '/events'
+        invalid = await client.get(path, headers={**headers(), 'Last-Event-ID': '9999'})
+        assert invalid.status_code == 400
+        replay = await client.get(path, headers=headers())
+        assert replay.text == first.text
+        assert len(turns.requests) == 1

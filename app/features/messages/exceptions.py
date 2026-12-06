@@ -40,3 +40,13 @@ class BlobNotFoundError(AppError):
 class TurnFailedError(AppError):
     status = 500
     code = Code.TURN_FAILED
+
+
+class TurnNotFoundError(AppError):
+    status = 404
+    code = Code.TURN_NOT_FOUND
+
+
+class ReplayCapacityError(AppError):
+    status = 503
+    code = Code.REPLAY_CAPACITY

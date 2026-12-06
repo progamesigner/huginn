@@ -18,6 +18,7 @@ class AttachmentInput(AppRequest):
 
 
 class ChatRequest(AppRequest):
+    resumable: Annotated[bool, Field()] = False
     message: Annotated[str, Field()]
     attachments: Annotated[
         tuple[AttachmentInput, ...],

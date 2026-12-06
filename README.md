@@ -399,6 +399,19 @@ Both endpoints accept `limit` (default 20, maximum 100). Pass the returned `next
 
 The read scope is the exact API key and asserted user pair used to write the chat. A missing conversation and one outside that scope both return 404. A reset hides preceding turns. Compaction retains original messages in the Web history and omits internal summaries. Attachment parts carry stored metadata; downloads retain the existing blob grant rules.
 
+### Reconnecting a native chat stream
+
+Gungnir can send `"resumable": true` in `POST /v1/chat` with its bearer token and `X-Huginn-User`. Save the turn ID from the `X-Huginn-Turn` response header or the `turn` field of the `opened` event. Each event has a numeric SSE `id` starting at 1. Save the ID of the last event applied to the UI.
+
+| Request | Behavior |
+| --- | --- |
+| `GET /v1/chat/turns/{turn}/events` | Send `Last-Event-ID` to replay events after that ID and follow the running turn. Omit the header to replay from the start. |
+| `PUT /v1/chat/turns/{turn}/cancellation` | Stop generation. Readers receive a final `cancelled` event when a running turn is stopped. Repeated requests return 204. |
+
+Use the original bearer token and asserted user for both requests. A foreign or expired turn returns 404. After expiry, reload the saved conversation history. Reconnect with GET after a disconnect. Posting the message again starts another turn.
+
+The server retains events in the serving process for five minutes after completion. With multiple processes or replicas, route reconnect and cancellation requests to the original process. A restart clears the replay buffer. Each process holds up to 128 running or retained turns and rejects new resumable turns with 503 at capacity. A turn that exceeds the 1 MiB replay budget ends with an error event.
+
 ### Using the compatible surfaces
 
 Point an existing SDK at the compatible surfaces by base URL: `https://host/openai/v1` for the OpenAI client, `https://host/anthropic` for the Anthropic one.
@@ -481,7 +494,7 @@ A file a tool produced (an image, a voice note, a document) never travels inside
 
 - A keepalive comment goes out every 15 seconds so an idle proxy does not close the connection during a long tool call.
 - `Cache-Control: no-cache` and `X-Accel-Buffering: no` keep an ingress from buffering the stream back into one late answer.
-- A client that hangs up cancels the turn it was reading, so the turn does not keep spending tokens on nobody's behalf.
+- By default, a client that hangs up cancels the turn it was reading, so the turn does not keep spending tokens on nobody's behalf.
 
 ## Jobs for runners
 

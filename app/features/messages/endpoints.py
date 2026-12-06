@@ -2,9 +2,11 @@ from typing import Annotated
 
 from app.contracts.auth import ApiClient
 from app.core.dependencies import Authenticated, Provide
-from lib.router import Depends, EventSourceResponse, Request, Response, Router
+from app.core.exceptions import InvalidRequestError
+from lib.router import Depends, EventSourceResponse, Header, Request, Response, Router
 
 from .handlers import ChatHandlers
+from .replay import ReplayTurns
 from .schemas import (
     ChatRequest,
     CompatibleMessage,
@@ -23,6 +25,32 @@ async def chat(
     handlers: Annotated[ChatHandlers, Depends(Provide(ChatHandlers))],
 ) -> EventSourceResponse:
     return await handlers.native(ask, client)
+
+
+@router.get('/v1/chat/turns/{identifier}/events')
+async def resume(
+    identifier: str,
+    client: Annotated[ApiClient, Depends(Authenticated())],
+    replays: Annotated[ReplayTurns, Depends(Provide(ReplayTurns))],
+    last_event_id: Annotated[int, Header(ge=0)] = 0,
+) -> EventSourceResponse:
+    turn = replays.get(identifier, client)
+    if last_event_id > len(turn.frames):
+        raise InvalidRequestError('Last-Event-ID exceeds the latest event')
+    return EventSourceResponse(
+        turn.read(last_event_id),
+        headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'},
+    )
+
+
+@router.put('/v1/chat/turns/{identifier}/cancellation', status_code=204)
+async def cancel(
+    identifier: str,
+    client: Annotated[ApiClient, Depends(Authenticated())],
+    replays: Annotated[ReplayTurns, Depends(Provide(ReplayTurns))],
+) -> Response:
+    await replays.get(identifier, client).stop()
+    return Response(status_code=204)
 
 
 @router.post('/v1/blobs', status_code=201)

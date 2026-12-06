@@ -6,6 +6,7 @@ from typing import Any, cast, override
 from unittest.mock import MagicMock
 
 import httpx2
+import pytest
 from fastapi import FastAPI
 from pydantic import SecretStr
 
@@ -31,6 +32,8 @@ from app.features.auth.config import (
 from app.features.blobs.config import BLOBS, BlobsConfig
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.channels.config import TRANSCRIPTION, TranscriptionConfig
+from app.features.identities.contracts import IdentityResolutionServiceContract
+from app.features.identities.entities import AnonymousPrincipal
 from app.features.messages.services import _policy
 from bin.server import build
 from lib.mcp import MCPClientContract
@@ -593,3 +596,108 @@ def test_a_key_router_carries_its_shadow_to_the_turn() -> None:
 
     assert selection is not None
     assert selection.shadow == ShadowPolicy(model='jev', provider='gateway')
+
+
+@pytest.mark.parametrize('stop', [True, False])
+async def test_resumable_chat_after_http_disconnect(stop: bool) -> None:
+    received = asyncio.Event()
+    proceed = asyncio.Event()
+    stopped = asyncio.Event()
+    calls = []
+
+    class PausedTurns(TurnServiceContract):
+        @override
+        async def handle(
+            self,
+            request: TurnRequest,
+            reply: ChannelReplyContract,
+        ) -> None:
+            calls.append(request)
+            try:
+                await reply.on_text('first')
+                await proceed.wait()
+                await reply.on_text('second')
+                await reply.finish()
+            finally:
+                stopped.set()
+
+    asked = False
+    turn_id = ''
+    cursor = ''
+    owner = {'Authorization': 'Bearer web-key', 'X-Huginn-User': 'alice'}
+    request_scope = scope()
+    request_scope['headers'] = [
+        *cast(list[tuple[bytes, bytes]], request_scope['headers']),
+        (b'x-huginn-user', b'alice'),
+    ]
+
+    async def receive() -> dict[str, object]:
+        nonlocal asked
+        if not asked:
+            asked = True
+            return {
+                'type': 'http.request',
+                'body': b'{"message":"hi","resumable":true}',
+            }
+        await received.wait()
+        return {'type': 'http.disconnect'}
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        nonlocal turn_id, cursor
+        if message['type'] == 'http.response.start':
+            assert message['status'] == 200
+            turn_id = dict(message['headers'])[b'x-huginn-turn'].decode()
+        elif b'first' in message.get('body', b''):
+            cursor = next(
+                line[4:]
+                for line in message['body'].decode().splitlines()
+                if line.startswith('id: ')
+            )
+            received.set()
+
+    resolver = MagicMock(spec=IdentityResolutionServiceContract)
+    resolver.resolve.return_value = AnonymousPrincipal(
+        provider='http',
+        realm='web',
+        external_user_id='alice',
+    )
+    async with asgi_app(make_config(api_key(agent='scout')), PausedTurns()) as app:
+        with app.state.container.use(IdentityResolutionServiceContract, resolver):
+            async with (
+                asyncio.timeout(5),
+                httpx2.AsyncClient(
+                    transport=httpx2.ASGITransport(app),
+                    base_url='http://huginn',
+                ) as client,
+            ):
+                await app(request_scope, receive, send)
+                assert received.is_set()
+                assert not stopped.is_set()
+                path = f'/v1/chat/turns/{turn_id}'
+                foreign = {**owner, 'X-Huginn-User': 'bob'}
+                assert (
+                    await client.get(path + '/events', headers=foreign)
+                ).status_code == 404
+                assert (
+                    await client.put(path + '/cancellation', headers=foreign)
+                ).status_code == 404
+                if stop:
+                    for _ in range(2):
+                        assert (
+                            await client.put(path + '/cancellation', headers=owner)
+                        ).status_code == 204
+                else:
+                    proceed.set()
+                replay = await client.get(
+                    path + '/events',
+                    headers={**owner, 'Last-Event-ID': cursor},
+                )
+                assert replay.status_code == 200
+                assert [name for name, _ in events(replay.text)] == (
+                    ['cancelled'] if stop else ['delta', 'done']
+                )
+                whole = await client.get(path + '/events', headers=owner)
+                assert json.loads(events(whole.text)[0][1])['turn'] == turn_id
+                assert 'first' not in replay.text
+                assert stopped.is_set()
+                assert len(calls) == 1

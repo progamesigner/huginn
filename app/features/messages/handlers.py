@@ -15,6 +15,7 @@ from .entities import AttachmentEvent, ErrorEvent, TextEvent
 from .exceptions import (
     AttachmentTooLargeError,
     InvalidAttachmentError,
+    ReplayCapacityError,
     TurnFailedError,
 )
 from .presenters import (
@@ -25,6 +26,7 @@ from .presenters import (
     attachment_link,
     encode,
 )
+from .replay import ReplayTurns, replay_owner
 from .schemas import (
     ChatRequest,
     CompatibleMessage,
@@ -88,7 +90,9 @@ class ChatHandlers:
         service: ChatService,
         guid: GUIDContract,
         clock: ClockContract,
+        replays: ReplayTurns,
     ) -> None:
+        self.replays = replays
         self.clock = clock
         self.guid = guid
         self.service = service
@@ -157,6 +161,7 @@ class ChatHandlers:
         )
 
     async def native(self, ask: ChatRequest, client: ApiClient) -> EventSourceResponse:
+        owner = replay_owner(client) if ask.resumable else None
         # NOTE: the HTTP boundary turns an expected failure into the error it answers
         prepared = (
             await self.service.prepare(
@@ -169,6 +174,18 @@ class ChatHandlers:
             )
         ).unwrap()
 
+        if owner is not None:
+            identifier = self._identify('turn')
+            source = self.service.stream(prepared)
+            try:
+                turn = self.replays.start(identifier, owner, source)
+            except ReplayCapacityError:
+                await prepared.lock.release()
+                raise
+            return EventSourceResponse(
+                turn.read(0),
+                headers={**_HEADERS, 'X-Huginn-Turn': identifier},
+            )
         return self._streaming(prepared, NativePresenter())
 
     async def openai(

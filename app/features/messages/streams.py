@@ -116,5 +116,8 @@ async def drain(
 
             yield event
     finally:
+        # The abandoned queue needs one free slot for the producer's closing sentinel.
+        if reply.events.full():
+            reply.events.get_nowait()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
