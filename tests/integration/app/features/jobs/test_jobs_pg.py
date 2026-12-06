@@ -14,6 +14,12 @@ from pydantic import HttpUrl, JsonValue, SecretStr
 from sqlalchemy import func, update
 
 from app.contracts.channels import ChannelNotifierContract
+from app.contracts.jobs import (
+    DelegatedTurn,
+    DelegatedTurnError,
+    JobOrigin,
+    TurnDelegateContract,
+)
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AGENTS, MCPRef
 from app.features.agents.entities import TurnScope
@@ -45,7 +51,7 @@ pytestmark = pytest.mark.integration
 
 _RUNNER = {'Authorization': 'Bearer runner-key'}
 # NOTE: each test claims for its own executor, so jobs other tests leave behind never match
-_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(13))
+_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(14))
 _MCP = {'accept': 'application/json, text/event-stream'}
 _WEB = {'Authorization': 'Bearer web-key'}
 _OPS = {'Authorization': 'Bearer ops-key'}
@@ -107,6 +113,7 @@ class Harness:
     client: httpx2.AsyncClient
     database: DatabaseManager
     notes: Notes
+    turns: TurnDelegateContract
 
     async def create(self, executor: str, kind: str = 'test', **changes: object) -> Job:
         spec = JobSpec(kind=kind, executors=(executor,), payload={})
@@ -219,6 +226,7 @@ async def _harness(
                 client,
                 database,
                 notes,
+                application.resolve(TurnDelegateContract),
             )
 
 
@@ -647,3 +655,70 @@ async def test_a_job_reaches_memory_as_the_agent_that_queued_it(
         plain = (await h.claim(executor)).json()['token']
         bare = await _rpc(h.client, plain, 'tools/list', {})
         assert [item['name'] for item in bare['tools']] == ['notify_user']
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_delegated_turn_runs_as_a_job_and_resumes_its_session(
+    database_url: str,
+) -> None:
+    executor = _EXECUTORS[13]
+    origin = JobOrigin(agent='scout', actor='u', channel='doraemon', chat='77')
+    async with _harness(database_url) as h:
+
+        async def turn(*, resume: bool, timeout_s: int = 30) -> DelegatedTurn:
+            return await h.turns.run(
+                origin,
+                executor,
+                'hello',
+                instructions='be brief',
+                resume=resume,
+                timeout_s=timeout_s,
+            )
+
+        async def answer(output: dict[str, str]) -> dict[str, Any]:
+            claimed = (await h.claim(executor, wait=5)).json()
+            await h.report(
+                claimed['attempt']['id'],
+                claimed['token'],
+                status='succeeded',
+                output=output,
+            )
+            return claimed['job']
+
+        first = asyncio.create_task(turn(resume=True))
+        job = await answer({'text': 'hi', 'session': 's1'})
+        assert (job['kind'], job['notify'], job['max_attempts']) == ('turn', 'none', 1)
+        assert job['payload'] == {
+            'prompt': 'hello',
+            'instructions': 'be brief',
+            'session': None,
+        }
+        assert job['origin_scope'] == origin.model_dump(mode='json')
+        assert await first == DelegatedTurn(text='hi')
+
+        resumed = asyncio.create_task(turn(resume=True))
+        job = await answer({'text': 'again', 'session': 's2'})
+        assert job['payload']['session'] == 's1'
+        assert await resumed == DelegatedTurn(text='again')
+
+        fresh = asyncio.create_task(turn(resume=False))
+        job = await answer({'text': 'new', 'session': 's3'})
+        assert job['payload']['session'] is None
+        await fresh
+
+        failing = asyncio.create_task(turn(resume=True))
+        claimed = (await h.claim(executor, wait=5)).json()
+        assert claimed['job']['payload']['session'] == 's3'
+        await h.report(
+            claimed['attempt']['id'],
+            claimed['token'],
+            status='failed',
+            error='out of quota',
+        )
+        with pytest.raises(DelegatedTurnError, match='out of quota'):
+            await failing
+
+        late = await turn(resume=True, timeout_s=1)
+        assert late == DelegatedTurn(text='', completed=False)
+        page = await h.jobs.list(ADMIN, kind='turn', limit=1)
+        assert page.jobs[0].status == 'cancelled'

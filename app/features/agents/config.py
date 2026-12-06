@@ -6,6 +6,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, Field, JsonValue, RootModel, model_validator
 
 from app.contracts.auth import RouterEngine
+from app.contracts.jobs import Executor
 from app.core.config.providers import decision_providers, llm_providers
 from app.core.config.registry import HuginnConfig, SectionSpec
 from app.core.config.schema import ConfigValue
@@ -138,6 +139,12 @@ class BriefConfig(ConfigValue):
         return self
 
 
+class JobRuntimeConfig(ConfigValue):
+    kind: Annotated[Literal['job'], Field()]
+    # NOTE: the turn runs there as a job; Huginn's own model and tools are not used
+    executor: Annotated[Executor, Field()]
+
+
 class AgentConfig(ConfigValue):
     description: Annotated[str, Field()]
     model: Annotated[str | None, Field()] = None
@@ -157,6 +164,7 @@ class AgentConfig(ConfigValue):
         default_factory=SubagentsConfig,
     )
     brief: Annotated[BriefConfig, Field()] = Field(default_factory=BriefConfig)
+    runtime: Annotated[JobRuntimeConfig | None, Field()] = None
 
 
 class AgentConfigList(RootModel[dict[str, AgentConfig]]):

@@ -1,4 +1,5 @@
 import asyncio
+import math
 from base64 import b64encode
 from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import override
@@ -7,6 +8,12 @@ from uuid import uuid4
 from structlog.contextvars import bound_contextvars, get_contextvars
 
 from app.contracts.channels import ChannelReplyContract, ReplyArtifact, ToolPhase
+from app.contracts.jobs import (
+    DelegatedTurn,
+    DelegatedTurnError,
+    JobOrigin,
+    TurnDelegateContract,
+)
 from lib.llm import (
     CompletionChunk,
     CompletionRequest,
@@ -491,8 +498,10 @@ class TurnHandler(TurnServiceContract):
         logger: Logger,
         hooks: HookRegistry | None = None,
         commands: ScopedCommandsServiceContract | None = None,
+        delegate: TurnDelegateContract | None = None,
     ) -> None:
         self.commands = commands
+        self.delegate = delegate
         self.hooks = hooks or HookRegistry()
         self.logger = logger.bind(component='turns')
         self.clock = clock
@@ -541,6 +550,10 @@ class TurnHandler(TurnServiceContract):
             context,
         )
         await reply.on_routed(agent.name)
+        if agent.config.runtime is not None:
+            await self._delegate(request, reply, agent)
+            return
+
         ref = resolve_selection(
             agent.config.provider,
             agent.config.model,
@@ -672,6 +685,55 @@ class TurnHandler(TurnServiceContract):
             request.prompts,
             output.text,
             witness.artifacts,
+        )
+
+    async def _delegate(
+        self,
+        request: TurnRequest,
+        reply: ChannelReplyContract,
+        agent: RoutedAgent,
+    ) -> None:
+        runtime = agent.config.runtime
+        if runtime is None or self.delegate is None:
+            raise UnservableModelError(f'agent {agent.name!r} has no job runtime here')
+        scope = _turn_scope(request, agent.name, logger=self.logger)
+        # NOTE: an empty transcript means a new chat or a /new, so the remote session
+        # starts over too
+        history = await self.store.history(request.channel, request.chat)
+        try:
+            output = await self.delegate.run(
+                JobOrigin(
+                    agent=scope.agent,
+                    actor=scope.actor,
+                    channel=scope.channel,
+                    chat=scope.chat,
+                    account=scope.account,
+                    handle=scope.handle,
+                    memory_scope=scope.memory_scope,
+                ),
+                runtime.executor,
+                '\n\n'.join(prompt.text for prompt in request.prompts if prompt.text),
+                instructions=load_instructions(agent.config),
+                resume=bool(history),
+                timeout_s=math.ceil(
+                    resolve_budget(agent.config, self.defaults).turn_timeout,
+                ),
+            )
+        except DelegatedTurnError as error:
+            output = DelegatedTurn(text=f'The remote agent failed: {error}')
+
+        if output.text:
+            await reply.on_text(output.text)
+        if not output.completed:
+            self.logger.info('Delegated turn timed out for chat %s', request.chat)
+            await reply.unfinished('timeout')
+        await reply.finish()
+        await self.store.record(
+            request.channel,
+            request.chat,
+            agent.name,
+            request.prompts,
+            output.text,
         )
 
     async def _salvage(

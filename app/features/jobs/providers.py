@@ -3,7 +3,7 @@ from typing import override
 from starlette.routing import Route
 
 from app.contracts.channels import ChannelNotifierContract
-from app.contracts.jobs import WorkerToolsContract
+from app.contracts.jobs import TurnDelegateContract, WorkerToolsContract
 from app.core.config.registry import HuginnConfig
 from app.core.providers.command import CommandProvider
 from app.core.providers.config import ConfigProvider
@@ -23,6 +23,7 @@ from lib.temporal import ClockContract
 from .contracts import JobServiceContract
 from .services import JobService, Signals
 from .supervisor import JobSupervisor
+from .turns import TurnDelegate
 from .worker import PATH, WorkerMCP
 
 
@@ -65,6 +66,15 @@ class JobProvider(ProviderContract):
         container.bind(Signals, constructor=Signals, shared=True)
         container.bind(JobServiceContract, factory=_service, shared=True)
         container.bind(JobSupervisor, factory=_supervisor, shared=True, eager=True)
+        container.bind(
+            TurnDelegateContract,
+            factory=lambda c: TurnDelegate(
+                lambda: c.resolve(JobServiceContract),
+                c.resolve(DatabaseContract),
+                c.resolve(GUIDContract),
+            ),
+            shared=True,
+        )
         container.bind(
             WorkerMCP,
             factory=lambda c: WorkerMCP(

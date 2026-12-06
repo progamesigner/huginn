@@ -427,6 +427,30 @@ class JobRepository:
         await self.session.flush()
         return ended
 
+    async def last_session(
+        self,
+        creator: str,
+        channel: str,
+        chat: str,
+        executor: str,
+    ) -> str | None:
+        """The session the latest finished turn of this agent and chat reported."""
+        output = await self.session.scalar(
+            select(JobRecord.output)
+            .where(
+                JobRecord.kind == 'turn',
+                JobRecord.status == 'succeeded',
+                JobRecord.created_by == creator,
+                JobRecord.origin_channel == channel,
+                JobRecord.origin_chat == chat,
+                JobRecord.executors == [executor],
+            )
+            .order_by(JobRecord.created_at.desc(), JobRecord.id.desc())
+            .limit(1),
+        )
+        session = output.get('session') if isinstance(output, dict) else None
+        return session if isinstance(session, str) else None
+
     async def running(self, token: str) -> Job | None:
         job = await self.session.scalar(
             select(JobRecord)

@@ -6,7 +6,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.contracts.channels import ReplyArtifact
-from app.features.agents.config import AgentConfig, DefaultsConfig
+from app.contracts.jobs import (
+    DelegatedTurn,
+    DelegatedTurnError,
+    JobOrigin,
+    TurnDelegateContract,
+)
+from app.features.agents.config import AgentConfig, DefaultsConfig, JobRuntimeConfig
 from app.features.agents.contracts import (
     NamedTool,
     Tool,
@@ -1022,3 +1028,125 @@ async def test_a_dependency_timeout_is_a_failure_not_the_turn_deadline() -> None
     with pytest.raises(TimeoutError):
         await handler.handle(request('hello'), reply)
     assert 'timeout' not in reply.endings
+
+
+class FakeDelegate(TurnDelegateContract):
+    calls: list[dict[str, object]]
+    answer: DelegatedTurn | DelegatedTurnError
+
+    def __init__(self, answer: DelegatedTurn | DelegatedTurnError) -> None:
+        self.calls = []
+        self.answer = answer
+
+    @override
+    async def run(
+        self,
+        origin: JobOrigin,
+        executor: str,
+        prompt: str,
+        *,
+        instructions: str | None,
+        resume: bool,
+        timeout_s: int,
+    ) -> DelegatedTurn:
+        self.calls.append(
+            {
+                'origin': origin,
+                'executor': executor,
+                'prompt': prompt,
+                'instructions': instructions,
+                'resume': resume,
+                'timeout_s': timeout_s,
+            },
+        )
+        if isinstance(self.answer, DelegatedTurnError):
+            raise self.answer
+        return self.answer
+
+
+def delegated_handler(store: FakeStore, delegate: FakeDelegate) -> TurnHandler:
+    runtime = JobRuntimeConfig(kind='job', executor='skirnir/codex/main')
+    agent = agents()['scout'].model_copy(
+        update={'runtime': runtime, 'turn_timeout': 60},
+    )
+    return TurnHandler(
+        llm=FakeModels(None),
+        router=Router(
+            {'scout': agent},
+            FakeModels(None),
+            DEFAULTS,
+            logger=make_logger(),
+        ),
+        sources=ToolSourceRegistry(),
+        store=store,
+        clock=ClockManager(),
+        logger=make_logger(),
+        delegate=delegate,
+    )
+
+
+async def test_a_job_runtime_agent_answers_through_its_executor() -> None:
+    store = FakeStore()
+    reply = RecordingReply()
+    delegate = FakeDelegate(DelegatedTurn(text='done remotely'))
+
+    await delegated_handler(store, delegate).handle(request('fix it', 'now'), reply)
+
+    assert delegate.calls == [
+        {
+            'origin': JobOrigin(
+                agent='scout',
+                actor='user:1',
+                channel='support_bot',
+                chat='4242',
+            ),
+            'executor': 'skirnir/codex/main',
+            'prompt': 'fix it\n\nnow',
+            'instructions': 'be helpful',
+            'resume': False,
+            'timeout_s': 60,
+        },
+    ]
+    assert reply.routed == ['scout']
+    assert reply.fragments == ['done remotely']
+    assert reply.finished
+    assert store.transcript.recorded == [(('fix it', 'now'), 'done remotely')]
+    assert store.maintained == []
+
+
+async def test_a_job_runtime_agent_resumes_once_the_chat_has_history() -> None:
+    prior = (Message(role='user', segments=(TextSegment(text='earlier'),)),)
+    delegate = FakeDelegate(DelegatedTurn(text='again'))
+
+    await delegated_handler(FakeStore(FakeTranscript(prior)), delegate).handle(
+        request('more'),
+        RecordingReply(),
+    )
+
+    assert delegate.calls[0]['resume'] is True
+
+
+async def test_a_job_runtime_turn_that_runs_out_of_time_says_so() -> None:
+    reply = RecordingReply()
+    delegate = FakeDelegate(DelegatedTurn(text='', completed=False))
+
+    await delegated_handler(FakeStore(), delegate).handle(request('slow'), reply)
+
+    assert reply.endings == ['timeout']
+    assert reply.finished
+
+
+async def test_a_failed_job_runtime_turn_tells_the_person_why() -> None:
+    store = FakeStore()
+    reply = RecordingReply()
+    delegate = FakeDelegate(DelegatedTurnError('the runner reported: out of quota'))
+
+    await delegated_handler(store, delegate).handle(request('try'), reply)
+
+    assert reply.fragments == [
+        'The remote agent failed: the runner reported: out of quota',
+    ]
+    assert reply.finished
+    assert store.transcript.recorded == [
+        (('try',), 'The remote agent failed: the runner reported: out of quota'),
+    ]

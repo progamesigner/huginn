@@ -547,8 +547,28 @@ Each claim creates an attempt and answers a token for that attempt only. Every l
 - A job fails for good when it runs past `timeout_s`, when its last attempt is lost, when its runner reports a failure without `retry_after` (or has no attempts left), or when nobody claims it before it expires.
 - An attempt that ended answers `409` to its token. A cancelled job tells its runner through the lease, and finishes when that attempt ends.
 - The agent running a job calls back through the worker MCP server at `/v1/worker/mcp`, with the attempt token as its bearer token. `notify_user` sends a message to the chat the job came from.
-- A job that an agent queued with its `jobs` tool also gets that agent's MCP tools, under the servers' own tool names. Huginn applies the agent's `allow`, `inject` and `bind` exactly as in chat, so the remote agent reads and writes the same Muninn scope and cannot pick another. Jobs from the CLI or the HTTP API get only `notify_user`.
+- A job that an agent queued with its `jobs` tool, or a turn of an agent with a job runtime, also gets that agent's MCP tools, under the servers' own tool names. Huginn applies the agent's `allow`, `inject` and `bind` exactly as in chat, so the remote agent reads and writes the same Muninn scope and cannot pick another. Jobs from the CLI or the HTTP API get only `notify_user`.
 - How many jobs a runner holds at once is the runner's choice; Huginn hands out one per claim.
+
+### Agents that run on a runner
+
+An agent with a `runtime` answers every turn through a runner instead of Huginn's own model and tools:
+
+```yaml
+agents:
+  dev:
+    description: Works in the repositories on the runner machine.
+    instructions: You are dev, working for the person in this chat.
+    turn_timeout: 900
+    runtime:
+      kind: job
+      executor: workstation/codex/main
+```
+
+- Each turn queues a `turn` job with `max_attempts` 1 and waits for it up to the agent's `turn_timeout`. The chat's lock keeps one turn per chat running at a time. A turn that runs out of time cancels its job and says the answer is unfinished; a failed job's `error` becomes the reply.
+- The payload is `{"prompt": ..., "instructions": ..., "session": ...}`. The prompt joins the turn's message texts; attachments are not passed on.
+- The runner answers with `output` `{"text": ..., "session": ...}`. `text` is the reply. `session` is handed back as the next turn's `session`, so the runner can resume the same harness session. A new chat, or one cleared with `/new`, starts with `session` `null`.
+- The agent's `tools`, `skills` and `model` are not used, but the model must still resolve, because config validation applies to every agent. Its `mcp` entries are lent to the job through the worker MCP server.
 
 ## Deployment
 

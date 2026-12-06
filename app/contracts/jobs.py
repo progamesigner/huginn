@@ -48,3 +48,31 @@ class WorkerToolsContract(ABC):
         name: str,
         arguments: Mapping[str, JsonValue],
     ) -> str: ...
+
+
+class DelegatedTurn(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+
+    text: str
+    # NOTE: False when the turn ran out of time; the job is cancelled by then
+    completed: bool = True
+
+
+class DelegatedTurnError(Exception):
+    """The remote agent failed the turn; the message is safe to show the person."""
+
+
+class TurnDelegateContract(ABC):
+    """Runs an agent turn as a job on a runner instead of in Huginn's own loop."""
+
+    @abstractmethod
+    async def run(
+        self,
+        origin: JobOrigin,
+        executor: str,
+        prompt: str,
+        *,
+        instructions: str | None,
+        resume: bool,
+        timeout_s: int,
+    ) -> DelegatedTurn: ...
