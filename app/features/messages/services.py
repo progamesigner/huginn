@@ -49,7 +49,6 @@ class PreparedTurn:
     conversation: str
     request: TurnRequest
     lock: RedisLock
-    owner: str | None = None
 
 
 def _actor(client: ApiClient) -> str:
@@ -210,7 +209,6 @@ class ChatService:
                     max_completion_tokens=max_completion_tokens,
                 ),
                 lock=lock,
-                owner=client.key,
             ),
         )
 
@@ -232,7 +230,7 @@ class ChatService:
                 async for event in events:
                     if isinstance(event, AttachmentEvent) and not await self._grant(
                         event,
-                        prepared.owner or prepared.request.channel,
+                        prepared.request.channel,
                     ):
                         yield TextEvent(
                             text='\n\nThe attachment could not be made available.',
@@ -260,7 +258,7 @@ class ChatService:
             kind=received.kind,
             ttl=self.uploads,
         )
-        await self.blobs.grant(blob.id, client.key, filename=name)
+        await self.blobs.grant(blob.id, conversation_channel(client), filename=name)
         self.logger.info('Stored an upload of %d bytes as %s', blob.size, blob.id)
         return Ok(blob.model_copy(update={'filename': name}))
 
@@ -277,7 +275,7 @@ class ChatService:
         except ValueError:
             return missing
 
-        grant = await self.blobs.granted(id_, client.key)
+        grant = await self.blobs.granted(id_, conversation_channel(client))
         if grant is None:
             return missing
 

@@ -10,6 +10,7 @@ from app.contracts.channels import (
     AttachmentKind,
     InboundAttachment,
 )
+from app.core.channels import conversation_channel
 from app.core.exceptions import AppError
 from app.features.agents.entities import PromptAttachment
 from app.features.blobs.contracts import BlobServiceContract
@@ -128,7 +129,7 @@ class AttachmentIntake:
         except ValueError:
             return missing
 
-        grant = await self.blobs.granted(id_, client.key)
+        grant = await self.blobs.granted(id_, conversation_channel(client))
         if grant is None:
             return missing
 

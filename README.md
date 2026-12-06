@@ -397,7 +397,7 @@ Gungnir's server sends its bearer token and the signed-in user's stable ID in `X
 
 Both endpoints accept `limit` (default 20, maximum 100). Pass the returned `next_cursor` back as `cursor` to load the next page. A null cursor marks the end. History starts with the most recent page, ordered oldest to newest within that page so the client can prepend older pages. URL-encode the conversation ID when building the detail URL.
 
-The read scope is the exact API key and asserted user pair used to write the chat. A missing conversation and one outside that scope both return 404. A reset hides preceding turns. Compaction retains original messages in the Web history and omits internal summaries. Attachment parts carry stored metadata; downloads retain the existing blob grant rules.
+The read scope is the exact API key and asserted user pair used to write the chat. A missing conversation and one outside that scope both return 404. A reset hides preceding turns. Compaction retains original messages in the Web history and omits internal summaries. Attachment parts carry stored metadata; downloads use the same key and asserted user as the upload or generating turn.
 
 ### Reconnecting a native chat stream
 
@@ -478,7 +478,7 @@ These refusals also land before the stream opens:
 | `400` | A link to a remote file. Huginn refuses it and does not fetch it. |
 | `415` | An unreadable type. |
 | `413` | A file over its kind's limit. |
-| `404` | A blob uploaded with another key. |
+| `404` | A blob outside the caller’s attachment grants. |
 
 An upload no turn ever uses lapses with the `blobs.retention.generated` period.
 
@@ -486,8 +486,8 @@ An upload no turn ever uses lapses with the `blobs.retention.generated` period.
 
 A file a tool produced (an image, a voice note, a document) never travels inside the stream.
 
-- The native surface announces it with an `attachment` event carrying `blob`, `kind`, `mime`, `size`, `name` and a relative `url`. The bytes come from `GET /v1/blobs/{id}` with the same bearer token.
-- A key can fetch only what was produced in its own turns or uploaded with it. Anything else answers `404`, never `403`, so a guessed id learns nothing.
+- The native surface announces it with an `attachment` event carrying `blob`, `kind`, `mime`, `size`, `name` and a relative `url`. The bytes come from `GET /v1/blobs/{id}` with the same bearer token and asserted user, when supplied.
+- Uploads and generated files are granted to the API key and asserted user that requested them. Anything else answers `404`, never `403`, so a guessed id learns nothing.
 - The compatible surfaces have no wire shape for a file. There the file arrives as a Markdown link appended to the answer text, because their SDKs would not understand an event.
 
 ### Streaming details
@@ -731,7 +731,7 @@ HTTP clients use the same bearer token as chat and send `X-Huginn-User` with the
 - All three chat surfaces honor `X-Huginn-User`.
 - Asserted users get separate conversation namespaces within the application. Compatible `user` still names the conversation when `conversation` is absent.
 - Omitting the header retains the existing machine actor and conversation namespace.
-- File grants remain shared within an API key, including uploads and generated files. This feature does not provide individual file isolation.
+- File grants follow the exact HTTP conversation scope. Existing key-only grants remain accessible to machine requests made without an asserted user. To use a legacy attachment in an asserted-user conversation, upload it again as that user.
 - The application must enforce its own user authentication and file access policy.
 
 ### Memory scope binding

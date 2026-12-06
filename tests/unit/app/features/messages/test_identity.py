@@ -26,6 +26,7 @@ from lib.router import RouterContract
 from tests.helpers.blobs import MemoryBlobs
 from tests.helpers.redis import FakeClient, make_redis
 
+from .test_http_send import produced
 from .test_native_chat import StreamingTurns, api_key, events, make_config
 
 _PRINCIPAL = LinkedPrincipal(
@@ -49,10 +50,11 @@ async def client_for(
     turns: StreamingTurns,
     resolver: MagicMock,
     management: MagicMock | None = None,
+    blobs: MemoryBlobs | None = None,
 ) -> AsyncGenerator[httpx2.AsyncClient]:
     application = build()
     with (
-        application.use(BlobServiceContract, MemoryBlobs()),
+        application.use(BlobServiceContract, blobs or MemoryBlobs()),
         application.use(HuginnConfig, make_config(api_key(agent='scout'))),
         application.use(MCPClientContract, MagicMock(spec=MCPClientContract)),
         application.use(RedisContract, make_redis(FakeClient())),
@@ -248,3 +250,34 @@ async def test_replay_budget_stops_a_busy_producer(
         replay = await client.get(path, headers=headers())
         assert replay.text == first.text
         assert len(turns.requests) == 1
+
+
+async def test_uploaded_and_generated_files_belong_to_the_asserted_user() -> None:
+    blobs = MemoryBlobs()
+    artifact = await produced(blobs)
+    turns = StreamingTurns(artifacts=(artifact,))
+    resolver = MagicMock(spec=IdentityResolutionServiceContract)
+    resolver.resolve.return_value = _PRINCIPAL
+    async with client_for(turns, resolver, blobs=blobs) as client:
+        file = {'file': ('source.csv', b'a,b\n1,2\n', 'text/csv')}
+        uploaded = await client.post('/v1/blobs', headers=headers(), files=file)
+        ask = {'message': 'read', 'attachments': [{'blob': uploaded.json()['id']}]}
+        answered = await client.post('/v1/chat', headers=headers(), json=ask)
+        assert answered.status_code == 200
+        for identifier in (uploaded.json()['id'], artifact.blob):
+            path = '/v1/blobs/' + identifier
+            assert (await client.get(path, headers=headers())).status_code == 200
+            for outsider in (headers('app-user-2'), headers(None)):
+                assert (await client.get(path, headers=outsider)).status_code == 404
+                denied = await client.post(
+                    '/v1/chat',
+                    headers=outsider,
+                    json={'message': 'read', 'attachments': [{'blob': identifier}]},
+                )
+                assert denied.status_code == 404
+        legacy = await client.post('/v1/blobs', headers=headers(None), files=file)
+        path = '/v1/blobs/' + legacy.json()['id']
+        assert (await client.get(path, headers=headers(None))).status_code == 200
+        assert (
+            await client.get(path, headers=headers('app-user-2'))
+        ).status_code == 404
