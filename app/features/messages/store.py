@@ -8,6 +8,8 @@ from typing import cast, override
 
 from lib.redis import RedisContract
 
+from .exceptions import IdempotencyConflictError
+
 _RESOURCES = Path(__file__).parent / 'resources'
 _PREFIX = 'huginn:turn'
 _INDEX = 'huginn:turns'
@@ -102,13 +104,14 @@ class ReplayStore(ABC):
         owner: str,
         key: str,
         fingerprint: str,
+        identifier: str,
     ) -> Reservation: ...
 
     @abstractmethod
     async def peek(self, owner: str, key: str) -> Reservation | None: ...
 
     @abstractmethod
-    async def forget(self, owner: str, key: str, fingerprint: str) -> None: ...
+    async def forget(self, owner: str, key: str, identifier: str) -> None: ...
 
 
 def record_name(owner: str, key: str) -> str:
@@ -162,6 +165,10 @@ class RedisReplayStore(ReplayStore):
             identifier,
             '' if key is None else record_name(owner, key),
         )
+        if opened == -1:
+            raise IdempotencyConflictError(
+                'This request no longer owns the Idempotency-Key',
+            )
         return bool(opened)
 
     @override
@@ -248,6 +255,7 @@ class RedisReplayStore(ReplayStore):
         owner: str,
         key: str,
         fingerprint: str,
+        identifier: str,
     ) -> Reservation:
         found = cast(
             list[object],
@@ -256,6 +264,7 @@ class RedisReplayStore(ReplayStore):
                 [record_name(owner, key)],
                 fingerprint,
                 _milliseconds(_PENDING),
+                identifier,
             ),
         )
         if found[0]:
@@ -281,8 +290,8 @@ class RedisReplayStore(ReplayStore):
         )
 
     @override
-    async def forget(self, owner: str, key: str, fingerprint: str) -> None:
-        await self._run('forget', [record_name(owner, key)], fingerprint)
+    async def forget(self, owner: str, key: str, identifier: str) -> None:
+        await self._run('forget', [record_name(owner, key)], identifier)
 
     def _keys(self, identifier: str) -> list[str]:
         base = f'{_PREFIX}:{identifier}'

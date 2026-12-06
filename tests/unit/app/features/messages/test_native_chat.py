@@ -15,6 +15,7 @@ from pydantic import SecretStr
 
 from app.contracts.auth import ApiClient, ApiRouting
 from app.contracts.channels import ChannelReplyContract, ReplyArtifact, TurnEnding
+from app.core.channels import conversation_channel
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import (
     AGENTS,
@@ -38,9 +39,10 @@ from app.features.channels.config import TRANSCRIPTION, TranscriptionConfig
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import AnonymousPrincipal
 from app.features.messages.entities import TextEvent, TurnEvent
+from app.features.messages.handlers import ChatHandlers
 from app.features.messages.replay import ReplayTurns
 from app.features.messages.services import _policy
-from app.features.messages.store import RedisReplayStore, ReplayStore
+from app.features.messages.store import RedisReplayStore, ReplayStore, record_name
 from bin.server import build
 from lib.mcp import MCPClientContract
 from lib.redis import RedisContract, RedisManager
@@ -1074,7 +1076,10 @@ async def test_a_producer_that_lost_its_lease_is_fenced_out(redis_url: str) -> N
 @pytest.mark.integration
 async def test_turns_are_capped_and_lapse_after_their_retention(
     redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    index = f'test:turns:{secrets.token_hex(8)}'
+    monkeypatch.setattr('app.features.messages.store._INDEX', index)
     turns = GatedTurns()
     key = f'send-{secrets.token_hex(4)}'
     async with (
@@ -1088,8 +1093,6 @@ async def test_turns_are_capped_and_lapse_after_their_retention(
         ) as second,
         asyncio.timeout(15),
     ):
-        async with first.redis.connect() as raw:
-            await raw.delete('huginn:turns')
         identifier = await begin(first, key=key)
         full = await second.client.post(
             '/v1/chat',
@@ -1109,10 +1112,57 @@ async def test_turns_are_capped_and_lapse_after_their_retention(
         assert (await second.client.get(path, headers=mine())).status_code == 404
         async with first.redis.connect() as raw:
             assert await raw.keys(f'huginn:turn:{identifier}:*') == []
-            assert await raw.zcard('huginn:turns') == 0
+            assert await raw.zcard(index) == 0
         reused = await second.client.post(
             '/v1/chat',
             headers=mine(**{'Idempotency-Key': key}),
             json={'message': 'another', 'resumable': True},
         )
         assert reused.status_code == 200
+
+
+@pytest.mark.integration
+async def test_expired_preparation_cannot_replace_a_retried_turn(
+    redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    turns = StreamingTurns()
+    key = 'slow-' + secrets.token_hex(8)
+    body = {'message': 'hello', 'resumable': True}
+    headers = mine(**{'Idempotency-Key': key})
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+    async with (
+        process(redis_url, turns, lease=_LEASE, retention=_RETENTION) as first,
+        process(redis_url, turns, lease=_LEASE, retention=_RETENTION) as second,
+        asyncio.timeout(10),
+    ):
+        original = first.app.state.container.resolve(ChatHandlers)._begin
+
+        async def slow(*args):
+            waiting.set()
+            await release.wait()
+            return await original(*args)
+
+        monkeypatch.setattr(
+            first.app.state.container.resolve(ChatHandlers),
+            '_begin',
+            slow,
+        )
+        pending = asyncio.create_task(
+            first.client.post(_PATH, headers=headers, json=body),
+        )
+        await waiting.wait()
+        owner = conversation_channel(
+            ApiClient(key='web', agents=frozenset(), asserted_user='alice'),
+        )
+        async with first.redis.connect() as redis:
+            assert await redis.pexpire(record_name(owner, key), 0)
+        newer = await second.client.post(_PATH, headers=headers, json=body)
+        release.set()
+        late = await pending
+        assert newer.status_code == 200
+        assert late.status_code == 409
+        retried = await second.client.post(_PATH, headers=headers, json=body)
+        assert retried.headers['x-huginn-turn'] == newer.headers['x-huginn-turn']
+        assert len(turns.requests) == 1

@@ -183,13 +183,14 @@ class ReplayTurns:
         client: ApiClient,
         key: str,
         fingerprint: str,
+        identifier: str,
     ) -> str | None:
         """None when the caller now owns the key; otherwise the turn it already has."""
         owner = replay_owner(client)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _RESERVE_WAIT_SECONDS
         while True:
-            found = await self.store.reserve(owner, key, fingerprint)
+            found = await self.store.reserve(owner, key, fingerprint, identifier)
             if found.claimed:
                 return None
             if found.fingerprint != fingerprint:
@@ -203,6 +204,10 @@ class ReplayTurns:
                 pending = await self.store.peek(owner, key)
                 if pending is None:
                     break
+                if pending.fingerprint != fingerprint:
+                    raise IdempotencyConflictError(
+                        'This Idempotency-Key was used with a different request',
+                    )
                 if pending.turn is not None:
                     return pending.turn
             else:
@@ -210,8 +215,8 @@ class ReplayTurns:
                     'The request with this Idempotency-Key is still being prepared',
                 )
 
-    async def forget(self, client: ApiClient, key: str, fingerprint: str) -> None:
-        await self.store.forget(replay_owner(client), key, fingerprint)
+    async def forget(self, client: ApiClient, key: str, identifier: str) -> None:
+        await self.store.forget(replay_owner(client), key, identifier)
 
     async def open(
         self,

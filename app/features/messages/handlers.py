@@ -179,15 +179,19 @@ class ChatHandlers:
             return self._streaming(await self._begin(ask, client), NativePresenter())
 
         replay_owner(client)
-        fingerprint = _fingerprint(ask)
+        identifier = self._identify('turn')
         if key is not None:
-            existing = await self.replays.reserve(client, key, fingerprint)
+            existing = await self.replays.reserve(
+                client,
+                key,
+                _fingerprint(ask),
+                identifier,
+            )
             if existing is not None:
                 return await self._attach(existing, client)
 
         try:
             prepared = await self._begin(ask, client)
-            identifier = self._identify('turn')
             try:
                 await self.replays.start(
                     identifier,
@@ -200,7 +204,7 @@ class ChatHandlers:
                 raise
         except BaseException:
             if key is not None:
-                await self.replays.forget(client, key, fingerprint)
+                await self.replays.forget(client, key, identifier)
             raise
 
         return await self._attach(identifier, client)

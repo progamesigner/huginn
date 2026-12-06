@@ -4,6 +4,7 @@ from datetime import timedelta
 from typing import override
 from unittest.mock import AsyncMock, MagicMock
 
+from app.features.messages.exceptions import IdempotencyConflictError
 from app.features.messages.store import ReplayStore, Reservation, Snapshot
 from lib.redis import RedisContract
 
@@ -93,6 +94,12 @@ class MemoryReplayStore(ReplayStore):
         token: str,
         key: str | None,
     ) -> bool:
+        if key is not None:
+            record = self.records.get((owner, key))
+            if record is None or record['claim'] != identifier or record['turn']:
+                raise IdempotencyConflictError(
+                    'This request no longer owns the Idempotency-Key',
+                )
         if len(self.turns) >= self.capacity:
             return False
         self.turns[identifier] = _Turn(owner=owner, lease=token)
@@ -163,10 +170,20 @@ class MemoryReplayStore(ReplayStore):
         return turn.state
 
     @override
-    async def reserve(self, owner: str, key: str, fingerprint: str) -> Reservation:
+    async def reserve(
+        self,
+        owner: str,
+        key: str,
+        fingerprint: str,
+        identifier: str,
+    ) -> Reservation:
         record = self.records.get((owner, key))
         if record is None:
-            self.records[owner, key] = {'fp': fingerprint, 'turn': ''}
+            self.records[owner, key] = {
+                'fp': fingerprint,
+                'claim': identifier,
+                'turn': '',
+            }
             return Reservation(claimed=True)
         return Reservation(
             claimed=False,
@@ -186,7 +203,7 @@ class MemoryReplayStore(ReplayStore):
         )
 
     @override
-    async def forget(self, owner: str, key: str, fingerprint: str) -> None:
+    async def forget(self, owner: str, key: str, identifier: str) -> None:
         record = self.records.get((owner, key))
-        if record is not None and record['fp'] == fingerprint and not record['turn']:
+        if record is not None and record['claim'] == identifier and not record['turn']:
             del self.records[owner, key]
