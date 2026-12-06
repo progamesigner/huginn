@@ -408,9 +408,15 @@ Gungnir can send `"resumable": true` in `POST /v1/chat` with its bearer token an
 | `GET /v1/chat/turns/{turn}/events` | Send `Last-Event-ID` to replay events after that ID and follow the running turn. Omit the header to replay from the start. |
 | `PUT /v1/chat/turns/{turn}/cancellation` | Stop generation. Readers receive a final `cancelled` event when a running turn is stopped. Repeated requests return 204. |
 
-Use the original bearer token and asserted user for both requests. A foreign or expired turn returns 404. After expiry, reload the saved conversation history. Reconnect with GET after a disconnect. Posting the message again starts another turn.
+Use the original bearer token and asserted user for both requests. A foreign or expired turn returns 404. After expiry, reload the saved conversation history. Reconnect with GET after a disconnect.
 
-The server retains events in the serving process for five minutes after completion. With multiple processes or replicas, route reconnect and cancellation requests to the original process. A restart clears the replay buffer. Each process holds up to 128 running or retained turns and rejects new resumable turns with 503 at capacity. A turn that exceeds the 1 MiB replay budget ends with an error event.
+To retry a `POST /v1/chat` whose response was lost, send an `Idempotency-Key` header (1 to 128 printable ASCII characters, no spaces) with `"resumable": true`. The key is scoped to the API key and asserted user. Repeating the request with the same body returns the same turn, replayed from the first event, and never starts a second model call, even when the retries arrive at the same time or reach another process. A different body under the same key returns 409 `IDEMPOTENCY_CONFLICT`, as does a retry that arrives while the first request is still being prepared for more than 30 seconds. A key sent without `"resumable": true` returns 400. Without the header, posting the message again starts another turn. A request refused before its turn starts, such as a 403 or a busy conversation, releases its key.
+
+Events are stored in Redis, so any process can serve reconnects and cancellation without sticky routing; only the process that started a turn runs the model. The store keeps up to 128 running or retained turns across all processes and rejects new resumable turns with 503 at capacity. A turn that exceeds the 1 MiB replay budget ends with an error event. Redis keeps the events and the idempotency key for five minutes after the turn ends, and for as long as its owner renews them while it runs.
+
+A process that did not start the turn passes cancellation on through Redis. The owner stops the model within a few seconds and readers receive `cancelled`; the request returns 204 once the turn has ended, or after 10 seconds if the owner is still stopping.
+
+Each running turn holds a 6-second lease that its owner renews. If the owner crashes or restarts without finishing, the next reader or cancel request after the lease lapses ends the turn: readers receive an `error` event ("Turn interrupted"), a cancel request receives `cancelled`, and nothing reruns the model. A graceful shutdown ends its turns as interrupted at once. An owner that lost its lease stops and can no longer write, so a stale process cannot add events to a turn someone else ended. The conversation lock follows the same lease and frees itself within 30 seconds of a crash. Post again with a new key to retry an interrupted turn.
 
 ### Using the compatible surfaces
 

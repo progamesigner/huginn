@@ -2,7 +2,6 @@ from typing import Annotated
 
 from app.contracts.auth import ApiClient
 from app.core.dependencies import Authenticated, Provide
-from app.core.exceptions import InvalidRequestError
 from lib.router import Depends, EventSourceResponse, Header, Request, Response, Router
 
 from .handlers import ChatHandlers
@@ -23,8 +22,12 @@ async def chat(
     ask: ChatRequest,
     client: Annotated[ApiClient, Depends(Authenticated())],
     handlers: Annotated[ChatHandlers, Depends(Provide(ChatHandlers))],
+    idempotency_key: Annotated[
+        str | None,
+        Header(min_length=1, max_length=128, pattern=r'^[\x21-\x7e]+$'),
+    ] = None,
 ) -> EventSourceResponse:
-    return await handlers.native(ask, client)
+    return await handlers.native(ask, client, idempotency_key)
 
 
 @router.get('/v1/chat/turns/{identifier}/events')
@@ -34,11 +37,8 @@ async def resume(
     replays: Annotated[ReplayTurns, Depends(Provide(ReplayTurns))],
     last_event_id: Annotated[int, Header(ge=0)] = 0,
 ) -> EventSourceResponse:
-    turn = replays.get(identifier, client)
-    if last_event_id > len(turn.frames):
-        raise InvalidRequestError('Last-Event-ID exceeds the latest event')
     return EventSourceResponse(
-        turn.read(last_event_id),
+        await replays.open(identifier, client, last_event_id),
         headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'},
     )
 
@@ -49,7 +49,7 @@ async def cancel(
     client: Annotated[ApiClient, Depends(Authenticated())],
     replays: Annotated[ReplayTurns, Depends(Provide(ReplayTurns))],
 ) -> Response:
-    await replays.get(identifier, client).stop()
+    await replays.cancel(identifier, client)
     return Response(status_code=204)
 
 

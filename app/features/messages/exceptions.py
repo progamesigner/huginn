@@ -50,3 +50,8 @@ class TurnNotFoundError(AppError):
 class ReplayCapacityError(AppError):
     status = 503
     code = Code.REPLAY_CAPACITY
+
+
+class IdempotencyConflictError(AppError):
+    status = 409
+    code = Code.IDEMPOTENCY_CONFLICT

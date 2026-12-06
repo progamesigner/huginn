@@ -1,3 +1,5 @@
+import hashlib
+import json
 import re
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
@@ -7,6 +9,7 @@ from starlette.types import Message
 
 from app.contracts.auth import ApiClient
 from app.contracts.channels import ATTACHMENT_LIMITS
+from app.core.exceptions import InvalidRequestError
 from lib.guid import GUIDContract
 from lib.router import EventSourceResponse, Request, Response, UploadFile
 from lib.temporal import ClockContract
@@ -15,7 +18,6 @@ from .entities import AttachmentEvent, ErrorEvent, TextEvent
 from .exceptions import (
     AttachmentTooLargeError,
     InvalidAttachmentError,
-    ReplayCapacityError,
     TurnFailedError,
 )
 from .presenters import (
@@ -78,6 +80,11 @@ def capped(request: Request, limit: int) -> Request:
         return message
 
     return Request(request.scope, receive)
+
+
+def _fingerprint(ask: ChatRequest) -> str:
+    body = json.dumps(ask.model_dump(mode='json'), sort_keys=True)
+    return hashlib.sha256(body.encode()).hexdigest()
 
 
 class ChatHandlers:
@@ -160,33 +167,43 @@ class ChatHandlers:
             },
         )
 
-    async def native(self, ask: ChatRequest, client: ApiClient) -> EventSourceResponse:
-        owner = replay_owner(client) if ask.resumable else None
-        # NOTE: the HTTP boundary turns an expected failure into the error it answers
-        prepared = (
-            await self.service.prepare(
-                client,
-                ask.message,
-                conversation=ask.conversation,
-                agent=ask.agent,
-                max_completion_tokens=ask.max_completion_tokens,
-                attachments=ask.attachments,
-            )
-        ).unwrap()
+    async def native(
+        self,
+        ask: ChatRequest,
+        client: ApiClient,
+        key: str | None = None,
+    ) -> EventSourceResponse:
+        if not ask.resumable:
+            if key is not None:
+                raise InvalidRequestError('Idempotency-Key requires "resumable": true')
+            return self._streaming(await self._begin(ask, client), NativePresenter())
 
-        if owner is not None:
+        replay_owner(client)
+        fingerprint = _fingerprint(ask)
+        if key is not None:
+            existing = await self.replays.reserve(client, key, fingerprint)
+            if existing is not None:
+                return await self._attach(existing, client)
+
+        try:
+            prepared = await self._begin(ask, client)
             identifier = self._identify('turn')
-            source = self.service.stream(prepared)
             try:
-                turn = self.replays.start(identifier, owner, source)
-            except ReplayCapacityError:
+                await self.replays.start(
+                    identifier,
+                    replay_owner(client),
+                    self.service.stream(prepared),
+                    key,
+                )
+            except BaseException:
                 await prepared.lock.release()
                 raise
-            return EventSourceResponse(
-                turn.read(0),
-                headers={**_HEADERS, 'X-Huginn-Turn': identifier},
-            )
-        return self._streaming(prepared, NativePresenter())
+        except BaseException:
+            if key is not None:
+                await self.replays.forget(client, key, fingerprint)
+            raise
+
+        return await self._attach(identifier, client)
 
     async def openai(
         self,
@@ -240,6 +257,25 @@ class ChatHandlers:
                         continue
 
         return ''.join(fragments)
+
+    # NOTE: the HTTP boundary turns an expected failure into the error it answers
+    async def _begin(self, ask: ChatRequest, client: ApiClient) -> PreparedTurn:
+        return (
+            await self.service.prepare(
+                client,
+                ask.message,
+                conversation=ask.conversation,
+                agent=ask.agent,
+                max_completion_tokens=ask.max_completion_tokens,
+                attachments=ask.attachments,
+            )
+        ).unwrap()
+
+    async def _attach(self, identifier: str, client: ApiClient) -> EventSourceResponse:
+        return EventSourceResponse(
+            await self.replays.open(identifier, client, 0),
+            headers={**_HEADERS, 'X-Huginn-Turn': identifier},
+        )
 
     def _identify(self, prefix: str) -> str:
         return f'{prefix}-{self.guid.generate().hex}'

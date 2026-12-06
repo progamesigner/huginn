@@ -26,6 +26,7 @@ from .attachments import AttachmentIntake
 from .handlers import ChatHandlers
 from .replay import ReplayTurns
 from .services import ChatService
+from .store import RedisReplayStore, ReplayStore
 
 
 def _handlers(container: ContainerContract) -> ChatHandlers:
@@ -70,7 +71,12 @@ class MessageProvider(ProviderContract):
         container.bind(ChatService, factory=_service, shared=True)
         container.bind(
             ReplayTurns,
-            factory=lambda c: ReplayTurns(c.resolve(Logger)),
+            factory=lambda c: ReplayTurns(c.resolve(ReplayStore), c.resolve(Logger)),
+            shared=True,
+        )
+        container.bind(
+            ReplayStore,
+            factory=lambda c: RedisReplayStore(c.resolve(RedisContract)),
             shared=True,
         )
         container.bind(ChatHandlers, factory=_handlers, shared=True)

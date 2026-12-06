@@ -1,7 +1,10 @@
 import asyncio
 import json
+import secrets
 from collections.abc import AsyncGenerator, MutableMapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any, cast, override
 from unittest.mock import MagicMock
 
@@ -34,13 +37,17 @@ from app.features.blobs.contracts import BlobServiceContract
 from app.features.channels.config import TRANSCRIPTION, TranscriptionConfig
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import AnonymousPrincipal
+from app.features.messages.entities import TextEvent, TurnEvent
+from app.features.messages.replay import ReplayTurns
 from app.features.messages.services import _policy
+from app.features.messages.store import RedisReplayStore, ReplayStore
 from bin.server import build
 from lib.mcp import MCPClientContract
-from lib.redis import RedisContract
+from lib.redis import RedisContract, RedisManager
 from lib.router import RouterContract
 from tests.helpers.blobs import MemoryBlobs
-from tests.helpers.redis import FakeClient, make_redis
+from tests.helpers.logging import make_logger
+from tests.helpers.redis import FakeClient, MemoryReplayStore, make_redis
 
 _PATH = '/v1/chat'
 _CREDENTIAL = 'web-key'
@@ -148,6 +155,7 @@ async def chat_client(
         application.use(HuginnConfig, config),
         application.use(MCPClientContract, MagicMock(spec=MCPClientContract)),
         application.use(RedisContract, redis or make_redis(FakeClient())),
+        application.use(ReplayStore, MemoryReplayStore()),
         application.use(TurnServiceContract, turns),
     ):
         app = application.resolve(RouterContract).app
@@ -165,13 +173,16 @@ async def chat_client(
 async def asgi_app(
     config: HuginnConfig,
     turns: TurnServiceContract,
+    redis: RedisContract | None = None,
+    store: ReplayStore | None = None,
 ) -> AsyncGenerator[FastAPI]:
     application = build()
     with (
         application.use(BlobServiceContract, MemoryBlobs()),
         application.use(HuginnConfig, config),
         application.use(MCPClientContract, MagicMock(spec=MCPClientContract)),
-        application.use(RedisContract, make_redis(FakeClient())),
+        application.use(RedisContract, redis or make_redis(FakeClient())),
+        application.use(ReplayStore, store or MemoryReplayStore()),
         application.use(TurnServiceContract, turns),
     ):
         app = application.resolve(RouterContract).app
@@ -701,3 +712,407 @@ async def test_resumable_chat_after_http_disconnect(stop: bool) -> None:
                 assert 'first' not in replay.text
                 assert stopped.is_set()
                 assert len(calls) == 1
+
+
+async def test_a_stopping_process_ends_its_turns_as_interrupted() -> None:
+    store = MemoryReplayStore()
+    registry = ReplayTurns(store, make_logger(), poll=0.01)
+
+    async def paused() -> AsyncGenerator[TurnEvent]:
+        yield TextEvent(text='first')
+        await asyncio.sleep(30)
+
+    await registry.start('turn-1', 'owner', paused())
+    await registry.dispose()
+
+    ended = await store.read('turn-1', 'owner', 0, 10)
+    assert ended is not None
+    assert ended.state == 'error'
+    assert 'Turn interrupted' in ended.frames[-1]
+    assert registry.owned == {}
+
+
+@dataclass(frozen=True)
+class Process:
+    app: FastAPI
+    client: httpx2.AsyncClient
+    registry: ReplayTurns
+    redis: RedisManager
+
+
+class GatedTurns(TurnServiceContract):
+    def __init__(self) -> None:
+        self.calls = list[TurnRequest]()
+        self.proceed = asyncio.Event()
+        self.stopped = asyncio.Event()
+
+    @override
+    async def handle(
+        self,
+        request: TurnRequest,
+        reply: ChannelReplyContract,
+    ) -> None:
+        self.calls.append(request)
+        try:
+            await reply.on_text('first')
+            await self.proceed.wait()
+            await reply.on_text('second')
+            await reply.finish()
+        finally:
+            self.stopped.set()
+
+
+# NOTE: each process has its own container and registry; only redis is shared
+@asynccontextmanager
+async def process(
+    redis_url: str,
+    turns: TurnServiceContract,
+    *,
+    lease: timedelta = timedelta(seconds=6),
+    retention: timedelta = timedelta(seconds=300),
+    capacity: int = 128,
+) -> AsyncGenerator[Process]:
+    redis = RedisManager({None: redis_url})
+    store = RedisReplayStore(
+        redis,
+        capacity=capacity,
+        lease=lease,
+        retention=retention,
+    )
+    resolver = MagicMock(spec=IdentityResolutionServiceContract)
+    resolver.resolve.return_value = AnonymousPrincipal(
+        provider='http',
+        realm='web',
+        external_user_id='alice',
+    )
+    try:
+        async with asgi_app(
+            make_config(api_key(agent='scout')),
+            turns,
+            redis,
+            store,
+        ) as app:
+            container = app.state.container
+            with container.use(IdentityResolutionServiceContract, resolver):
+                async with httpx2.AsyncClient(
+                    transport=httpx2.ASGITransport(app),
+                    base_url='http://huginn',
+                ) as client:
+                    yield Process(app, client, container.resolve(ReplayTurns), redis)
+    finally:
+        await redis.dispose()
+
+
+# NOTE: raw ASGI again, because the request must hang up while the turn still runs
+async def begin(
+    node: Process,
+    body: dict[str, object] | None = None,
+    *,
+    key: str | None = None,
+) -> str:
+    request_scope = scope()
+    request_scope['headers'] = [
+        *cast(list[tuple[bytes, bytes]], request_scope['headers']),
+        (b'x-huginn-user', b'alice'),
+        *([(b'idempotency-key', key.encode())] if key else []),
+    ]
+    payload = json.dumps({'message': 'hi', 'resumable': True, **(body or {})})
+    asked = False
+    started = asyncio.Event()
+    turn = list[str]()
+
+    async def receive() -> dict[str, object]:
+        nonlocal asked
+        if not asked:
+            asked = True
+            return {'type': 'http.request', 'body': payload.encode()}
+        await started.wait()
+        return {'type': 'http.disconnect'}
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        if message['type'] == 'http.response.start':
+            assert message['status'] == 200
+            turn.append(dict(message['headers'])[b'x-huginn-turn'].decode())
+            started.set()
+
+    async with asyncio.timeout(5):
+        await node.app(request_scope, receive, send)
+    return turn[0]
+
+
+def mine(**extra: str) -> dict[str, str]:
+    return {'Authorization': 'Bearer web-key', 'X-Huginn-User': 'alice', **extra}
+
+
+def names(response: httpx2.Response) -> list[str]:
+    return [name for name, _ in events(response.text)]
+
+
+_LEASE = timedelta(milliseconds=600)
+_RETENTION = timedelta(seconds=30)
+_ONE = timedelta(seconds=1)
+
+
+@pytest.mark.integration
+async def test_a_turn_is_followed_and_cancelled_from_another_process(
+    redis_url: str,
+) -> None:
+    turns = GatedTurns()
+    async with (
+        process(redis_url, turns, lease=_LEASE, retention=_RETENTION) as owner,
+        process(
+            redis_url,
+            StreamingTurns(),
+            lease=_LEASE,
+            retention=_RETENTION,
+        ) as other,
+        asyncio.timeout(10),
+    ):
+        identifier = await begin(owner, {'conversation': 'shared-1'})
+        path = f'/v1/chat/turns/{identifier}'
+        assert identifier in owner.registry.owned
+        assert identifier not in other.registry.owned
+
+        follower = asyncio.create_task(
+            other.client.get(path + '/events', headers=mine()),
+        )
+        await asyncio.sleep(0.3)
+        assert not follower.done()
+        foreign = {'X-Huginn-User': 'bob'}
+        assert (
+            await other.client.get(path + '/events', headers=mine(**foreign))
+        ).status_code == 404
+        assert (
+            await other.client.put(path + '/cancellation', headers=mine(**foreign))
+        ).status_code == 404
+
+        for _ in range(2):
+            stopped = await other.client.put(path + '/cancellation', headers=mine())
+            assert stopped.status_code == 204
+        assert turns.stopped.is_set()
+        followed = await follower
+        assert names(followed) == ['opened', 'delta', 'cancelled']
+        # NOTE: a cursor works the same on a process that never ran the turn
+        tail = await other.client.get(
+            path + '/events',
+            headers=mine(**{'Last-Event-ID': '2'}),
+        )
+        assert names(tail) == ['cancelled']
+        beyond = await other.client.get(
+            path + '/events',
+            headers=mine(**{'Last-Event-ID': '9'}),
+        )
+        assert beyond.status_code == 400
+
+        # NOTE: the conversation lock went with the turn, whichever process asked
+        turns.proceed.set()
+        assert await begin(other, {'conversation': 'shared-1'})
+        assert len(turns.calls) == 1
+
+
+@pytest.mark.integration
+async def test_a_second_process_follows_a_running_turn_to_its_end(
+    redis_url: str,
+) -> None:
+    turns = GatedTurns()
+    async with (
+        process(redis_url, turns, lease=_LEASE, retention=_RETENTION) as owner,
+        process(
+            redis_url,
+            StreamingTurns(),
+            lease=_LEASE,
+            retention=_RETENTION,
+        ) as other,
+        asyncio.timeout(10),
+    ):
+        identifier = await begin(owner)
+        follower = asyncio.create_task(
+            other.client.get(f'/v1/chat/turns/{identifier}/events', headers=mine()),
+        )
+        await asyncio.sleep(0.3)
+        turns.proceed.set()
+        followed = await follower
+
+    assert names(followed) == ['opened', 'delta', 'delta', 'done']
+    assert followed.text.startswith('id: 1\n')
+
+
+@pytest.mark.integration
+async def test_a_retried_request_reaches_the_same_turn_from_any_process(
+    redis_url: str,
+) -> None:
+    turns = GatedTurns()
+    key = f'send-{secrets.token_hex(4)}'
+    async with (
+        process(redis_url, turns, lease=_LEASE, retention=_RETENTION) as first,
+        process(redis_url, turns, lease=_LEASE, retention=_RETENTION) as second,
+        asyncio.timeout(10),
+    ):
+        raced = await asyncio.gather(
+            begin(first, key=key),
+            begin(second, key=key),
+        )
+        assert raced[0] == raced[1]
+        again = await begin(second, key=key)
+        assert again == raced[0]
+        conflict = await first.client.post(
+            '/v1/chat',
+            headers=mine(**{'Idempotency-Key': key}),
+            json={'message': 'something else', 'resumable': True},
+        )
+        assert conflict.status_code == 409
+        assert conflict.json()['error'] == 'IDEMPOTENCY_CONFLICT'
+
+        turns.proceed.set()
+        whole = await second.client.get(
+            f'/v1/chat/turns/{raced[0]}/events',
+            headers=mine(),
+        )
+
+    assert names(whole) == ['opened', 'delta', 'delta', 'done']
+    assert len(turns.calls) == 1
+
+
+@pytest.mark.integration
+async def test_a_turn_whose_owner_vanished_ends_without_running_again(
+    redis_url: str,
+) -> None:
+    turns = GatedTurns()
+    async with (
+        process(redis_url, turns, lease=_LEASE, retention=_RETENTION) as owner,
+        process(
+            redis_url,
+            StreamingTurns(),
+            lease=_LEASE,
+            retention=_RETENTION,
+        ) as other,
+        asyncio.timeout(10),
+    ):
+        key = f'gone-{secrets.token_hex(4)}'
+        identifier = await begin(owner, key=key)
+        lost = owner.registry.owned[identifier]
+        # NOTE: a crashed process writes nothing, and its heartbeat stops with it
+        lost.terminal = True
+        assert lost.heart is not None
+        assert lost.task is not None
+        lost.heart.cancel()
+        lost.task.cancel()
+        await asyncio.gather(lost.task, return_exceptions=True)
+
+        path = f'/v1/chat/turns/{identifier}'
+        ended = await other.client.get(path + '/events', headers=mine())
+        assert names(ended) == ['opened', 'delta', 'error']
+        assert 'Turn interrupted' in ended.text
+        retried = await begin(other, key=key)
+        assert retried == identifier
+        assert (
+            await other.client.put(path + '/cancellation', headers=mine())
+        ).status_code == 204
+        assert len(turns.calls) == 1
+
+
+@pytest.mark.integration
+async def test_a_cancellation_for_a_vanished_owner_still_ends_the_turn(
+    redis_url: str,
+) -> None:
+    turns = GatedTurns()
+    async with (
+        process(redis_url, turns, lease=_LEASE, retention=_RETENTION) as owner,
+        process(
+            redis_url,
+            StreamingTurns(),
+            lease=_LEASE,
+            retention=_RETENTION,
+        ) as other,
+        asyncio.timeout(10),
+    ):
+        identifier = await begin(owner)
+        lost = owner.registry.owned[identifier]
+        lost.terminal = True
+        assert lost.heart is not None
+        assert lost.task is not None
+        lost.heart.cancel()
+        lost.task.cancel()
+        await asyncio.gather(lost.task, return_exceptions=True)
+
+        path = f'/v1/chat/turns/{identifier}'
+        stopped = await other.client.put(path + '/cancellation', headers=mine())
+        ended = await other.client.get(path + '/events', headers=mine())
+
+    assert stopped.status_code == 204
+    assert names(ended)[-1] == 'cancelled'
+
+
+@pytest.mark.integration
+async def test_a_producer_that_lost_its_lease_is_fenced_out(redis_url: str) -> None:
+    turns = GatedTurns()
+    async with (
+        process(redis_url, turns, lease=_LEASE, retention=_RETENTION) as owner,
+        process(
+            redis_url,
+            StreamingTurns(),
+            lease=_LEASE,
+            retention=_RETENTION,
+        ) as other,
+        asyncio.timeout(10),
+    ):
+        identifier = await begin(owner)
+        async with owner.redis.connect() as raw:
+            await raw.delete(f'huginn:turn:{identifier}:lease')
+
+        path = f'/v1/chat/turns/{identifier}/events'
+        sealed = await other.client.get(path, headers=mine())
+        turns.proceed.set()
+        await asyncio.wait_for(turns.stopped.wait(), 3)
+        later = await other.client.get(path, headers=mine())
+
+    assert names(sealed) == ['opened', 'delta', 'error']
+    assert later.text == sealed.text
+    assert owner.registry.owned == {}
+
+
+@pytest.mark.integration
+async def test_turns_are_capped_and_lapse_after_their_retention(
+    redis_url: str,
+) -> None:
+    turns = GatedTurns()
+    key = f'send-{secrets.token_hex(4)}'
+    async with (
+        process(redis_url, turns, capacity=1, lease=_LEASE, retention=_ONE) as first,
+        process(
+            redis_url,
+            StreamingTurns(),
+            capacity=1,
+            lease=_LEASE,
+            retention=_ONE,
+        ) as second,
+        asyncio.timeout(15),
+    ):
+        async with first.redis.connect() as raw:
+            await raw.delete('huginn:turns')
+        identifier = await begin(first, key=key)
+        full = await second.client.post(
+            '/v1/chat',
+            headers=mine(),
+            json={'message': 'hi', 'resumable': True},
+        )
+        assert (full.status_code, full.json()['error']) == (503, 'REPLAY_CAPACITY')
+
+        # NOTE: a running turn is kept alive by its heartbeat past the retention
+        await asyncio.sleep(2.5)
+        turns.proceed.set()
+        path = f'/v1/chat/turns/{identifier}/events'
+        whole = await second.client.get(path, headers=mine())
+        assert names(whole)[-1] == 'done'
+
+        await asyncio.sleep(1.5)
+        assert (await second.client.get(path, headers=mine())).status_code == 404
+        async with first.redis.connect() as raw:
+            assert await raw.keys(f'huginn:turn:{identifier}:*') == []
+            assert await raw.zcard('huginn:turns') == 0
+        reused = await second.client.post(
+            '/v1/chat',
+            headers=mine(**{'Idempotency-Key': key}),
+            json={'message': 'another', 'resumable': True},
+        )
+        assert reused.status_code == 200
