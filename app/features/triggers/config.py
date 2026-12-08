@@ -1,0 +1,47 @@
+from typing import Annotated, Literal
+
+from pydantic import Field, RootModel, SecretStr
+
+from app.core.config.exceptions import InvalidConfigError
+from app.core.config.registry import HuginnConfig, SectionSpec
+from app.core.config.schema import ConfigValue
+from app.features.agents.config import AGENTS
+from app.features.channels.config import CHANNELS
+
+type TriggerSession = Literal['shared', 'per_delivery']
+
+
+class GitHubTriggerConfig(ConfigValue):
+    kind: Annotated[Literal['github'], Field()]
+    secret: Annotated[SecretStr, Field(min_length=1)]
+    repository: Annotated[str, Field(pattern=r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')]
+    events: Annotated[tuple[str, ...], Field(min_length=1)] = ('push',)
+    agent: Annotated[str, Field(min_length=1)]
+    channel: Annotated[str, Field(min_length=1)]
+    chat: Annotated[str, Field(min_length=1)]
+    # NOTE: shared runs in (channel, chat) so follow-up messages keep the trigger's context
+    session: Annotated[TriggerSession, Field()] = 'shared'
+
+
+type TriggerConfig = GitHubTriggerConfig
+
+
+class TriggersConfig(RootModel[dict[str, TriggerConfig]]):
+    root: dict[str, TriggerConfig] = Field(default_factory=dict)
+
+
+def _validate(config: HuginnConfig) -> None:
+    agents = config.section(AGENTS).root
+    channels = config.section(CHANNELS).root
+    for name, trigger in config.section(TRIGGERS).root.items():
+        if trigger.agent not in agents:
+            raise InvalidConfigError(
+                f'triggers.{name}.agent must name a configured agent',
+            )
+        if trigger.channel not in channels:
+            raise InvalidConfigError(
+                f'triggers.{name}.channel must name a configured channel',
+            )
+
+
+TRIGGERS = SectionSpec('triggers', TriggersConfig, validate=_validate)

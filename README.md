@@ -612,6 +612,13 @@ Add a tool with `kind: schedules` and add its name to the agent's tools (see `hu
 - The tool can create, list, replace or delete schedules in the current conversation. Updates take the full definition and recompute `next_run`. Deletion stops future runs.
 - Apply the database migrations before starting the service. Huginn stores schedules in PostgreSQL and checks for due work every 15 seconds, coordinated across replicas by Redis. Missed runs older than the 5-minute grace window are skipped rather than re-run, and the schedule advances to its next future occurrence.
 
+### Event triggers
+
+Declare named webhook triggers under `triggers` (see `huginn.example.yaml`). Each GitHub trigger exposes `POST /notify/github/{name}`, verifies `X-Hub-Signature-256` against its configured secret, deduplicates by `(trigger_name, X-GitHub-Delivery)`, and stores the delivery in PostgreSQL.
+
+- A background worker claims due deliveries in a short database transaction (leasing them with `FOR UPDATE SKIP LOCKED`), runs the configured agent turn outside any database transaction, and delivers the reply to the configured channel and chat.
+- `session: shared` (default) runs the turn in the target `(channel, chat)` conversation so follow-up replies carry the trigger's context; `session: per_delivery` isolates each delivery in its own conversation.
+
 ## Deployment
 
 The service ships as a container image at `ghcr.io/progamesigner/huginn`, built from the multi-stage `Dockerfile` at the repository root. The image is multi-arch (`linux/amd64` and `linux/arm64`), so a mixed cluster pulls the right architecture per node from a single manifest.

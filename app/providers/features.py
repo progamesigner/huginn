@@ -13,6 +13,7 @@ from app.features.mcp.providers import MCPProvider
 from app.features.messages.providers import MessageProvider
 from app.features.skills.providers import SkillsProvider
 from app.features.tools.providers import ToolProvider
+from app.features.triggers.providers import TriggerProvider
 from lib.container import ContainerContract, ProviderContract
 
 from .contributions import (
@@ -29,6 +30,7 @@ from .contributions import (
     SkillContributions,
     SubagentContributions,
     ToolContributions,
+    TriggerContributions,
 )
 from .identities import IdentityTargetsProvider
 from .telegram import TelegramGatewayProvider
@@ -50,6 +52,7 @@ class HuginnProvider(ProviderContract):
         SkillsProvider,
         TelegramProvider,
         ToolProvider,
+        TriggerProvider,
         AgentContributions,
         AuthContributions,
         BlobContributions,
@@ -63,6 +66,7 @@ class HuginnProvider(ProviderContract):
         SkillContributions,
         SubagentContributions,
         ToolContributions,
+        TriggerContributions,
         TelegramGatewayProvider,
     )
 

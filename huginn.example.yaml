@@ -297,6 +297,20 @@ channels:
       - scout
       - concierge
 
+# Event-driven triggers (e.g. POST /notify/github/<name>).
+# triggers:
+#   huginn_push:
+#     kind: github
+#     secret:
+#       value_from:
+#         env: GITHUB_WEBHOOK_SECRET
+#     repository: owner/repo
+#     events: [push]
+#     agent: scout
+#     channel: support_bot
+#     chat: "123456"
+#     session: shared   # shared (default) or per_delivery
+
 # A decision provider answers agent routing with a structured judgement instead of
 # generated text. It sits in providers with type: decision; entries without a type
 # are llm providers as above. The bifrost adapter speaks Bifrost's native
