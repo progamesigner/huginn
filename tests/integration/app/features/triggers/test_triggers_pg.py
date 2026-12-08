@@ -1,0 +1,312 @@
+import hashlib
+import hmac
+import json
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import override
+from unittest.mock import MagicMock
+from uuid import uuid4
+
+import httpx2
+import pytest
+from fastapi import FastAPI
+from pydantic import SecretStr
+
+from app.contracts.channels import ChannelNotifierContract, ChannelReplyContract
+from app.core.config.exceptions import InvalidConfigError
+from app.core.config.registry import HuginnConfig
+from app.features.agents.contracts import TurnServiceContract
+from app.features.agents.entities import TurnRequest
+from app.features.blobs.contracts import BlobServiceContract
+from app.features.channels.config import CHANNELS, ChannelConfig, ChannelConfigList
+from app.features.triggers.config import (
+    TRIGGERS,
+    GitHubTriggerConfig,
+    TriggersConfig,
+)
+from app.features.triggers.services import TriggerWorker
+from bin.server import build
+from lib.database import DatabaseContract, DatabaseManager
+from lib.mcp import MCPClientContract
+from lib.observability import Logger
+from lib.redis import RedisContract
+from lib.router import RouterContract
+from lib.temporal import ClockContract, Timer
+from tests.helpers.blobs import MemoryBlobs
+from tests.helpers.redis import FakeClient, make_redis
+from tests.unit.app.features.messages.test_native_chat import api_key, make_config
+
+_SECRET = 'github-webhook-secret'
+_BEFORE = '1' * 40
+_AFTER = '2' * 40
+
+
+class _FixedClock(ClockContract):
+    def __init__(self, current: datetime) -> None:
+        self.current = current
+
+    @override
+    def now(self) -> datetime:
+        return self.current
+
+    @override
+    def timer(self) -> Timer:
+        return Timer(lambda: 0.0)
+
+
+class _Notes(ChannelNotifierContract):
+    def __init__(self) -> None:
+        self.sent = list[tuple[str, str, str]]()
+
+    @override
+    async def notify(self, channel: str, chat: str, text: str) -> None:
+        self.sent.append((channel, chat, text))
+
+
+class _RecordingTurns(TurnServiceContract):
+    def __init__(self, answer: str = 'Push reviewed.') -> None:
+        self.answer = answer
+        self.requests = list[TurnRequest]()
+
+    @override
+    async def handle(
+        self,
+        request: TurnRequest,
+        reply: ChannelReplyContract,
+    ) -> None:
+        self.requests.append(request)
+        await reply.on_text(self.answer)
+        await reply.finish()
+
+
+@dataclass
+class _Harness:
+    client: httpx2.AsyncClient
+    worker: TriggerWorker
+    turns: _RecordingTurns
+    notes: _Notes
+    clock: _FixedClock
+
+
+def _config() -> HuginnConfig:
+    base = make_config(api_key())
+    channels = ChannelConfigList({'support_bot': ChannelConfig(kind='custom')})
+    triggers = TriggersConfig(
+        {
+            'repo_a': GitHubTriggerConfig(
+                kind='github',
+                secret=SecretStr(_SECRET),
+                repository='acme/alpha',
+                agent='scout',
+                channel='support_bot',
+                chat='42',
+                session='shared',
+            ),
+            'repo_b': GitHubTriggerConfig(
+                kind='github',
+                secret=SecretStr('other-secret'),
+                repository='acme/beta',
+                agent='scout',
+                channel='support_bot',
+                chat='99',
+                session='per_delivery',
+            ),
+        },
+    )
+    return HuginnConfig(
+        sections={
+            **base.sections,
+            CHANNELS.key: channels,
+            TRIGGERS.key: triggers,
+        },
+    )
+
+
+def _sign(body: bytes, secret: str = _SECRET) -> str:
+    digest = hmac.digest(secret.encode(), body, 'sha256').hex()
+    return f'sha256={digest}'
+
+
+@asynccontextmanager
+async def _harness(database_url: str) -> AsyncGenerator[_Harness]:
+    database = DatabaseManager({None: database_url})
+    clock = _FixedClock(datetime(2026, 12, 9, 1, 0, tzinfo=UTC))
+    turns = _RecordingTurns()
+    notes = _Notes()
+    application = build()
+    with (
+        application.use(DatabaseContract, database),
+        application.use(BlobServiceContract, MemoryBlobs()),
+        application.use(HuginnConfig, _config()),
+        application.use(MCPClientContract, MagicMock(spec=MCPClientContract)),
+        application.use(RedisContract, make_redis(FakeClient())),
+        application.use(ClockContract, clock),
+        application.use(TurnServiceContract, turns),
+        application.use(ChannelNotifierContract, notes),
+    ):
+        worker = TriggerWorker(
+            lambda: False,
+            lambda: database,
+            lambda: turns,
+            lambda: notes,
+            clock,
+            application.resolve(Logger),
+        )
+        with application.use(TriggerWorker, worker):
+            app = application.resolve(RouterContract).app
+            assert isinstance(app, FastAPI)
+            async with (
+                app.router.lifespan_context(app),
+                httpx2.AsyncClient(
+                    transport=httpx2.ASGITransport(app),
+                    base_url='http://huginn',
+                ) as client,
+            ):
+                yield _Harness(client, worker, turns, notes, clock)
+
+
+def test_trigger_config_validates_agents_and_channels_without_hardcoding_telegram() -> (
+    None
+):
+    config = _config()
+    assert TRIGGERS.validate is not None
+    TRIGGERS.validate(config)
+
+    bad_agent = HuginnConfig(
+        sections={
+            **config.sections,
+            TRIGGERS.key: TriggersConfig(
+                {
+                    'broken': GitHubTriggerConfig(
+                        kind='github',
+                        secret=SecretStr('s'),
+                        repository='acme/alpha',
+                        agent='missing',
+                        channel='support_bot',
+                        chat='1',
+                    ),
+                },
+            ),
+        },
+    )
+    with pytest.raises(InvalidConfigError, match=r'triggers\.broken\.agent'):
+        TRIGGERS.validate(bad_agent)
+
+    bad_channel = HuginnConfig(
+        sections={
+            **config.sections,
+            TRIGGERS.key: TriggersConfig(
+                {
+                    'broken': GitHubTriggerConfig(
+                        kind='github',
+                        secret=SecretStr('s'),
+                        repository='acme/alpha',
+                        agent='scout',
+                        channel='missing',
+                        chat='1',
+                    ),
+                },
+            ),
+        },
+    )
+    with pytest.raises(InvalidConfigError, match=r'triggers\.broken\.channel'):
+        TRIGGERS.validate(bad_channel)
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_named_github_triggers_verify_deduplicate_and_process(
+    database_url: str,
+) -> None:
+    payload = json.dumps(
+        {
+            'repository': {'full_name': 'acme/alpha'},
+            'ref': 'refs/heads/main',
+            'before': _BEFORE,
+            'after': _AFTER,
+        },
+    ).encode()
+    delivery = str(uuid4())
+    headers = {
+        'x-github-event': 'push',
+        'x-github-delivery': delivery,
+        'x-hub-signature-256': _sign(payload),
+    }
+
+    async with _harness(database_url) as h:
+        missing = await h.client.post('/notify/github/unknown', content=payload)
+        assert missing.status_code == 404
+
+        bad_sig = await h.client.post(
+            '/notify/github/repo_a',
+            content=payload,
+            headers={**headers, 'x-hub-signature-256': 'sha256=deadbeef'},
+        )
+        assert bad_sig.status_code == 401
+
+        ignored_event = await h.client.post(
+            '/notify/github/repo_a',
+            content=payload,
+            headers={**headers, 'x-github-event': 'ping'},
+        )
+        assert ignored_event.status_code == 204
+
+        accepted = await h.client.post(
+            '/notify/github/repo_a',
+            content=payload,
+            headers=headers,
+        )
+        assert accepted.status_code == 202
+
+        # Duplicate delivery id is accepted idempotently without queueing twice
+        duplicate = await h.client.post(
+            '/notify/github/repo_a',
+            content=payload,
+            headers=headers,
+        )
+        assert duplicate.status_code == 202
+
+        # First process() runs the agent turn in the shared (channel, chat) conversation
+        assert await h.worker.process() is True
+        assert len(h.turns.requests) == 1
+        req = h.turns.requests[0]
+        assert (req.channel, req.chat, req.policy.agent) == ('support_bot', '42', 'scout')
+        assert 'acme/alpha' in req.prompts[0].text
+        assert h.notes.sent == []
+
+        # Second process() delivers the answer to the configured channel and chat
+        assert await h.worker.process() is True
+        assert h.notes.sent == [('support_bot', '42', 'Push reviewed.')]
+
+        # Queue is now empty
+        assert await h.worker.process() is False
+
+        # per_delivery session isolates the turn conversation
+        beta_payload = json.dumps(
+            {
+                'repository': {'full_name': 'acme/beta'},
+                'ref': 'refs/heads/main',
+                'before': _BEFORE,
+                'after': _AFTER,
+            },
+        ).encode()
+        beta_delivery = str(uuid4())
+        beta_res = await h.client.post(
+            '/notify/github/repo_b',
+            content=beta_payload,
+            headers={
+                'x-github-event': 'push',
+                'x-github-delivery': beta_delivery,
+                'x-hub-signature-256': _sign(beta_payload, 'other-secret'),
+            },
+        )
+        assert beta_res.status_code == 202
+        assert await h.worker.process() is True
+        assert (h.turns.requests[1].channel, h.turns.requests[1].chat) == (
+            'trigger:repo_b',
+            beta_delivery,
+        )
+        assert await h.worker.process() is True
+        assert h.notes.sent[-1] == ('support_bot', '99', 'Push reviewed.')
+        assert hashlib.sha256(beta_payload).hexdigest()
