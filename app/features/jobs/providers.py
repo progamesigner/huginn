@@ -3,13 +3,18 @@ from typing import override
 from starlette.routing import Route
 
 from app.contracts.channels import ChannelNotifierContract
-from app.contracts.jobs import TurnDelegateContract, WorkerToolsContract
+from app.contracts.jobs import (
+    ScheduledTurnContract,
+    TurnDelegateContract,
+    WorkerToolsContract,
+)
 from app.core.config.registry import HuginnConfig
 from app.core.providers.command import CommandProvider
 from app.core.providers.config import ConfigProvider
 from app.core.providers.database import DatabaseProvider
 from app.core.providers.guid import GUIDProvider
 from app.core.providers.logging import LoggingProvider
+from app.core.providers.redis import RedisProvider
 from app.core.providers.router import RouterProvider
 from app.core.providers.temporal import ClockProvider
 from lib.command import CommandContract
@@ -17,10 +22,12 @@ from lib.container import ContainerContract, ProviderContract
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.observability import Logger
+from lib.redis import RedisContract
 from lib.router import Router, RouterContract
 from lib.temporal import ClockContract
 
-from .contracts import JobServiceContract
+from .contracts import JobServiceContract, ScheduleServiceContract
+from .schedules import ScheduleService
 from .services import JobService, Signals
 from .supervisor import JobSupervisor
 from .turns import TurnDelegate
@@ -42,13 +49,37 @@ def _service(container: ContainerContract) -> JobService:
     )
 
 
+def _schedules(container: ContainerContract) -> ScheduleService:
+    return ScheduleService(
+        container.resolve(DatabaseContract),
+        container.resolve(GUIDContract),
+        container.resolve(ClockContract),
+        container.resolve(HuginnConfig),
+        turns=lambda: (
+            container.resolve(ScheduledTurnContract)
+            if container.bound(ScheduledTurnContract)
+            else None
+        ),
+        logger=container.resolve(Logger).bind(component='schedules'),
+    )
+
+
+def _has_schedules(container: ContainerContract) -> bool:
+    if not container.bound(ScheduledTurnContract):
+        return False
+    return container.resolve(ScheduledTurnContract).enabled()
+
+
 def _supervisor(container: ContainerContract) -> JobSupervisor:
     return JobSupervisor(
         lambda: container.resolve(JobServiceContract),
+        lambda: container.resolve(ScheduleServiceContract),
+        lambda: container.resolve(RedisContract),
         lambda: container.resolve(DatabaseContract),
         container.resolve(Signals),
         lambda: container.resolve(HuginnConfig),
         container.resolve(Logger).bind(component='jobs'),
+        has_schedules=lambda: _has_schedules(container),
     )
 
 
@@ -59,12 +90,14 @@ class JobProvider(ProviderContract):
         DatabaseProvider,
         GUIDProvider,
         LoggingProvider,
+        RedisProvider,
     )
 
     @override
     def __call__(self, container: ContainerContract) -> None:
         container.bind(Signals, constructor=Signals, shared=True)
         container.bind(JobServiceContract, factory=_service, shared=True)
+        container.bind(ScheduleServiceContract, factory=_schedules, shared=True)
         container.bind(JobSupervisor, factory=_supervisor, shared=True, eager=True)
         container.bind(
             TurnDelegateContract,

@@ -1,13 +1,15 @@
 import asyncio
 from collections.abc import Callable
+from datetime import timedelta
 
 from app.core.config.exceptions import ConfigError
 from app.core.config.registry import HuginnConfig
 from lib.database import DatabaseContract
 from lib.observability import Logger
+from lib.redis import RedisContract, RedisLock
 
 from .config import RUNNERS
-from .contracts import JobServiceContract
+from .contracts import JobServiceContract, ScheduleServiceContract
 from .repositories.repository import CHANNEL
 from .services import POLL, Signals
 
@@ -18,40 +20,54 @@ class JobSupervisor:
     """Wakes waiters on NOTIFY and sweeps overdue work in the background."""
 
     service: Callable[[], JobServiceContract]
+    schedules: Callable[[], ScheduleServiceContract]
+    redis: Callable[[], RedisContract]
     database: Callable[[], DatabaseContract]
     signals: Signals
     config: Callable[[], HuginnConfig]
+    has_schedules: Callable[[], bool]
     logger: Logger
     tasks: list[asyncio.Task[None]]
 
-    # NOTE: resolved lazily, so an app with no runners starts without a database
+    # NOTE: resolved lazily, so an app with no runners or schedules starts without a database
     def __init__(
         self,
         service: Callable[[], JobServiceContract],
+        schedules: Callable[[], ScheduleServiceContract],
+        redis: Callable[[], RedisContract],
         database: Callable[[], DatabaseContract],
         signals: Signals,
         config: Callable[[], HuginnConfig],
         logger: Logger,
+        *,
+        has_schedules: Callable[[], bool] = lambda: False,
     ) -> None:
         self.service = service
+        self.schedules = schedules
+        self.redis = redis
         self.database = database
         self.signals = signals
         self.config = config
+        self.has_schedules = has_schedules
         self.logger = logger
         self.tasks = []
 
     async def start(self) -> None:
-        # NOTE: with no runner configured nothing can claim, so nothing needs watching
         try:
             runners = self.config().section(RUNNERS).root
         except ConfigError:
-            return
-        if not runners:
-            return
-        self.tasks = [
-            asyncio.create_task(self._listen()),
-            asyncio.create_task(self._sweep()),
-        ]
+            runners = {}
+        try:
+            scheduled = self.has_schedules()
+        except ConfigError:
+            scheduled = False
+        tasks = list[asyncio.Task[None]]()
+        if runners:
+            tasks.append(asyncio.create_task(self._listen()))
+            tasks.append(asyncio.create_task(self._sweep()))
+        if runners or scheduled:
+            tasks.append(asyncio.create_task(self._dispatch()))
+        self.tasks = tasks
 
     async def dispose(self) -> None:
         for task in self.tasks:
@@ -82,4 +98,22 @@ class JobSupervisor:
                 await self.service().sweep()
             except Exception:
                 self.logger.exception('Job sweep failed')
+            await asyncio.sleep(SWEEP)
+
+    async def _dispatch(self) -> None:
+        while True:
+            try:
+                lock = RedisLock(
+                    self.redis(),
+                    'huginn:schedules:dispatch',
+                    ttl=timedelta(seconds=30),
+                    logger=self.logger,
+                )
+                if await lock.acquire():
+                    try:
+                        await self.schedules().dispatch()
+                    finally:
+                        await lock.release()
+            except Exception:
+                self.logger.exception('Schedule dispatch failed')
             await asyncio.sleep(SWEEP)

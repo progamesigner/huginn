@@ -76,3 +76,23 @@ class TurnDelegateContract(ABC):
         resume: bool,
         timeout_s: int,
     ) -> DelegatedTurn: ...
+
+
+class ScheduledTurnContract(ABC):
+    """Runs a scheduled native agent turn outside the jobs feature."""
+
+    @abstractmethod
+    def enabled(self) -> bool: ...
+
+    @abstractmethod
+    def accepts(self, agent: str) -> bool: ...
+
+    @abstractmethod
+    async def run(
+        self,
+        agent: str,
+        channel: str,
+        chat: str,
+        prompt: str,
+        origin: JobOrigin | None,
+    ) -> None: ...

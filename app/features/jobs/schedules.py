@@ -1,0 +1,195 @@
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import override
+from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from cronsim import CronSim, CronSimError
+
+from app.contracts.jobs import JobOrigin, ScheduledTurnContract
+from app.core.config.registry import HuginnConfig
+from lib.database import DatabaseContract
+from lib.guid import GUIDContract
+from lib.observability import Logger
+from lib.temporal import ClockContract
+
+from .config import RUNNERS
+from .contracts import ScheduleServiceContract
+from .entities import JobScope, JobSpec, Schedule, ScheduleSpec
+from .exceptions import InvalidJobError
+from .repositories import JobRepository
+from .repositories.schedules import ScheduleRepository
+from .services import check_job
+
+# NOTE: schedules overdue past this window are skipped so downtime never triggers catch-up runs
+MISSED_GRACE = timedelta(minutes=5)
+
+
+def next_run(cron: str, timezone: str, after: datetime) -> datetime:
+    if len(cron.split()) != 5:
+        raise InvalidJobError('Use five cron fields: minute hour day month weekday.')
+    try:
+        local = after.astimezone(ZoneInfo(timezone))
+        occurrences = CronSim(cron, local)
+        candidate = next(occurrences).astimezone(UTC)
+        # A repeated wall-clock hour can map a cron match back before the dispatch.
+        while candidate <= after.astimezone(UTC):
+            candidate = next(occurrences).astimezone(UTC)
+        return candidate
+    except (ZoneInfoNotFoundError, ValueError, CronSimError, StopIteration) as error:
+        raise InvalidJobError(f'Invalid schedule: {cron!r} in {timezone!r}') from error
+
+
+def _agent_name(creator: str, origin: JobOrigin | None) -> str | None:
+    if origin is not None:
+        return origin.agent
+    if creator.startswith('agent:'):
+        return creator.removeprefix('agent:') or None
+    return None
+
+
+@dataclass(frozen=True)
+class _PendingTurn:
+    schedule_id: UUID
+    agent: str
+    channel: str
+    chat: str
+    prompt: str
+    origin: JobOrigin | None
+
+
+class ScheduleService(ScheduleServiceContract):
+    def __init__(
+        self,
+        database: DatabaseContract,
+        guid: GUIDContract,
+        clock: ClockContract,
+        config: HuginnConfig,
+        *,
+        turns: Callable[[], ScheduledTurnContract | None] = lambda: None,
+        logger: Logger | None = None,
+        grace: timedelta = MISSED_GRACE,
+    ) -> None:
+        self.database = database
+        self.guid = guid
+        self.clock = clock
+        self.config = config
+        self.turns = turns
+        self.logger = logger
+        self.grace = grace
+
+    @override
+    async def for_conversation(self, scope: JobScope) -> list[Schedule]:
+        async with self.database.session() as session:
+            return await ScheduleRepository(session, self.guid).for_conversation(scope)
+
+    @override
+    async def save(
+        self,
+        scope: JobScope,
+        spec: ScheduleSpec,
+        id: UUID | None = None,
+    ) -> Schedule:
+        if not scope.channel or not scope.chat or not spec.prompt.strip():
+            raise InvalidJobError('A schedule needs a conversation and a prompt.')
+        if spec.executor is not None:
+            check_job(self.config, scope, spec.kind, (spec.executor,))
+        else:
+            agent = _agent_name(scope.creator, spec.origin_scope)
+            runner = self.turns()
+            if agent is None or (runner is not None and not runner.accepts(agent)):
+                raise InvalidJobError('A native schedule needs a configured agent.')
+        due = next_run(spec.cron, spec.timezone, self.clock.now())
+        async with self.database.transaction() as session:
+            return await ScheduleRepository(session, self.guid).save(
+                scope,
+                spec,
+                due,
+                id,
+            )
+
+    @override
+    async def delete(self, scope: JobScope, id: UUID) -> None:
+        async with self.database.transaction() as session:
+            await ScheduleRepository(session, self.guid).delete(scope, id)
+
+    @override
+    async def dispatch(self) -> None:
+        now = self.clock.now()
+        executors = [
+            executor
+            for runner in self.config.section(RUNNERS).root.values()
+            for executor in runner.executors
+        ]
+        pending_turns = list[_PendingTurn]()
+        async with self.database.transaction() as session:
+            due = await ScheduleRepository(session, self.guid).due(now, executors)
+            jobs = JobRepository(session, self.guid)
+            for record in due:
+                due_at = record.next_run
+                record.next_run = next_run(record.cron, record.timezone, now)
+                if now - due_at > self.grace:
+                    if self.logger is not None:
+                        self.logger.info(
+                            'Skipping missed schedule %s (was due at %s)',
+                            record.id,
+                            due_at.isoformat(),
+                        )
+                    continue
+                origin = (
+                    None
+                    if record.origin_scope is None
+                    else JobOrigin.model_validate(record.origin_scope)
+                )
+                if record.executor is not None:
+                    spec = JobSpec(
+                        kind=record.kind,
+                        executors=(record.executor,),
+                        payload={'prompt': record.prompt},
+                        timeout_s=record.timeout_s,
+                        max_attempts=record.max_attempts,
+                        origin=(record.channel, record.chat),
+                        origin_scope=origin,
+                        notify='finish',
+                        idempotency_key=f'schedule:{record.id}:{due_at.isoformat()}',
+                    )
+                    await jobs.create(spec, record.creator, now + timedelta(days=1))
+                else:
+                    agent = _agent_name(record.creator, origin)
+                    if agent is None:
+                        continue
+                    pending_turns.append(
+                        _PendingTurn(
+                            schedule_id=record.id,
+                            agent=agent,
+                            channel=record.channel,
+                            chat=record.chat,
+                            prompt=record.prompt,
+                            origin=origin,
+                        ),
+                    )
+        # NOTE: native turns run after commit so no DB transaction or row lock stays open
+        runner = self.turns()
+        for item in pending_turns:
+            if runner is None:
+                if self.logger is not None:
+                    self.logger.warning(
+                        'Skipping native schedule %s: turn runner is unavailable',
+                        item.schedule_id,
+                    )
+                continue
+            try:
+                await runner.run(
+                    item.agent,
+                    item.channel,
+                    item.chat,
+                    item.prompt,
+                    item.origin,
+                )
+            except Exception:
+                if self.logger is not None:
+                    self.logger.exception(
+                        'Scheduled native turn %s failed',
+                        item.schedule_id,
+                    )

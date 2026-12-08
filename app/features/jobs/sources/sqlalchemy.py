@@ -89,3 +89,23 @@ class AttemptRecord(AppRecord):
     error: Mapped[Annotated[str | None, mapped_column(default=None)]]
     started_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
     finished_at: Mapped[Annotated[datetime | None, mapped_column(default=None)]]
+
+
+class ScheduleRecord(AppRecord):
+    __tablename__ = 'job_schedules'
+    __table_args__ = (Index('ix_job_schedules_origin', 'channel', 'chat'),)
+
+    creator: Mapped[str]
+    channel: Mapped[str]
+    chat: Mapped[str]
+    cron: Mapped[str]
+    timezone: Mapped[str]
+    next_run: Mapped[Annotated[datetime, mapped_column(index=True)]]
+    executor: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    kind: Mapped[str]
+    prompt: Mapped[str]
+    origin_scope: Mapped[
+        Annotated[JsonValue, mapped_column(nullable=True, default=None)]
+    ]
+    timeout_s: Mapped[int]
+    max_attempts: Mapped[int]

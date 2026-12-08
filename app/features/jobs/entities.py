@@ -129,3 +129,31 @@ class JobSpec(AppValue):
     origin: Annotated[tuple[str, str | None] | None, Field()] = None
     origin_scope: Annotated[JobOrigin | None, Field()] = None
     notify: Annotated[JobNotify, Field()] = 'failure'
+
+
+class ScheduleSpec(AppValue):
+    cron: Annotated[str, Field()]
+    timezone: Annotated[str, Field()]
+    prompt: Annotated[str, Field()]
+    kind: Annotated[str, Field()] = 'turn'
+    # NOTE: None schedules a native agent turn; an executor name schedules a runner job
+    executor: Annotated[str | None, Field()] = None
+    origin_scope: Annotated[JobOrigin | None, Field()] = None
+    timeout_s: Annotated[int, Field()] = 1800
+    max_attempts: Annotated[int, Field()] = 2
+
+
+class Schedule(AppEntity):
+    id: Annotated[UUID, Field()]
+    creator: Annotated[str, Field()]
+    channel: Annotated[str, Field()]
+    chat: Annotated[str, Field()]
+    cron: Annotated[str, Field()]
+    timezone: Annotated[str, Field()]
+    next_run: Annotated[datetime, Field()]
+    executor: Annotated[str | None, Field()] = None
+    kind: Annotated[str, Field()]
+    prompt: Annotated[str, Field()]
+    origin_scope: Annotated[JobOrigin | None, Field()] = None
+    timeout_s: Annotated[int, Field()]
+    max_attempts: Annotated[int, Field()]

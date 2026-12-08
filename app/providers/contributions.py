@@ -2,7 +2,8 @@ from typing import override
 
 from pydantic import BaseModel
 
-from app.contracts.jobs import WorkerToolsContract
+from app.contracts.channels import ChannelNotifierContract
+from app.contracts.jobs import ScheduledTurnContract, WorkerToolsContract
 from app.core.config.providers import PROVIDERS
 from app.core.config.registry import HuginnConfig, SectionSpec
 from app.core.providers.config import ConfigProvider
@@ -12,6 +13,7 @@ from app.features.agents.contracts import (
     ScopedCommandsServiceContract,
     SubagentServiceContract,
     ToolSource,
+    TurnServiceContract,
 )
 from app.features.agents.providers import AgentProvider
 from app.features.assets.config import ASSETS, asset_settings
@@ -49,7 +51,7 @@ from app.features.identities.contracts import (
 )
 from app.features.identities.providers import IdentityProvider
 from app.features.jobs.config import build_sections as job_sections
-from app.features.jobs.contracts import JobServiceContract
+from app.features.jobs.contracts import JobServiceContract, ScheduleServiceContract
 from app.features.jobs.providers import JobProvider
 from app.features.mcp.config import MCP_SERVERS
 from app.features.mcp.providers import MCPProvider
@@ -77,6 +79,12 @@ from app.features.tools.jobs.config import JobsToolConfig
 from app.features.tools.jobs.tool import JobsTool, build_jobs
 from app.features.tools.providers import ToolProvider
 from app.features.tools.registry import ToolKind, ToolRegistry
+from app.features.tools.schedules.runner import ScheduledTurnRunner
+from app.features.tools.schedules.tool import (
+    SchedulesTool,
+    SchedulesToolConfig,
+    build_schedules,
+)
 from app.features.tools.sources import ConfiguredToolSource
 from app.features.tools.speech.config import SpeechToolConfig
 from app.features.tools.speech.repositories import SpeechRepository
@@ -298,6 +306,35 @@ class ToolContributions(ProviderContract):
                 JobsToolConfig,
                 builder=lambda config, scope: build_jobs(
                     c.resolve(JobServiceContract),
+                    config,
+                    scope,
+                ),
+            ),
+        )
+        container.bind(
+            ScheduledTurnContract,
+            factory=lambda c: ScheduledTurnRunner(
+                lambda: c.resolve(HuginnConfig),
+                lambda: (
+                    c.resolve(TurnServiceContract)
+                    if c.bound(TurnServiceContract)
+                    else None
+                ),
+                lambda: (
+                    c.resolve(ChannelNotifierContract)
+                    if c.bound(ChannelNotifierContract)
+                    else None
+                ),
+            ),
+            shared=True,
+        )
+        container.contribute(
+            ToolKind,
+            lambda c: ToolKind(
+                SchedulesTool,
+                SchedulesToolConfig,
+                builder=lambda config, scope: build_schedules(
+                    c.resolve(ScheduleServiceContract),
                     config,
                     scope,
                 ),

@@ -16,6 +16,8 @@ from .entities import (
     JobStatus,
     Lease,
     Outcome,
+    Schedule,
+    ScheduleSpec,
 )
 
 
@@ -79,3 +81,22 @@ class JobServiceContract(ABC):
 
     @abstractmethod
     async def notify(self, token: str, text: str) -> None: ...
+
+
+class ScheduleServiceContract(ABC):
+    @abstractmethod
+    async def for_conversation(self, scope: JobScope) -> list[Schedule]: ...
+
+    @abstractmethod
+    async def save(
+        self,
+        scope: JobScope,
+        spec: ScheduleSpec,
+        id: UUID | None = None,
+    ) -> Schedule: ...
+
+    @abstractmethod
+    async def delete(self, scope: JobScope, id: UUID) -> None: ...
+
+    @abstractmethod
+    async def dispatch(self) -> None: ...

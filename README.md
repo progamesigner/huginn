@@ -603,6 +603,15 @@ agents:
 - The runner answers with `output` `{"text": ..., "session": ...}`. `text` is the reply. The latest `session` any turn of the chat reported is handed back as the next turn's `session`, so the runner can resume the same harness session. A failed or cancelled turn may report its `session` too, because the session holds what that turn began. A new chat, or one cleared with `/new`, starts with `session` `null`.
 - The agent's `tools`, `skills` and `model` are not used, but the model must still resolve, because config validation applies to every agent. Its `mcp` entries are lent to the job through the worker MCP server.
 
+### Recurring schedules
+
+Add a tool with `kind: schedules` and add its name to the agent's tools (see `huginn.example.yaml`). Leave `executors` empty to let the agent schedule its own native turns, or list runner executors to also schedule runner jobs. In Telegram, for example, ask “Run my morning briefing every weekday at 08:00 Asia/Taipei.” The agent uses `0 8 * * 1-5` and the IANA timezone `Asia/Taipei`.
+
+- Omit `executor` to run a native agent turn in Huginn (which works for both `default` and `runner` agent runtimes) and deliver the reply to the original conversation.
+- Pass an allowed `executor` (and `kind`) to queue a runner job carrying the originating `origin_scope`, so the job inherits the agent's scoped MCP tools and memory.
+- The tool can create, list, replace or delete schedules in the current conversation. Updates take the full definition and recompute `next_run`. Deletion stops future runs.
+- Apply the database migrations before starting the service. Huginn stores schedules in PostgreSQL and checks for due work every 15 seconds, coordinated across replicas by Redis. Missed runs older than the 5-minute grace window are skipped rather than re-run, and the schedule advances to its next future occurrence.
+
 ## Deployment
 
 The service ships as a container image at `ghcr.io/progamesigner/huginn`, built from the multi-stage `Dockerfile` at the repository root. The image is multi-arch (`linux/amd64` and `linux/arm64`), so a mixed cluster pulls the right architecture per node from a single manifest.

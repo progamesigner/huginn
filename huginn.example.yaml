@@ -79,6 +79,11 @@ tools:
     # Where this agent may queue work; see "Jobs for runners" in the README.
     executors:
     - dev-codex
+  schedules:
+    kind: schedules
+    # Optional runner allowlist; omit or leave empty for native agent turn schedules only.
+    executors:
+    - dev-codex
   fetch:
     kind: fetch
     # Plain HTTP, no browser; private and cluster addresses are always refused.
@@ -173,6 +178,7 @@ agents:
     - name: websearch
       params:
         max_results: 5
+    - name: schedules
     - name: fetch
     - name: browser
     - name: supersearch

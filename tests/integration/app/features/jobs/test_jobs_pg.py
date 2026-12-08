@@ -1,8 +1,9 @@
 import asyncio
+import json
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, override
 from unittest.mock import MagicMock
 from uuid import UUID
@@ -13,7 +14,7 @@ from fastapi import FastAPI
 from pydantic import HttpUrl, JsonValue, SecretStr
 from sqlalchemy import func, update
 
-from app.contracts.channels import ChannelNotifierContract
+from app.contracts.channels import ChannelNotifierContract, ChannelReplyContract
 from app.contracts.jobs import (
     DelegatedTurn,
     DelegatedTurnError,
@@ -22,7 +23,8 @@ from app.contracts.jobs import (
 )
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AGENTS, MCPRef
-from app.features.agents.entities import TurnScope
+from app.features.agents.contracts import TurnServiceContract
+from app.features.agents.entities import TurnRequest, TurnScope
 from app.features.auth.config import (
     API_KEYS,
     ApiKeyConfig,
@@ -33,22 +35,28 @@ from app.features.blobs.contracts import BlobServiceContract
 from app.features.jobs import turns
 from app.features.jobs.config import RUNNERS, RunnerConfig, RunnerConfigList
 from app.features.jobs.contracts import JobServiceContract
-from app.features.jobs.entities import ADMIN, Job, JobSpec
+from app.features.jobs.entities import ADMIN, Job, JobScope, JobSpec, Schedule
 from app.features.jobs.exceptions import (
     InvalidJobError,
     InvalidRunnerConfigError,
     JobConflictError,
 )
+from app.features.jobs.schedules import ScheduleService, next_run
 from app.features.jobs.services import _summary
 from app.features.jobs.sources.sqlalchemy import AttemptRecord
 from app.features.mcp.config import MCP_SERVERS, MCPServerConfig, MCPServerConfigList
 from app.features.tools.jobs.config import JobsToolConfig
 from app.features.tools.jobs.tool import JobsParams, JobsTool, build_jobs
+from app.features.tools.schedules.runner import ScheduledTurnRunner
+from app.features.tools.schedules.tool import SchedulesTool, SchedulesToolConfig
 from bin.server import build
 from lib.database import DatabaseContract, DatabaseManager
+from lib.guid import GUIDContract
 from lib.mcp import MCPClientContract, MCPToolInfo
+from lib.observability import Logger
 from lib.redis import RedisContract
 from lib.router import RouterContract
+from lib.temporal import ClockContract, Timer
 from tests.helpers.blobs import MemoryBlobs
 from tests.helpers.redis import FakeClient, make_redis
 from tests.unit.app.features.messages.test_native_chat import api_key, make_config
@@ -848,3 +856,179 @@ def test_a_finish_notice_quotes_the_summary_or_the_answer(
     quoted: str,
 ) -> None:
     assert _summary(output) == quoted
+
+
+class _FixedClock(ClockContract):
+    def __init__(self, current: datetime) -> None:
+        self.current = current
+
+    @override
+    def now(self) -> datetime:
+        return self.current
+
+    @override
+    def timer(self) -> Timer:
+        return Timer(lambda: 0.0)
+
+
+class _RecordingTurns(TurnServiceContract):
+    def __init__(self, answer: str = 'Morning briefing ready.') -> None:
+        self.answer = answer
+        self.requests = list[TurnRequest]()
+
+    @override
+    async def handle(
+        self,
+        request: TurnRequest,
+        reply: ChannelReplyContract,
+    ) -> None:
+        self.requests.append(request)
+        await reply.on_text(self.answer)
+        await reply.finish()
+
+
+def test_next_run_skips_dst_repeated_hour() -> None:
+    # America/New_York repeats 01:30 on 2026-11-01 (UTC-4 then UTC-5).
+    first_occurrence = datetime(2026, 11, 1, 5, 30, tzinfo=UTC)
+    following = next_run('30 1 * * *', 'America/New_York', first_occurrence)
+    assert following > first_occurrence
+    assert following == datetime(2026, 11, 2, 6, 30, tzinfo=UTC)
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_schedules_dispatch_runner_jobs_native_turns_and_skip_missed(
+    database_url: str,
+) -> None:
+    clock = _FixedClock(datetime(2026, 12, 9, 0, 59, tzinfo=UTC))
+    fake_turns = _RecordingTurns()
+    notes = Notes()
+    database = DatabaseManager({None: database_url})
+    application = build()
+    with (
+        application.use(DatabaseContract, database),
+        application.use(BlobServiceContract, MemoryBlobs()),
+        application.use(HuginnConfig, _config()),
+        application.use(MCPClientContract, MagicMock(spec=MCPClientContract)),
+        application.use(RedisContract, make_redis(FakeClient())),
+        application.use(ChannelNotifierContract, notes),
+        application.use(ClockContract, clock),
+    ):
+        runner = ScheduledTurnRunner(
+            _config,
+            lambda: fake_turns,
+            lambda: notes,
+        )
+        service = ScheduleService(
+            database,
+            application.resolve(GUIDContract),
+            clock,
+            _config(),
+            turns=lambda: runner,
+            logger=application.resolve(Logger),
+        )
+        jobs = application.resolve(JobServiceContract)
+        turn_scope = TurnScope(
+            actor='telegram:primary:7',
+            agent='scout',
+            channel='primary',
+            chat='77',
+            account='acc-7',
+            handle='han',
+            memory_scope='han-vault',
+        )
+
+        # Native schedule tool with no runner executors allowed
+        native_tool = SchedulesTool(
+            service,
+            SchedulesToolConfig(kind='schedules', executors=()),
+            turn_scope,
+        )
+        native_raw = await native_tool.invoke(
+            json.dumps(
+                {
+                    'action': 'create',
+                    'cron': '0 9 * * *',
+                    'timezone': 'Asia/Taipei',
+                    'prompt': 'Morning briefing',
+                },
+            ),
+        )
+        assert isinstance(native_raw, str)
+        created_native = Schedule.model_validate_json(native_raw)
+        assert created_native.executor is None
+        assert created_native.kind == 'turn'
+        assert created_native.origin_scope is not None
+        assert created_native.origin_scope.memory_scope == 'han-vault'
+
+        # Runner job schedule preserves origin_scope
+        runner_tool = SchedulesTool(
+            service,
+            SchedulesToolConfig(kind='schedules', executors=(_EXECUTORS[0],)),
+            turn_scope,
+        )
+        job_raw = await runner_tool.invoke(
+            json.dumps(
+                {
+                    'action': 'create',
+                    'cron': '0 9 * * *',
+                    'timezone': 'Asia/Taipei',
+                    'kind': 'scheduled-dream',
+                    'executor': _EXECUTORS[0],
+                    'prompt': 'Run weekly dream',
+                },
+            ),
+        )
+        assert isinstance(job_raw, str)
+        created_job = Schedule.model_validate_json(job_raw)
+        assert created_job.executor == _EXECUTORS[0]
+        assert created_job.origin_scope == created_native.origin_scope
+
+        # On-time dispatch at 09:00 Asia/Taipei (01:00 UTC)
+        clock.current = datetime(2026, 12, 9, 1, 0, 10, tzinfo=UTC)
+        await service.dispatch()
+
+        assert len(fake_turns.requests) == 1
+        req = fake_turns.requests[0]
+        assert (req.channel, req.chat, req.policy.agent) == ('primary', '77', 'scout')
+        assert req.prompts[0].text == 'Morning briefing'
+        assert req.prompts[0].memory_scope == 'han-vault'
+        assert notes.sent == [('primary', '77', 'Morning briefing ready.')]
+
+        queued = await jobs.list(ADMIN, kind='scheduled-dream')
+        assert len(queued.jobs) == 1
+        assert queued.jobs[0].origin_scope == created_job.origin_scope
+        assert queued.jobs[0].notify == 'finish'
+
+        # Missed run (2 hours late after next day's 09:00) is skipped, never re-run
+        clock.current = datetime(2026, 12, 10, 3, 0, tzinfo=UTC)
+        await service.dispatch()
+        assert len(fake_turns.requests) == 1
+        assert len((await jobs.list(ADMIN, kind='scheduled-dream')).jobs) == 1
+
+        remaining = await service.for_conversation(
+            JobScope(creator='agent:scout', executors=None, channel='primary', chat='77'),
+        )
+        assert all(
+            item.next_run == datetime(2026, 12, 11, 1, 0, tzinfo=UTC)
+            for item in remaining
+        )
+
+        # Delete stops future runs
+        deleted = await native_tool.invoke(
+            json.dumps({'action': 'delete', 'id': str(created_native.id)}),
+        )
+        assert isinstance(deleted, str)
+        assert str(created_native.id) in deleted
+        assert (
+            len(
+                await service.for_conversation(
+                    JobScope(
+                        creator='agent:scout',
+                        executors=None,
+                        channel='primary',
+                        chat='77',
+                    ),
+                ),
+            )
+            == 1
+        )

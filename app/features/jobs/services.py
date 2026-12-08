@@ -95,6 +95,33 @@ def _summary(output: JsonValue) -> str:
     return text if len(text) <= _SUMMARY else f'{text[:_SUMMARY]}…'
 
 
+def check_job(
+    config: HuginnConfig,
+    scope: JobScope,
+    kind: str,
+    executors: Sequence[str],
+) -> None:
+    if not kind.strip():
+        raise InvalidJobError('a job needs a kind')
+    if not executors:
+        raise InvalidJobError('a job needs at least one executor')
+    served = {
+        executor
+        for runner in config.section(RUNNERS).root.values()
+        for executor in runner.executors
+    }
+    for executor in executors:
+        if EXECUTOR.fullmatch(executor) is None:
+            raise InvalidJobError(f'{executor!r} is not an executor name')
+        if scope.executors is not None and executor not in scope.executors:
+            raise ForbiddenExecutorError(
+                f'{scope.creator} may not queue jobs for {executor!r}',
+            )
+        # NOTE: refused now, rather than left queued until it expires unclaimed
+        if executor not in served:
+            raise InvalidJobError(f'no configured runner claims for {executor!r}')
+
+
 class JobService(JobServiceContract):
     def __init__(
         self,
@@ -284,25 +311,7 @@ class JobService(JobServiceContract):
         await self.notifier.notify(job.origin_channel, job.origin_chat, text)
 
     def _check(self, scope: JobScope, spec: JobSpec) -> None:
-        if not spec.kind.strip():
-            raise InvalidJobError('a job needs a kind')
-        if not spec.executors:
-            raise InvalidJobError('a job needs at least one executor')
-        served = {
-            executor
-            for runner in self.config.section(RUNNERS).root.values()
-            for executor in runner.executors
-        }
-        for executor in spec.executors:
-            if EXECUTOR.fullmatch(executor) is None:
-                raise InvalidJobError(f'{executor!r} is not an executor name')
-            if scope.executors is not None and executor not in scope.executors:
-                raise ForbiddenExecutorError(
-                    f'{scope.creator} may not queue jobs for {executor!r}',
-                )
-            # NOTE: refused now, rather than left queued until it expires unclaimed
-            if executor not in served:
-                raise InvalidJobError(f'no configured runner claims for {executor!r}')
+        check_job(self.config, scope, spec.kind, spec.executors)
 
     async def _tell(self, job: Job) -> None:
         if job.notify == 'none' or job.status == 'cancelled':
