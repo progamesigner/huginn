@@ -1006,7 +1006,12 @@ async def test_schedules_dispatch_runner_jobs_native_turns_and_skip_missed(
         assert len((await jobs.list(ADMIN, kind='scheduled-dream')).jobs) == 1
 
         remaining = await service.for_conversation(
-            JobScope(creator='agent:scout', executors=None, channel='primary', chat='77'),
+            JobScope(
+                creator='agent:scout',
+                executors=None,
+                channel='primary',
+                chat='77',
+            ),
         )
         assert all(
             item.next_run == datetime(2026, 12, 11, 1, 0, tzinfo=UTC)

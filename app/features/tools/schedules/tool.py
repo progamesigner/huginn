@@ -36,7 +36,9 @@ class ScheduleParams(ToolParams):
     ] = None
     kind: Annotated[
         str | None,
-        Field(description='Job kind for runner schedules; defaults to "turn" for native schedules.'),
+        Field(
+            description='Job kind for runner schedules; defaults to "turn" for native schedules.',
+        ),
     ] = None
     prompt: str | None = None
     executor: Annotated[

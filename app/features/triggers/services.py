@@ -113,7 +113,12 @@ class TriggerWorker:
             channel=channel,
             chat=chat,
             policy=RoutingPolicy(agent=claimed.agent),
-            prompts=(TurnPrompt(actor=f'trigger:{claimed.trigger_name}', text=claimed.prompt),),
+            prompts=(
+                TurnPrompt(
+                    actor=f'trigger:{claimed.trigger_name}',
+                    text=claimed.prompt,
+                ),
+            ),
         )
         await self.turns().handle(request, reply)
         return ''.join(reply.fragments).strip() or 'Trigger event processed.'

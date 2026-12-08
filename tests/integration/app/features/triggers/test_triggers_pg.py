@@ -271,7 +271,11 @@ async def test_named_github_triggers_verify_deduplicate_and_process(
         assert await h.worker.process() is True
         assert len(h.turns.requests) == 1
         req = h.turns.requests[0]
-        assert (req.channel, req.chat, req.policy.agent) == ('support_bot', '42', 'scout')
+        assert (req.channel, req.chat, req.policy.agent) == (
+            'support_bot',
+            '42',
+            'scout',
+        )
         assert 'acme/alpha' in req.prompts[0].text
         assert h.notes.sent == []
 

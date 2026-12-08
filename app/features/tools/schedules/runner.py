@@ -65,7 +65,9 @@ class ScheduledTurnRunner(ScheduledTurnContract):
     @override
     def enabled(self) -> bool:
         tools = self.config().section(TOOLS).root
-        return any(getattr(tool, 'kind', None) == 'schedules' for tool in tools.values())
+        return any(
+            getattr(tool, 'kind', None) == 'schedules' for tool in tools.values()
+        )
 
     @override
     def accepts(self, agent: str) -> bool:
