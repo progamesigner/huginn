@@ -164,9 +164,11 @@ class UpdateBriefTool(TypedTool[UpdateBriefParams]):
         messages: dict[str, TurnPrompt],
         *,
         writers: frozenset[str] | None,
+        write_tool: str = 'write_memory_note',
         logger: Logger,
     ) -> None:
         self.writers = writers
+        self.write_tool = write_tool
         self.client = client
         self.server = server
         self.binding = binding
@@ -201,15 +203,28 @@ class UpdateBriefTool(TypedTool[UpdateBriefParams]):
                 or len(params.content.encode('utf-8')) > 65536
             ):
                 return 'brief update rejected: content exceeds the line or byte limit'
-            raw = await self.client.call_tool_result(
-                self.server,
-                'update_agents_file',
-                {
+            if self.write_tool == 'write_memory_note':
+                arguments = dict[str, JsonValue](
+                    {
+                        **self.binding,
+                        'path': _PATH,
+                        'content': params.content,
+                        'append': False,
+                        'expected_version': None if self.missing else self.version,
+                        'expected_absent': True if self.missing else None,
+                    },
+                )
+            else:
+                arguments = {
                     **self.binding,
                     'content': params.content,
                     'expected_version': self.version,
                     'expected_absent': self.missing,
-                },
+                }
+            raw = await self.client.call_tool_result(
+                self.server,
+                self.write_tool,
+                arguments,
             )
             result = json.loads(raw)
             if not isinstance(result, dict):
@@ -333,20 +348,21 @@ class BriefToolSource(ToolSource):
                     'Brief updates are unavailable this turn; the versioned memory interface could not be reached.',
                 ),
             )
-        wrapper = next(
-            (info for info in infos if info.name == 'update_agents_file'),
-            None,
-        )
-        properties = (
-            wrapper.input_schema.get('properties', {})
-            if wrapper is not None and isinstance(wrapper.input_schema, dict)
-            else {}
-        )
-        if (
-            not isinstance(properties, dict)
-            or not {'expected_version', 'expected_absent'}.issubset(properties)
-            or (document is not None and document.version is None)
+        write_tool = None
+        for candidate, required in (
+            ('write_memory_note', {'path', 'expected_version', 'expected_absent'}),
+            ('update_agents_file', {'expected_version', 'expected_absent'}),
         ):
+            wrapper = next((info for info in infos if info.name == candidate), None)
+            properties = (
+                wrapper.input_schema.get('properties', {})
+                if wrapper is not None and isinstance(wrapper.input_schema, dict)
+                else {}
+            )
+            if isinstance(properties, dict) and required.issubset(properties):
+                write_tool = candidate
+                break
+        if write_tool is None or (document is not None and document.version is None):
             self.logger.warning(
                 'Brief writes unavailable: memory service lacks versioned compare-and-set source=%s',
                 source,
@@ -377,6 +393,7 @@ class BriefToolSource(ToolSource):
             document is None,
             messages,
             writers=None if personal else frozenset(agent.brief.writers),
+            write_tool=write_tool,
             logger=self.logger,
         )
         return ToolHarvest(tools=((tool.name, tool),), context=content)

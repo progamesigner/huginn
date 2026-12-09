@@ -419,3 +419,62 @@ def test_explicit_and_polite_requests_authorize(text: str, quote: str | None) ->
 
     prompt = TurnPrompt(text=text, actor='alice', message_id='msg-1')
     assert _requested(prompt, quote or text)
+
+
+class _WriteMemoryNoteMemory(VersionedMemory):
+    @override
+    async def list_tools(self, server: str) -> tuple[MCPToolInfo, ...]:
+        return (
+            MCPToolInfo(
+                name='write_memory_note',
+                description='Write note with CAS',
+                input_schema={
+                    'type': 'object',
+                    'properties': {
+                        'path': {},
+                        'expected_version': {},
+                        'expected_absent': {},
+                    },
+                },
+            ),
+        )
+
+    @override
+    async def call_tool(
+        self,
+        server: str,
+        tool: str,
+        arguments: Mapping[str, JsonValue],
+    ) -> str:
+        if tool == 'write_memory_note':
+            self.calls.append((tool, dict(arguments)))
+            assert arguments.get('path') == 'Agents/AGENTS.md'
+            assert arguments.get('append') is False
+            user = str(arguments['user'])
+            if arguments.get('expected_absent') is True:
+                assert arguments.get('expected_version') is None
+                self.docs[user] = (str(arguments['content']), 'v2')
+                return json.dumps({'bytes_written': 10, 'version': 'v2'})
+            assert arguments.get('expected_absent') is None
+            assert arguments.get('expected_version') == 'v1'
+            self.docs[user] = (str(arguments['content']), 'v2')
+            return json.dumps({'bytes_written': 10, 'version': 'v2'})
+        return await super().call_tool(server, tool, arguments)
+
+
+async def test_brief_updates_prefer_write_memory_note_cas() -> None:
+    memory = _WriteMemoryNoteMemory()
+    src = source(memory)
+    parent = context()
+    parent.user_messages = (
+        TurnPrompt(text=params().request_quote, actor='alice', message_id='msg-1'),
+    )
+    with execution(parent):
+        harvest = await src.collect(agent(), parent.scope)
+        tool = harvest.tools[0][1]
+        assert await tool.invoke(params().model_dump_json()) == 'Brief updated.'
+    assert memory.calls[-1][0] == 'write_memory_note'
+    assert memory.calls[-1][1]['path'] == 'Agents/AGENTS.md'
+    assert memory.calls[-1][1]['append'] is False
+    assert memory.calls[-1][1]['expected_version'] == 'v1'
+    assert memory.calls[-1][1]['expected_absent'] is None
