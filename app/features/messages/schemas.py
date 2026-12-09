@@ -1,6 +1,7 @@
 from typing import Annotated, Literal, Self
+from uuid import UUID
 
-from pydantic import AliasChoices, Field, model_validator
+from pydantic import AliasChoices, Field, JsonValue, model_validator
 
 from app.core.schema import AppRequest, AppResponse
 
@@ -202,3 +203,17 @@ class UploadedBlob(AppResponse):
     mime: Annotated[str, Field()]
     size: Annotated[int, Field()]
     name: Annotated[str | None, Field()] = None
+
+
+class PushMessageRequest(AppRequest):
+    channel: Annotated[str, Field(min_length=1)]
+    chat: Annotated[str, Field(min_length=1)]
+    text: Annotated[str, Field(min_length=1, max_length=8000)]
+    agent: Annotated[str | None, Field(min_length=1)] = None
+    context: Annotated[dict[str, JsonValue], Field()] = Field(default_factory=dict)
+
+
+class PushedMessage(AppResponse):
+    anchor_id: Annotated[UUID, Field()]
+    channel: Annotated[str, Field()]
+    chat: Annotated[str, Field()]
