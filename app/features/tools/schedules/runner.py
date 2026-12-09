@@ -1,4 +1,6 @@
+import asyncio
 from collections.abc import Callable
+from datetime import timedelta
 from typing import override
 
 from app.contracts.channels import (
@@ -9,11 +11,18 @@ from app.contracts.channels import (
     TurnEnding,
 )
 from app.contracts.jobs import JobOrigin, ScheduledTurnContract
+from app.core.channels import conversation_lock_key
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AGENTS
 from app.features.agents.contracts import TurnServiceContract
 from app.features.agents.entities import RoutingPolicy, TurnPrompt, TurnRequest
 from app.features.tools.config import TOOLS
+from lib.observability import Logger
+from lib.redis import RedisContract, RedisLock
+
+_LOCK_TTL = timedelta(seconds=30)
+_LOCK_WAIT_ATTEMPTS = 60
+_LOCK_WAIT_INTERVAL = 1.0
 
 
 class _ScheduleReply(ChannelReplyContract):
@@ -57,10 +66,15 @@ class ScheduledTurnRunner(ScheduledTurnContract):
         config: Callable[[], HuginnConfig],
         turns: Callable[[], TurnServiceContract | None],
         notifier: Callable[[], ChannelNotifierContract | None],
+        *,
+        redis: Callable[[], RedisContract | None] = lambda: None,
+        logger: Logger | None = None,
     ) -> None:
         self.config = config
         self.turns = turns
         self.notifier = notifier
+        self.redis = redis
+        self.logger = logger
 
     @override
     def enabled(self) -> bool:
@@ -96,11 +110,41 @@ class ScheduledTurnRunner(ScheduledTurnContract):
                     text=prompt,
                     account=origin.account if origin is not None else None,
                     handle=origin.handle if origin is not None else None,
+                    display_name=origin.display_name if origin is not None else None,
                     memory_scope=origin.memory_scope if origin is not None else None,
+                    bindings=origin.bindings if origin is not None else (),
                 ),
             ),
         )
-        await turns.handle(request, reply)
+        redis = self.redis()
+        if redis is not None and self.logger is not None:
+            lock = RedisLock(
+                redis,
+                conversation_lock_key(channel, chat),
+                ttl=_LOCK_TTL,
+                logger=self.logger,
+            )
+            acquired = False
+            for _ in range(_LOCK_WAIT_ATTEMPTS):
+                if await lock.acquire():
+                    acquired = True
+                    break
+                await asyncio.sleep(_LOCK_WAIT_INTERVAL)
+            if not acquired:
+                self.logger.warning(
+                    'Scheduled turn skipped; conversation %s:%s stayed busy',
+                    channel,
+                    chat,
+                )
+                return
+            try:
+                async with lock.renew():
+                    await turns.handle(request, reply)
+            finally:
+                await lock.release()
+        else:
+            await turns.handle(request, reply)
+
         answer = ''.join(reply.fragments).strip()
         notifier = self.notifier()
         if answer and notifier is not None:

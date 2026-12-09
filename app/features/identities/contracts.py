@@ -2,7 +2,7 @@ from abc import ABC, abstractmethod
 
 from lib.result import Result
 
-from .entities import IssuedIdentityLinkInvite, LinkedPrincipal, Principal
+from .entities import IssuedIdentityLinkInvite, LinkedPrincipal, Principal, User
 from .exceptions import InvalidIdentityLinkError
 
 
@@ -25,6 +25,9 @@ class IdentityResolutionServiceContract(ABC):
         realm: str,
         external_user_id: str,
     ) -> Principal: ...
+
+    async def find_by_handle(self, handle: str) -> User | None:
+        return None
 
 
 class IdentityTargetServiceContract(ABC):

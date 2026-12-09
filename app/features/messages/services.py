@@ -5,7 +5,7 @@ from datetime import timedelta
 from uuid import UUID
 
 from app.contracts.auth import ApiClient
-from app.core.channels import conversation_channel
+from app.core.channels import conversation_channel, conversation_lock_key
 from app.features.agents.contracts import TurnServiceContract
 from app.features.agents.entities import (
     RoutingPolicy,
@@ -154,7 +154,7 @@ class ChatService:
             channel = conversation_channel(client)
         lock = RedisLock(
             self.redis,
-            f'messages:{channel}:{thread}',
+            conversation_lock_key(channel, thread),
             ttl=self.ttl,
             logger=self.logger,
         )

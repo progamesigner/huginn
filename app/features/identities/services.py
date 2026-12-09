@@ -19,6 +19,7 @@ from .entities import (
     IssuedIdentityLinkInvite,
     LinkedPrincipal,
     Principal,
+    User,
 )
 from .exceptions import InvalidIdentityLinkError
 from .repositories import IdentityRepository
@@ -276,6 +277,12 @@ class PrincipalResolver(IdentityResolutionServiceContract):
                 realm,
                 external_user_id,
             )
+
+    @override
+    async def find_by_handle(self, handle: str) -> User | None:
+        async with self.database.session() as session:
+            repository = IdentityRepository(session, self.guid, self.clock)
+            return await repository.find_user(handle)
 
 
 class IdentityResolver:

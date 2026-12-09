@@ -552,5 +552,5 @@ async def test_a_refused_attachment_frees_the_conversation() -> None:
 
     assert response.status_code == 400
     assert [(script, keys) for script, keys, _ in redis.evaluated] == [
-        (RELEASE, ('messages:web:c-1',)),
+        (RELEASE, ('huginn:conv:web:c-1:lock',)),
     ]

@@ -102,6 +102,7 @@ from lib.guid import GUIDContract
 from lib.http import HTTPClientContract
 from lib.mcp import MCPClientContract
 from lib.observability import Logger
+from lib.redis import RedisContract
 from lib.temporal import ClockContract
 
 # NOTE: every registry is filled here, at the composition root, so a feature never
@@ -329,6 +330,10 @@ class ToolContributions(ProviderContract):
                     if c.bound(ChannelNotifierContract)
                     else None
                 ),
+                redis=lambda: (
+                    c.resolve(RedisContract) if c.bound(RedisContract) else None
+                ),
+                logger=c.resolve(Logger).bind(component='schedules'),
             ),
             shared=True,
         )

@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -78,6 +79,35 @@ class ScheduleService(ScheduleServiceContract):
         self.turns = turns
         self.logger = logger
         self.grace = grace
+        self._tasks = set[asyncio.Task[None]]()
+
+    async def dispose(self) -> None:
+        tasks = tuple(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
+
+    async def _run_native_turn(
+        self,
+        runner: ScheduledTurnContract,
+        item: _PendingTurn,
+    ) -> None:
+        try:
+            await runner.run(
+                item.agent,
+                item.channel,
+                item.chat,
+                item.prompt,
+                item.origin,
+            )
+        except Exception:
+            if self.logger is not None:
+                self.logger.exception(
+                    'Scheduled native turn %s failed',
+                    item.schedule_id,
+                )
 
     @override
     async def for_conversation(self, scope: JobScope) -> list[Schedule]:
@@ -169,7 +199,7 @@ class ScheduleService(ScheduleServiceContract):
                             origin=origin,
                         ),
                     )
-        # NOTE: native turns run after commit so no DB transaction or row lock stays open
+        # NOTE: native turns run detached after commit so dispatch releases its global lock
         runner = self.turns()
         for item in pending_turns:
             if runner is None:
@@ -179,17 +209,6 @@ class ScheduleService(ScheduleServiceContract):
                         item.schedule_id,
                     )
                 continue
-            try:
-                await runner.run(
-                    item.agent,
-                    item.channel,
-                    item.chat,
-                    item.prompt,
-                    item.origin,
-                )
-            except Exception:
-                if self.logger is not None:
-                    self.logger.exception(
-                        'Scheduled native turn %s failed',
-                        item.schedule_id,
-                    )
+            task = asyncio.create_task(self._run_native_turn(runner, item))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)

@@ -4,6 +4,7 @@ from datetime import timedelta
 from pydantic import ValidationError
 
 from app.contracts.channels import InboundMessage
+from app.core.channels import conversation_lock_key
 from lib.observability import Logger
 from lib.redis import RedisContract, RedisLock, RedisMailbox
 
@@ -43,7 +44,7 @@ class TelegramChatActor:
     ) -> None:
         lock = RedisLock(
             self.redis,
-            self._key(message, 'lock'),
+            conversation_lock_key(message.channel, message.chat),
             ttl=self.ttl,
             logger=self.logger,
         )

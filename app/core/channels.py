@@ -13,3 +13,8 @@ def conversation_channel(client: ApiClient) -> str:
         return client.key
     digest = hashlib.sha256(client.asserted_user.encode()).hexdigest()
     return f'{user_channel_prefix(client.key)}{digest}'
+
+
+def conversation_lock_key(channel: str, chat: str) -> str:
+    """Shared Redis lock key serializing all turns and wakeups on one conversation."""
+    return f'huginn:conv:{channel}:{chat}:lock'

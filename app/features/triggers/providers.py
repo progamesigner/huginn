@@ -7,14 +7,18 @@ from app.core.providers.config import ConfigProvider
 from app.core.providers.database import DatabaseProvider
 from app.core.providers.guid import GUIDProvider
 from app.core.providers.logging import LoggingProvider
+from app.core.providers.redis import RedisProvider
 from app.core.providers.router import RouterProvider
 from app.core.providers.temporal import ClockProvider
 from app.features.agents.contracts import TurnServiceContract
 from app.features.agents.providers import AgentProvider
 from app.features.channels.providers import ChannelProvider
+from app.features.identities.contracts import IdentityResolutionServiceContract
+from app.features.identities.providers import IdentityProvider
 from lib.container import ContainerContract, ProviderContract
 from lib.database import DatabaseContract
 from lib.observability import Logger
+from lib.redis import RedisContract
 from lib.router import RouterContract
 from lib.temporal import ClockContract
 
@@ -37,6 +41,17 @@ def _worker(container: ContainerContract) -> TriggerWorker:
         lambda: container.resolve(ChannelNotifierContract),
         container.resolve(ClockContract),
         container.resolve(Logger).bind(component='triggers'),
+        config=lambda: (
+            container.resolve(HuginnConfig) if container.bound(HuginnConfig) else None
+        ),
+        redis=lambda: (
+            container.resolve(RedisContract) if container.bound(RedisContract) else None
+        ),
+        identities=lambda: (
+            container.resolve(IdentityResolutionServiceContract)
+            if container.bound(IdentityResolutionServiceContract)
+            else None
+        ),
     )
 
 
@@ -48,7 +63,9 @@ class TriggerProvider(ProviderContract):
         ConfigProvider,
         DatabaseProvider,
         GUIDProvider,
+        IdentityProvider,
         LoggingProvider,
+        RedisProvider,
     )
 
     @override

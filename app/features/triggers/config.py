@@ -19,11 +19,27 @@ class GitHubTriggerConfig(ConfigValue):
     agent: Annotated[str, Field(min_length=1)]
     channel: Annotated[str, Field(min_length=1)]
     chat: Annotated[str, Field(min_length=1)]
+    as_handle: Annotated[str | None, Field(min_length=1)] = None
+    rate_limit_per_min: Annotated[int, Field(ge=1, le=10000)] = 30
     # NOTE: shared runs in (channel, chat) so follow-up messages keep the trigger's context
     session: Annotated[TriggerSession, Field()] = 'shared'
 
 
-type TriggerConfig = GitHubTriggerConfig
+class GenericTriggerConfig(ConfigValue):
+    kind: Annotated[Literal['generic'], Field()]
+    token: Annotated[SecretStr, Field(min_length=1)]
+    agent: Annotated[str, Field(min_length=1)]
+    channel: Annotated[str, Field(min_length=1)]
+    chat: Annotated[str, Field(min_length=1)]
+    as_handle: Annotated[str | None, Field(min_length=1)] = None
+    rate_limit_per_min: Annotated[int, Field(ge=1, le=10000)] = 30
+    session: Annotated[TriggerSession, Field()] = 'shared'
+
+
+type TriggerConfig = Annotated[
+    GitHubTriggerConfig | GenericTriggerConfig,
+    Field(discriminator='kind'),
+]
 
 
 class TriggersConfig(RootModel[dict[str, TriggerConfig]]):

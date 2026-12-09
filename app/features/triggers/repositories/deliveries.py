@@ -85,6 +85,13 @@ class DeliveryRepository:
             failures=row.failures,
         )
 
+    async def renew_lease(self, id: UUID, due: datetime) -> None:
+        await self.session.execute(
+            update(TriggerDelivery)
+            .where(TriggerDelivery.id == id, TriggerDelivery.due.is_not(None))
+            .values(due=due),
+        )
+
     async def record_answer(
         self,
         id: UUID,

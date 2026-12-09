@@ -131,6 +131,9 @@ async def test_the_claim_queues_the_port_message_itself() -> None:
     _, keys, args = client.evaluated[0]
     payload = args[-1]
 
-    assert keys == ('telegram:support_bot:lock:555', 'telegram:support_bot:mailbox:555')
+    assert keys == (
+        'huginn:conv:support_bot:555:lock',
+        'telegram:support_bot:mailbox:555',
+    )
     assert isinstance(payload, bytes)
     assert InboundMessage.model_validate_json(payload) == message
