@@ -14,7 +14,12 @@ import pytest
 from fastapi import FastAPI
 from pydantic import SecretStr
 
-from app.contracts.channels import ChannelNotifierContract, ChannelReplyContract
+from app.contracts.channels import (
+    ChannelNotifierContract,
+    ChannelReplyContract,
+    MessageOptions,
+    SentMessage,
+)
 from app.core.config.exceptions import InvalidConfigError
 from app.core.config.registry import HuginnConfig
 from app.features.agents.contracts import TurnServiceContract
@@ -59,10 +64,28 @@ class _FixedClock(ClockContract):
 class _Notes(ChannelNotifierContract):
     def __init__(self) -> None:
         self.sent = list[tuple[str, str, str]]()
+        self.reactions = list[tuple[str, str, str, str]]()
 
     @override
-    async def notify(self, channel: str, chat: str, text: str) -> None:
+    async def notify(
+        self,
+        channel: str,
+        chat: str,
+        text: str,
+        options: MessageOptions | None = None,
+    ) -> SentMessage | None:
         self.sent.append((channel, chat, text))
+        return SentMessage(external_id=f'msg:{len(self.sent)}')
+
+    @override
+    async def react(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        emoji: str,
+    ) -> None:
+        self.reactions.append((channel, chat, message_id, emoji))
 
 
 class _RecordingTurns(TurnServiceContract):

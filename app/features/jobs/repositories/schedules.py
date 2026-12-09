@@ -1,18 +1,32 @@
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, and_, delete, insert, or_, select, update
+from sqlalchemy import Text, column, delete, insert, or_, select, table, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.jobs import JobOrigin
 from app.features.jobs.entities import JobScope, Schedule, ScheduleSpec
 from app.features.jobs.exceptions import JobNotFoundError
-from app.features.jobs.sources.sqlalchemy import ScheduleRecord
+from app.features.jobs.repositories.repository import upsert_conversation
+from app.features.jobs.sources.sqlalchemy import TriggerScheduleRecord
+from lib.database import GUID
 from lib.guid import GUIDContract
 
+_CONVERSATION = table(
+    'conversation',
+    column('id', GUID()),
+    column('channel', Text()),
+    column('chat_id', Text()),
+    schema='public',
+)
 
-def _to_schedule(record: ScheduleRecord) -> Schedule:
+
+def _to_schedule(
+    record: TriggerScheduleRecord,
+    channel: str,
+    chat: str,
+) -> Schedule:
     origin = (
         None
         if record.origin_scope is None
@@ -20,12 +34,12 @@ def _to_schedule(record: ScheduleRecord) -> Schedule:
     )
     return Schedule(
         id=record.id,
-        creator=record.creator,
-        channel=record.channel,
-        chat=record.chat,
-        rrule=record.cron,
-        timezone=record.timezone,
-        next_run=record.next_run,
+        creator=f'agent:{record.agent}',
+        channel=channel,
+        chat=chat,
+        rrule=record.rrule,
+        timezone=record.time_zone,
+        next_run=record.next_run_at or record.dtstart_at,
         executor=record.executor,
         kind=record.kind,
         prompt=record.prompt,
@@ -40,20 +54,27 @@ class ScheduleRepository:
         self.session = session
         self.guid = guid
 
-    @staticmethod
-    def _visible(scope: JobScope) -> ColumnElement[bool]:
-        return and_(
-            ScheduleRecord.channel == scope.channel,
-            ScheduleRecord.chat == scope.chat,
-        )
-
     async def for_conversation(self, scope: JobScope) -> list[Schedule]:
-        records = await self.session.scalars(
-            select(ScheduleRecord)
-            .where(self._visible(scope))
-            .order_by(ScheduleRecord.next_run, ScheduleRecord.id),
+        if scope.channel is None or scope.chat is None:
+            return []
+        rows = await self.session.execute(
+            select(
+                TriggerScheduleRecord,
+                _CONVERSATION.c.channel,
+                _CONVERSATION.c.chat_id,
+            )
+            .join(
+                _CONVERSATION,
+                TriggerScheduleRecord.conversation_id == _CONVERSATION.c.id,
+            )
+            .where(
+                _CONVERSATION.c.channel == scope.channel,
+                _CONVERSATION.c.chat_id == scope.chat,
+                TriggerScheduleRecord.status == 'active',
+            )
+            .order_by(TriggerScheduleRecord.next_run_at, TriggerScheduleRecord.id),
         )
-        return [_to_schedule(record) for record in records]
+        return [_to_schedule(record, channel, chat) for record, channel, chat in rows]
 
     async def save(
         self,
@@ -62,9 +83,24 @@ class ScheduleRepository:
         due: datetime,
         id: UUID | None,
     ) -> Schedule:
+        if scope.channel is None or scope.chat is None:
+            raise JobNotFoundError('Schedule requires a conversation.')
+        conversation_id = await upsert_conversation(
+            self.session,
+            self.guid,
+            scope.channel,
+            scope.chat,
+        )
+        agent = (
+            spec.origin_scope.agent
+            if spec.origin_scope is not None
+            else scope.creator.removeprefix('agent:') or scope.creator
+        )
+        now = datetime.now(UTC)
         values = {
-            'cron': spec.rrule,
-            'timezone': spec.timezone,
+            'agent': agent,
+            'rrule': spec.rrule,
+            'time_zone': spec.timezone,
             'executor': spec.executor,
             'kind': spec.kind,
             'prompt': spec.prompt,
@@ -75,40 +111,55 @@ class ScheduleRepository:
             ),
             'timeout_s': spec.timeout_s,
             'max_attempts': spec.max_attempts,
-            'creator': scope.creator,
-            'next_run': due,
+            'next_run_at': due,
+            'updated_at': now,
         }
         if id is None:
-            statement = insert(ScheduleRecord).values(
+            statement = insert(TriggerScheduleRecord).values(
                 id=self.guid.generate(),
-                channel=scope.channel,
-                chat=scope.chat,
+                conversation_id=conversation_id,
+                dtstart_at=now,
+                created_at=now,
                 **values,
             )
         else:
             statement = (
-                update(ScheduleRecord)
+                update(TriggerScheduleRecord)
                 .where(
-                    ScheduleRecord.id == id,
-                    self._visible(scope),
+                    TriggerScheduleRecord.id == id,
+                    TriggerScheduleRecord.conversation_id == conversation_id,
                 )
                 .values(**values)
             )
-        saved = await self.session.scalar(statement.returning(ScheduleRecord))
+        saved = await self.session.scalar(statement.returning(TriggerScheduleRecord))
         if saved is None:
             raise JobNotFoundError(
                 f'Schedule {id} does not exist in this conversation.',
             )
-        return _to_schedule(saved)
+        return _to_schedule(saved, scope.channel, scope.chat)
 
     async def delete(self, scope: JobScope, id: UUID) -> None:
-        removed = await self.session.scalar(
-            delete(ScheduleRecord)
-            .where(
-                ScheduleRecord.id == id,
-                self._visible(scope),
+        if scope.channel is None or scope.chat is None:
+            raise JobNotFoundError(
+                f'Schedule {id} does not exist in this conversation.',
             )
-            .returning(ScheduleRecord.id),
+        conversation_id = await self.session.scalar(
+            select(_CONVERSATION.c.id).where(
+                _CONVERSATION.c.channel == scope.channel,
+                _CONVERSATION.c.chat_id == scope.chat,
+            ),
+        )
+        if conversation_id is None:
+            raise JobNotFoundError(
+                f'Schedule {id} does not exist in this conversation.',
+            )
+        removed = await self.session.scalar(
+            delete(TriggerScheduleRecord)
+            .where(
+                TriggerScheduleRecord.id == id,
+                TriggerScheduleRecord.conversation_id == conversation_id,
+            )
+            .returning(TriggerScheduleRecord.id),
         )
         if removed is None:
             raise JobNotFoundError(
@@ -119,23 +170,33 @@ class ScheduleRepository:
         self,
         now: datetime,
         executors: Sequence[str],
-    ) -> Sequence[ScheduleRecord]:
+    ) -> list[tuple[TriggerScheduleRecord, str, str]]:
         target = (
             or_(
-                ScheduleRecord.executor.is_(None),
-                ScheduleRecord.executor.in_(executors),
+                TriggerScheduleRecord.executor.is_(None),
+                TriggerScheduleRecord.executor.in_(executors),
             )
             if executors
-            else ScheduleRecord.executor.is_(None)
+            else TriggerScheduleRecord.executor.is_(None)
         )
-        rows = await self.session.scalars(
-            select(ScheduleRecord)
+        rows = await self.session.execute(
+            select(
+                TriggerScheduleRecord,
+                _CONVERSATION.c.channel,
+                _CONVERSATION.c.chat_id,
+            )
+            .join(
+                _CONVERSATION,
+                TriggerScheduleRecord.conversation_id == _CONVERSATION.c.id,
+            )
             .where(
-                ScheduleRecord.next_run <= now,
+                TriggerScheduleRecord.status == 'active',
+                TriggerScheduleRecord.next_run_at.is_not(None),
+                TriggerScheduleRecord.next_run_at <= now,
                 target,
             )
-            .order_by(ScheduleRecord.next_run, ScheduleRecord.id)
+            .order_by(TriggerScheduleRecord.next_run_at, TriggerScheduleRecord.id)
             .limit(100)
-            .with_for_update(skip_locked=True),
+            .with_for_update(of=TriggerScheduleRecord, skip_locked=True),
         )
-        return rows.all()
+        return [(record, channel, chat) for record, channel, chat in rows]

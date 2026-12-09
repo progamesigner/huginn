@@ -162,13 +162,19 @@ class ScheduleService(ScheduleServiceContract):
         async with self.database.transaction() as session:
             due = await ScheduleRepository(session, self.guid).due(now, executors)
             jobs = JobRepository(session, self.guid)
-            for record in due:
-                due_at = record.next_run
-                following = next_occurrence(record.cron, record.timezone, now)
+            for record, channel, chat in due:
+                due_at = record.next_run_at or now
+                following = next_occurrence(
+                    record.rrule,
+                    record.time_zone,
+                    now,
+                    dtstart=record.dtstart_at,
+                )
                 if following is None:
-                    await session.delete(record)
+                    record.next_run_at = None
+                    record.status = 'completed'
                 else:
-                    record.next_run = following
+                    record.next_run_at = following
                 if now - due_at > self.grace:
                     if self.logger is not None:
                         self.logger.info(
@@ -177,6 +183,10 @@ class ScheduleService(ScheduleServiceContract):
                             due_at.isoformat(),
                         )
                     continue
+                record.run_count += 1
+                if record.max_runs is not None and record.run_count >= record.max_runs:
+                    record.next_run_at = None
+                    record.status = 'completed'
                 origin = (
                     None
                     if record.origin_scope is None
@@ -189,22 +199,26 @@ class ScheduleService(ScheduleServiceContract):
                         payload={'prompt': record.prompt},
                         timeout_s=record.timeout_s,
                         max_attempts=record.max_attempts,
-                        origin=(record.channel, record.chat),
+                        origin=(channel, chat),
                         origin_scope=origin,
                         notify='finish',
                         idempotency_key=f'schedule:{record.id}:{due_at.isoformat()}',
                     )
-                    await jobs.create(spec, record.creator, now + timedelta(days=1))
+                    await jobs.create(
+                        spec,
+                        f'agent:{record.agent}',
+                        now + timedelta(days=1),
+                    )
                 else:
-                    agent = _agent_name(record.creator, origin)
+                    agent = _agent_name(f'agent:{record.agent}', origin)
                     if agent is None:
                         continue
                     pending_turns.append(
                         _PendingTurn(
                             schedule_id=record.id,
                             agent=agent,
-                            channel=record.channel,
-                            chat=record.chat,
+                            channel=channel,
+                            chat=chat,
                             prompt=record.prompt,
                             origin=origin,
                         ),

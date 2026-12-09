@@ -14,7 +14,12 @@ from fastapi import FastAPI
 from pydantic import HttpUrl, JsonValue, SecretStr
 from sqlalchemy import func, update
 
-from app.contracts.channels import ChannelNotifierContract, ChannelReplyContract
+from app.contracts.channels import (
+    ChannelNotifierContract,
+    ChannelReplyContract,
+    MessageOptions,
+    SentMessage,
+)
 from app.contracts.jobs import (
     DelegatedTurn,
     DelegatedTurnError,
@@ -43,7 +48,7 @@ from app.features.jobs.exceptions import (
 )
 from app.features.jobs.schedules import ScheduleService, next_run
 from app.features.jobs.services import _summary
-from app.features.jobs.sources.sqlalchemy import AttemptRecord
+from app.features.jobs.sources.sqlalchemy import AgentRunAttemptRecord
 from app.features.mcp.config import MCP_SERVERS, MCPServerConfig, MCPServerConfigList
 from app.features.tools.jobs.config import JobsToolConfig
 from app.features.tools.jobs.tool import JobsParams, JobsTool, build_jobs
@@ -77,10 +82,28 @@ class Notes(ChannelNotifierContract):
 
     def __init__(self) -> None:
         self.sent = []
+        self.reactions = list[tuple[str, str, str, str]]()
 
     @override
-    async def notify(self, channel: str, chat: str, text: str) -> None:
+    async def notify(
+        self,
+        channel: str,
+        chat: str,
+        text: str,
+        options: MessageOptions | None = None,
+    ) -> SentMessage | None:
         self.sent.append((channel, chat, text))
+        return SentMessage(external_id=f'msg:{len(self.sent)}')
+
+    @override
+    async def react(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        emoji: str,
+    ) -> None:
+        self.reactions.append((channel, chat, message_id, emoji))
 
 
 def _schema() -> dict[str, JsonValue]:
@@ -162,8 +185,11 @@ class Harness:
         """Push a job's running attempt past its lease or deadline, then sweep."""
         async with self.database.transaction() as session:
             await session.execute(
-                update(AttemptRecord)
-                .where(AttemptRecord.job_id == job, AttemptRecord.status == 'running')
+                update(AgentRunAttemptRecord)
+                .where(
+                    AgentRunAttemptRecord.agent_run_id == job,
+                    AgentRunAttemptRecord.status == 'running',
+                )
                 .values(**values),
             )
         await self.jobs.sweep()
@@ -331,7 +357,7 @@ async def test_every_way_a_job_ends_tells_its_chat(database_url: str) -> None:
 
         slow = await h.create(executor, 'slow', origin=origin)
         await h.claim(executor)
-        await h.overdue(slow.id, deadline=func.now() - timedelta(seconds=1))
+        await h.overdue(slow.id, deadline_at=func.now() - timedelta(seconds=1))
 
         broken = await h.create(executor, 'broken', origin=origin)
         claimed = (await h.claim(executor)).json()
