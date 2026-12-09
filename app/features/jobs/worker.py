@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Callable
 from typing import Any
+from uuid import UUID
 
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
@@ -20,8 +21,8 @@ from app.contracts.jobs import JobOrigin, WorkerToolsContract
 from app.core.exceptions import AppError
 from lib.mcp import MCPError
 
-from .contracts import JobServiceContract
-from .entities import Job
+from .contracts import JobServiceContract, ScheduleServiceContract
+from .entities import Job, JobScope, ScheduleSpec
 
 PATH = '/v1/worker/mcp'
 NOTIFY = Tool(
@@ -31,6 +32,25 @@ NOTIFY = Tool(
         'type': 'object',
         'properties': {'text': {'type': 'string', 'minLength': 1, 'maxLength': 8000}},
         'required': ['text'],
+    },
+)
+SCHEDULES = Tool(
+    name='schedules',
+    description='Manage recurring schedules in the conversation this job came from.',
+    input_schema={
+        'type': 'object',
+        'properties': {
+            'action': {
+                'type': 'string',
+                'enum': ['create', 'list', 'update', 'delete'],
+            },
+            'id': {'type': 'string'},
+            'cron': {'type': 'string'},
+            'timezone': {'type': 'string'},
+            'prompt': {'type': 'string'},
+            'executor': {'type': 'string'},
+        },
+        'required': ['action'],
     },
 )
 
@@ -54,6 +74,7 @@ class WorkerMCP:
 
     service: Callable[[], JobServiceContract]
     tools: Callable[[], WorkerToolsContract | None]
+    schedules: Callable[[], ScheduleServiceContract | None]
     server: Server[Any]
     inner: ASGIApp
     task: asyncio.Task[None] | None
@@ -64,9 +85,11 @@ class WorkerMCP:
         self,
         service: Callable[[], JobServiceContract],
         tools: Callable[[], WorkerToolsContract | None] = lambda: None,
+        schedules: Callable[[], ScheduleServiceContract | None] = lambda: None,
     ) -> None:
         self.service = service
         self.tools = tools
+        self.schedules = schedules
         self.task = None
         self.stop = asyncio.Event()
         # NOTE: the low-level server, because each job token sees its own tool list
@@ -124,6 +147,12 @@ class WorkerMCP:
     ) -> ListToolsResult:
         _, job = await self._job(ctx)
         listed = [NOTIFY]
+        if (
+            job is not None
+            and job.origin_scope is not None
+            and self.schedules() is not None
+        ):
+            listed.append(SCHEDULES)
         if lent := self._lent(job):
             tools, origin = lent
             listed.extend(
@@ -133,9 +162,69 @@ class WorkerMCP:
                     input_schema=tool.input_schema,
                 )
                 for tool in await tools.list(origin)
-                if tool.name != NOTIFY.name
+                if tool.name not in {NOTIFY.name, SCHEDULES.name}
             )
         return ListToolsResult(tools=listed)
+
+    async def _call_schedules(
+        self,
+        job: Job,
+        arguments: dict[str, Any],
+    ) -> CallToolResult:
+        scheduler = self.schedules()
+        origin = job.origin_scope
+        if scheduler is None or origin is None:
+            return _text('schedules tool is unavailable for this job', error=True)
+        action = arguments.get('action')
+        scope = JobScope(
+            creator=f'agent:{origin.agent}',
+            channel=origin.channel,
+            chat=origin.chat,
+            executors=frozenset(job.executors),
+        )
+        if action == 'list':
+            rows = await scheduler.for_conversation(scope)
+            return _text(
+                '\n'.join(row.model_dump_json() for row in rows)
+                or 'No schedules in this conversation.',
+            )
+        if action == 'delete':
+            raw_id = arguments.get('id')
+            if not isinstance(raw_id, str):
+                return _text('delete needs a schedule id', error=True)
+            await scheduler.delete(scope, UUID(raw_id))
+            return _text(f'Deleted schedule {raw_id}.')
+        if action in ('create', 'update'):
+            cron = arguments.get('cron')
+            timezone = arguments.get('timezone')
+            prompt = arguments.get('prompt')
+            if not (
+                isinstance(cron, str)
+                and isinstance(timezone, str)
+                and isinstance(prompt, str)
+            ):
+                return _text(f'{action} needs cron, timezone and prompt', error=True)
+            raw_id = arguments.get('id')
+            schedule_id = UUID(raw_id) if isinstance(raw_id, str) else None
+            if action == 'update' and schedule_id is None:
+                return _text('update needs a schedule id', error=True)
+            executor = arguments.get('executor')
+            saved = await scheduler.save(
+                scope,
+                ScheduleSpec(
+                    cron=cron,
+                    timezone=timezone,
+                    kind='prompt' if isinstance(executor, str) else 'turn',
+                    prompt=prompt,
+                    executor=executor if isinstance(executor, str) else None,
+                    origin_scope=origin,
+                    timeout_s=job.timeout_s,
+                    max_attempts=job.max_attempts,
+                ),
+                id=schedule_id,
+            )
+            return _text(saved.model_dump_json())
+        return _text(f'unknown schedules action {action!r}', error=True)
 
     async def _call_tool(
         self,
@@ -151,6 +240,8 @@ class WorkerMCP:
                     return _text('text must be 1 to 8000 characters', error=True)
                 await self.service().notify(token, text)
                 return _text('sent')
+            if params.name == SCHEDULES.name and job is not None:
+                return await self._call_schedules(job, arguments)
             if lent := self._lent(job):
                 tools, origin = lent
                 return _text(await tools.call(origin, params.name, arguments))

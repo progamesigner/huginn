@@ -1,13 +1,20 @@
+import hashlib
+import hmac
+import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.features.triggers.config import TriggerConfig
-from app.features.triggers.sources.sqlalchemy import TriggerDelivery
+from app.features.triggers.sources.sqlalchemy import (
+    TriggerCallbackRecord,
+    TriggerDelivery,
+    TriggerWebhookRecord,
+)
 
 
 @dataclass(frozen=True)
@@ -55,6 +62,112 @@ class DeliveryRepository:
             )
             .on_conflict_do_nothing(),
         )
+
+    async def accept_webhook(
+        self,
+        id: UUID,
+        webhook_id: UUID,
+        token: str,
+        delivery: UUID,
+        digest: str,
+        prompt: str,
+        now: datetime,
+    ) -> str:
+        record = await self.session.scalar(
+            select(TriggerWebhookRecord).where(TriggerWebhookRecord.id == webhook_id),
+        )
+        if record is None or record.status != 'active':
+            return 'not_found'
+        expected = record.secret_token_hash
+        presented = hashlib.sha256(token.encode()).digest()
+        if not token or not hmac.compare_digest(presented, expected):
+            return 'unauthorized'
+        row = (
+            await self.session.execute(
+                text(
+                    'SELECT channel, chat_id FROM public.conversation WHERE id = :id',
+                ),
+                {'id': record.conversation_id},
+            )
+        ).one_or_none()
+        if row is None:
+            return 'not_found'
+        await self.session.execute(
+            insert(TriggerDelivery)
+            .values(
+                id=id,
+                trigger_name=f'webhook:{record.name}',
+                delivery=delivery,
+                digest=digest,
+                agent=record.agent,
+                channel=str(row.channel),
+                chat=str(row.chat_id),
+                session_mode=record.session_mode,
+                prompt=prompt,
+                due=now,
+                failures=0,
+            )
+            .on_conflict_do_nothing(),
+        )
+        return 'accepted'
+
+    async def accept_callback(
+        self,
+        id: UUID,
+        token: str,
+        delivery: UUID,
+        digest: str,
+        prompt: str,
+        now: datetime,
+    ) -> str:
+        token_hash = hashlib.sha256(token.encode()).digest()
+        record = await self.session.scalar(
+            select(TriggerCallbackRecord)
+            .where(TriggerCallbackRecord.token_hash == token_hash)
+            .with_for_update(),
+        )
+        if (
+            record is None
+            or record.revoked_at is not None
+            or record.expires_at <= now
+            or record.use_count >= record.max_uses
+        ):
+            return 'not_found'
+        row = (
+            await self.session.execute(
+                text(
+                    'SELECT channel, chat_id FROM public.conversation WHERE id = :id',
+                ),
+                {'id': record.conversation_id},
+            )
+        ).one_or_none()
+        if row is None:
+            return 'not_found'
+        record.use_count += 1
+        full_prompt = prompt
+        if isinstance(record.context, dict) and record.context:
+            full_prompt = (
+                f'{prompt}\n\nCallback context:\n'
+                f'{json.dumps(record.context, ensure_ascii=False)}'
+            )
+        await self.session.execute(
+            insert(TriggerDelivery)
+            .values(
+                id=id,
+                trigger_name=f'callback:{record.id}',
+                delivery=delivery,
+                digest=digest,
+                agent=record.agent,
+                channel=str(row.channel),
+                chat=str(row.chat_id),
+                session_mode='shared',
+                prompt=full_prompt,
+                due=now,
+                failures=0,
+            )
+            .on_conflict_do_nothing(),
+        )
+        return 'accepted'
 
     async def claim_due(
         self,

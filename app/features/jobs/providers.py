@@ -118,6 +118,11 @@ class JobProvider(ProviderContract):
                     if c.bound(WorkerToolsContract)
                     else None
                 ),
+                lambda: (
+                    c.resolve(ScheduleServiceContract)
+                    if c.bound(ScheduleServiceContract)
+                    else None
+                ),
             ),
             shared=True,
             eager=True,

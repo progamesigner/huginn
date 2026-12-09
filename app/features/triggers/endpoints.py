@@ -129,3 +129,75 @@ async def generic_trigger(
             Provide(ClockContract)(request).now(),
         )
     return Response(status_code=202)
+
+
+@router.post('/v1/webhooks/{webhook_id}', status_code=202)
+async def anonymous_webhook(
+    webhook_id: UUID,
+    request: Request,
+) -> Response:
+    token = (
+        request.headers.get('x-webhook-token')
+        or request.query_params.get('token')
+        or _bearer(request)
+    ).strip()
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > _MAX_BODY:
+            return Response(status_code=413)
+        body.extend(chunk)
+    prompt = _generic_prompt(bytes(body))
+    idempotency = request.headers.get('idempotency-key', '').strip()
+    guid = Provide(GUIDContract)(request)
+    delivery = (
+        uuid5(_GENERIC_NAMESPACE, f'webhook:{webhook_id}:{idempotency}')
+        if idempotency
+        else guid.generate()
+    )
+    async with Provide(DatabaseContract)(request).transaction() as session:
+        outcome = await DeliveryRepository(session).accept_webhook(
+            guid.generate(),
+            webhook_id,
+            token,
+            delivery,
+            hashlib.sha256(body).hexdigest(),
+            prompt,
+            Provide(ClockContract)(request).now(),
+        )
+    if outcome == 'unauthorized':
+        raise UnauthorizedError('Invalid webhook token')
+    if outcome != 'accepted':
+        return Response(status_code=404)
+    return Response(status_code=202)
+
+
+@router.post('/v1/callbacks/{token}', status_code=202)
+async def dynamic_callback(
+    token: str,
+    request: Request,
+) -> Response:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > _MAX_BODY:
+            return Response(status_code=413)
+        body.extend(chunk)
+    prompt = _generic_prompt(bytes(body))
+    idempotency = request.headers.get('idempotency-key', '').strip()
+    guid = Provide(GUIDContract)(request)
+    delivery = (
+        uuid5(_GENERIC_NAMESPACE, f'callback:{idempotency}')
+        if idempotency
+        else guid.generate()
+    )
+    async with Provide(DatabaseContract)(request).transaction() as session:
+        outcome = await DeliveryRepository(session).accept_callback(
+            guid.generate(),
+            token,
+            delivery,
+            hashlib.sha256(body).hexdigest(),
+            prompt,
+            Provide(ClockContract)(request).now(),
+        )
+    if outcome != 'accepted':
+        return Response(status_code=404)
+    return Response(status_code=202)
