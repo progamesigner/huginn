@@ -18,9 +18,7 @@ def upgrade() -> None:
         sa.Column('conversation_id', GUID(), nullable=False),
         sa.Column('account_id', GUID(), nullable=True),
         sa.Column('agent', sa.Text(), nullable=False),
-        sa.Column('mode', sa.Text(), nullable=False, server_default=sa.text("'cron'")),
-        sa.Column('cron', sa.Text(), nullable=True),
-        sa.Column('run_at_local', sa.DateTime(timezone=False), nullable=True),
+        sa.Column('cron', sa.Text(), nullable=False),
         sa.Column('time_zone', sa.Text(), nullable=False),
         sa.Column('next_run_at', Timestamp(), nullable=True),
         sa.Column('max_runs', sa.Integer(), nullable=True),
@@ -56,17 +54,8 @@ def upgrade() -> None:
             ondelete='SET NULL',
         ),
         sa.CheckConstraint(
-            "mode IN ('cron', 'once')",
-            name='ck_trigger_schedule_mode_known',
-        ),
-        sa.CheckConstraint(
             "status IN ('active', 'cancelled', 'completed', 'paused')",
             name='ck_trigger_schedule_status_known',
-        ),
-        sa.CheckConstraint(
-            "(mode = 'cron' AND cron IS NOT NULL AND run_at_local IS NULL) OR "
-            "(mode = 'once' AND run_at_local IS NOT NULL AND cron IS NULL)",
-            name='ck_trigger_schedule_mode_fields',
         ),
         sa.CheckConstraint(
             'max_runs IS NULL OR run_count <= max_runs',

@@ -5,7 +5,6 @@ from uuid import UUID
 from pydantic import JsonValue
 from sqlalchemy import (
     CheckConstraint,
-    DateTime,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -22,7 +21,6 @@ from app.core.records import AppRecord, TimestampRecordMixin
 from app.features.jobs.entities import ATTEMPT_STATUSES, JOB_NOTIFY, JOB_STATUSES
 from lib.database import Timestamp
 
-_SCHEDULE_MODES = ('cron', 'once')
 _SCHEDULE_STATUSES = ('active', 'cancelled', 'completed', 'paused')
 _RUN_RUNTIME_KINDS = ('api', 'runner')
 _RUN_KINDS = ('background', 'subagent', 'turn')
@@ -150,13 +148,7 @@ class TriggerScheduleRecord(TimestampRecordMixin, AppRecord):
             ['identity_account.id'],
             ondelete='SET NULL',
         ),
-        CheckConstraint(column('mode').in_(_SCHEDULE_MODES), name='mode_known'),
         CheckConstraint(column('status').in_(_SCHEDULE_STATUSES), name='status_known'),
-        CheckConstraint(
-            "(mode = 'cron' AND cron IS NOT NULL AND run_at_local IS NULL) OR "
-            "(mode = 'once' AND run_at_local IS NOT NULL AND cron IS NULL)",
-            name='mode_fields',
-        ),
         CheckConstraint(
             'max_runs IS NULL OR run_count <= max_runs',
             name='run_count_bounds',
@@ -172,14 +164,7 @@ class TriggerScheduleRecord(TimestampRecordMixin, AppRecord):
     conversation_id: Mapped[UUID]
     account_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     agent: Mapped[str]
-    mode: Mapped[Annotated[str, mapped_column(server_default=text("'cron'"))]]
-    cron: Mapped[Annotated[str | None, mapped_column(default=None)]]
-    run_at_local: Mapped[
-        Annotated[
-            datetime | None,
-            mapped_column(DateTime(timezone=False), default=None),
-        ]
-    ]
+    cron: Mapped[str]
     time_zone: Mapped[str]
     next_run_at: Mapped[
         Annotated[datetime | None, mapped_column(Timestamp(), default=None)]
