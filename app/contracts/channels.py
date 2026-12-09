@@ -15,6 +15,74 @@ ATTACHMENT_LIMITS = MappingProxyType(
 )
 type ToolPhase = Literal['started', 'finished', 'failed']
 type TurnEnding = Literal['complete', 'timeout', 'exhausted']
+type BlockKind = Literal[
+    'collapsible',
+    'kv_list',
+    'table',
+    'code',
+    'diff',
+    'callout',
+    'spoiler',
+    'custom',
+]
+type CalloutTone = Literal['info', 'warning', 'error', 'success']
+type ActionKind = Literal['decision', 'link', 'copy']
+type ActionStyle = Literal['default', 'primary', 'danger']
+type MessageUrgency = Literal['silent', 'normal', 'urgent']
+
+
+class SentMessage(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+
+    external_id: str
+
+
+class ChannelCapabilities(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+
+    inline_buttons: bool = False
+    url_buttons: bool = False
+    copy_buttons: bool = False
+    collapsible_quotes: bool = False
+    spoilers: bool = False
+    reactions: bool = False
+    silent_delivery: bool = False
+    protect_content: bool = False
+    max_buttons_per_row: int = 3
+    max_message_length: int = 4096
+
+
+class ContentBlock(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+
+    kind: BlockKind
+    title: str | None = None
+    body: str = ''
+    tone: CalloutTone | None = None
+    language: str | None = None
+    items: tuple[tuple[str, str], ...] = ()
+    headers: tuple[str, ...] = ()
+    rows: tuple[tuple[str, ...], ...] = ()
+    fallback_markdown: str | None = None
+
+
+class ActionButton(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+
+    label: str
+    kind: ActionKind
+    value: str
+    style: ActionStyle = 'default'
+
+
+class MessageOptions(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+
+    urgency: MessageUrgency = 'normal'
+    sensitive: bool = False
+    blocks: tuple[ContentBlock, ...] = ()
+    actions: tuple[ActionButton, ...] = ()
+    reply_to: str | None = None
 
 
 class InboundAttachment(BaseModel):
@@ -64,6 +132,8 @@ class InboundMessage(BaseModel):
     command: InboundCommand | None = None
     user: str | None = None
     private: bool = False
+    reply_to: str | None = None
+    reply_text: str | None = None
 
 
 class ChannelMessageHandlerContract(ABC):
@@ -142,4 +212,19 @@ class ChannelNotifierContract(ABC):
     """Start a message in a chat, unprompted, rather than answer one."""
 
     @abstractmethod
-    async def notify(self, channel: str, chat: str, text: str) -> None: ...
+    async def notify(
+        self,
+        channel: str,
+        chat: str,
+        text: str,
+        options: MessageOptions | None = None,
+    ) -> SentMessage | None: ...
+
+    @abstractmethod
+    async def react(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        emoji: str,
+    ) -> None: ...
