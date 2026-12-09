@@ -10,6 +10,7 @@ from app.contracts.jobs import Executor
 from app.core.config.providers import decision_providers, llm_providers
 from app.core.config.registry import HuginnConfig, SectionSpec
 from app.core.config.schema import ConfigValue
+from app.core.config.types import BindingExpr, DurationSeconds
 from lib.decision import MAX_CHOICES
 from lib.llm import ModelRef
 
@@ -39,18 +40,10 @@ class DefaultsConfig(ConfigValue):
     router_instructions: Annotated[str | None, Field(min_length=1)] = None
     max_completion_tokens: Annotated[int | None, Field(gt=0)] = None
     max_iterations: Annotated[int | None, Field(gt=0)] = None
-    turn_timeout: Annotated[float | None, Field(gt=0)] = None
+    turn_timeout: Annotated[DurationSeconds | None, Field()] = None
 
 
-type BindingSource = Literal[
-    'account',
-    'actor',
-    'agent',
-    'channel',
-    'chat',
-    'handle',
-    'memory_scope',
-]
+type BindingSource = BindingExpr
 
 
 class InjectionConfig(ConfigValue):
@@ -143,14 +136,29 @@ class DefaultRuntimeConfig(ConfigValue):
     kind: Annotated[Literal['default'], Field()] = 'default'
 
 
+class ApiRuntimeConfig(ConfigValue):
+    kind: Annotated[Literal['api'], Field()]
+    provider: Annotated[str | None, Field()] = None
+    model: Annotated[str | None, Field()] = None
+    max_completion_tokens: Annotated[int | None, Field(gt=0)] = None
+    max_iterations: Annotated[int | None, Field(gt=0)] = None
+    turn_timeout: Annotated[DurationSeconds | None, Field()] = None
+    tool_timeout: Annotated[DurationSeconds | None, Field()] = None
+
+
 class RunnerRuntimeConfig(ConfigValue):
     kind: Annotated[Literal['runner'], Field()]
-    # NOTE: the turn runs there as a job; Huginn's own model and tools are not used
-    executor: Annotated[Executor, Field()]
+    executors: Annotated[tuple[Executor, ...], Field(min_length=1)]
+    claim_timeout: Annotated[DurationSeconds, Field()] = 45.0
+    turn_timeout: Annotated[DurationSeconds | None, Field()] = None
+
+    @property
+    def executor(self) -> Executor:
+        return self.executors[0]
 
 
 type RuntimeConfig = Annotated[
-    DefaultRuntimeConfig | RunnerRuntimeConfig,
+    DefaultRuntimeConfig | ApiRuntimeConfig | RunnerRuntimeConfig,
     Field(discriminator='kind'),
 ]
 
@@ -161,8 +169,8 @@ class AgentConfig(ConfigValue):
     provider: Annotated[str | None, Field()] = None
     max_completion_tokens: Annotated[int | None, Field(gt=0)] = None
     max_iterations: Annotated[int | None, Field(gt=0)] = None
-    turn_timeout: Annotated[float | None, Field(gt=0)] = None
-    tool_timeout: Annotated[float | None, Field(gt=0)] = None
+    turn_timeout: Annotated[DurationSeconds | None, Field()] = None
+    tool_timeout: Annotated[DurationSeconds | None, Field()] = None
     instructions: Annotated[str | None, Field()] = None
     instructions_file: Annotated[str | None, Field()] = None
     tools: Annotated[tuple[ToolRef, ...], Field()] = ()
@@ -177,6 +185,7 @@ class AgentConfig(ConfigValue):
     runtime: Annotated[RuntimeConfig, Field()] = Field(
         default_factory=DefaultRuntimeConfig,
     )
+    fallback: Annotated[RuntimeConfig | None, Field()] = None
 
 
 class AgentConfigList(RootModel[dict[str, AgentConfig]]):
@@ -214,8 +223,39 @@ def _validate_agents(config: HuginnConfig) -> None:
                 f'{base}: exactly one of instructions/instructions_file is required',
             )
 
+        if isinstance(agent.runtime, RunnerRuntimeConfig):
+            if isinstance(agent.fallback, (DefaultRuntimeConfig, ApiRuntimeConfig)):
+                fb_provider = (
+                    agent.fallback.provider
+                    if isinstance(agent.fallback, ApiRuntimeConfig)
+                    else agent.provider
+                )
+                fb_model = (
+                    agent.fallback.model
+                    if isinstance(agent.fallback, ApiRuntimeConfig)
+                    else agent.model
+                )
+                try:
+                    ref = resolve_selection(fb_provider, fb_model, defaults)
+                except MissingModelError as error:
+                    raise MissingModelError(f'{base}.fallback: {error}') from error
+                validate_selection(config, f'{base}.fallback', ref)
+            continue
+
+        runtime_provider = (
+            agent.runtime.provider
+            if isinstance(agent.runtime, ApiRuntimeConfig)
+            else None
+        )
+        runtime_model = (
+            agent.runtime.model if isinstance(agent.runtime, ApiRuntimeConfig) else None
+        )
         try:
-            ref = resolve_selection(agent.provider, agent.model, defaults)
+            ref = resolve_selection(
+                runtime_provider or agent.provider,
+                runtime_model or agent.model,
+                defaults,
+            )
         except MissingModelError as error:
             raise MissingModelError(f'{base}.model: {error}') from error
 

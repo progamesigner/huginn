@@ -4,6 +4,7 @@ from pydantic import BaseModel
 
 from app.contracts.channels import ChannelNotifierContract
 from app.contracts.jobs import ScheduledTurnContract, WorkerToolsContract
+from app.core.config.limits import LIMITS
 from app.core.config.providers import PROVIDERS
 from app.core.config.registry import HuginnConfig, SectionSpec
 from app.core.providers.config import ConfigProvider
@@ -120,6 +121,7 @@ class CoreContributions(ProviderContract):
     @override
     def __call__(self, container: ContainerContract) -> None:
         _section(container, PROVIDERS)
+        _section(container, LIMITS)
 
 
 class AgentContributions(ProviderContract):

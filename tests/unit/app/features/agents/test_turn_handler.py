@@ -1071,7 +1071,7 @@ class FakeDelegate(TurnDelegateContract):
 
 
 def delegated_handler(store: FakeStore, delegate: FakeDelegate) -> TurnHandler:
-    runtime = RunnerRuntimeConfig(kind='runner', executor='dev-codex')
+    runtime = RunnerRuntimeConfig(kind='runner', executors=('dev-codex',))
     agent = agents()['scout'].model_copy(
         update={'runtime': runtime, 'turn_timeout': 60},
     )

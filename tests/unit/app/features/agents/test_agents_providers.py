@@ -118,6 +118,7 @@ def test_section_contributions_add_up_to_their_own_sections() -> None:
         'assets',
         'channels',
         'defaults',
+        'limits',
         'providers',
         'transcription',
     }

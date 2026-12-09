@@ -12,11 +12,12 @@ from app.core.config.registry import HuginnConfig, SectionSpec
 
 
 def _type(value: object) -> str:
-    # NOTE: a provider without a type is an llm one, so configs written before
-    # decision providers existed read unchanged
-    found = (
-        value.get('type') if isinstance(value, dict) else getattr(value, 'type', None)
-    )
+    # NOTE: supports both v1 (type: decision) and v2 (kind: decision) discriminators
+    if isinstance(value, dict):
+        if value.get('kind') == 'decision' or value.get('type') == 'decision':
+            return 'decision'
+        return 'llm'
+    found = getattr(value, 'type', None)
     return 'llm' if found is None else str(found)
 
 

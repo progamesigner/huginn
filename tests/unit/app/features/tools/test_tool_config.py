@@ -1,8 +1,7 @@
-from typing import Annotated, cast, override
+from typing import Annotated, override
 
 from pydantic import Field
 
-from app.features.agents.config import BindingSource
 from app.features.agents.contracts import ToolOutput, ToolParams, TypedTool
 from app.features.tools.config import _check_bindings, _check_overlay
 from app.features.tools.registry import ToolKind, ToolRegistry
@@ -80,7 +79,7 @@ def test_check_bindings_accepts_known_parameter() -> None:
             _registry(),
             'search',
             {},
-            cast(dict[str, BindingSource], {'query': 'actor'}),
+            {'query': 'actor'},
         )
         is None
     )
@@ -91,7 +90,7 @@ def test_check_bindings_rejects_unknown_parameter() -> None:
         _registry(),
         'search',
         {},
-        cast(dict[str, BindingSource], {'bogus': 'actor'}),
+        {'bogus': 'actor'},
     )
 
     assert problem is not None
@@ -103,7 +102,7 @@ def test_check_bindings_rejects_parameter_default_overlap() -> None:
         _registry(),
         'search',
         {'query': 'visible'},
-        cast(dict[str, BindingSource], {'query': 'actor'}),
+        {'query': 'actor'},
     )
 
     assert problem is not None
