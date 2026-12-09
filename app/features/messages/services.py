@@ -199,9 +199,15 @@ class ChatService:
                             handle=principal.handle
                             if isinstance(principal, LinkedPrincipal)
                             else None,
+                            display_name=principal.display_name
+                            if isinstance(principal, LinkedPrincipal)
+                            else None,
                             memory_scope=principal.memory_scope
                             if isinstance(principal, LinkedPrincipal)
                             else None,
+                            bindings=principal.bindings
+                            if isinstance(principal, LinkedPrincipal)
+                            else (),
                             attachments=carried,
                         ),
                     ),

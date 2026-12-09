@@ -3,12 +3,14 @@ from typing import Annotated
 from uuid import UUID
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     ForeignKey,
     Index,
     UniqueConstraint,
     column,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -19,17 +21,27 @@ _KINDS = ('audio', 'document', 'image', 'video')
 
 
 class BlobRecord(AppRecord):
-    __tablename__ = 'blobs'
+    __tablename__ = 'blob'
     __table_args__ = (
         UniqueConstraint('sha256'),
         CheckConstraint(column('kind').in_(_KINDS), name='kind_known'),
-        Index('ix_blobs_expires_at', 'expires_at'),
+        CheckConstraint('size_bytes > 0', name='size_positive'),
+        CheckConstraint(
+            'num_nonnulls(data, storage_key) = 1',
+            name='single_storage_backend',
+        ),
+        Index(
+            'ix_blob_expires_at',
+            'expires_at',
+            postgresql_where=text('expires_at IS NOT NULL'),
+        ),
     )
 
     sha256: Mapped[str]
     mime: Mapped[str]
-    size: Mapped[int]
-    data: Mapped[bytes]
+    size_bytes: Mapped[Annotated[int, mapped_column(BigInteger())]]
+    data: Mapped[Annotated[bytes | None, mapped_column(default=None)]]
+    storage_key: Mapped[Annotated[str | None, mapped_column(default=None)]]
     kind: Mapped[str]
     filename: Mapped[Annotated[str | None, mapped_column(default=None)]]
     expires_at: Mapped[
@@ -40,8 +52,11 @@ class BlobRecord(AppRecord):
 
 # NOTE: blobs are shared by content, so who may fetch one cannot live on the row itself
 class BlobGrantRecord(AppRecord):
-    __tablename__ = 'blob_grants'
-    __table_args__ = (UniqueConstraint('blob_id', 'owner'),)
+    __tablename__ = 'blob_grant'
+    __table_args__ = (
+        UniqueConstraint('blob_id', 'owner'),
+        Index('ix_blob_grant_owner', 'owner'),
+    )
 
     blob_id: Mapped[
         Annotated[

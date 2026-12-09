@@ -47,7 +47,7 @@ async def test_invite_stores_only_keyed_digest(session: AsyncSession) -> None:
     record = (
         await session.execute(
             select(IdentityLinkInviteRecord).where(
-                IdentityLinkInviteRecord.user_id == user.id,
+                IdentityLinkInviteRecord.account_id == user.id,
             ),
         )
     ).scalar_one()

@@ -1,10 +1,11 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import cast
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import or_, select, text
+from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.features.identities.entities import (
@@ -17,6 +18,8 @@ from app.features.identities.entities import (
 from app.features.identities.sources.sqlalchemy import (
     ExternalIdentityRecord,
     IdentityAuditEventRecord,
+    IdentityBindingRecord,
+    IdentityInviteBindingRecord,
     IdentityLinkInviteRecord,
     UserRecord,
 )
@@ -24,13 +27,27 @@ from app.features.identities.validation import normalize_handle, validate_scope
 from lib.guid import GUIDContract
 from lib.temporal import ClockContract
 
+_MUNINN_SERVICE = 'muninn'
+_MUNINN_KEY = 'user'
 
-def _to_user(record: UserRecord) -> User:
+
+def _muninn_scope(bindings: Sequence[tuple[str, str, str]]) -> str | None:
+    for service, key, value in bindings:
+        if service == _MUNINN_SERVICE and key == _MUNINN_KEY:
+            return value
+    return None
+
+
+def _to_user(
+    record: UserRecord,
+    bindings: tuple[tuple[str, str, str], ...] = (),
+) -> User:
     return User(
         id=record.id,
         handle=record.handle,
         display_name=record.display_name,
-        memory_scope=record.memory_scope,
+        memory_scope=_muninn_scope(bindings),
+        bindings=bindings,
         created_at=record.created_at,
         updated_at=record.updated_at,
     )
@@ -39,7 +56,7 @@ def _to_user(record: UserRecord) -> User:
 def _to_external(record: ExternalIdentityRecord) -> ExternalIdentity:
     return ExternalIdentity(
         id=record.id,
-        user_id=record.user_id,
+        user_id=record.account_id,
         provider=record.provider,
         realm=record.realm,
         external_user_id=record.external_user_id,
@@ -55,8 +72,8 @@ def _to_audit(record: IdentityAuditEventRecord) -> IdentityAuditEvent:
         event_type=record.event_type,
         provider=record.provider,
         realm=record.realm,
-        user_id=record.user_id,
-        external_identity_id=record.external_identity_id,
+        user_id=record.account_id,
+        external_identity_id=record.identity_link_id,
         metadata=cast(Mapping[str, JsonValue], record.metadata_),
         occurred_at=record.occurred_at,
     )
@@ -64,12 +81,13 @@ def _to_audit(record: IdentityAuditEventRecord) -> IdentityAuditEvent:
 
 def _to_invite(
     record: IdentityLinkInviteRecord,
+    memory_scope: str | None = None,
 ) -> IdentityLinkInvite:
     return IdentityLinkInvite(
         id=record.id,
-        user_id=record.user_id,
+        user_id=record.account_id,
         kind=record.kind,
-        memory_scope=record.memory_scope,
+        memory_scope=memory_scope,
         reserved_handle=record.reserved_handle,
         pending_external_user_id=record.pending_external_user_id,
         provider=record.provider,
@@ -97,10 +115,97 @@ class IdentityRepository:
         await self.session.execute(text('SELECT pg_advisory_xact_lock(726451201)'))
 
     async def namespace_taken(self, value: str) -> bool:
-        query = select(UserRecord.id).where(
-            or_(UserRecord.handle == value, UserRecord.memory_scope == value),
+        handle_hit = (
+            await self.session.execute(
+                select(UserRecord.id).where(UserRecord.handle == value),
+            )
+        ).first()
+        if handle_hit is not None:
+            return True
+        binding_hit = (
+            await self.session.execute(
+                select(IdentityBindingRecord.id).where(
+                    IdentityBindingRecord.service == _MUNINN_SERVICE,
+                    IdentityBindingRecord.scope_key == _MUNINN_KEY,
+                    IdentityBindingRecord.scope_value == value,
+                ),
+            )
+        ).first()
+        return binding_hit is not None
+
+    async def list_bindings(
+        self,
+        account_id: UUID,
+    ) -> tuple[tuple[str, str, str], ...]:
+        rows = (
+            await self.session.execute(
+                select(
+                    IdentityBindingRecord.service,
+                    IdentityBindingRecord.scope_key,
+                    IdentityBindingRecord.scope_value,
+                )
+                .where(IdentityBindingRecord.account_id == account_id)
+                .order_by(
+                    IdentityBindingRecord.service,
+                    IdentityBindingRecord.scope_key,
+                ),
+            )
+        ).all()
+        return tuple(
+            (str(row.service), str(row.scope_key), str(row.scope_value)) for row in rows
         )
-        return (await self.session.execute(query)).first() is not None
+
+    async def set_binding(
+        self,
+        account_id: UUID,
+        service: str,
+        scope_key: str,
+        scope_value: str,
+        *,
+        is_exclusive: bool = True,
+        approved_by: str = 'operator',
+    ) -> None:
+        now = self.clock.now()
+        stmt = (
+            insert(IdentityBindingRecord)
+            .values(
+                id=self.guid.generate(),
+                account_id=account_id,
+                service=service,
+                scope_key=scope_key,
+                scope_value=scope_value,
+                is_exclusive=is_exclusive,
+                approved_by=approved_by,
+                created_at=now,
+                updated_at=now,
+            )
+            .on_conflict_do_update(
+                index_elements=[
+                    IdentityBindingRecord.account_id,
+                    IdentityBindingRecord.service,
+                    IdentityBindingRecord.scope_key,
+                ],
+                set_={
+                    'scope_value': scope_value,
+                    'is_exclusive': is_exclusive,
+                    'approved_by': approved_by,
+                    'updated_at': now,
+                },
+            )
+        )
+        await self.session.execute(stmt)
+        await self.session.flush()
+
+    async def _invite_muninn_scope(self, invite_id: UUID) -> str | None:
+        return (
+            await self.session.execute(
+                select(IdentityInviteBindingRecord.scope_value).where(
+                    IdentityInviteBindingRecord.invite_id == invite_id,
+                    IdentityInviteBindingRecord.service == _MUNINN_SERVICE,
+                    IdentityInviteBindingRecord.scope_key == _MUNINN_KEY,
+                ),
+            )
+        ).scalar_one_or_none()
 
     async def create_user(
         self,
@@ -109,17 +214,27 @@ class IdentityRepository:
         *,
         memory_scope: str | None = None,
         registration_invite_id: UUID | None = None,
+        approved_by: str = 'operator',
     ) -> User:
         normalized = normalize_handle(handle)
         scope = validate_scope(memory_scope or normalized)
         await self.namespace_lock()
         if await self.namespace_taken(scope) or await self.namespace_taken(normalized):
             raise ValueError('handle or memory scope is already owned')
-        pending = select(IdentityLinkInviteRecord.id).where(
-            IdentityLinkInviteRecord.memory_scope.in_({scope, normalized}),
-            IdentityLinkInviteRecord.consumed_at.is_(None),
-            IdentityLinkInviteRecord.revoked_at.is_(None),
-            IdentityLinkInviteRecord.expires_at > self.clock.now(),
+        pending = (
+            select(IdentityLinkInviteRecord.id)
+            .join(
+                IdentityInviteBindingRecord,
+                IdentityInviteBindingRecord.invite_id == IdentityLinkInviteRecord.id,
+            )
+            .where(
+                IdentityInviteBindingRecord.service == _MUNINN_SERVICE,
+                IdentityInviteBindingRecord.scope_key == _MUNINN_KEY,
+                IdentityInviteBindingRecord.scope_value.in_({scope, normalized}),
+                IdentityLinkInviteRecord.consumed_at.is_(None),
+                IdentityLinkInviteRecord.revoked_at.is_(None),
+                IdentityLinkInviteRecord.expires_at > self.clock.now(),
+            )
         )
         if registration_invite_id is not None:
             pending = pending.where(
@@ -131,19 +246,29 @@ class IdentityRepository:
         record = UserRecord(
             id=self.guid.generate(),
             handle=normalized,
-            memory_scope=scope,
             display_name=display_name,
             created_at=now,
             updated_at=now,
         )
         self.session.add(record)
         await self.session.flush()
-        return _to_user(record)
+        await self.set_binding(
+            record.id,
+            _MUNINN_SERVICE,
+            _MUNINN_KEY,
+            scope,
+            is_exclusive=True,
+            approved_by=approved_by,
+        )
+        bindings = await self.list_bindings(record.id)
+        return _to_user(record, bindings)
 
     async def find_user(self, handle: str) -> User | None:
         query = select(UserRecord).where(UserRecord.handle == handle.strip().lower())
         record = (await self.session.execute(query)).scalar_one_or_none()
-        return _to_user(record) if record else None
+        if record is None:
+            return None
+        return _to_user(record, await self.list_bindings(record.id))
 
     async def find_linked(
         self,
@@ -153,13 +278,12 @@ class IdentityRepository:
     ) -> LinkedPrincipal | None:
         query = (
             select(
-                ExternalIdentityRecord.user_id,
+                ExternalIdentityRecord.account_id,
                 ExternalIdentityRecord.id,
                 UserRecord.handle,
-                UserRecord.memory_scope,
                 UserRecord.display_name,
             )
-            .join(UserRecord, UserRecord.id == ExternalIdentityRecord.user_id)
+            .join(UserRecord, UserRecord.id == ExternalIdentityRecord.account_id)
             .where(
                 ExternalIdentityRecord.provider == provider,
                 ExternalIdentityRecord.realm == realm,
@@ -167,16 +291,16 @@ class IdentityRepository:
             )
         )
         row = (await self.session.execute(query)).one_or_none()
-        return (
-            None
-            if row is None
-            else LinkedPrincipal(
-                user_id=row.user_id,
-                external_identity_id=row.id,
-                handle=row.handle,
-                memory_scope=row.memory_scope,
-                display_name=row.display_name,
-            )
+        if row is None:
+            return None
+        bindings = await self.list_bindings(row.account_id)
+        return LinkedPrincipal(
+            user_id=row.account_id,
+            external_identity_id=row.id,
+            handle=row.handle,
+            memory_scope=_muninn_scope(bindings),
+            bindings=bindings,
+            display_name=row.display_name,
         )
 
     async def find_external(
@@ -196,7 +320,7 @@ class IdentityRepository:
     async def list_external(self, user_id: UUID) -> tuple[ExternalIdentity, ...]:
         query = (
             select(ExternalIdentityRecord)
-            .where(ExternalIdentityRecord.user_id == user_id)
+            .where(ExternalIdentityRecord.account_id == user_id)
             .order_by(
                 ExternalIdentityRecord.provider,
                 ExternalIdentityRecord.realm,
@@ -216,7 +340,7 @@ class IdentityRepository:
     ) -> ExternalIdentity:
         record = ExternalIdentityRecord(
             id=self.guid.generate(),
-            user_id=user_id,
+            account_id=user_id,
             provider=provider,
             realm=realm,
             external_user_id=external_user_id,
@@ -249,8 +373,8 @@ class IdentityRepository:
             event_type=event_type,
             provider=provider,
             realm=realm,
-            user_id=user_id,
-            external_identity_id=external_identity_id,
+            account_id=user_id,
+            identity_link_id=external_identity_id,
             metadata_=dict(metadata or {}),
         )
         self.session.add(record)
@@ -268,7 +392,7 @@ class IdentityRepository:
     ) -> IdentityLinkInvite:
         record = IdentityLinkInviteRecord(
             id=self.guid.generate(),
-            user_id=user_id,
+            account_id=user_id,
             provider=provider,
             realm=realm,
             token_digest=token_digest,
@@ -286,7 +410,9 @@ class IdentityRepository:
             .with_for_update()
         )
         record = (await self.session.execute(query)).scalar_one_or_none()
-        return _to_invite(record) if record else None
+        if record is None:
+            return None
+        return _to_invite(record, await self._invite_muninn_scope(record.id))
 
     async def lock_invite_by_id(self, invite_id: UUID) -> IdentityLinkInvite | None:
         query = (
@@ -295,7 +421,9 @@ class IdentityRepository:
             .with_for_update()
         )
         record = (await self.session.execute(query)).scalar_one_or_none()
-        return _to_invite(record) if record else None
+        if record is None:
+            return None
+        return _to_invite(record, await self._invite_muninn_scope(record.id))
 
     async def consume_invite(
         self,
@@ -307,7 +435,7 @@ class IdentityRepository:
             return None
         record.consumed_at = consumed_at
         await self.session.flush()
-        return _to_invite(record)
+        return _to_invite(record, await self._invite_muninn_scope(record.id))
 
     async def revoke_invite(
         self,
@@ -319,7 +447,7 @@ class IdentityRepository:
             return None
         record.revoked_at = revoked_at
         await self.session.flush()
-        return _to_invite(record)
+        return _to_invite(record, await self._invite_muninn_scope(record.id))
 
     async def stage_registration(self, invite_id: UUID, external: str) -> None:
         record = await self.session.get(IdentityLinkInviteRecord, invite_id)
@@ -340,7 +468,7 @@ class IdentityRepository:
                 IdentityLinkInviteRecord.provider == provider,
                 IdentityLinkInviteRecord.realm == realm,
                 IdentityLinkInviteRecord.pending_external_user_id == external,
-                IdentityLinkInviteRecord.user_id.is_(None),
+                IdentityLinkInviteRecord.account_id.is_(None),
                 IdentityLinkInviteRecord.revoked_at.is_(None),
                 IdentityLinkInviteRecord.expires_at > self.clock.now(),
             )
@@ -348,7 +476,9 @@ class IdentityRepository:
             .with_for_update()
         )
         record = (await self.session.execute(query)).scalars().first()
-        return _to_invite(record) if record else None
+        if record is None:
+            return None
+        return _to_invite(record, await self._invite_muninn_scope(record.id))
 
     async def update_display_name(self, user_id: UUID, name: str) -> None:
         if not name.strip() or len(name) > 128:

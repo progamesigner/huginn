@@ -194,7 +194,9 @@ class FlakyBlobs(BlobServiceContract):
 async def _blob(session: AsyncSession, id_: str) -> bytes:
     query = select(BlobRecord).where(BlobRecord.id == UUID(id_))
 
-    return (await session.execute(query)).scalar_one().data
+    data = (await session.execute(query)).scalar_one().data
+    assert data is not None
+    return data
 
 
 def _blobs(session: AsyncSession) -> SessionBlobs:

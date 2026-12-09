@@ -22,7 +22,7 @@ _EMPTY_JSON = text("'{}'::jsonb")
 
 
 class UserRecord(TimestampRecordMixin, AppRecord):
-    __tablename__ = 'users'
+    __tablename__ = 'identity_account'
     __table_args__ = (
         CheckConstraint(
             'handle = lower(btrim(handle)) AND handle ~ '
@@ -33,17 +33,16 @@ class UserRecord(TimestampRecordMixin, AppRecord):
 
     handle: Mapped[Annotated[str, mapped_column(unique=True)]]
     display_name: Mapped[str]
-    memory_scope: Mapped[Annotated[str, mapped_column(unique=True)]]
 
 
 class ExternalIdentityRecord(AppRecord):
-    __tablename__ = 'external_identities'
+    __tablename__ = 'identity_link'
     __table_args__ = (
         UniqueConstraint('provider', 'realm', 'external_user_id'),
-        Index('ix_external_identities_user_provider', 'user_id', 'provider'),
+        Index('ix_identity_link_account_provider', 'account_id', 'provider'),
     )
 
-    user_id: Mapped[
+    account_id: Mapped[
         Annotated[
             UUID,
             mapped_column(
@@ -75,14 +74,45 @@ class ExternalIdentityRecord(AppRecord):
     ]
 
 
-class IdentityAuditEventRecord(AppRecord):
-    __tablename__ = 'identity_audit_events'
+class IdentityBindingRecord(TimestampRecordMixin, AppRecord):
+    __tablename__ = 'identity_binding'
     __table_args__ = (
-        Index('ix_identity_audit_events_user_occurred', 'user_id', 'occurred_at'),
+        UniqueConstraint('account_id', 'service', 'scope_key'),
+        Index(
+            'uq_identity_binding_exclusive',
+            'service',
+            'scope_key',
+            'scope_value',
+            unique=True,
+            postgresql_where=text('is_exclusive IS TRUE'),
+        ),
+        Index('ix_identity_binding_account_id', 'account_id'),
+    )
+
+    account_id: Mapped[
+        Annotated[
+            UUID,
+            mapped_column(
+                ForeignKey(UserRecord.id, ondelete='CASCADE'),
+            ),
+        ]
+    ]
+    service: Mapped[str]
+    scope_key: Mapped[str]
+    scope_value: Mapped[str]
+    is_exclusive: Mapped[Annotated[bool, mapped_column(server_default=text('true'))]]
+    approved_by: Mapped[str]
+
+
+class IdentityAuditEventRecord(AppRecord):
+    __tablename__ = 'identity_audit_event'
+    __table_args__ = (
+        Index('ix_identity_audit_event_account_occurred', 'account_id', 'occurred_at'),
+        Index('ix_identity_audit_event_link_id', 'identity_link_id'),
     )
 
     event_type: Mapped[str]
-    user_id: Mapped[
+    account_id: Mapped[
         Annotated[
             UUID | None,
             mapped_column(
@@ -90,7 +120,14 @@ class IdentityAuditEventRecord(AppRecord):
             ),
         ]
     ]
-    external_identity_id: Mapped[UUID | None]
+    identity_link_id: Mapped[
+        Annotated[
+            UUID | None,
+            mapped_column(
+                ForeignKey(ExternalIdentityRecord.id, ondelete='SET NULL'),
+            ),
+        ]
+    ]
     provider: Mapped[str]
     realm: Mapped[str]
     occurred_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
@@ -102,17 +139,17 @@ class IdentityAuditEventRecord(AppRecord):
 
 
 class IdentityLinkInviteRecord(AppRecord):
-    __tablename__ = 'identity_link_invites'
+    __tablename__ = 'identity_invite'
     __table_args__ = (
         UniqueConstraint('token_digest'),
         CheckConstraint(
             'NOT (consumed_at IS NOT NULL AND revoked_at IS NOT NULL)',
             name='terminal_state',
         ),
-        Index('ix_identity_link_invites_user_created', 'user_id', 'created_at'),
+        Index('ix_identity_invite_account_created', 'account_id', 'created_at'),
     )
 
-    user_id: Mapped[
+    account_id: Mapped[
         Annotated[
             UUID | None,
             mapped_column(
@@ -129,6 +166,31 @@ class IdentityLinkInviteRecord(AppRecord):
     created_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
     created_by: Mapped[str]
     kind: Mapped[Annotated[str, mapped_column(server_default='link')]]
-    memory_scope: Mapped[str | None]
     reserved_handle: Mapped[str | None]
     pending_external_user_id: Mapped[str | None]
+
+
+class IdentityInviteBindingRecord(AppRecord):
+    __tablename__ = 'identity_invite_binding'
+    __table_args__ = (
+        UniqueConstraint('invite_id', 'service', 'scope_key'),
+        Index(
+            'ix_identity_invite_binding_service_value',
+            'service',
+            'scope_key',
+            'scope_value',
+        ),
+    )
+
+    invite_id: Mapped[
+        Annotated[
+            UUID,
+            mapped_column(
+                ForeignKey(IdentityLinkInviteRecord.id, ondelete='CASCADE'),
+            ),
+        ]
+    ]
+    service: Mapped[str]
+    scope_key: Mapped[str]
+    scope_value: Mapped[str]
+    is_exclusive: Mapped[Annotated[bool, mapped_column(server_default=text('true'))]]

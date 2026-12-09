@@ -96,6 +96,7 @@ async def test_find_linked_reads_the_principal_with_its_handle(
             external_identity_id=linked.id,
             handle='carol',
             memory_scope='carol',
+            bindings=(('muninn', 'user', 'carol'),),
             display_name='Carol',
         )
     )

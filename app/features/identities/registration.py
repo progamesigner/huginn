@@ -8,7 +8,10 @@ from lib.result import Err, Ok, Result
 from .entities import IdentityLinkInvite, IssuedIdentityLinkInvite, LinkedPrincipal
 from .exceptions import InvalidIdentityLinkError
 from .repositories import IdentityRepository
-from .sources.sqlalchemy import IdentityLinkInviteRecord
+from .sources.sqlalchemy import (
+    IdentityInviteBindingRecord,
+    IdentityLinkInviteRecord,
+)
 from .tokens import IdentityTokenCodec
 from .validation import registration_handle, validate_scope
 
@@ -43,11 +46,20 @@ class RegistrationService:
         await self.repository.namespace_lock()
         if await self.repository.namespace_taken(scope):
             raise ValueError('memory is already owned; use an account link invite')
-        query = select(IdentityLinkInviteRecord.id).where(
-            IdentityLinkInviteRecord.memory_scope == scope,
-            IdentityLinkInviteRecord.consumed_at.is_(None),
-            IdentityLinkInviteRecord.revoked_at.is_(None),
-            IdentityLinkInviteRecord.expires_at > self.repository.clock.now(),
+        query = (
+            select(IdentityLinkInviteRecord.id)
+            .join(
+                IdentityInviteBindingRecord,
+                IdentityInviteBindingRecord.invite_id == IdentityLinkInviteRecord.id,
+            )
+            .where(
+                IdentityInviteBindingRecord.service == 'muninn',
+                IdentityInviteBindingRecord.scope_key == 'user',
+                IdentityInviteBindingRecord.scope_value == scope,
+                IdentityLinkInviteRecord.consumed_at.is_(None),
+                IdentityLinkInviteRecord.revoked_at.is_(None),
+                IdentityLinkInviteRecord.expires_at > self.repository.clock.now(),
+            )
         )
         if (await self.repository.session.execute(query)).first() is not None:
             raise ValueError('a live registration already reserves that scope')
@@ -55,17 +67,27 @@ class RegistrationService:
         expires = self.repository.clock.now() + ttl
         invite = IdentityLinkInviteRecord(
             id=self.repository.guid.generate(),
-            user_id=None,
+            account_id=None,
             provider=provider,
             realm=realm,
             token_digest=digest,
             expires_at=expires,
             created_by=created_by,
             kind='register_new' if handle is not None else 'register_existing',
-            memory_scope=scope,
             reserved_handle=handle,
         )
         self.repository.session.add(invite)
+        await self.repository.session.flush()
+        self.repository.session.add(
+            IdentityInviteBindingRecord(
+                id=self.repository.guid.generate(),
+                invite_id=invite.id,
+                service='muninn',
+                scope_key='user',
+                scope_value=scope,
+                is_exclusive=True,
+            ),
+        )
         await self.repository.session.flush()
         await self.repository.record_audit(
             'registration_issued',
@@ -206,7 +228,7 @@ class RegistrationService:
                 )
                 if record is None:
                     raise LookupError('identity transaction lost its record')
-                record.user_id = user.id
+                record.account_id = user.id
                 record.pending_external_user_id = external
                 await self.repository.consume_invite(
                     invite.id,

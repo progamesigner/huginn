@@ -67,7 +67,9 @@ def _prompt(
             attachments=attachments,
             account=str(principal.user_id),
             handle=principal.handle,
+            display_name=principal.display_name,
             memory_scope=principal.memory_scope,
+            bindings=principal.bindings,
         )
 
     actor = _UNATTRIBUTED if principal is None else principal.stable_key

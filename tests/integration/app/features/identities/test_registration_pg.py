@@ -277,7 +277,7 @@ async def test_concurrent_redemption_commits_one_owner_and_audits_both_results(
                 await session.scalar(
                     select(func.count())
                     .select_from(ExternalIdentityRecord)
-                    .where(ExternalIdentityRecord.user_id == winner.user_id),
+                    .where(ExternalIdentityRecord.account_id == winner.user_id),
                 )
                 == 1
             )
