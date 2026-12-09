@@ -1,15 +1,11 @@
-import json
 from typing import Annotated
 
-from sqlalchemy import text
-
 from app.contracts.auth import ApiClient
-from app.contracts.channels import ChannelNotifierContract
+from app.contracts.channels import ChannelNotifierContract, MessageOptions
 from app.core.dependencies import Authenticated, Provide
-from lib.database import DatabaseContract
+from app.features.conversations.contracts import ConversationAnchorServiceContract
 from lib.guid import GUIDContract
 from lib.router import Depends, EventSourceResponse, Header, Request, Response, Router
-from lib.temporal import ClockContract
 
 from .exceptions import ForbiddenAgentError
 from .handlers import ChatHandlers
@@ -71,51 +67,40 @@ async def push_message(
         ChannelNotifierContract,
         Depends(Provide(ChannelNotifierContract)),
     ],
-    database: Annotated[DatabaseContract, Depends(Provide(DatabaseContract))],
+    anchors: Annotated[
+        ConversationAnchorServiceContract,
+        Depends(Provide(ConversationAnchorServiceContract)),
+    ],
     guid: Annotated[GUIDContract, Depends(Provide(GUIDContract))],
-    clock: Annotated[ClockContract, Depends(Provide(ClockContract))],
 ) -> PushedMessage:
     if body.agent is not None and body.agent not in client.agents:
         raise ForbiddenAgentError(f'API key may not target agent {body.agent!r}')
-    await notifier.notify(body.channel, body.chat, body.text)
-    now = clock.now()
-    anchor_id = guid.generate()
-    async with database.transaction() as session:
-        conversation_id = (
-            await session.execute(
-                text(
-                    'INSERT INTO public.conversation '
-                    '(id, channel, chat_id, created_at, updated_at) '
-                    'VALUES (:id, :channel, :chat, :now, :now) '
-                    'ON CONFLICT (channel, chat_id) '
-                    'DO UPDATE SET updated_at = EXCLUDED.updated_at '
-                    'RETURNING id',
-                ),
-                {
-                    'id': guid.generate(),
-                    'channel': body.channel,
-                    'chat': body.chat,
-                    'now': now,
-                },
-            )
-        ).scalar_one()
-        await session.execute(
-            text(
-                'INSERT INTO public.conversation_anchor '
-                '(id, conversation_id, external_message_id, kind, agent, context, created_at) '
-                "VALUES (:id, :conversation_id, :external_id, 'external_push', :agent, "
-                'CAST(:context AS jsonb), :now)',
-            ),
-            {
-                'id': anchor_id,
-                'conversation_id': conversation_id,
-                'external_id': f'push:{anchor_id}',
-                'agent': body.agent,
-                'context': json.dumps(body.context, ensure_ascii=False),
-                'now': now,
-            },
+    options = (
+        MessageOptions(
+            urgency=body.urgency,
+            sensitive=body.sensitive,
+            blocks=body.blocks,
+            actions=body.actions,
         )
-    return PushedMessage(anchor_id=anchor_id, channel=body.channel, chat=body.chat)
+        if body.blocks or body.actions or body.urgency != 'normal' or body.sensitive
+        else None
+    )
+    sent = await notifier.notify(body.channel, body.chat, body.text, options=options)
+    external_id = sent.external_id if sent is not None else f'push:{guid.generate()}'
+    anchor_id = await anchors.record(
+        body.channel,
+        body.chat,
+        external_id,
+        'external_push',
+        agent=body.agent,
+        context=body.context,
+    )
+    return PushedMessage(
+        anchor_id=anchor_id,
+        channel=body.channel,
+        chat=body.chat,
+        external_message_id=external_id,
+    )
 
 
 @router.post('/v1/blobs', status_code=201)

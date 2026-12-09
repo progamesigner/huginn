@@ -3,6 +3,11 @@ from uuid import UUID
 
 from pydantic import AliasChoices, Field, JsonValue, model_validator
 
+from app.contracts.channels import (
+    ActionButton,
+    ContentBlock,
+    MessageUrgency,
+)
 from app.core.schema import AppRequest, AppResponse
 
 _ATTACHMENT_LIMIT = 10
@@ -211,9 +216,14 @@ class PushMessageRequest(AppRequest):
     text: Annotated[str, Field(min_length=1, max_length=8000)]
     agent: Annotated[str | None, Field(min_length=1)] = None
     context: Annotated[dict[str, JsonValue], Field()] = Field(default_factory=dict)
+    urgency: Annotated[MessageUrgency, Field()] = 'normal'
+    sensitive: Annotated[bool, Field()] = False
+    blocks: Annotated[tuple[ContentBlock, ...], Field()] = ()
+    actions: Annotated[tuple[ActionButton, ...], Field()] = ()
 
 
 class PushedMessage(AppResponse):
     anchor_id: Annotated[UUID, Field()]
     channel: Annotated[str, Field()]
     chat: Annotated[str, Field()]
+    external_message_id: Annotated[str, Field()]

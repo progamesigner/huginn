@@ -13,6 +13,7 @@ from app.features.blobs.contracts import BlobServiceContract
 from app.features.blobs.providers import BlobProvider
 from app.features.channels.contracts import AttachmentReadingServiceContract
 from app.features.channels.providers import ChannelProvider
+from app.features.conversations.providers import ConversationProvider
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.providers import IdentityProvider
 from lib.container import ContainerContract, ProviderContract
@@ -61,6 +62,7 @@ class MessageProvider(ProviderContract):
         BlobProvider,
         ChannelProvider,
         ClockProvider,
+        ConversationProvider,
         GUIDProvider,
         RedisProvider,
         TurnProvider,
