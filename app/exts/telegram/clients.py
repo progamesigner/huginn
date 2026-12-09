@@ -208,7 +208,6 @@ class TelegramClient:
         text: str,
         options: MessageOptions | None = None,
     ) -> Message | None:
-        """Send text (with optional semantic blocks and buttons), returning the final Message."""
         limit = MESSAGE.length_limit
         disable_notification = options is not None and options.urgency == 'silent'
         protect_content = options is not None and options.sensitive

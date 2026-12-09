@@ -99,8 +99,6 @@ class Outcome(AppEntity):
 
 
 class JobScope(AppValue):
-    """Who is asking: which jobs they see and which executors they may queue for."""
-
     creator: Annotated[str, Field()]
     # NOTE: None means any executor (the CLI); empty means read and cancel only
     executors: Annotated[frozenset[str] | None, Field()]

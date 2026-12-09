@@ -91,8 +91,7 @@ class ReplayStore(ABC):
     ) -> Snapshot | None: ...
 
     @abstractmethod
-    async def seal(self, identifier: str, ending: str, frame: str) -> bool:
-        """End a turn whose owner lost its lease."""
+    async def seal(self, identifier: str, ending: str, frame: str) -> bool: ...
 
     @abstractmethod
     async def cancel(self, identifier: str, owner: str) -> str | None:

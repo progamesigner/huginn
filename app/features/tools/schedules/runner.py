@@ -59,8 +59,6 @@ class _ScheduleReply(ChannelReplyContract):
 
 
 class ScheduledTurnRunner(ScheduledTurnContract):
-    """Bridges scheduled native turns from jobs to agents and channel notifiers."""
-
     def __init__(
         self,
         config: Callable[[], HuginnConfig],

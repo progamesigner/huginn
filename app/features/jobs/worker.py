@@ -75,8 +75,6 @@ def _text(text: str, *, error: bool = False) -> CallToolResult:
 
 
 class WorkerMCP:
-    """The MCP server a running job calls back into, scoped by its job token."""
-
     service: Callable[[], JobServiceContract]
     tools: Callable[[], WorkerToolsContract | None]
     schedules: Callable[[], ScheduleServiceContract | None]

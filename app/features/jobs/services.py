@@ -41,8 +41,6 @@ _SUMMARY = 1000
 
 
 class Wakeup:
-    """Lets waiters sleep until something they wait for may have happened."""
-
     event: asyncio.Event
 
     def __init__(self) -> None:
@@ -57,8 +55,6 @@ class Wakeup:
 
 
 class Signals:
-    """One wakeup for jobs that became claimable and one for jobs that ended."""
-
     queued: Wakeup
     finished: Wakeup
 

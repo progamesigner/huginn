@@ -209,8 +209,6 @@ class ChannelMenuContract(ABC):
 
 
 class ChannelNotifierContract(ABC):
-    """Start a message in a chat, unprompted, rather than answer one."""
-
     @abstractmethod
     async def notify(
         self,

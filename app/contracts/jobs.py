@@ -11,8 +11,6 @@ type Executor = Annotated[str, Field(pattern=EXECUTOR_PATTERN)]
 
 
 class JobOrigin(BaseModel):
-    """The agent turn that queued a job; its tools act for the same agent and person."""
-
     model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
 
     agent: str
@@ -35,8 +33,6 @@ class WorkerTool(BaseModel):
 
 
 class WorkerToolsContract(ABC):
-    """The origin agent's own tools, lent to the job it queued."""
-
     @abstractmethod
     async def list(
         self,
@@ -65,8 +61,6 @@ class DelegatedTurnError(Exception):
 
 
 class TurnDelegateContract(ABC):
-    """Runs an agent turn as a job on a runner instead of in Huginn's own loop."""
-
     @abstractmethod
     async def run(
         self,
@@ -81,8 +75,6 @@ class TurnDelegateContract(ABC):
 
 
 class ScheduledTurnContract(ABC):
-    """Runs a scheduled native agent turn outside the jobs feature."""
-
     @abstractmethod
     def enabled(self) -> bool: ...
 

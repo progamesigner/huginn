@@ -73,7 +73,6 @@ def pack_buttons(
 
 
 def render_block_markdown(block: ContentBlock) -> str:
-    """Render a semantic content block into platform-neutral Markdown fallback."""
     if block.fallback_markdown is not None:
         return block.fallback_markdown
     match block.kind:
@@ -130,7 +129,6 @@ def _render_table_text(block: ContentBlock) -> str:
 
 
 def render_block_telegram_html(block: ContentBlock) -> str:
-    """Render a semantic content block into Telegram HTML."""
     match block.kind:
         case 'collapsible':
             title = f'<b>{escape(block.title)}</b>\n' if block.title else ''
@@ -161,7 +159,6 @@ def render_block_telegram_html(block: ContentBlock) -> str:
 
 
 def render_telegram_html(text: str, blocks: Sequence[ContentBlock] = ()) -> str:
-    """Combine main text and semantic blocks into Telegram HTML."""
     parts = [escape(text)] if text else []
     parts.extend(render_block_telegram_html(block) for block in blocks)
     return '\n\n'.join(part for part in parts if part)
@@ -172,7 +169,6 @@ def build_telegram_reply_markup(
     *,
     max_per_row: int = TELEGRAM_CAPABILITIES.max_buttons_per_row,
 ) -> dict[str, JsonValue] | None:
-    """Convert semantic action buttons into a Telegram InlineKeyboardMarkup dict."""
     if not actions:
         return None
     keyboard = list[JsonValue]()

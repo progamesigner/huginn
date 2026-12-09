@@ -19,8 +19,6 @@ TOOLS_TTL = 60.0
 
 
 class WorkerTools(WorkerToolsContract):
-    """Lends a job the MCP tools its agent has in chat, with the same scope injected."""
-
     source: MCPToolSource
     config: Callable[[], HuginnConfig]
     clock: Callable[[], float]

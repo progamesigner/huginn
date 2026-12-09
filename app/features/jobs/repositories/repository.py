@@ -352,7 +352,6 @@ class JobRepository:
         limit: int = 20,
         before: UUID | None = None,
     ) -> tuple[list[Job], UUID | None]:
-        """A page of jobs, newest first, and the cursor for the next page."""
         query = (
             select(AgentRunRecord)
             .outerjoin(
@@ -569,7 +568,6 @@ class JobRepository:
         return outcome, (await self._hydrate_one(job)) if ended else None
 
     async def sweep(self, now: datetime) -> list[Job]:
-        """End overdue attempts and stale queued jobs; answer the jobs that ended."""
         ended = list[AgentRunRecord]()
 
         overdue = await self.session.scalars(

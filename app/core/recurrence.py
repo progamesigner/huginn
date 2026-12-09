@@ -89,7 +89,6 @@ def _parse_single_rrule(rule: str, dtstart: datetime) -> rrule:
 
 
 def normalize_rrule(raw: str) -> str:
-    """Validate and canonicalize an RFC 5545 RRULE string without DTSTART."""
     cleaned = raw.strip()
     if cleaned.upper().startswith('RRULE:'):
         cleaned = cleaned[6:].strip()
@@ -113,7 +112,6 @@ def normalize_rrule(raw: str) -> str:
 
 
 def cron_to_rrule(cron: str) -> str:
-    """Convert a 5-field cron expression into a canonical RFC 5545 RRULE."""
     fields = cron.strip().split()
     if len(fields) != 5:
         raise ValueError('Use five cron fields: minute hour day month weekday.')
@@ -174,7 +172,6 @@ def cron_to_rrule(cron: str) -> str:
 
 
 def resolve_rrule(*, rrule: str | None = None, cron: str | None = None) -> str:
-    """Resolve tool-layer input accepting either rrule or cron into canonical RRULE."""
     if rrule and cron:
         raise ValueError('Specify either rrule or cron, not both.')
     if rrule:
@@ -185,7 +182,6 @@ def resolve_rrule(*, rrule: str | None = None, cron: str | None = None) -> str:
 
 
 def coerce_rrule(expr: str) -> str:
-    """Normalize an RRULE or convert a legacy 5-field cron expression."""
     stripped = expr.strip()
     upper = stripped.upper()
     if upper.startswith(('FREQ=', 'RRULE:')):

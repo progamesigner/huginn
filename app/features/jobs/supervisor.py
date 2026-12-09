@@ -17,8 +17,6 @@ SWEEP = 15.0
 
 
 class JobSupervisor:
-    """Wakes waiters on NOTIFY and sweeps overdue work in the background."""
-
     service: Callable[[], JobServiceContract]
     schedules: Callable[[], ScheduleServiceContract]
     redis: Callable[[], RedisContract]

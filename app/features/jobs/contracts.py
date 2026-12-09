@@ -45,8 +45,7 @@ class JobServiceContract(ABC):
     async def cancel(self, scope: JobScope, id: UUID) -> Job: ...
 
     @abstractmethod
-    def runner(self, token: str) -> str | None:
-        """The runner a bearer token belongs to, if any."""
+    def runner(self, token: str) -> str | None: ...
 
     @abstractmethod
     async def claim(
@@ -72,12 +71,10 @@ class JobServiceContract(ABC):
     ) -> Outcome: ...
 
     @abstractmethod
-    async def sweep(self) -> None:
-        """End overdue attempts and expired jobs, and tell their chats."""
+    async def sweep(self) -> None: ...
 
     @abstractmethod
-    async def running(self, token: str) -> Job | None:
-        """The job whose running attempt holds this token."""
+    async def running(self, token: str) -> Job | None: ...
 
     @abstractmethod
     async def notify(self, token: str, text: str) -> None: ...
