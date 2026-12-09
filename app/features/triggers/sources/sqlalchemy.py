@@ -22,30 +22,6 @@ _SESSION_MODES = ('isolated', 'shared')
 _WEBHOOK_STATUSES = ('active', 'disabled')
 
 
-class TriggerDelivery(AppRecord):
-    __tablename__ = 'trigger_deliveries'
-    __table_args__ = (
-        UniqueConstraint(
-            'trigger_name',
-            'delivery',
-            name='uq_trigger_deliveries_name_delivery',
-        ),
-        Index('ix_trigger_deliveries_due', 'due'),
-    )
-
-    trigger_name: Mapped[str]
-    delivery: Mapped[UUID]
-    digest: Mapped[str]
-    agent: Mapped[str]
-    channel: Mapped[str]
-    chat: Mapped[str]
-    session_mode: Mapped[Annotated[str, mapped_column(server_default=text("'shared'"))]]
-    prompt: Mapped[str]
-    answer: Mapped[Annotated[str | None, mapped_column(default=None)]]
-    due: Mapped[Annotated[datetime | None, mapped_column(default=None)]]
-    failures: Mapped[Annotated[int, mapped_column(server_default=text('0'))]]
-
-
 class TriggerWebhookRecord(TimestampRecordMixin, AppRecord):
     __tablename__ = 'trigger_webhook'
     __table_args__ = (

@@ -8,22 +8,19 @@ from sqlalchemy import (
     ForeignKey,
     ForeignKeyConstraint,
     Index,
-    Text,
     UniqueConstraint,
     column,
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.records import AppRecord, TimestampRecordMixin
-from app.features.jobs.entities import ATTEMPT_STATUSES, JOB_NOTIFY, JOB_STATUSES
+from app.features.jobs.entities import JOB_NOTIFY
 from lib.database import Timestamp
 
 _SCHEDULE_STATUSES = ('active', 'cancelled', 'completed', 'paused')
 _RUN_RUNTIME_KINDS = ('api', 'runner')
-_RUN_KINDS = ('background', 'subagent', 'turn')
 _RUN_SESSION_MODES = ('isolated', 'shared')
 _RUN_STATUSES = (
     'cancelled',
@@ -40,99 +37,9 @@ _RUN_ATTEMPT_STATUSES = (
     'lost',
     'running',
     'succeeded',
+    'timed_out',
     'waiting_for_input',
 )
-
-
-class JobRecord(AppRecord):
-    __tablename__ = 'jobs'
-    __table_args__ = (
-        CheckConstraint(column('status').in_(JOB_STATUSES), name='status_known'),
-        CheckConstraint(column('notify').in_(JOB_NOTIFY), name='notify_known'),
-        Index('ix_jobs_status_not_before', 'status', 'not_before'),
-        Index('ix_jobs_origin', 'origin_channel', 'origin_chat'),
-        # NOTE: each creator names its own retries; one caller's key never finds another's
-        UniqueConstraint('created_by', 'idempotency_key'),
-    )
-
-    kind: Mapped[str]
-    executors: Mapped[Annotated[list[str], mapped_column(ARRAY(Text()))]]
-    payload: Mapped[
-        Annotated[
-            JsonValue,
-            mapped_column(nullable=False, server_default=text("'{}'::jsonb")),
-        ]
-    ]
-    priority: Mapped[Annotated[int, mapped_column(server_default=text('0'))]]
-    timeout_s: Mapped[int]
-    status: Mapped[Annotated[str, mapped_column(server_default=text("'queued'"))]]
-    attempt: Mapped[Annotated[int, mapped_column(server_default=text('0'))]]
-    max_attempts: Mapped[int]
-    not_before: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
-    expires_at: Mapped[Annotated[datetime | None, mapped_column(default=None)]]
-    idempotency_key: Mapped[Annotated[str | None, mapped_column(default=None)]]
-    created_by: Mapped[str]
-    origin_channel: Mapped[Annotated[str | None, mapped_column(default=None)]]
-    origin_chat: Mapped[Annotated[str | None, mapped_column(default=None)]]
-    origin_scope: Mapped[
-        Annotated[JsonValue, mapped_column(nullable=True, default=None)]
-    ]
-    notify: Mapped[Annotated[str, mapped_column(server_default=text("'failure'"))]]
-    output: Mapped[Annotated[JsonValue, mapped_column(nullable=True, default=None)]]
-    error: Mapped[Annotated[str | None, mapped_column(default=None)]]
-    created_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
-    updated_at: Mapped[
-        Annotated[
-            datetime,
-            mapped_column(server_default=func.now(), onupdate=func.now()),
-        ]
-    ]
-    finished_at: Mapped[Annotated[datetime | None, mapped_column(default=None)]]
-
-
-class AttemptRecord(AppRecord):
-    __tablename__ = 'job_attempts'
-    __table_args__ = (
-        CheckConstraint(column('status').in_(ATTEMPT_STATUSES), name='status_known'),
-        Index('ix_job_attempts_status_lease_until', 'status', 'lease_until'),
-    )
-
-    job_id: Mapped[
-        Annotated[
-            UUID,
-            mapped_column(ForeignKey(JobRecord.id, ondelete='CASCADE'), index=True),
-        ]
-    ]
-    number: Mapped[int]
-    runner: Mapped[str]
-    executor: Mapped[str]
-    status: Mapped[Annotated[str, mapped_column(server_default=text("'running'"))]]
-    token_hash: Mapped[Annotated[str | None, mapped_column(unique=True)]]
-    lease_until: Mapped[datetime]
-    deadline: Mapped[datetime]
-    error: Mapped[Annotated[str | None, mapped_column(default=None)]]
-    started_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
-    finished_at: Mapped[Annotated[datetime | None, mapped_column(default=None)]]
-
-
-class ScheduleRecord(AppRecord):
-    __tablename__ = 'job_schedules'
-    __table_args__ = (Index('ix_job_schedules_origin', 'channel', 'chat'),)
-
-    creator: Mapped[str]
-    channel: Mapped[str]
-    chat: Mapped[str]
-    cron: Mapped[str]
-    timezone: Mapped[str]
-    next_run: Mapped[Annotated[datetime, mapped_column(index=True)]]
-    executor: Mapped[Annotated[str | None, mapped_column(default=None)]]
-    kind: Mapped[str]
-    prompt: Mapped[str]
-    origin_scope: Mapped[
-        Annotated[JsonValue, mapped_column(nullable=True, default=None)]
-    ]
-    timeout_s: Mapped[int]
-    max_attempts: Mapped[int]
 
 
 class TriggerScheduleRecord(TimestampRecordMixin, AppRecord):
@@ -175,8 +82,12 @@ class TriggerScheduleRecord(TimestampRecordMixin, AppRecord):
     max_runs: Mapped[Annotated[int | None, mapped_column(default=None)]]
     run_count: Mapped[Annotated[int, mapped_column(server_default=text('0'))]]
     status: Mapped[Annotated[str, mapped_column(server_default=text("'active'"))]]
+    kind: Mapped[Annotated[str, mapped_column(server_default=text("'turn'"))]]
     prompt: Mapped[str]
     executor: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    origin_scope: Mapped[
+        Annotated[JsonValue, mapped_column(nullable=True, default=None)]
+    ]
     timeout_s: Mapped[int]
     max_attempts: Mapped[int]
 
@@ -224,7 +135,7 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
             column('runtime_kind').in_(_RUN_RUNTIME_KINDS),
             name='runtime_kind_known',
         ),
-        CheckConstraint(column('kind').in_(_RUN_KINDS), name='kind_known'),
+        CheckConstraint('length(btrim(kind)) > 0', name='kind_non_empty'),
         CheckConstraint(
             column('session_mode').in_(_RUN_SESSION_MODES),
             name='session_mode_known',
@@ -254,7 +165,7 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
         ),
     )
 
-    conversation_id: Mapped[UUID]
+    conversation_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     account_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     agent: Mapped[str]
     runtime_kind: Mapped[str]
@@ -270,6 +181,9 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
             JsonValue,
             mapped_column(nullable=False, server_default=text("'{}'::jsonb")),
         ]
+    ]
+    origin_scope: Mapped[
+        Annotated[JsonValue, mapped_column(nullable=True, default=None)]
     ]
     notify_policy: Mapped[
         Annotated[str, mapped_column(server_default=text("'failure'"))]
