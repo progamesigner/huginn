@@ -1,15 +1,13 @@
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import override
 from uuid import UUID
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
-from cronsim import CronSim, CronSimError
 
 from app.contracts.jobs import JobOrigin, ScheduledTurnContract
 from app.core.config.registry import HuginnConfig
+from app.core.recurrence import coerce_rrule, next_occurrence
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.observability import Logger
@@ -27,19 +25,22 @@ from .services import check_job
 MISSED_GRACE = timedelta(minutes=5)
 
 
-def next_run(cron: str, timezone: str, after: datetime) -> datetime:
-    if len(cron.split()) != 5:
-        raise InvalidJobError('Use five cron fields: minute hour day month weekday.')
+def next_run(
+    expr: str,
+    timezone: str,
+    after: datetime,
+    *,
+    dtstart: datetime | None = None,
+) -> datetime:
     try:
-        local = after.astimezone(ZoneInfo(timezone))
-        occurrences = CronSim(cron, local)
-        candidate = next(occurrences).astimezone(UTC)
-        # A repeated wall-clock hour can map a cron match back before the dispatch.
-        while candidate <= after.astimezone(UTC):
-            candidate = next(occurrences).astimezone(UTC)
-        return candidate
-    except (ZoneInfoNotFoundError, ValueError, CronSimError, StopIteration) as error:
-        raise InvalidJobError(f'Invalid schedule: {cron!r} in {timezone!r}') from error
+        candidate = next_occurrence(expr, timezone, after, dtstart=dtstart)
+    except ValueError as error:
+        raise InvalidJobError(str(error)) from error
+    if candidate is None:
+        raise InvalidJobError(
+            f'Schedule has no upcoming occurrences: {expr!r} in {timezone!r}',
+        )
+    return candidate
 
 
 def _agent_name(creator: str, origin: JobOrigin | None) -> str | None:
@@ -130,11 +131,16 @@ class ScheduleService(ScheduleServiceContract):
             runner = self.turns()
             if agent is None or (runner is not None and not runner.accepts(agent)):
                 raise InvalidJobError('A native schedule needs a configured agent.')
-        due = next_run(spec.cron, spec.timezone, self.clock.now())
+        try:
+            normalized = coerce_rrule(spec.rrule)
+        except ValueError as error:
+            raise InvalidJobError(str(error)) from error
+        due = next_run(normalized, spec.timezone, self.clock.now())
+        canonical = spec.model_copy(update={'rrule': normalized})
         async with self.database.transaction() as session:
             return await ScheduleRepository(session, self.guid).save(
                 scope,
-                spec,
+                canonical,
                 due,
                 id,
             )
@@ -158,7 +164,11 @@ class ScheduleService(ScheduleServiceContract):
             jobs = JobRepository(session, self.guid)
             for record in due:
                 due_at = record.next_run
-                record.next_run = next_run(record.cron, record.timezone, now)
+                following = next_occurrence(record.cron, record.timezone, now)
+                if following is None:
+                    await session.delete(record)
+                else:
+                    record.next_run = following
                 if now - due_at > self.grace:
                     if self.logger is not None:
                         self.logger.info(
@@ -170,7 +180,7 @@ class ScheduleService(ScheduleServiceContract):
                 origin = (
                     None
                     if record.origin_scope is None
-                    else JobOrigin.model_validate(record.origin_scope)
+                    else JobOrigin.model_validate(record.origin_scope, strict=False)
                 )
                 if record.executor is not None:
                     spec = JobSpec(

@@ -69,7 +69,7 @@ def _to_job(record: JobRecord) -> Job:
         origin_chat=record.origin_chat,
         origin_scope=None
         if record.origin_scope is None
-        else JobOrigin.model_validate(record.origin_scope),
+        else JobOrigin.model_validate(record.origin_scope, strict=False),
         notify=cast(JobNotify, record.notify),
         output=record.output,
         error=record.error,

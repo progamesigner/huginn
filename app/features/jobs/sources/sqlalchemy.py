@@ -164,7 +164,10 @@ class TriggerScheduleRecord(TimestampRecordMixin, AppRecord):
     conversation_id: Mapped[UUID]
     account_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     agent: Mapped[str]
-    cron: Mapped[str]
+    rrule: Mapped[str]
+    dtstart_at: Mapped[
+        Annotated[datetime, mapped_column(Timestamp(), server_default=func.now())]
+    ]
     time_zone: Mapped[str]
     next_run_at: Mapped[
         Annotated[datetime | None, mapped_column(Timestamp(), default=None)]

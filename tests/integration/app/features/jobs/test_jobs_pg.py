@@ -650,7 +650,7 @@ async def test_a_job_reaches_memory_as_the_agent_that_queued_it(
 
         listed = await _rpc(h.client, token, 'tools/list', {})
         tools = {item['name']: item for item in listed['tools']}
-        assert set(tools) == {'notify_user', 'recall_memory_notes'}
+        assert set(tools) == {'notify_user', 'schedules', 'recall_memory_notes'}
         schema = tools['recall_memory_notes']['inputSchema']
         assert set(schema['properties']) == {'query'}
 
@@ -955,12 +955,13 @@ async def test_schedules_dispatch_runner_jobs_native_turns_and_skip_missed(
         )
         assert isinstance(native_raw, str)
         created_native = Schedule.model_validate_json(native_raw)
+        assert created_native.rrule == 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0;BYSECOND=0'
         assert created_native.executor is None
         assert created_native.kind == 'turn'
         assert created_native.origin_scope is not None
         assert created_native.origin_scope.memory_scope == 'han-vault'
 
-        # Runner job schedule preserves origin_scope
+        # Runner job schedule accepts native RFC 5545 rrule directly and preserves origin_scope
         runner_tool = SchedulesTool(
             service,
             SchedulesToolConfig(kind='schedules', executors=(_EXECUTORS[0],)),
@@ -970,7 +971,7 @@ async def test_schedules_dispatch_runner_jobs_native_turns_and_skip_missed(
             json.dumps(
                 {
                     'action': 'create',
-                    'cron': '0 9 * * *',
+                    'rrule': 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0;BYSECOND=0',
                     'timezone': 'Asia/Taipei',
                     'kind': 'scheduled-dream',
                     'executor': _EXECUTORS[0],
@@ -980,12 +981,14 @@ async def test_schedules_dispatch_runner_jobs_native_turns_and_skip_missed(
         )
         assert isinstance(job_raw, str)
         created_job = Schedule.model_validate_json(job_raw)
+        assert created_job.rrule == 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0;BYSECOND=0'
         assert created_job.executor == _EXECUTORS[0]
         assert created_job.origin_scope == created_native.origin_scope
 
         # On-time dispatch at 09:00 Asia/Taipei (01:00 UTC)
         clock.current = datetime(2026, 12, 9, 1, 0, 10, tzinfo=UTC)
         await service.dispatch()
+        await asyncio.sleep(0)
 
         assert len(fake_turns.requests) == 1
         req = fake_turns.requests[0]

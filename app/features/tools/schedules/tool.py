@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 from app.contracts.jobs import Executor, JobOrigin
 from app.core.exceptions import AppError
+from app.core.recurrence import resolve_rrule
 from app.features.agents.contracts import ToolParams, TypedTool
 from app.features.agents.entities import TurnScope
 from app.features.jobs.contracts import ScheduleServiceContract
@@ -26,9 +27,23 @@ class ScheduleParams(ToolParams):
     id: Annotated[UUID | None, Field(description='Required for update or delete.')] = (
         None
     )
+    rrule: Annotated[
+        str | None,
+        Field(
+            description=(
+                'RFC 5545 RRULE without DTSTART, e.g. '
+                'FREQ=WEEKLY;INTERVAL=2;BYDAY=MO;BYHOUR=9;BYMINUTE=0.'
+            ),
+        ),
+    ] = None
     cron: Annotated[
         str | None,
-        Field(description='Five fields: minute hour day-of-month month weekday.'),
+        Field(
+            description=(
+                'Five-field cron shorthand (minute hour day-of-month month weekday), '
+                'converted into an RRULE.'
+            ),
+        ),
     ] = None
     timezone: Annotated[
         str | None,
@@ -54,7 +69,8 @@ class SchedulesTool(TypedTool[ScheduleParams]):
     params = ScheduleParams
     description = (
         'Manage recurring schedules in this conversation. Create and update take '
-        'cron, timezone and prompt. Omit executor to schedule a native agent turn, '
+        'rrule (or a five-field cron shorthand converted to rrule), timezone and prompt. '
+        'Omit executor to schedule a native agent turn, '
         'or pass an allowed executor and kind to schedule a runner job. '
         'Finished runs report back here.'
     )
@@ -104,14 +120,15 @@ class SchedulesTool(TypedTool[ScheduleParams]):
                 return f'Deleted schedule {params.id}.'
             if params.action == 'create' and params.id is not None:
                 return 'Omit the schedule id when creating a schedule.'
-            if not (params.cron and params.timezone and params.prompt):
-                return f'{params.action} needs cron, timezone and prompt.'
+            if not (params.timezone and params.prompt):
+                return f'{params.action} needs rrule (or cron), timezone and prompt.'
+            resolved = resolve_rrule(rrule=params.rrule, cron=params.cron)
             executor = params.executor or None
             kind = params.kind or ('prompt' if executor is not None else 'turn')
             schedule = await self.service.save(
                 self.scope,
                 ScheduleSpec(
-                    cron=params.cron,
+                    rrule=resolved,
                     timezone=params.timezone,
                     kind=kind,
                     prompt=params.prompt,
@@ -125,6 +142,8 @@ class SchedulesTool(TypedTool[ScheduleParams]):
             return schedule.model_dump_json()
         except AppError as error:
             return f'The schedules tool could not do that: {error.message}'
+        except ValueError as error:
+            return f'The schedules tool could not do that: {error}'
 
 
 def build_schedules(

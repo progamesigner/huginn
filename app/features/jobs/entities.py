@@ -132,7 +132,7 @@ class JobSpec(AppValue):
 
 
 class ScheduleSpec(AppValue):
-    cron: Annotated[str, Field()]
+    rrule: Annotated[str, Field()]
     timezone: Annotated[str, Field()]
     prompt: Annotated[str, Field()]
     kind: Annotated[str, Field()] = 'turn'
@@ -148,7 +148,7 @@ class Schedule(AppEntity):
     creator: Annotated[str, Field()]
     channel: Annotated[str, Field()]
     chat: Annotated[str, Field()]
-    cron: Annotated[str, Field()]
+    rrule: Annotated[str, Field()]
     timezone: Annotated[str, Field()]
     next_run: Annotated[datetime, Field()]
     executor: Annotated[str | None, Field()] = None

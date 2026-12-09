@@ -16,14 +16,14 @@ def _to_schedule(record: ScheduleRecord) -> Schedule:
     origin = (
         None
         if record.origin_scope is None
-        else JobOrigin.model_validate(record.origin_scope)
+        else JobOrigin.model_validate(record.origin_scope, strict=False)
     )
     return Schedule(
         id=record.id,
         creator=record.creator,
         channel=record.channel,
         chat=record.chat,
-        cron=record.cron,
+        rrule=record.cron,
         timezone=record.timezone,
         next_run=record.next_run,
         executor=record.executor,
@@ -63,7 +63,7 @@ class ScheduleRepository:
         id: UUID | None,
     ) -> Schedule:
         values = {
-            'cron': spec.cron,
+            'cron': spec.rrule,
             'timezone': spec.timezone,
             'executor': spec.executor,
             'kind': spec.kind,

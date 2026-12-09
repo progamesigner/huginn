@@ -19,6 +19,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.contracts.jobs import JobOrigin, WorkerToolsContract
 from app.core.exceptions import AppError
+from app.core.recurrence import resolve_rrule
 from lib.mcp import MCPError
 
 from .contracts import JobServiceContract, ScheduleServiceContract
@@ -36,7 +37,10 @@ NOTIFY = Tool(
 )
 SCHEDULES = Tool(
     name='schedules',
-    description='Manage recurring schedules in the conversation this job came from.',
+    description=(
+        'Manage recurring schedules in the conversation this job came from. '
+        'Accepts RFC 5545 rrule or a five-field cron shorthand converted to rrule.'
+    ),
     input_schema={
         'type': 'object',
         'properties': {
@@ -45,6 +49,7 @@ SCHEDULES = Tool(
                 'enum': ['create', 'list', 'update', 'delete'],
             },
             'id': {'type': 'string'},
+            'rrule': {'type': 'string'},
             'cron': {'type': 'string'},
             'timezone': {'type': 'string'},
             'prompt': {'type': 'string'},
@@ -195,15 +200,19 @@ class WorkerMCP:
             await scheduler.delete(scope, UUID(raw_id))
             return _text(f'Deleted schedule {raw_id}.')
         if action in ('create', 'update'):
+            rrule = arguments.get('rrule')
             cron = arguments.get('cron')
             timezone = arguments.get('timezone')
             prompt = arguments.get('prompt')
-            if not (
-                isinstance(cron, str)
-                and isinstance(timezone, str)
-                and isinstance(prompt, str)
-            ):
-                return _text(f'{action} needs cron, timezone and prompt', error=True)
+            if not (isinstance(timezone, str) and isinstance(prompt, str)):
+                return _text(
+                    f'{action} needs rrule (or cron), timezone and prompt',
+                    error=True,
+                )
+            resolved = resolve_rrule(
+                rrule=rrule if isinstance(rrule, str) else None,
+                cron=cron if isinstance(cron, str) else None,
+            )
             raw_id = arguments.get('id')
             schedule_id = UUID(raw_id) if isinstance(raw_id, str) else None
             if action == 'update' and schedule_id is None:
@@ -212,7 +221,7 @@ class WorkerMCP:
             saved = await scheduler.save(
                 scope,
                 ScheduleSpec(
-                    cron=cron,
+                    rrule=resolved,
                     timezone=timezone,
                     kind='prompt' if isinstance(executor, str) else 'turn',
                     prompt=prompt,
