@@ -4,7 +4,8 @@ from collections.abc import Mapping, Sequence
 import httpx2
 from pydantic import JsonValue, SecretStr, TypeAdapter
 
-from app.contracts.channels import ATTACHMENT_LIMITS
+from app.contracts.channels import ATTACHMENT_LIMITS, MessageOptions
+from app.core.rendering import build_telegram_reply_markup, render_telegram_html
 from lib.http import HTTPClientContract
 
 from .exceptions import MediaTooLargeError, MediaUnavailableError
@@ -170,20 +171,80 @@ class TelegramClient:
         text: str,
         entities: Sequence[MessageEntity] = (),
         *,
+        parse_mode: str | None = None,
+        reply_markup: Mapping[str, JsonValue] | None = None,
+        disable_notification: bool = False,
+        protect_content: bool = False,
+        reply_to_message_id: int | str | None = None,
         attempts: int = MAX_ATTEMPTS,
     ) -> Message:
+        payload = dict[str, JsonValue](
+            {
+                'chat_id': chat_id,
+                'text': text,
+                **_formatting(entities),
+            },
+        )
+        if parse_mode is not None:
+            payload['parse_mode'] = parse_mode
+        if reply_markup is not None:
+            payload['reply_markup'] = dict(reply_markup)
+        if disable_notification:
+            payload['disable_notification'] = True
+        if protect_content:
+            payload['protect_content'] = True
+        if reply_to_message_id is not None:
+            payload['reply_parameters'] = {'message_id': int(reply_to_message_id)}
         return await self._post(
             'sendMessage',
-            {'chat_id': chat_id, 'text': text, **_formatting(entities)},
+            payload,
             Message,
             attempts=attempts,
         )
 
-    async def send_long_message(self, chat_id: int | str, text: str) -> None:
-        """Send plain text, split into as many messages as Telegram's limit needs."""
+    async def send_long_message(
+        self,
+        chat_id: int | str,
+        text: str,
+        options: MessageOptions | None = None,
+    ) -> Message | None:
+        """Send text (with optional semantic blocks and buttons), returning the final Message."""
         limit = MESSAGE.length_limit
-        for start in range(0, len(text), limit):
-            await self.send_message(chat_id, text[start : start + limit])
+        disable_notification = options is not None and options.urgency == 'silent'
+        protect_content = options is not None and options.sensitive
+        reply_to = options.reply_to if options is not None else None
+        reply_markup = (
+            build_telegram_reply_markup(options.actions)
+            if options is not None and options.actions
+            else None
+        )
+        if options is not None and options.blocks:
+            html = render_telegram_html(text, options.blocks)
+            if len(html) <= limit:
+                return await self.send_message(
+                    chat_id,
+                    html,
+                    parse_mode='HTML',
+                    reply_markup=reply_markup,
+                    disable_notification=disable_notification,
+                    protect_content=protect_content,
+                    reply_to_message_id=reply_to,
+                )
+        chunks = [text[start : start + limit] for start in range(0, len(text), limit)]
+        if not chunks:
+            return None
+        last = None
+        for index, chunk in enumerate(chunks):
+            is_last = index == len(chunks) - 1
+            last = await self.send_message(
+                chat_id,
+                chunk,
+                reply_markup=reply_markup if is_last else None,
+                disable_notification=disable_notification,
+                protect_content=protect_content,
+                reply_to_message_id=reply_to if index == 0 else None,
+            )
+        return last
 
     # NOTE: a draft is an ephemeral preview that only private chats show; the reply
     # still has to go out through `send_message` to stay in the chat

@@ -1,3 +1,4 @@
+import json
 from collections.abc import Callable
 
 from app.contracts.channels import (
@@ -12,12 +13,19 @@ from app.features.agents.contracts import (
     ScopedCommandsServiceContract,
     TurnServiceContract,
 )
-from app.features.agents.entities import PromptAttachment, TurnPrompt, TurnRequest
+from app.features.agents.entities import (
+    PromptAttachment,
+    RoutingPolicy,
+    TurnPrompt,
+    TurnRequest,
+)
 from app.features.channels.config import routing_policy
 from app.features.channels.contracts import TranscriptionServiceContract
 from app.features.channels.documents import attachment_hint, read_document
 from app.features.channels.exceptions import TranscriptionUnavailableError
 from app.features.channels.registry import CommandRegistry
+from app.features.conversations.contracts import ConversationAnchorServiceContract
+from app.features.conversations.entities import ConversationAnchor
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import LinkedPrincipal, Principal
 from lib.documents import SUPPORTED_MIMES
@@ -95,9 +103,11 @@ class TelegramTurnProcessor:
         logger: Logger,
         scoped_commands: ScopedCommandsServiceContract | None = None,
         menus: TelegramMenuService | None = None,
+        anchors: Callable[[], ConversationAnchorServiceContract | None] = lambda: None,
     ) -> None:
         self.scoped_commands = scoped_commands
         self.menus = menus
+        self.anchors = anchors
         self.logger = logger.bind(component='telegram')
         self.commands = commands
         self.gateway = gateway
@@ -350,6 +360,27 @@ class TelegramTurnProcessor:
 
         return None
 
+    async def _anchor(
+        self,
+        channel: str,
+        chat: str,
+        external_message_id: str,
+    ) -> ConversationAnchor | None:
+        try:
+            service = self.anchors()
+            if service is None:
+                return None
+            return await service.lookup(channel, chat, external_message_id)
+        except Exception:
+            self.logger.warning(
+                'Anchor lookup failed for %s:%s:%s',
+                channel,
+                chat,
+                external_message_id,
+                exc_info=True,
+            )
+            return None
+
     async def _request(
         self,
         channel: TelegramChannelConfig,
@@ -359,6 +390,7 @@ class TelegramTurnProcessor:
     ) -> TurnRequest:
         actors = {} if actors is None else actors
         prompts = []
+        routed_agent = None
         for message in messages:
             attachments = await self._attachments(gateway, message)
             if not message.text and not attachments:
@@ -367,22 +399,49 @@ class TelegramTurnProcessor:
             key = message.user or _UNATTRIBUTED
             if key not in actors:
                 actors[key] = await self._actor(channel, message)
-            text = message.text
+            body = message.text
             if message.command is not None:
-                text = (
+                body = (
                     '/'
                     + message.command.name
                     + (' ' + message.command.args if message.command.args else '')
                 )
+            if message.reply_to is not None:
+                anchor = await self._anchor(
+                    message.channel,
+                    message.chat,
+                    message.reply_to,
+                )
+                if anchor is not None:
+                    if anchor.agent is not None:
+                        routed_agent = anchor.agent
+                    if anchor.context:
+                        serialized = json.dumps(anchor.context, ensure_ascii=False)
+                        body = f'[Replied anchor ({anchor.kind}): {serialized}]\n{body}'
+                    elif message.reply_text:
+                        body = f'[Replied message: {message.reply_text}]\n{body}'
+                elif message.reply_text:
+                    body = f'[Replied message: {message.reply_text}]\n{body}'
             prompts.append(
-                _prompt(text, attachments, actors[key]).model_copy(
+                _prompt(body, attachments, actors[key]).model_copy(
                     update={'message_id': message.id},
                 ),
             )
 
+        base_policy = routing_policy(channel)
+        policy = (
+            RoutingPolicy(agent=routed_agent)
+            if routed_agent is not None
+            and (
+                not base_policy.allowed
+                or routed_agent in base_policy.allowed
+                or routed_agent == base_policy.agent
+            )
+            else base_policy
+        )
         return TurnRequest(
             channel=messages[-1].channel,
             chat=messages[-1].chat,
-            policy=routing_policy(channel),
+            policy=policy,
             prompts=tuple(prompts),
         )

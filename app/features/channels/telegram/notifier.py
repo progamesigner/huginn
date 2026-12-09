@@ -1,6 +1,10 @@
 from typing import override
 
-from app.contracts.channels import ChannelNotifierContract
+from app.contracts.channels import (
+    ChannelNotifierContract,
+    MessageOptions,
+    SentMessage,
+)
 from app.core.config.registry import HuginnConfig
 from app.features.channels.config import CHANNELS
 from app.features.channels.exceptions import ChannelError
@@ -22,10 +26,31 @@ class TelegramNotifier(ChannelNotifierContract):
         self.repository = repository
 
     @override
-    async def notify(self, channel: str, chat: str, text: str) -> None:
+    async def notify(
+        self,
+        channel: str,
+        chat: str,
+        text: str,
+        options: MessageOptions | None = None,
+    ) -> SentMessage | None:
         configured = self.config.section(CHANNELS).root.get(channel)
         if not isinstance(configured, TelegramChannelConfig):
             raise ChannelError(
                 f'channel {channel!r} is not a configured telegram channel',
             )
-        await self.repository.send(configured.token, chat, text)
+        return await self.repository.send(configured.token, chat, text, options=options)
+
+    @override
+    async def react(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        emoji: str,
+    ) -> None:
+        configured = self.config.section(CHANNELS).root.get(channel)
+        if not isinstance(configured, TelegramChannelConfig):
+            raise ChannelError(
+                f'channel {channel!r} is not a configured telegram channel',
+            )
+        await self.repository.react(configured.token, chat, message_id, emoji)

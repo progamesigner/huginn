@@ -108,6 +108,7 @@ def _inbound(channel: str, body: bytes, *, logger: Logger) -> InboundMessage | N
         logger.info('Discarding telegram update %s without a message', update.update_id)
         return None
 
+    replied = message.reply_to_message
     return InboundMessage(
         channel=channel,
         chat=str(message.chat.id),
@@ -119,6 +120,10 @@ def _inbound(channel: str, body: bytes, *, logger: Logger) -> InboundMessage | N
         attachments=tuple(_attachments(message, logger=logger)),
         command=_command(message),
         user=None if message.from_ is None else str(message.from_.id),
+        reply_to=None if replied is None else str(replied.message_id),
+        reply_text=(
+            None if replied is None else (replied.text or replied.caption or None)
+        ),
     )
 
 

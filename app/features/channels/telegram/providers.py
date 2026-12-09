@@ -19,6 +19,7 @@ from app.features.agents.contracts import (
 from app.features.agents.providers import TurnProvider
 from app.features.channels.contracts import TranscriptionServiceContract
 from app.features.channels.registry import CommandRegistry
+from app.features.conversations.contracts import ConversationAnchorServiceContract
 from app.features.conversations.providers import ConversationProvider
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.providers import IdentityProvider
@@ -64,6 +65,11 @@ def _turns(container: ContainerContract) -> TelegramTurnProcessor:
         menus=container.resolve(TelegramMenuService)
         if container.bound(ScopedCommandsServiceContract)
         else None,
+        anchors=lambda: (
+            container.resolve(ConversationAnchorServiceContract)
+            if container.bound(ConversationAnchorServiceContract)
+            else None
+        ),
     )
 
 

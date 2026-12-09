@@ -140,6 +140,10 @@ class Message(TelegramValue):
     audio: Annotated[Audio | None, Field()] = None
     voice: Annotated[Voice | None, Field()] = None
     document: Annotated[Document | None, Field()] = None
+    reply_to_message: Annotated[Message | None, Field()] = None
+
+
+Message.model_rebuild()
 
 
 class Update(TelegramValue):
