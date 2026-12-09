@@ -19,8 +19,15 @@ from lib.observability import Logger
 from lib.router import RouterContract
 from lib.temporal import ClockContract
 
-from .contracts import ConversationServiceContract
-from .services import ConversationControl, ConversationTranscriptStore
+from .contracts import (
+    ConversationAnchorServiceContract,
+    ConversationServiceContract,
+)
+from .services import (
+    ConversationAnchorService,
+    ConversationControl,
+    ConversationTranscriptStore,
+)
 
 
 def _control(container: ContainerContract) -> ConversationControl:
@@ -62,6 +69,15 @@ class ConversationProvider(ProviderContract):
         container.bind(
             ConversationServiceContract,
             factory=_control,
+            shared=True,
+        )
+        container.bind(
+            ConversationAnchorServiceContract,
+            factory=lambda c: ConversationAnchorService(
+                c.resolve(DatabaseContract),
+                c.resolve(GUIDContract),
+                c.resolve(ClockContract),
+            ),
             shared=True,
         )
         container.bind(TranscriptServiceContract, factory=_store, shared=True)

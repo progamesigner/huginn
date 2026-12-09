@@ -1,9 +1,10 @@
-from collections.abc import AsyncGenerator, AsyncIterator, Collection, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import override
 from uuid import UUID
 
+from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import ReplyArtifact
@@ -37,9 +38,13 @@ from .compaction import (
     summary_message,
 )
 from .config import COMPACTION
-from .contracts import ConversationServiceContract
-from .entities import Conversation, Part, Turn
+from .contracts import (
+    ConversationAnchorServiceContract,
+    ConversationServiceContract,
+)
+from .entities import Conversation, ConversationAnchor, Part, Turn
 from .repositories import ConversationRepository
+from .repositories.anchors import AnchorRepository
 
 
 def routing_turn(turn: Turn) -> RoutingTurn:
@@ -441,3 +446,52 @@ class ConversationBlobReferences(BlobReferenceSource):
         return await ConversationRepository(session, self.guid, self.clock).referenced(
             ids,
         )
+
+
+class ConversationAnchorService(ConversationAnchorServiceContract):
+    def __init__(
+        self,
+        database: DatabaseContract,
+        guid: GUIDContract,
+        clock: ClockContract,
+    ) -> None:
+        self.database = database
+        self.guid = guid
+        self.clock = clock
+
+    @override
+    async def record(
+        self,
+        channel: str,
+        chat: str,
+        external_message_id: str,
+        kind: str,
+        *,
+        agent: str | None = None,
+        context: Mapping[str, JsonValue] | None = None,
+    ) -> UUID:
+        async with self.database.transaction() as session:
+            return await AnchorRepository(session, self.guid).record(
+                channel,
+                chat,
+                external_message_id,
+                kind,
+                self.clock.now(),
+                agent=agent,
+                context=context,
+            )
+
+    @override
+    async def lookup(
+        self,
+        channel: str,
+        chat: str,
+        external_message_id: str,
+    ) -> ConversationAnchor | None:
+        async with self.database.session() as session:
+            return await AnchorRepository(session, self.guid).lookup(
+                channel,
+                chat,
+                external_message_id,
+                self.clock.now(),
+            )

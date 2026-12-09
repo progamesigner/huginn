@@ -31,3 +31,10 @@ class Turn(AppEntity):
     parts: Annotated[tuple[Part, ...], Field()] = ()
     usage: Annotated[Mapping[str, JsonValue], Field()] = Field(default_factory=dict)
     created_at: Annotated[datetime | None, Field()] = None
+
+
+class ConversationAnchor(AppEntity):
+    id: Annotated[UUID, Field()]
+    kind: Annotated[str, Field()]
+    agent: Annotated[str | None, Field()] = None
+    context: Annotated[Mapping[str, JsonValue], Field()] = Field(default_factory=dict)
