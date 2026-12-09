@@ -16,29 +16,33 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.records import AppRecord, TimestampRecordMixin
+from lib.database import Timestamp
 
 _EMPTY_JSON = text("'{}'::jsonb")
 
 
 class ConversationRecord(TimestampRecordMixin, AppRecord):
-    __tablename__ = 'conversations'
+    __tablename__ = 'conversation'
     __table_args__ = (
         UniqueConstraint('channel', 'chat_id'),
-        # NOTE: turns is declared below and points back here, so these name it as a string
+        # NOTE: conversation_turn is declared below and points back here
         ForeignKeyConstraint(
             ['summarized_through_turn_id'],
-            ['turns.id'],
+            ['conversation_turn.id'],
             ondelete='SET NULL',
         ),
         ForeignKeyConstraint(
             ['reset_through_turn_id'],
-            ['turns.id'],
+            ['conversation_turn.id'],
             ondelete='SET NULL',
         ),
     )
 
     channel: Mapped[str]
     chat_id: Mapped[str]
+    paused_at: Mapped[
+        Annotated[datetime | None, mapped_column(Timestamp(), default=None)]
+    ]
     compact_version: Mapped[Annotated[int, mapped_column(server_default='0')]]
     summarized_through_turn_id: Mapped[
         Annotated[UUID | None, mapped_column(default=None)]
@@ -47,8 +51,20 @@ class ConversationRecord(TimestampRecordMixin, AppRecord):
 
 
 class TurnRecord(AppRecord):
-    __tablename__ = 'turns'
-    __table_args__ = (Index('ix_turns_conversation_id', 'conversation_id', 'id'),)
+    __tablename__ = 'conversation_turn'
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ['account_id'],
+            ['identity_account.id'],
+            ondelete='SET NULL',
+        ),
+        Index('ix_conversation_turn_conversation_id', 'conversation_id', 'id'),
+        Index(
+            'ix_conversation_turn_account_id',
+            'account_id',
+            postgresql_where=text('account_id IS NOT NULL'),
+        ),
+    )
 
     conversation_id: Mapped[
         Annotated[
@@ -58,6 +74,7 @@ class TurnRecord(AppRecord):
             ),
         ]
     ]
+    account_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     agent: Mapped[str]
     usage: Mapped[
         Annotated[JsonValue, mapped_column(nullable=False, server_default=_EMPTY_JSON)]
@@ -75,11 +92,9 @@ class TurnRecord(AppRecord):
 
 
 _ROLES = ('assistant', 'system', 'tool', 'user')
-# NOTE: no writer produces tool_call/tool_result yet. A call id can carry
-# provider state (a Gemini thought signature, packed in by the gateway), so
-# persisting one and replaying it into a later turn sends an expired handle upstream
 _KINDS = (
     'audio',
+    'block',
     'document',
     'image',
     'summary',
@@ -91,11 +106,21 @@ _KINDS = (
 
 
 class PartRecord(AppRecord):
-    __tablename__ = 'parts'
+    __tablename__ = 'conversation_part'
     __table_args__ = (
+        ForeignKeyConstraint(
+            ['blob_id'],
+            ['blob.id'],
+            ondelete='SET NULL',
+        ),
+        UniqueConstraint('turn_id', 'seq'),
         CheckConstraint(column('role').in_(_ROLES), name='role_known'),
         CheckConstraint(column('kind').in_(_KINDS), name='kind_known'),
-        Index('ix_parts_turn_id', 'turn_id', 'seq'),
+        Index(
+            'ix_conversation_part_blob_id',
+            'blob_id',
+            postgresql_where=text('blob_id IS NOT NULL'),
+        ),
     )
 
     turn_id: Mapped[
@@ -109,4 +134,86 @@ class PartRecord(AppRecord):
     seq: Mapped[int]
     role: Mapped[str]
     kind: Mapped[str]
+    blob_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     payload: Mapped[Annotated[JsonValue, mapped_column(nullable=False)]]
+
+
+class ConversationSessionRecord(TimestampRecordMixin, AppRecord):
+    __tablename__ = 'conversation_session'
+    __table_args__ = (
+        UniqueConstraint('conversation_id', 'agent'),
+        Index('ix_conversation_session_conversation_id', 'conversation_id'),
+    )
+
+    conversation_id: Mapped[
+        Annotated[
+            UUID,
+            mapped_column(
+                ForeignKey(ConversationRecord.id, ondelete='CASCADE'),
+            ),
+        ]
+    ]
+    agent: Mapped[str]
+    executor: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    external_session_id: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    last_seen_turn_id: Mapped[
+        Annotated[
+            UUID | None,
+            mapped_column(
+                ForeignKey(TurnRecord.id, ondelete='SET NULL'),
+                default=None,
+            ),
+        ]
+    ]
+
+
+_ANCHOR_KINDS = (
+    'external_push',
+    'interaction',
+    'run_notify',
+    'run_result',
+    'schedule_report',
+    'trigger_alert',
+    'turn_reply',
+)
+
+
+class ConversationAnchorRecord(AppRecord):
+    __tablename__ = 'conversation_anchor'
+    __table_args__ = (
+        UniqueConstraint('conversation_id', 'external_message_id'),
+        CheckConstraint(column('kind').in_(_ANCHOR_KINDS), name='kind_known'),
+        Index(
+            'ix_conversation_anchor_turn_id',
+            'turn_id',
+            postgresql_where=text('turn_id IS NOT NULL'),
+        ),
+    )
+
+    conversation_id: Mapped[
+        Annotated[
+            UUID,
+            mapped_column(
+                ForeignKey(ConversationRecord.id, ondelete='CASCADE'),
+            ),
+        ]
+    ]
+    external_message_id: Mapped[str]
+    kind: Mapped[str]
+    agent: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    turn_id: Mapped[
+        Annotated[
+            UUID | None,
+            mapped_column(
+                ForeignKey(TurnRecord.id, ondelete='SET NULL'),
+                default=None,
+            ),
+        ]
+    ]
+    context: Mapped[
+        Annotated[JsonValue, mapped_column(nullable=False, server_default=_EMPTY_JSON)]
+    ]
+    created_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
+    expires_at: Mapped[
+        Annotated[datetime | None, mapped_column(Timestamp(), default=None)]
+    ]

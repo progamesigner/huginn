@@ -278,14 +278,14 @@ async def test_shared_history_migration_merges_agent_conversations_without_losin
                 await connection.execute(
                     text(
                         'select id, compact_version, summarized_through_turn_id '
-                        "from conversations where channel = 'telegram' and chat_id = '42'",
+                        "from conversation where channel = 'telegram' and chat_id = '42'",
                     ),
                 )
             ).all()
             turns = (
                 await connection.execute(
                     text(
-                        'select id, conversation_id, agent from turns '
+                        'select id, conversation_id, agent from conversation_turn '
                         'where conversation_id = :conversation order by id',
                     ),
                     {'conversation': quick_conversation},
