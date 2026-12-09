@@ -58,11 +58,21 @@ class TurnRecord(AppRecord):
             ['identity_account.id'],
             ondelete='SET NULL',
         ),
+        ForeignKeyConstraint(
+            ['agent_run_id'],
+            ['agent_run.id'],
+            ondelete='SET NULL',
+        ),
         Index('ix_conversation_turn_conversation_id', 'conversation_id', 'id'),
         Index(
             'ix_conversation_turn_account_id',
             'account_id',
             postgresql_where=text('account_id IS NOT NULL'),
+        ),
+        Index(
+            'ix_conversation_turn_agent_run_id',
+            'agent_run_id',
+            postgresql_where=text('agent_run_id IS NOT NULL'),
         ),
     )
 
@@ -75,6 +85,7 @@ class TurnRecord(AppRecord):
         ]
     ]
     account_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
+    agent_run_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     agent: Mapped[str]
     usage: Mapped[
         Annotated[JsonValue, mapped_column(nullable=False, server_default=_EMPTY_JSON)]
@@ -181,12 +192,36 @@ _ANCHOR_KINDS = (
 class ConversationAnchorRecord(AppRecord):
     __tablename__ = 'conversation_anchor'
     __table_args__ = (
+        ForeignKeyConstraint(
+            ['agent_run_id'],
+            ['agent_run.id'],
+            ondelete='SET NULL',
+        ),
+        ForeignKeyConstraint(
+            ['schedule_id'],
+            ['trigger_schedule.id'],
+            ondelete='SET NULL',
+        ),
+        ForeignKeyConstraint(
+            ['interaction_id'],
+            ['interaction.id'],
+            ondelete='SET NULL',
+        ),
         UniqueConstraint('conversation_id', 'external_message_id'),
         CheckConstraint(column('kind').in_(_ANCHOR_KINDS), name='kind_known'),
+        CheckConstraint(
+            'num_nonnulls(turn_id, agent_run_id, schedule_id, interaction_id) <= 1',
+            name='single_anchor_target',
+        ),
         Index(
             'ix_conversation_anchor_turn_id',
             'turn_id',
             postgresql_where=text('turn_id IS NOT NULL'),
+        ),
+        Index(
+            'ix_conversation_anchor_interaction_id',
+            'interaction_id',
+            postgresql_where=text('interaction_id IS NOT NULL'),
         ),
     )
 
@@ -210,6 +245,9 @@ class ConversationAnchorRecord(AppRecord):
             ),
         ]
     ]
+    agent_run_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
+    schedule_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
+    interaction_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     context: Mapped[
         Annotated[JsonValue, mapped_column(nullable=False, server_default=_EMPTY_JSON)]
     ]
