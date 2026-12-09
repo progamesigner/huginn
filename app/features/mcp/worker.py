@@ -62,7 +62,9 @@ class WorkerTools(WorkerToolsContract):
             chat=origin.chat,
             account=origin.account,
             handle=origin.handle,
+            display_name=origin.display_name,
             memory_scope=origin.memory_scope,
+            bindings=origin.bindings,
         )
         harvest = await self.source.collect(agent, scope)
         tools = dict[str, MCPTool]()

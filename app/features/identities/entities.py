@@ -13,6 +13,7 @@ class User(AppEntity):
     handle: Annotated[str, Field()]
     display_name: Annotated[str, Field()]
     memory_scope: Annotated[str | None, Field()] = None
+    bindings: Annotated[tuple[tuple[str, str, str], ...], Field()] = ()
     created_at: Annotated[datetime | None, Field()] = None
     updated_at: Annotated[datetime | None, Field()] = None
 
@@ -52,6 +53,7 @@ class IdentityLinkInvite(AppEntity):
     consumed_at: Annotated[datetime | None, Field()] = None
     revoked_at: Annotated[datetime | None, Field()] = None
     memory_scope: Annotated[str | None, Field()] = None
+    bindings: Annotated[tuple[tuple[str, str, str], ...], Field()] = ()
     created_at: Annotated[datetime | None, Field()] = None
 
 
@@ -60,6 +62,7 @@ class LinkedPrincipal(AppValue):
     external_identity_id: Annotated[UUID, Field()]
     handle: Annotated[str, Field()]
     memory_scope: Annotated[str | None, Field()] = None
+    bindings: Annotated[tuple[tuple[str, str, str], ...], Field()] = ()
     display_name: Annotated[str | None, Field()] = None
 
     @property

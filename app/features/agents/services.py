@@ -717,7 +717,9 @@ class TurnHandler(TurnServiceContract):
                     chat=scope.chat,
                     account=scope.account,
                     handle=scope.handle,
+                    display_name=scope.display_name,
                     memory_scope=scope.memory_scope,
+                    bindings=scope.bindings,
                 ),
                 runtime.executor,
                 '\n\n'.join(filter(None, map(_delegated_text, request.prompts))),
@@ -802,12 +804,16 @@ def _turn_scope(
     accounts = {item.account for item in request.prompts}
     account = prompt.account
     handle = prompt.handle
+    display_name = prompt.display_name
     memory_scope = prompt.memory_scope
+    bindings = prompt.bindings
     if len(accounts) > 1:
         logger.info('Withholding account-bound tools: the turn mixes accounts')
         account = None
         handle = None
+        display_name = None
         memory_scope = None
+        bindings = ()
     return TurnScope(
         actor=prompt.actor,
         agent=agent,
@@ -815,7 +821,9 @@ def _turn_scope(
         chat=request.chat,
         account=account,
         handle=handle,
+        display_name=display_name,
         memory_scope=memory_scope,
+        bindings=bindings,
         document_blobs=document_blobs,
     )
 

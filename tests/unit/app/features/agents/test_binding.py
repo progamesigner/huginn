@@ -94,3 +94,40 @@ def test_personal_memory_uses_approved_scope_and_preserves_other_handle_bindings
     assert resolve_bindings({}, binding('memory_scope'), current) == {
         'user': 'prior-memory',
     }
+
+
+def test_v2_namespaced_and_service_bindings() -> None:
+    current = TurnScope(
+        actor='user:1',
+        agent='dev',
+        channel='primary',
+        chat='123',
+        account='00000000-0000-0000-0000-000000000001',
+        handle='han',
+        display_name='Han',
+        bindings=(
+            ('gleipnir', 'owner', 'han-sandbox'),
+            ('muninn', 'user', 'default'),
+        ),
+    )
+    assert resolve_bindings(
+        {'agent': 'default'},
+        {
+            'user': 'binding.muninn.user',
+            'owner': 'binding.gleipnir.owner',
+            'handle': 'account.handle',
+            'chat': 'conversation.chat_id',
+            'role': 'agent.name',
+        },
+        current,
+    ) == {
+        'agent': 'default',
+        'user': 'default',
+        'owner': 'han-sandbox',
+        'handle': 'han',
+        'chat': '123',
+        'role': 'dev',
+    }
+    assert (
+        resolve_bindings({}, {'workspace': 'binding.notion.workspace'}, current) is None
+    )

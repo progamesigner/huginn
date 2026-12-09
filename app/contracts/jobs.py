@@ -21,7 +21,9 @@ class JobOrigin(BaseModel):
     chat: str
     account: str | None = None
     handle: str | None = None
+    display_name: str | None = None
     memory_scope: str | None = None
+    bindings: tuple[tuple[str, str, str], ...] = ()
 
 
 class WorkerTool(BaseModel):

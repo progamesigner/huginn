@@ -21,7 +21,17 @@ from lib.observability import Logger
 
 _PATH = 'Agents/AGENTS.md'
 # A source binding any of these is the sender's own brief.
-_PERSONAL = frozenset({'account', 'actor', 'handle', 'memory_scope'})
+_PERSONAL = frozenset(
+    {
+        'account',
+        'account.id',
+        'account.handle',
+        'account.display_name',
+        'actor',
+        'handle',
+        'memory_scope',
+    },
+)
 _POLICY = (
     'AGENTS.md is a per-scope collaboration brief: recent agreements, summaries and links. '
     'Current tasks and progress belong in HEARTBEAT; detailed decisions and durable knowledge stay in their canonical notes. '

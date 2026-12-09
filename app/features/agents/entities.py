@@ -7,6 +7,7 @@ from pydantic import Field, JsonValue
 
 from app.contracts.auth import RouterEngine
 from app.contracts.channels import AttachmentKind, TurnEnding
+from app.core.config.types import parse_service_binding
 from app.core.schema import AppEntity, AppValue
 from lib.llm import Message, ModelCapabilities
 
@@ -94,7 +95,9 @@ class TurnPrompt(AppValue):
     attachments: Annotated[tuple[PromptAttachment, ...], Field()] = ()
     account: Annotated[str | None, Field()] = None
     handle: Annotated[str | None, Field()] = None
+    display_name: Annotated[str | None, Field()] = None
     memory_scope: Annotated[str | None, Field()] = None
+    bindings: Annotated[tuple[tuple[str, str, str], ...], Field()] = ()
 
 
 class RoutingTurn(AppValue):
@@ -126,11 +129,47 @@ class TurnScope(AppValue):
     chat: Annotated[str, Field()]
     account: Annotated[str | None, Field()] = None
     handle: Annotated[str | None, Field()] = None
+    display_name: Annotated[str | None, Field()] = None
     memory_scope: Annotated[str | None, Field()] = None
+    bindings: Annotated[tuple[tuple[str, str, str], ...], Field()] = ()
     document_blobs: Annotated[frozenset[str], Field()] = frozenset()
+
+    def service_binding(self, service: str, key: str) -> str | None:
+        for bound_service, bound_key, bound_value in self.bindings:
+            if bound_service == service and bound_key == key:
+                return bound_value
+        if service == 'muninn' and key == 'user':
+            return self.memory_scope
+        return None
 
 
 _SAFE_BOUND_VALUE = re.compile(r'^[A-Za-z0-9._:-]+$')
+
+
+def _lookup_binding(key: str, source: BindingSource, scope: TurnScope) -> str | None:
+    if (service_key := parse_service_binding(source)) is not None:
+        return scope.service_binding(service_key[0], service_key[1])
+    match source:
+        case 'account' | 'account.id':
+            return scope.account
+        case 'account.handle':
+            return scope.handle
+        case 'handle':
+            if key == 'user':
+                return scope.service_binding('muninn', 'user') or scope.handle
+            return scope.handle
+        case 'account.display_name':
+            return scope.display_name
+        case 'actor':
+            return scope.actor
+        case 'agent' | 'agent.name':
+            return scope.agent
+        case 'channel' | 'conversation.channel':
+            return scope.channel
+        case 'chat' | 'conversation.chat_id':
+            return scope.chat
+        case _:
+            return None
 
 
 def resolve_bindings(
@@ -140,11 +179,7 @@ def resolve_bindings(
 ) -> dict[str, JsonValue] | None:
     resolved = dict(inject)
     for key, source in bind.items():
-        value = getattr(scope, source)
-        # Keep deployed `user: handle` configurations on the account's approved
-        # memory binding while preserving handle for non-memory arguments.
-        if key == 'user' and source == 'handle':
-            value = scope.memory_scope or scope.handle
+        value = _lookup_binding(key, source, scope)
         if not value or not _SAFE_BOUND_VALUE.fullmatch(value):
             return None
         resolved[key] = value
