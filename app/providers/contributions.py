@@ -76,6 +76,14 @@ from app.features.tools.fetch.tool import FetchTool, build_fetch
 from app.features.tools.images.config import ImageToolConfig
 from app.features.tools.images.repositories import ImageRepository
 from app.features.tools.images.tool import ImageTool, build_images
+from app.features.tools.interactions.tool import (
+    ReactTool,
+    ReactToolConfig,
+    ReplySegmentTool,
+    ReplySegmentToolConfig,
+    build_react,
+    build_reply_segment,
+)
 from app.features.tools.jobs.config import JobsToolConfig
 from app.features.tools.jobs.tool import JobsTool, build_jobs
 from app.features.tools.providers import ToolProvider
@@ -344,6 +352,30 @@ class ToolContributions(ProviderContract):
                 SchedulesToolConfig,
                 builder=lambda config, scope: build_schedules(
                     c.resolve(ScheduleServiceContract),
+                    config,
+                    scope,
+                ),
+            ),
+        )
+        container.contribute(
+            ToolKind,
+            lambda c: ToolKind(
+                ReplySegmentTool,
+                ReplySegmentToolConfig,
+                builder=lambda config, scope: build_reply_segment(
+                    c.resolve(ChannelNotifierContract),
+                    config,
+                    scope,
+                ),
+            ),
+        )
+        container.contribute(
+            ToolKind,
+            lambda c: ToolKind(
+                ReactTool,
+                ReactToolConfig,
+                builder=lambda config, scope: build_react(
+                    c.resolve(ChannelNotifierContract),
                     config,
                     scope,
                 ),

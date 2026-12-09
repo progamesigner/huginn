@@ -1,0 +1,133 @@
+import json
+from typing import Annotated, Literal, override
+
+from pydantic import BaseModel, Field
+
+from app.contracts.channels import (
+    ActionButton,
+    ChannelNotifierContract,
+    ContentBlock,
+    MessageOptions,
+    MessageUrgency,
+)
+from app.core.exceptions import AppError
+from app.features.agents.contracts import ToolParams, TypedTool
+from app.features.agents.entities import TurnScope
+from app.features.tools.config import ToolConfig
+from app.features.tools.exceptions import ToolError
+
+
+class ReplySegmentToolConfig(ToolConfig):
+    kind: Annotated[Literal['reply_segment'], Field()]
+
+
+class ReactToolConfig(ToolConfig):
+    kind: Annotated[Literal['react'], Field()]
+
+
+class ReplySegmentParams(ToolParams):
+    text: Annotated[str, Field(min_length=1, max_length=8000)]
+    urgency: Annotated[MessageUrgency, Field()] = 'normal'
+    sensitive: Annotated[bool, Field()] = False
+    blocks: Annotated[tuple[ContentBlock, ...], Field()] = ()
+    actions: Annotated[tuple[ActionButton, ...], Field()] = ()
+    reply_to: Annotated[str | None, Field()] = None
+
+
+class ReactParams(ToolParams):
+    emoji: Annotated[str, Field(min_length=1, max_length=16)]
+    message_id: Annotated[str, Field(min_length=1)]
+
+
+class ReplySegmentTool(TypedTool[ReplySegmentParams]):
+    name = 'reply_segment'
+    params = ReplySegmentParams
+    description = (
+        'Send an immediate message segment to the current chat with optional '
+        'semantic blocks (collapsible, callout, code, diff, kv_list, table, spoiler) '
+        'and action buttons (decision, link, copy).'
+    )
+
+    def __init__(
+        self,
+        notifier: ChannelNotifierContract,
+        turn: TurnScope,
+    ) -> None:
+        self.notifier = notifier
+        self.turn = turn
+
+    @override
+    async def run(self, params: ReplySegmentParams) -> str:
+        options = MessageOptions(
+            urgency=params.urgency,
+            sensitive=params.sensitive,
+            blocks=params.blocks,
+            actions=params.actions,
+            reply_to=params.reply_to,
+        )
+        try:
+            sent = await self.notifier.notify(
+                self.turn.channel,
+                self.turn.chat,
+                params.text,
+                options=options,
+            )
+            return json.dumps(
+                {
+                    'sent': True,
+                    'external_message_id': None if sent is None else sent.external_id,
+                },
+            )
+        except AppError as error:
+            return f'Could not send reply segment: {error.message}'
+
+
+class ReactTool(TypedTool[ReactParams]):
+    name = 'react'
+    params = ReactParams
+    description = 'Add a lightweight emoji reaction to a message in the current chat.'
+
+    def __init__(
+        self,
+        notifier: ChannelNotifierContract,
+        turn: TurnScope,
+    ) -> None:
+        self.notifier = notifier
+        self.turn = turn
+
+    @override
+    async def run(self, params: ReactParams) -> str:
+        try:
+            await self.notifier.react(
+                self.turn.channel,
+                self.turn.chat,
+                params.message_id,
+                params.emoji,
+            )
+            return 'reacted'
+        except AppError as error:
+            return f'Could not add reaction: {error.message}'
+
+
+def build_reply_segment(
+    notifier: ChannelNotifierContract,
+    config: BaseModel,
+    scope: TurnScope,
+) -> ReplySegmentTool:
+    if not isinstance(config, ReplySegmentToolConfig):
+        raise ToolError(
+            f'reply_segment requires ReplySegmentToolConfig, got {type(config).__name__}',
+        )
+    return ReplySegmentTool(notifier, scope)
+
+
+def build_react(
+    notifier: ChannelNotifierContract,
+    config: BaseModel,
+    scope: TurnScope,
+) -> ReactTool:
+    if not isinstance(config, ReactToolConfig):
+        raise ToolError(
+            f'react requires ReactToolConfig, got {type(config).__name__}',
+        )
+    return ReactTool(notifier, scope)
