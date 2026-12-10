@@ -1,5 +1,6 @@
 from typing import override
 
+from app.contracts.jobs import RunStreamContract
 from app.core.config.registry import HuginnConfig
 from app.core.providers.guid import GUIDProvider
 from app.core.providers.redis import RedisProvider
@@ -26,6 +27,7 @@ from lib.temporal import ClockContract
 from .attachments import AttachmentIntake
 from .handlers import ChatHandlers
 from .replay import ReplayTurns
+from .runs import CAPACITY, INDEX, LEASE, RETENTION, RunStream
 from .services import ChatService
 from .store import RedisReplayStore, ReplayStore
 
@@ -82,6 +84,20 @@ class MessageProvider(ProviderContract):
             shared=True,
         )
         container.bind(ChatHandlers, factory=_handlers, shared=True)
+        container.bind(
+            RunStreamContract,
+            factory=lambda c: RunStream(
+                RedisReplayStore(
+                    c.resolve(RedisContract),
+                    capacity=CAPACITY,
+                    lease=LEASE,
+                    retention=RETENTION,
+                    index=INDEX,
+                ),
+                c.resolve(Logger).bind(component='runs'),
+            ),
+            shared=True,
+        )
 
 
 class MessageEndpointProvider(ProviderContract):

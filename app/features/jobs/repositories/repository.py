@@ -495,7 +495,8 @@ class JobRepository:
             .scalar_subquery()
         )
         waited = extract(
-            'epoch', literal(now, Timestamp()) - AgentRunRecord.not_before_at
+            'epoch',
+            literal(now, Timestamp()) - AgentRunRecord.not_before_at,
         )
         has_executor = exists(
             select(1).where(
@@ -564,7 +565,8 @@ class JobRepository:
         now: datetime,
         lease: timedelta,
         consumed: Sequence[UUID] = (),
-    ) -> Lease | None:
+    ) -> tuple[Lease, UUID] | None:
+        """The renewed lease, and the run it is for."""
         held = await self._held(id, token)
         if held is None:
             return None
@@ -587,11 +589,12 @@ class JobRepository:
                 .values(consumed_at=now),
             )
         await self.session.flush()
-        return Lease(
+        renewed = Lease(
             lease_until=attempt.lease_until,
             cancelled=job.status == 'cancelled',
             steers=tuple(await self.pending_steers(job.id)),
         )
+        return renewed, job.id
 
     async def steer(
         self,
@@ -638,8 +641,8 @@ class JobRepository:
         output: JsonValue = None,
         error: str | None = None,
         retry_after: timedelta | None = None,
-    ) -> tuple[Outcome, Job | None] | None:
-        """The outcome, and the job if this report ended it."""
+    ) -> tuple[Outcome, Job | None, Job | None] | None:
+        """The outcome, the job if this report ended it, and the job if it changed."""
         held = await self._held(id, token)
         if held is None:
             return None
@@ -647,7 +650,8 @@ class JobRepository:
         if attempt.status != 'running':
             # NOTE: a runner that lost the answer may send the same result again
             if attempt.status == status:
-                return Outcome(attempt=status, run=cast(JobStatus, job.status)), None
+                outcome = Outcome(attempt=status, run=cast(JobStatus, job.status))
+                return outcome, None, None
             raise AttemptConflictError(
                 f'attempt {id} already ended as {attempt.status}',
             )
@@ -679,7 +683,8 @@ class JobRepository:
             await self.wake('finished')
         await self.session.flush()
         outcome = Outcome(attempt=status, run=cast(JobStatus, job.status))
-        return outcome, (await self._hydrate_one(job)) if ended else None
+        run = await self._hydrate_one(job)
+        return outcome, run if ended else None, run
 
     async def sweep(self, now: datetime) -> list[Job]:
         ended = list[AgentRunRecord]()
@@ -780,6 +785,25 @@ class JobRepository:
         )
         session = output.get('session') if isinstance(output, dict) else None
         return session if isinstance(session, str) else None
+
+    async def holding(self, id: UUID, token: str) -> tuple[Attempt, Job] | None:
+        """The running attempt this token holds, with its run."""
+        attempt = await self.session.scalar(
+            select(AgentRunAttemptRecord).where(
+                AgentRunAttemptRecord.id == id,
+                AgentRunAttemptRecord.token_hash == hash_token(token),
+            ),
+        )
+        if attempt is None:
+            return None
+        if attempt.status != 'running':
+            raise AttemptConflictError(
+                f'attempt {id} already ended as {attempt.status}',
+            )
+        job = await self.session.get(AgentRunRecord, attempt.agent_run_id)
+        if job is None:
+            raise JobError(f'job {attempt.agent_run_id} vanished under its attempt')
+        return _to_attempt(attempt), await self._hydrate_one(job)
 
     async def route(self, id: UUID, token: str) -> tuple[str, list[str]] | None:
         """The executor this attempt runs on, and its run's executors in order."""

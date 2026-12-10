@@ -24,6 +24,8 @@ from .entities import (
     JobStatus,
     Lease,
     Outcome,
+    Published,
+    RunEvent,
     SessionMode,
     Steer,
 )
@@ -64,6 +66,10 @@ class SteerRequest(_Body):
 class RenewRequest(_Body):
     # NOTE: steers the harness took; the rest come back on the next renewal
     consumed: Annotated[list[UUID], Field(max_length=100)] = []
+
+
+class EventsRequest(_Body):
+    events: Annotated[list[RunEvent], Field(min_length=1, max_length=100)]
 
 
 class ClaimRequest(_Body):
@@ -217,6 +223,16 @@ async def renew(
     body: RenewRequest | None = None,
 ) -> Lease:
     return await jobs.renew(attempt, token, () if body is None else body.consumed)
+
+
+@router.post('/v1/attempts/{attempt}/events')
+async def publish(
+    attempt: UUID,
+    body: EventsRequest,
+    token: AttemptToken,
+    jobs: Jobs,
+) -> Published:
+    return await jobs.publish(attempt, token, body.events)
 
 
 @router.put('/v1/attempts/{attempt}/result')

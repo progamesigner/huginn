@@ -126,11 +126,13 @@ class RedisReplayStore(ReplayStore):
         capacity: int = _CAPACITY,
         lease: timedelta = _LEASE,
         retention: timedelta = _RETENTION,
+        index: str | None = None,
     ) -> None:
         self.capacity = capacity
         self.lease = lease
         self.redis = redis
         self.retention = retention
+        self.index = _INDEX if index is None else index
         self.scripts = {
             name: _script(name)
             for name in (
@@ -294,7 +296,7 @@ class RedisReplayStore(ReplayStore):
 
     def _keys(self, identifier: str) -> list[str]:
         base = f'{_PREFIX}:{identifier}'
-        return [f'{base}:meta', f'{base}:events', f'{base}:lease', _INDEX]
+        return [f'{base}:meta', f'{base}:events', f'{base}:lease', self.index]
 
     async def _run(self, name: str, keys: list[str], *args: str | int) -> object:
         async with self.redis.connect() as client:

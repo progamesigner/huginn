@@ -3,7 +3,7 @@ import base64
 import binascii
 import hmac
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from datetime import timedelta
 from typing import Literal, override
@@ -12,6 +12,7 @@ from uuid import UUID
 from pydantic import JsonValue
 
 from app.contracts.channels import ChannelNotifierContract
+from app.contracts.jobs import RunEnding, RunFrame, RunStreamContract
 from app.core.config.registry import HuginnConfig
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
@@ -32,8 +33,11 @@ from .entities import (
     JobStatus,
     Lease,
     Outcome,
+    Published,
+    RunEvent,
     Steer,
 )
+from .events import EventSequence
 from .exceptions import ForbiddenExecutorError, InvalidJobError, JobNotFoundError
 from .repositories import JobRepository
 
@@ -134,6 +138,8 @@ class JobService(JobServiceContract):
         logger: Logger,
         signals: Signals,
         cooldowns: ExecutorCooldowns,
+        sequence: EventSequence,
+        stream: Callable[[], RunStreamContract | None] = lambda: None,
     ) -> None:
         self.database = database
         self.guid = guid
@@ -143,6 +149,8 @@ class JobService(JobServiceContract):
         self.logger = logger
         self.signals = signals
         self.cooldowns = cooldowns
+        self.sequence = sequence
+        self.stream = stream
 
     @override
     async def create(self, scope: JobScope, spec: JobSpec) -> tuple[Job, bool]:
@@ -248,10 +256,63 @@ class JobService(JobServiceContract):
                         cooled,
                     )
             remaining = deadline - loop.time()
-            if claimed is not None or remaining <= 0:
+            if claimed is not None:
+                attempt = claimed.attempt
+                await self._show(
+                    claimed.run,
+                    [
+                        RunFrame(
+                            event='attempt',
+                            data={
+                                'number': attempt.number,
+                                'executor': attempt.executor,
+                                'runner': attempt.runner,
+                            },
+                        ),
+                    ],
+                )
                 return claimed
+            if remaining <= 0:
+                return None
             with suppress(TimeoutError):
                 await asyncio.wait_for(woken.wait(), min(remaining, POLL))
+
+    @override
+    async def publish(
+        self,
+        attempt: UUID,
+        token: str,
+        events: Sequence[RunEvent],
+    ) -> Published:
+        async with self.database.session() as session:
+            held = await JobRepository(session, self.guid).holding(attempt, token)
+        if held is None:
+            raise JobNotFoundError(f'attempt {attempt} is not held with this token')
+        running, job = held
+        last = await self.sequence.last(attempt)
+        fresh = sorted(
+            (event for event in events if event.seq > last),
+            key=lambda event: event.seq,
+        )
+        if not fresh:
+            return Published(accepted=last)
+        await self._show(
+            job,
+            [
+                RunFrame(
+                    event=event.event,
+                    # NOTE: the source is Huginn's to say, whatever the runner claims
+                    data={
+                        **event.data,
+                        'executor': running.executor,
+                        'attempt': running.number,
+                    },
+                )
+                for event in fresh
+            ],
+        )
+        await self.sequence.advance(attempt, fresh[-1].seq)
+        return Published(accepted=fresh[-1].seq)
 
     @override
     async def steer(
@@ -281,15 +342,24 @@ class JobService(JobServiceContract):
         consumed: Sequence[UUID] = (),
     ) -> Lease:
         async with self.database.transaction() as transaction:
-            lease = await JobRepository(transaction, self.guid).renew(
+            renewed = await JobRepository(transaction, self.guid).renew(
                 attempt,
                 token,
                 self.clock.now(),
                 LEASE,
                 consumed,
             )
-        if lease is None:
+        if renewed is None:
             raise JobNotFoundError(f'attempt {attempt} is not held with this token')
+        lease, run = renewed
+        if (stream := self.stream()) is not None:
+            try:
+                await stream.touch(str(run))
+            except Exception:
+                self.logger.exception(
+                    'Could not keep the stream of attempt %s',
+                    attempt,
+                )
         return lease
 
     @override
@@ -318,7 +388,9 @@ class JobService(JobServiceContract):
             )
         if reported is None:
             raise JobNotFoundError(f'attempt {attempt} is not held with this token')
-        outcome, ended = reported
+        outcome, ended, run = reported
+        if run is not None:
+            await self._close(run, outcome)
         if ended is not None:
             await self._tell(ended)
         return outcome
@@ -347,6 +419,39 @@ class JobService(JobServiceContract):
         if self.notifier is None:
             raise JobNotFoundError('no channel can deliver notifications')
         await self.notifier.notify(job.origin_channel, job.origin_chat, text)
+
+    async def _show(
+        self,
+        run: Job,
+        frames: Sequence[RunFrame],
+        ending: RunEnding | None = None,
+    ) -> None:
+        stream = self.stream()
+        if stream is None or run.origin_channel is None:
+            return
+        # NOTE: progress is a courtesy; a lost frame must never fail the runner's call
+        try:
+            await stream.append(str(run.id), run.origin_channel, frames, ending)
+        except Exception:
+            self.logger.exception('Could not stream events of run %s', run.id)
+
+    async def _close(self, run: Job, outcome: Outcome) -> None:
+        match outcome.run:
+            case 'succeeded':
+                await self._show(run, [RunFrame(event='done', data={})], 'done')
+            case 'cancelled':
+                await self._show(
+                    run,
+                    [RunFrame(event='cancelled', data={})],
+                    'cancelled',
+                )
+            case 'failed':
+                message = run.error or 'the run failed'
+                frame = RunFrame(event='error', data={'message': message})
+                await self._show(run, [frame], 'error')
+            case _:
+                frame = RunFrame(event='retry', data={'message': run.error or ''})
+                await self._show(run, [frame])
 
     def served(self) -> set[str]:
         return {

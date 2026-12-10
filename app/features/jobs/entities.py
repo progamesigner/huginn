@@ -113,6 +113,29 @@ class Lease(AppEntity):
     steers: Annotated[tuple[Steer, ...], Field()] = ()
 
 
+# NOTE: what a runner may stream; each is shown to the run's readers under that name
+type RunEventName = Literal[
+    'delta',
+    'progress',
+    'tool',
+    'segment',
+    'reaction',
+    'attachment',
+]
+
+
+class RunEvent(AppValue):
+    # NOTE: counts from 1 within an attempt; one already delivered is dropped
+    seq: Annotated[int, Field(ge=1)]
+    event: Annotated[RunEventName, Field()]
+    data: Annotated[dict[str, JsonValue], Field(default_factory=dict)]
+
+
+class Published(AppEntity):
+    # NOTE: the runner may forget every event up to here
+    accepted: Annotated[int, Field()]
+
+
 class Outcome(AppEntity):
     attempt: Annotated[AttemptStatus, Field()]
     run: Annotated[JobStatus, Field()]

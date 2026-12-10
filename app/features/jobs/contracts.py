@@ -17,6 +17,8 @@ from .entities import (
     JobStatus,
     Lease,
     Outcome,
+    Published,
+    RunEvent,
     Schedule,
     ScheduleSpec,
     Steer,
@@ -86,6 +88,14 @@ class JobServiceContract(ABC):
         retry_after: timedelta | None = None,
         reason: FailureReason | None = None,
     ) -> Outcome: ...
+
+    @abstractmethod
+    async def publish(
+        self,
+        attempt: UUID,
+        token: str,
+        events: Sequence[RunEvent],
+    ) -> Published: ...
 
     @abstractmethod
     async def sweep(self) -> None: ...

@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -326,3 +327,103 @@ async def test_a_turn_moves_to_the_next_executor_when_the_first_is_rate_limited(
 async def _rest(h: Harness, executor: str) -> httpx2.Response:
     await h.create(executor)
     return await h.claim(executor)
+
+
+def _frames(body: str) -> list[tuple[int, str, dict[str, Any]]]:
+    frames = []
+    for block in body.split('\n\n'):
+        fields = dict(
+            line.split(': ', 1) for line in block.splitlines() if ': ' in line
+        )
+        if 'event' in fields:
+            frames.append(
+                (int(fields['id']), fields['event'], json.loads(fields['data'])),
+            )
+    return frames
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_run_streams_its_events_to_the_chat_that_queued_it(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    executor = _EXECUTORS[32]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        spec = {'kind': 'dev', 'executors': [executor], 'conversation': 'c3'}
+        run = (await h.client.post('/v1/runs', headers=_ALICE, json=spec)).json()
+        claimed = (await h.claim(executor)).json()
+        attempt, token = claimed['attempt']['id'], claimed['token']
+        path = f'/v1/attempts/{attempt}/events'
+        bearer = {'Authorization': f'Bearer {token}'}
+
+        def event(seq: int, name: str, **data: object) -> dict[str, object]:
+            return {'seq': seq, 'event': name, 'data': data}
+
+        sent = await h.client.post(
+            path,
+            headers=bearer,
+            json={
+                'events': [
+                    event(1, 'progress', text='cloning'),
+                    event(2, 'delta', text='half', executor='forged'),
+                ],
+            },
+        )
+        # NOTE: the answer was lost, so the runner sends both again with a third
+        again = await h.client.post(
+            path,
+            headers=bearer,
+            json={
+                'events': [
+                    event(1, 'progress', text='cloning'),
+                    event(2, 'delta', text='half'),
+                    event(3, 'delta', text=' done'),
+                ],
+            },
+        )
+        forged = await h.client.post(
+            path,
+            headers={'Authorization': 'Bearer nope'},
+            json={'events': [event(4, 'delta', text='x')]},
+        )
+        unknown = await h.client.post(
+            path,
+            headers=bearer,
+            json={'events': [event(4, 'shell', command='rm')]},
+        )
+        assert (sent.json(), again.json()) == ({'accepted': 2}, {'accepted': 3})
+        assert (forged.status_code, unknown.status_code) == (404, 422)
+
+        stream = f'/v1/chat/turns/run-{run["id"]}/events'
+        bob = {**_WEB, 'X-Huginn-User': 'bob'}
+        assert (await h.client.get(stream, headers=bob)).status_code == 404
+
+        await h.report(attempt, token, status='succeeded', output={'text': 'ok'})
+        late = await h.client.post(
+            path,
+            headers=bearer,
+            json={'events': [event(5, 'delta', text='late')]},
+        )
+        assert late.status_code == 409
+
+        whole = _frames((await h.client.get(stream, headers=_ALICE)).text)
+        assert [(name, data.get('text')) for _, name, data in whole] == [
+            ('attempt', None),
+            ('progress', 'cloning'),
+            ('delta', 'half'),
+            ('delta', ' done'),
+            ('done', None),
+        ]
+        assert whole[0][2] == {
+            'number': 1,
+            'executor': executor,
+            'runner': 'workstation',
+        }
+        assert {data['executor'] for _, name, data in whole[1:4]} == {executor}
+
+        rest = await h.client.get(stream, headers={**_ALICE, 'Last-Event-ID': '3'})
+        assert [frame[:2] for frame in _frames(rest.text)] == [
+            (4, 'delta'),
+            (5, 'done'),
+        ]

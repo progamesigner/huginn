@@ -2,7 +2,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
@@ -48,6 +48,35 @@ class WorkerToolsContract(ABC):
         name: str,
         arguments: Mapping[str, JsonValue],
     ) -> str: ...
+
+
+# NOTE: one server-sent event of a run; `event` names it the way chat turns do
+class RunFrame(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+
+    event: str
+    data: dict[str, JsonValue]
+
+
+type RunEnding = Literal['done', 'error', 'cancelled']
+
+
+class RunStreamContract(ABC):
+    """Where a run's progress goes, for the readers of its conversation to follow."""
+
+    @abstractmethod
+    async def append(
+        self,
+        stream: str,
+        owner: str,
+        frames: Sequence[RunFrame],
+        ending: RunEnding | None = None,
+    ) -> None:
+        """Add frames, opening the stream first unless it is already running."""
+
+    @abstractmethod
+    async def touch(self, stream: str) -> None:
+        """Keep a quiet stream alive while its run still holds a lease."""
 
 
 class DelegatedTurn(BaseModel):

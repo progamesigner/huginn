@@ -4,6 +4,7 @@ from starlette.routing import Route
 
 from app.contracts.channels import ChannelNotifierContract
 from app.contracts.jobs import (
+    RunStreamContract,
     ScheduledTurnContract,
     TurnDelegateContract,
     WorkerToolsContract,
@@ -28,6 +29,7 @@ from lib.temporal import ClockContract
 
 from .contracts import JobServiceContract, ScheduleServiceContract
 from .cooldowns import ExecutorCooldowns
+from .events import EventSequence
 from .schedules import ScheduleService
 from .services import JobService, Signals
 from .supervisor import JobSupervisor
@@ -48,6 +50,13 @@ def _service(container: ContainerContract) -> JobService:
         container.resolve(Logger).bind(component='jobs'),
         container.resolve(Signals),
         ExecutorCooldowns(container.resolve(RedisContract)),
+        EventSequence(container.resolve(RedisContract)),
+        # NOTE: bound by the messages feature; without it runs stream nowhere
+        lambda: (
+            container.resolve(RunStreamContract)
+            if container.bound(RunStreamContract)
+            else None
+        ),
     )
 
 
