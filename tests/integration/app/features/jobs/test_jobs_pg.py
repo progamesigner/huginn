@@ -152,6 +152,7 @@ class Harness:
     database: DatabaseManager
     notes: Notes
     turns: TurnDelegateContract
+    blobs: MemoryBlobs
 
     async def create(self, executor: str, kind: str = 'test', **changes: object) -> Job:
         spec = JobSpec(kind=kind, executors=(executor,), payload={})
@@ -252,10 +253,11 @@ async def _harness(
 ) -> AsyncGenerator[Harness]:
     database = DatabaseManager({None: database_url})
     notes = Notes()
+    blobs = MemoryBlobs()
     application = build()
     with (
         application.use(DatabaseContract, database),
-        application.use(BlobServiceContract, MemoryBlobs()),
+        application.use(BlobServiceContract, blobs),
         application.use(HuginnConfig, _config()),
         application.use(MCPClientContract, mcp or MagicMock(spec=MCPClientContract)),
         application.use(RedisContract, redis or make_redis(FakeClient())),
@@ -277,6 +279,7 @@ async def _harness(
                 database,
                 notes,
                 application.resolve(TurnDelegateContract),
+                blobs,
             )
 
 

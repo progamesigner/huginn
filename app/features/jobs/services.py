@@ -14,6 +14,9 @@ from pydantic import JsonValue
 from app.contracts.channels import ChannelNotifierContract
 from app.contracts.jobs import RunEnding, RunFrame, RunStreamContract
 from app.core.config.registry import HuginnConfig
+from app.features.blobs.config import BLOBS
+from app.features.blobs.contracts import BlobServiceContract
+from app.features.blobs.entities import Blob, BlobKind
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.observability import Logger
@@ -23,6 +26,8 @@ from .config import EXECUTOR, RUNNERS
 from .contracts import JobServiceContract
 from .cooldowns import ExecutorCooldowns
 from .entities import (
+    Artifact,
+    Attempt,
     ClaimedAttempt,
     FailureReason,
     Job,
@@ -35,10 +40,16 @@ from .entities import (
     Outcome,
     Published,
     RunEvent,
+    RunInput,
     Steer,
 )
 from .events import EventSequence
-from .exceptions import ForbiddenExecutorError, InvalidJobError, JobNotFoundError
+from .exceptions import (
+    ForbiddenExecutorError,
+    InvalidJobError,
+    JobNotFoundError,
+    RunBlobNotFoundError,
+)
 from .repositories import JobRepository
 
 LEASE = timedelta(seconds=90)
@@ -83,6 +94,22 @@ def _decode_cursor(cursor: str) -> UUID:
         raise InvalidJobError(
             f'cursor {cursor!r} is not one this API gave out',
         ) from error
+
+
+def _owner(run: UUID) -> str:
+    """The grant owner that lets a run read a file."""
+    return f'run:{run}'
+
+
+def _kind(mime: str) -> BlobKind:
+    family = mime.partition('/')[0]
+    if family == 'image':
+        return 'image'
+    if family == 'audio':
+        return 'audio'
+    if family == 'video':
+        return 'video'
+    return 'document'
 
 
 def _summary(output: JsonValue) -> str:
@@ -140,6 +167,7 @@ class JobService(JobServiceContract):
         cooldowns: ExecutorCooldowns,
         sequence: EventSequence,
         stream: Callable[[], RunStreamContract | None] = lambda: None,
+        blobs: Callable[[], BlobServiceContract | None] = lambda: None,
     ) -> None:
         self.database = database
         self.guid = guid
@@ -151,19 +179,54 @@ class JobService(JobServiceContract):
         self.cooldowns = cooldowns
         self.sequence = sequence
         self.stream = stream
+        self.blobs = blobs
 
     @override
     async def create(self, scope: JobScope, spec: JobSpec) -> tuple[Job, bool]:
         self._check(scope, spec)
+        names = await self._readable(scope, spec.inputs)
         expires_at = None
         if spec.expires_after is not None:
             expires_at = (spec.not_before or self.clock.now()) + spec.expires_after
         async with self.database.transaction() as transaction:
-            return await JobRepository(transaction, self.guid).create(
+            job, created = await JobRepository(transaction, self.guid).create(
                 spec,
                 scope.creator,
                 expires_at,
             )
+        if created and (blobs := self.blobs()) is not None:
+            for blob, name in names.items():
+                await blobs.grant(blob, _owner(job.id), filename=name)
+        return job, created
+
+    async def _readable(
+        self,
+        scope: JobScope,
+        inputs: Sequence[UUID],
+    ) -> dict[UUID, str | None]:
+        """The inputs the creator may hand on, with the names it knows them by."""
+        if not inputs:
+            return {}
+        blobs = self.blobs()
+        if blobs is None:
+            raise InvalidJobError('this deployment cannot keep files for runs')
+        names = dict[UUID, str | None]()
+        for blob in inputs:
+            if scope.unrestricted:
+                found = await blobs.head(blob)
+                names[blob] = None if found is None else found.filename
+                if found is None:
+                    raise RunBlobNotFoundError(f'no blob {blob} to hand to the run')
+                continue
+            grant = (
+                None
+                if scope.channel is None
+                else await blobs.granted(blob, scope.channel)
+            )
+            if grant is None:
+                raise RunBlobNotFoundError(f'no blob {blob} for this caller')
+            names[blob] = grant.filename
+        return names
 
     @override
     async def list(
@@ -257,6 +320,13 @@ class JobService(JobServiceContract):
                     )
             remaining = deadline - loop.time()
             if claimed is not None:
+                claimed = claimed.model_copy(
+                    update={
+                        'run': claimed.run.model_copy(
+                            update={'inputs': await self._inputs(claimed.run.id)},
+                        ),
+                    },
+                )
                 attempt = claimed.attempt
                 await self._show(
                     claimed.run,
@@ -284,11 +354,7 @@ class JobService(JobServiceContract):
         token: str,
         events: Sequence[RunEvent],
     ) -> Published:
-        async with self.database.session() as session:
-            held = await JobRepository(session, self.guid).holding(attempt, token)
-        if held is None:
-            raise JobNotFoundError(f'attempt {attempt} is not held with this token')
-        running, job = held
+        running, job = await self._holding(attempt, token)
         last = await self.sequence.last(attempt)
         fresh = sorted(
             (event for event in events if event.seq > last),
@@ -313,6 +379,89 @@ class JobService(JobServiceContract):
         )
         await self.sequence.advance(attempt, fresh[-1].seq)
         return Published(accepted=fresh[-1].seq)
+
+    async def _inputs(self, run: UUID) -> tuple[RunInput, ...]:
+        blobs = self.blobs()
+        if blobs is None:
+            return ()
+        inputs = list[RunInput]()
+        for grant in await blobs.granted_to(_owner(run)):
+            found = await blobs.head(grant.blob_id)
+            if found is not None:
+                inputs.append(
+                    RunInput(
+                        blob=found.id,
+                        mime=found.mime,
+                        size=found.size,
+                        name=grant.filename,
+                    ),
+                )
+        return tuple(inputs)
+
+    @override
+    async def fetch(self, attempt: UUID, token: str, blob: UUID) -> Blob:
+        _, job = await self._holding(attempt, token)
+        blobs = self.blobs()
+        grant = None if blobs is None else await blobs.granted(blob, _owner(job.id))
+        found = None if blobs is None or grant is None else await blobs.load(blob)
+        # NOTE: absent and forbidden answer alike, so an id says nothing about others
+        if grant is None or found is None or found.data is None:
+            raise RunBlobNotFoundError(f'no blob {blob} for this run')
+        return found.model_copy(update={'filename': grant.filename})
+
+    @override
+    async def attach(
+        self,
+        attempt: UUID,
+        token: str,
+        mime: str,
+        data: bytes,
+        name: str | None = None,
+    ) -> Artifact:
+        running, job = await self._holding(attempt, token)
+        blobs = self.blobs()
+        if blobs is None:
+            raise InvalidJobError('this deployment cannot keep files for runs')
+        kind = _kind(mime)
+        blob = await blobs.save(
+            mime,
+            data,
+            kind=kind,
+            ttl=self.config.section(BLOBS).retention.generated,
+        )
+        await blobs.grant(blob.id, _owner(job.id), filename=name)
+        if job.origin_channel is not None:
+            await blobs.grant(blob.id, job.origin_channel, filename=name)
+        artifact = Artifact(
+            blob=blob.id,
+            kind=kind,
+            mime=blob.mime,
+            size=blob.size,
+            name=name,
+            url=f'/v1/blobs/{blob.id}',
+        )
+        data_ = artifact.model_dump(mode='json')
+        await self._show(
+            job,
+            [
+                RunFrame(
+                    event='attachment',
+                    data={
+                        **data_,
+                        'executor': running.executor,
+                        'attempt': running.number,
+                    },
+                ),
+            ],
+        )
+        return artifact
+
+    async def _holding(self, attempt: UUID, token: str) -> tuple[Attempt, Job]:
+        async with self.database.session() as session:
+            held = await JobRepository(session, self.guid).holding(attempt, token)
+        if held is None:
+            raise JobNotFoundError(f'attempt {attempt} is not held with this token')
+        return held
 
     @override
     async def steer(

@@ -4,13 +4,16 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Any
+from uuid import UUID
 
 import httpx2
 import pytest
 from sqlalchemy import func
 
 from app.contracts.jobs import DelegatedTurn, JobOrigin, RunnerUnavailableError
+from app.core.channels import user_channel_prefix
 from app.features.agents.entities import TurnScope
 from app.features.jobs.entities import Job
 from app.features.tools.jobs.config import JobsToolConfig
@@ -427,3 +430,94 @@ async def test_a_run_streams_its_events_to_the_chat_that_queued_it(
             (4, 'delta'),
             (5, 'done'),
         ]
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_run_reads_its_inputs_and_hands_back_artifacts(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    executor = _EXECUTORS[33]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+
+        def owner(user: str) -> str:
+            return f'{user_channel_prefix("web")}{sha256(user.encode()).hexdigest()}'
+
+        async def upload(user: str, text: str) -> str:
+            blob = await h.blobs.save('text/plain', text.encode(), kind='document')
+            await h.blobs.grant(blob.id, owner(user), filename='notes.txt')
+            return str(blob.id)
+
+        mine, theirs = await upload('alice', 'spec v2'), await upload('bob', 'secret')
+        spec = {'kind': 'dev', 'executors': [executor], 'conversation': 'c4'}
+        stolen = await h.client.post(
+            '/v1/runs',
+            headers=_ALICE,
+            json={**spec, 'inputs': [theirs]},
+        )
+        assert stolen.status_code == 404
+        run = (
+            await h.client.post(
+                '/v1/runs',
+                headers=_ALICE,
+                json={**spec, 'inputs': [mine]},
+            )
+        ).json()
+
+        claimed = (await h.claim(executor)).json()
+        assert claimed['run']['id'] == run['id']
+        assert [(item['blob'], item['name']) for item in claimed['run']['inputs']] == [
+            (mine, 'notes.txt'),
+        ]
+        attempt, bearer = (
+            claimed['attempt']['id'],
+            {
+                'Authorization': f'Bearer {claimed["token"]}',
+            },
+        )
+        read = await h.client.get(
+            f'/v1/attempts/{attempt}/blobs/{mine}',
+            headers=bearer,
+        )
+        assert (read.content, read.headers['x-filename']) == (b'spec v2', 'notes.txt')
+        other = await h.client.get(
+            f'/v1/attempts/{attempt}/blobs/{theirs}',
+            headers=bearer,
+        )
+        assert other.status_code == 404
+
+        made = await h.client.post(
+            f'/v1/attempts/{attempt}/blobs',
+            headers={
+                **bearer,
+                'Content-Type': 'text/markdown',
+                'X-Filename': 'r%C3%A9sum%C3%A9.md',
+            },
+            content=b'# report',
+        )
+        assert made.status_code == 201
+        artifact = made.json()
+        assert (artifact['kind'], artifact['name']) == ('document', 'résumé.md')
+        made_id = UUID(artifact['blob'])
+        assert artifact['url'] == f'/v1/blobs/{made_id}'
+        assert h.blobs.blobs[made_id].data == b'# report'
+        assert await h.blobs.granted(made_id, owner('alice')) is not None
+        assert await h.blobs.granted(made_id, owner('bob')) is None
+
+        await h.report(attempt, claimed['token'], status='succeeded')
+        gone = await h.client.get(
+            f'/v1/attempts/{attempt}/blobs/{mine}',
+            headers=bearer,
+        )
+        assert gone.status_code == 409
+        events = _frames(
+            (
+                await h.client.get(
+                    f'/v1/chat/turns/run-{run["id"]}/events',
+                    headers=_ALICE,
+                )
+            ).text,
+        )
+        assert [name for _, name, _ in events] == ['attempt', 'attachment', 'done']
+        assert events[1][2]['blob'] == artifact['blob']

@@ -121,6 +121,10 @@ class DocumentBlobs(BlobServiceContract):
         raise NotImplementedError
 
     @override
+    async def granted_to(self, owner: str) -> tuple[BlobGrant, ...]:
+        raise NotImplementedError
+
+    @override
     async def load(self, id: UUID) -> Blob | None:
         return self.blob if id == self.blob.id else None
 

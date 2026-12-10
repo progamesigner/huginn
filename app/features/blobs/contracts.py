@@ -54,6 +54,10 @@ class BlobServiceContract(ABC):
     @abstractmethod
     async def granted(self, id: UUID, owner: str) -> BlobGrant | None: ...
 
+    @abstractmethod
+    async def granted_to(self, owner: str) -> tuple[BlobGrant, ...]:
+        """Every grant this owner holds, oldest first."""
+
 
 class BlobReferenceSource(ABC):
     @abstractmethod

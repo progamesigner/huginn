@@ -119,6 +119,10 @@ class SessionBlobs(BlobServiceContract):
         raise NotImplementedError
 
     @override
+    async def granted_to(self, owner: str) -> tuple[BlobGrant, ...]:
+        raise NotImplementedError
+
+    @override
     async def load(self, id: UUID) -> Blob | None:
         return await self.reads.load(id)
 
@@ -180,6 +184,10 @@ class FlakyBlobs(BlobServiceContract):
 
     @override
     async def granted(self, id: UUID, owner: str) -> BlobGrant | None:
+        raise NotImplementedError
+
+    @override
+    async def granted_to(self, owner: str) -> tuple[BlobGrant, ...]:
         raise NotImplementedError
 
     @override

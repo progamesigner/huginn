@@ -1,10 +1,12 @@
 from datetime import datetime, timedelta
 from typing import Annotated, Literal
+from urllib.parse import quote, unquote
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from app.contracts.auth import ApiClient
+from app.contracts.channels import ATTACHMENT_LIMITS
 from app.contracts.jobs import Executor
 from app.core.channels import conversation_channel, user_channel_prefix
 from app.core.dependencies import Authenticated, Provide
@@ -13,6 +15,7 @@ from lib.router import Depends, Header, Query, Request, Response, Router
 
 from .contracts import JobServiceContract
 from .entities import (
+    Artifact,
     ClaimedAttempt,
     FailureReason,
     Job,
@@ -29,12 +32,13 @@ from .entities import (
     SessionMode,
     Steer,
 )
-from .exceptions import ForbiddenJobsError
+from .exceptions import ForbiddenJobsError, InvalidJobError, RunBlobTooLargeError
 
 router = Router()
 
 _CHALLENGE = {'WWW-Authenticate': 'Bearer'}
 _MAX_WAIT = 30.0
+_FILE_LIMIT = max(ATTACHMENT_LIMITS.values())
 
 
 class _Body(BaseModel):
@@ -57,6 +61,8 @@ class CreateJobRequest(_Body):
     conversation: Annotated[str | None, Field(min_length=1, max_length=256)] = None
     notify: Annotated[JobNotify, Field()] = 'failure'
     session: Annotated[SessionMode, Field()] = 'shared'
+    # NOTE: blobs this caller uploaded, handed to the runner to read
+    inputs: Annotated[list[UUID], Field(max_length=20)] = []
 
 
 class SteerRequest(_Body):
@@ -155,6 +161,7 @@ async def create(
             origin=(scope.channel or '', body.conversation),
             notify=body.notify,
             session_mode=body.session,
+            inputs=tuple(body.inputs),
         ),
     )
     response.headers['Location'] = f'/v1/runs/{job.id}'
@@ -233,6 +240,48 @@ async def publish(
     jobs: Jobs,
 ) -> Published:
     return await jobs.publish(attempt, token, body.events)
+
+
+@router.get('/v1/attempts/{attempt}/blobs/{blob}', response_class=Response)
+async def fetch(attempt: UUID, blob: UUID, token: AttemptToken, jobs: Jobs) -> Response:
+    found = await jobs.fetch(attempt, token, blob)
+    return Response(
+        content=found.data,
+        media_type=found.mime,
+        headers={
+            'Cache-Control': 'private, no-store',
+            'X-Content-Type-Options': 'nosniff',
+            **({'X-Filename': quote(found.filename)} if found.filename else {}),
+        },
+    )
+
+
+@router.post('/v1/attempts/{attempt}/blobs', status_code=201)
+async def attach(
+    attempt: UUID,
+    request: Request,
+    token: AttemptToken,
+    jobs: Jobs,
+    filename: Annotated[str | None, Header(alias='X-Filename', max_length=1024)] = None,
+) -> Artifact:
+    declared = request.headers.get('content-length')
+    if declared is not None and declared.isdigit() and int(declared) > _FILE_LIMIT:
+        raise RunBlobTooLargeError(f'files are limited to {_FILE_LIMIT} bytes')
+    data = bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data) > _FILE_LIMIT:
+            raise RunBlobTooLargeError(f'files are limited to {_FILE_LIMIT} bytes')
+    if not data:
+        raise InvalidJobError('send the file as the request body')
+    mime = (request.headers.get('content-type') or '').partition(';')[0].strip()
+    return await jobs.attach(
+        attempt,
+        token,
+        mime or 'application/octet-stream',
+        bytes(data),
+        None if filename is None else unquote(filename),
+    )
 
 
 @router.put('/v1/attempts/{attempt}/result')

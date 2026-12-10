@@ -6,6 +6,7 @@ from pydantic import Field, JsonValue
 
 from app.contracts.jobs import JobOrigin
 from app.core.schema import AppEntity, AppValue
+from app.features.blobs.entities import BlobKind
 
 type JobStatus = Literal['queued', 'running', 'succeeded', 'failed', 'cancelled']
 JOB_STATUSES = (
@@ -37,6 +38,24 @@ type JobNotify = Literal['none', 'failure', 'finish']
 JOB_NOTIFY = ('none', 'failure', 'finish')
 
 
+# NOTE: a file the run may read; the runner fetches the bytes with its attempt token
+class RunInput(AppEntity):
+    blob: Annotated[UUID, Field()]
+    mime: Annotated[str, Field()]
+    size: Annotated[int, Field()]
+    name: Annotated[str | None, Field()] = None
+
+
+class Artifact(AppEntity):
+    blob: Annotated[UUID, Field()]
+    kind: Annotated[BlobKind, Field()]
+    mime: Annotated[str, Field()]
+    size: Annotated[int, Field()]
+    name: Annotated[str | None, Field()] = None
+    # NOTE: where the client that queued the run downloads it
+    url: Annotated[str, Field()]
+
+
 class Job(AppEntity):
     id: Annotated[UUID, Field()]
     kind: Annotated[str, Field()]
@@ -61,6 +80,8 @@ class Job(AppEntity):
     session_mode: Annotated[SessionMode, Field()] = 'shared'
     # NOTE: the runner picks a worktree or directory by it; Huginn never reads it
     workspace_key: Annotated[str, Field()] = ''
+    # NOTE: filled in for the runner that claims it; reads elsewhere leave it empty
+    inputs: Annotated[tuple[RunInput, ...], Field()] = ()
     output: Annotated[JsonValue, Field()] = None
     error: Annotated[str | None, Field()] = None
     created_at: Annotated[datetime | None, Field()] = None
@@ -172,6 +193,7 @@ class JobSpec(AppValue):
     origin_scope: Annotated[JobOrigin | None, Field()] = None
     notify: Annotated[JobNotify, Field()] = 'failure'
     session_mode: Annotated[SessionMode, Field()] = 'shared'
+    inputs: Annotated[tuple[UUID, ...], Field()] = ()
 
 
 class ScheduleSpec(AppValue):

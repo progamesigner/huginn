@@ -37,5 +37,15 @@ class ForbiddenJobsError(AppError):
     code = Code.FORBIDDEN_JOBS
 
 
+class RunBlobNotFoundError(AppError):
+    status = 404
+    code = Code.RUN_BLOB_NOT_FOUND
+
+
+class RunBlobTooLargeError(AppError):
+    status = 413
+    code = Code.RUN_BLOB_TOO_LARGE
+
+
 class InvalidRunnerConfigError(ConfigError):
     pass

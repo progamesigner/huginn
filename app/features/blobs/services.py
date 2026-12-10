@@ -90,6 +90,13 @@ class BlobService(BlobServiceContract):
             )
 
     @override
+    async def granted_to(self, owner: str) -> tuple[BlobGrant, ...]:
+        async with self.database.session() as session:
+            return await BlobRepository(session, self.guid, self.clock).granted_to(
+                owner,
+            )
+
+    @override
     async def granted(self, id: UUID, owner: str) -> BlobGrant | None:
         async with self.database.session() as session:
             return await BlobRepository(session, self.guid, self.clock).granted(

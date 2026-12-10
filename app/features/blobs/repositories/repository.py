@@ -140,6 +140,17 @@ class BlobRepository:
             )
         )
 
+    async def granted_to(self, owner: str) -> tuple[BlobGrant, ...]:
+        found = await self.session.scalars(
+            select(BlobGrantRecord)
+            .where(BlobGrantRecord.owner == owner)
+            .order_by(BlobGrantRecord.created_at, BlobGrantRecord.id),
+        )
+        return tuple(
+            BlobGrant(blob_id=grant.blob_id, owner=grant.owner, filename=grant.filename)
+            for grant in found
+        )
+
     async def prune(
         self,
         before: datetime,

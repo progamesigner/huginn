@@ -72,6 +72,14 @@ class MemoryBlobs(BlobServiceContract):
         self.grants[id, owner] = filename or self.grants.get((id, owner))
 
     @override
+    async def granted_to(self, owner: str) -> tuple[BlobGrant, ...]:
+        return tuple(
+            BlobGrant(blob_id=id, owner=holder, filename=name)
+            for (id, holder), name in self.grants.items()
+            if holder == owner
+        )
+
+    @override
     async def granted(self, id: UUID, owner: str) -> BlobGrant | None:
         if (id, owner) not in self.grants:
             return None

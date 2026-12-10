@@ -6,7 +6,10 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
+from app.features.blobs.entities import Blob
+
 from .entities import (
+    Artifact,
     ClaimedAttempt,
     FailureReason,
     Job,
@@ -96,6 +99,21 @@ class JobServiceContract(ABC):
         token: str,
         events: Sequence[RunEvent],
     ) -> Published: ...
+
+    @abstractmethod
+    async def fetch(self, attempt: UUID, token: str, blob: UUID) -> Blob:
+        """A file the run may read, its bytes loaded, under the name it was given."""
+
+    @abstractmethod
+    async def attach(
+        self,
+        attempt: UUID,
+        token: str,
+        mime: str,
+        data: bytes,
+        name: str | None = None,
+    ) -> Artifact:
+        """Keep a file the run made, for the run and the client that queued it."""
 
     @abstractmethod
     async def sweep(self) -> None: ...

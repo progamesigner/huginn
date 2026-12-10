@@ -18,6 +18,8 @@ from app.core.providers.logging import LoggingProvider
 from app.core.providers.redis import RedisProvider
 from app.core.providers.router import RouterProvider
 from app.core.providers.temporal import ClockProvider
+from app.features.blobs.contracts import BlobServiceContract
+from app.features.blobs.providers import BlobProvider
 from lib.command import CommandContract
 from lib.container import ContainerContract, ProviderContract
 from lib.database import DatabaseContract
@@ -55,6 +57,11 @@ def _service(container: ContainerContract) -> JobService:
         lambda: (
             container.resolve(RunStreamContract)
             if container.bound(RunStreamContract)
+            else None
+        ),
+        lambda: (
+            container.resolve(BlobServiceContract)
+            if container.bound(BlobServiceContract)
             else None
         ),
     )
@@ -96,6 +103,7 @@ def _supervisor(container: ContainerContract) -> JobSupervisor:
 
 class JobProvider(ProviderContract):
     dependencies = (
+        BlobProvider,
         ClockProvider,
         ConfigProvider,
         DatabaseProvider,
