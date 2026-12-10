@@ -19,11 +19,12 @@ from .config import JobsToolConfig
 
 class JobsParams(ToolParams):
     action: Annotated[
-        Literal['create', 'list', 'get', 'cancel'],
+        Literal['create', 'list', 'get', 'cancel', 'steer'],
         Field(
             description=(
                 'create: queue a job. list: jobs from this conversation.'
                 ' get: one job with its attempts and output. cancel: stop a job.'
+                ' steer: give a running job a new instruction.'
             ),
         ),
     ]
@@ -33,7 +34,12 @@ class JobsParams(ToolParams):
     ] = None
     prompt: Annotated[
         str | None,
-        Field(description='For create: the full instructions the remote agent follows'),
+        Field(
+            description=(
+                'For create: the full instructions the remote agent follows.'
+                ' For steer: the new instruction'
+            ),
+        ),
     ] = None
     executor: Annotated[
         str | None,
@@ -51,9 +57,10 @@ class JobsParams(ToolParams):
             description='For create: tell this chat on finish, failure only, or none',
         ),
     ] = None
-    id: Annotated[str | None, Field(description='For get and cancel: the job id')] = (
-        None
-    )
+    id: Annotated[
+        str | None,
+        Field(description='For get, cancel and steer: the job id'),
+    ] = None
 
 
 def _line(job: Job) -> str:
@@ -114,6 +121,16 @@ class JobsTool(TypedTool[JobsParams]):
                     if job.finished_at is None:
                         return f'Cancelled {job.id}; its remote agent is being stopped.'
                     return f'Cancelled {job.id}.'
+                case 'steer':
+                    if not params.prompt:
+                        return 'steer needs the new instruction as prompt.'
+                    await self.service.steer(
+                        self.scope,
+                        self._id(params),
+                        params.prompt,
+                        None if self.origin is None else _account(self.origin),
+                    )
+                    return 'The remote agent gets that before its next step.'
         except AppError as error:
             return f'The jobs tool could not do that: {error.message}'
 
@@ -160,6 +177,13 @@ class JobsTool(TypedTool[JobsParams]):
             return UUID(params.id or '')
         except ValueError as error:
             raise InvalidJobError(f'{params.id!r} is not a job id') from error
+
+
+def _account(origin: JobOrigin) -> UUID | None:
+    try:
+        return None if origin.account is None else UUID(origin.account)
+    except ValueError:
+        return None
 
 
 def build_jobs(

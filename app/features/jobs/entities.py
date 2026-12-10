@@ -95,9 +95,18 @@ class ClaimedAttempt(AppEntity):
     token: Annotated[str, Field()]
 
 
+# NOTE: an instruction for a run already under way, delivered until the runner acks it
+class Steer(AppEntity):
+    id: Annotated[UUID, Field()]
+    text: Annotated[str, Field()]
+    created_at: Annotated[datetime, Field()]
+
+
 class Lease(AppEntity):
     lease_until: Annotated[datetime, Field()]
     cancelled: Annotated[bool, Field()]
+    # NOTE: oldest first; repeated on every renewal until the runner lists it as consumed
+    steers: Annotated[tuple[Steer, ...], Field()] = ()
 
 
 class Outcome(AppEntity):

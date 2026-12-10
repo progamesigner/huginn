@@ -24,6 +24,7 @@ from .entities import (
     Lease,
     Outcome,
     SessionMode,
+    Steer,
 )
 from .exceptions import ForbiddenJobsError
 
@@ -51,6 +52,15 @@ class CreateJobRequest(_Body):
     conversation: Annotated[str | None, Field(min_length=1, max_length=256)] = None
     notify: Annotated[JobNotify, Field()] = 'failure'
     session: Annotated[SessionMode, Field()] = 'shared'
+
+
+class SteerRequest(_Body):
+    text: Annotated[str, Field(min_length=1, max_length=8000)]
+
+
+class RenewRequest(_Body):
+    # NOTE: steers the harness took; the rest come back on the next renewal
+    consumed: Annotated[list[UUID], Field(max_length=100)] = []
 
 
 class ClaimRequest(_Body):
@@ -174,6 +184,11 @@ async def cancel(run: UUID, scope: Caller, jobs: Jobs) -> Job:
     return await jobs.cancel(scope, run)
 
 
+@router.post('/v1/runs/{run}/steer', status_code=201)
+async def steer(run: UUID, body: SteerRequest, scope: Caller, jobs: Jobs) -> Steer:
+    return await jobs.steer(scope, run, body.text)
+
+
 @router.post('/v1/attempts', status_code=201, response_model=None)
 async def claim(
     body: ClaimRequest,
@@ -189,8 +204,13 @@ async def claim(
 
 
 @router.put('/v1/attempts/{attempt}/lease')
-async def renew(attempt: UUID, token: AttemptToken, jobs: Jobs) -> Lease:
-    return await jobs.renew(attempt, token)
+async def renew(
+    attempt: UUID,
+    token: AttemptToken,
+    jobs: Jobs,
+    body: RenewRequest | None = None,
+) -> Lease:
+    return await jobs.renew(attempt, token, () if body is None else body.consumed)
 
 
 @router.put('/v1/attempts/{attempt}/result')

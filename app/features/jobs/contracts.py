@@ -18,6 +18,7 @@ from .entities import (
     Outcome,
     Schedule,
     ScheduleSpec,
+    Steer,
 )
 
 
@@ -56,7 +57,21 @@ class JobServiceContract(ABC):
     ) -> ClaimedAttempt | None: ...
 
     @abstractmethod
-    async def renew(self, attempt: UUID, token: str) -> Lease: ...
+    async def steer(
+        self,
+        scope: JobScope,
+        id: UUID,
+        text: str,
+        account: UUID | None = None,
+    ) -> Steer: ...
+
+    @abstractmethod
+    async def renew(
+        self,
+        attempt: UUID,
+        token: str,
+        consumed: Sequence[UUID] = (),
+    ) -> Lease: ...
 
     @abstractmethod
     async def report(

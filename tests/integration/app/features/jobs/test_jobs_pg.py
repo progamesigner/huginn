@@ -208,7 +208,8 @@ def _config() -> HuginnConfig:
     shared = runner.model_copy(update={'executors': (*_EXECUTORS, 'dev-codex')})
     keys = {
         'web': _key(
-            'web-key', ApiKeyJobsConfig(executors=(*_EXECUTORS[6:9], *_EXECUTORS[20:]))
+            'web-key',
+            ApiKeyJobsConfig(executors=(*_EXECUTORS[6:9], *_EXECUTORS[20:])),
         ),
         'ops': _key('ops-key', ApiKeyJobsConfig()),
         'chat': _key('chat-key', None),

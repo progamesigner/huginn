@@ -30,6 +30,7 @@ from .entities import (
     JobStatus,
     Lease,
     Outcome,
+    Steer,
 )
 from .exceptions import ForbiddenExecutorError, InvalidJobError, JobNotFoundError
 from .repositories import JobRepository
@@ -241,13 +242,39 @@ class JobService(JobServiceContract):
                 await asyncio.wait_for(woken.wait(), min(remaining, POLL))
 
     @override
-    async def renew(self, attempt: UUID, token: str) -> Lease:
+    async def steer(
+        self,
+        scope: JobScope,
+        id: UUID,
+        text: str,
+        account: UUID | None = None,
+    ) -> Steer:
+        async with self.database.transaction() as transaction:
+            steer = await JobRepository(transaction, self.guid).steer(
+                scope,
+                id,
+                text,
+                account,
+                self.clock.now(),
+            )
+        if steer is None:
+            raise JobNotFoundError(f'job {id} does not exist')
+        return steer
+
+    @override
+    async def renew(
+        self,
+        attempt: UUID,
+        token: str,
+        consumed: Sequence[UUID] = (),
+    ) -> Lease:
         async with self.database.transaction() as transaction:
             lease = await JobRepository(transaction, self.guid).renew(
                 attempt,
                 token,
                 self.clock.now(),
                 LEASE,
+                consumed,
             )
         if lease is None:
             raise JobNotFoundError(f'attempt {attempt} is not held with this token')

@@ -20,6 +20,7 @@ from sqlalchemy import (
     true,
     tuple_,
     type_coerce,
+    update,
 )
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,6 +39,7 @@ from app.features.jobs.entities import (
     Lease,
     Outcome,
     SessionMode,
+    Steer,
 )
 from app.features.jobs.exceptions import (
     AttemptConflictError,
@@ -48,6 +50,7 @@ from app.features.jobs.sources.sqlalchemy import (
     AgentRunAttemptRecord,
     AgentRunExecutorRecord,
     AgentRunRecord,
+    AgentRunSteerRecord,
 )
 from lib.database import GUID, Timestamp
 from lib.guid import GUIDContract
@@ -148,6 +151,10 @@ def _to_attempt(record: AgentRunAttemptRecord) -> Attempt:
         started_at=record.started_at,
         finished_at=record.finished_at,
     )
+
+
+def _to_steer(record: AgentRunSteerRecord) -> Steer:
+    return Steer(id=record.id, text=record.text, created_at=record.created_at)
 
 
 def _visible(scope: JobScope) -> ColumnElement[bool]:
@@ -413,8 +420,12 @@ class JobRepository:
             attempts=tuple(_to_attempt(attempt) for attempt in attempts),
         )
 
-    async def cancel(self, scope: JobScope, id: UUID, now: datetime) -> Job | None:
-        record = await self.session.scalar(
+    async def _visible_for_update(
+        self,
+        scope: JobScope,
+        id: UUID,
+    ) -> AgentRunRecord | None:
+        return await self.session.scalar(
             select(AgentRunRecord)
             .outerjoin(
                 _CONVERSATION,
@@ -423,6 +434,9 @@ class JobRepository:
             .where(AgentRunRecord.id == id, _visible(scope))
             .with_for_update(of=AgentRunRecord),
         )
+
+    async def cancel(self, scope: JobScope, id: UUID, now: datetime) -> Job | None:
+        record = await self._visible_for_update(scope, id)
         if record is None:
             return None
         if record.status in {'succeeded', 'failed'}:
@@ -503,6 +517,7 @@ class JobRepository:
         token: str,
         now: datetime,
         lease: timedelta,
+        consumed: Sequence[UUID] = (),
     ) -> Lease | None:
         held = await self._held(id, token)
         if held is None:
@@ -514,11 +529,58 @@ class JobRepository:
             )
         # NOTE: never past the deadline, so a stuck job times out even while it beats
         attempt.lease_until = min(now + lease, attempt.deadline_at)
+        if consumed:
+            # NOTE: scoped to this run, so one run's token cannot ack another's steers
+            await self.session.execute(
+                update(AgentRunSteerRecord)
+                .where(
+                    AgentRunSteerRecord.agent_run_id == job.id,
+                    AgentRunSteerRecord.id.in_(list(consumed)),
+                    AgentRunSteerRecord.consumed_at.is_(None),
+                )
+                .values(consumed_at=now),
+            )
         await self.session.flush()
         return Lease(
             lease_until=attempt.lease_until,
             cancelled=job.status == 'cancelled',
+            steers=tuple(await self.pending_steers(job.id)),
         )
+
+    async def steer(
+        self,
+        scope: JobScope,
+        id: UUID,
+        text: str,
+        account: UUID | None,
+        now: datetime,
+    ) -> Steer | None:
+        record = await self._visible_for_update(scope, id)
+        if record is None:
+            return None
+        if record.status not in {'queued', 'running'}:
+            raise JobConflictError(f'job {id} already {record.status}')
+        steer = AgentRunSteerRecord(
+            id=self.guid.generate(),
+            agent_run_id=id,
+            account_id=account,
+            text=text,
+            created_at=now,
+        )
+        self.session.add(steer)
+        await self.session.flush()
+        return _to_steer(steer)
+
+    async def pending_steers(self, run: UUID) -> list[Steer]:
+        records = await self.session.scalars(
+            select(AgentRunSteerRecord)
+            .where(
+                AgentRunSteerRecord.agent_run_id == run,
+                AgentRunSteerRecord.consumed_at.is_(None),
+            )
+            .order_by(AgentRunSteerRecord.created_at, AgentRunSteerRecord.id),
+        )
+        return [_to_steer(record) for record in records]
 
     async def report(
         self,
