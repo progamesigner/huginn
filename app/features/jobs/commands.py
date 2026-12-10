@@ -120,21 +120,21 @@ def list_jobs(
             limit=limit,
         ),
     )
-    for job in page.jobs:
+    for job in page.runs:
         echo(_line(job))
 
 
 @cli.command('get')
 def get(job: Annotated[UUID, Argument(help='The job id.')]) -> None:
     detail = asyncio.run(resolve(JobServiceContract).get(ADMIN, job))
-    echo(_line(detail.job))
+    echo(_line(detail.run))
     for attempt in detail.attempts:
         echo(
             f'  #{attempt.number} {attempt.status} {attempt.executor}'
             f' started={attempt.started_at} {attempt.error or ""}'.rstrip(),
         )
-    if detail.job.output is not None:
-        echo(json.dumps(detail.job.output, ensure_ascii=False, indent=2))
+    if detail.run.output is not None:
+        echo(json.dumps(detail.run.output, ensure_ascii=False, indent=2))
 
 
 @cli.command('cancel')

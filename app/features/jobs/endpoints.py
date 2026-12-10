@@ -23,6 +23,7 @@ from .entities import (
     JobStatus,
     Lease,
     Outcome,
+    SessionMode,
 )
 from .exceptions import ForbiddenJobsError
 
@@ -49,6 +50,7 @@ class CreateJobRequest(_Body):
     # NOTE: lets the agents in this conversation see and cancel the job too
     conversation: Annotated[str | None, Field(min_length=1, max_length=256)] = None
     notify: Annotated[JobNotify, Field()] = 'failure'
+    session: Annotated[SessionMode, Field()] = 'shared'
 
 
 class ClaimRequest(_Body):
@@ -103,7 +105,7 @@ type Caller = Annotated[JobScope, Depends(_scope)]
 type Jobs = Annotated[JobServiceContract, Depends(Provide(JobServiceContract))]
 
 
-@router.post('/v1/jobs', status_code=201)
+@router.post('/v1/runs', status_code=201)
 async def create(
     body: CreateJobRequest,
     scope: Caller,
@@ -130,16 +132,17 @@ async def create(
             idempotency_key=idempotency_key,
             origin=(scope.channel or '', body.conversation),
             notify=body.notify,
+            session_mode=body.session,
         ),
     )
-    response.headers['Location'] = f'/v1/jobs/{job.id}'
+    response.headers['Location'] = f'/v1/runs/{job.id}'
     if not created:
         response.status_code = 200
     return job
 
 
-@router.get('/v1/jobs')
-async def list_jobs(
+@router.get('/v1/runs')
+async def list_runs(
     scope: Caller,
     jobs: Jobs,
     status: Annotated[list[JobStatus] | None, Query()] = None,
@@ -156,19 +159,19 @@ async def list_jobs(
     )
 
 
-@router.get('/v1/jobs/{job}')
-async def get_job(
-    job: UUID,
+@router.get('/v1/runs/{run}')
+async def get_run(
+    run: UUID,
     scope: Caller,
     jobs: Jobs,
     wait: Annotated[float, Query(ge=0, le=_MAX_WAIT)] = 0,
 ) -> JobDetail:
-    return await jobs.get(scope, job, wait)
+    return await jobs.get(scope, run, wait)
 
 
-@router.put('/v1/jobs/{job}/cancellation')
-async def cancel(job: UUID, scope: Caller, jobs: Jobs) -> Job:
-    return await jobs.cancel(scope, job)
+@router.put('/v1/runs/{run}/cancellation')
+async def cancel(run: UUID, scope: Caller, jobs: Jobs) -> Job:
+    return await jobs.cancel(scope, run)
 
 
 @router.post('/v1/attempts', status_code=201, response_model=None)

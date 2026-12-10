@@ -25,6 +25,10 @@ ATTEMPT_STATUSES = (
     'timed_out',
 )
 
+# NOTE: shared runs of one conversation reuse its workspace; isolated runs get their own
+type SessionMode = Literal['shared', 'isolated']
+SESSION_MODES = ('shared', 'isolated')
+
 # NOTE: what the origin chat hears when a job ends; success is quiet unless asked
 type JobNotify = Literal['none', 'failure', 'finish']
 JOB_NOTIFY = ('none', 'failure', 'finish')
@@ -50,6 +54,9 @@ class Job(AppEntity):
     # NOTE: set only by an agent's jobs tool; the job borrows that agent's MCP tools
     origin_scope: Annotated[JobOrigin | None, Field()] = None
     notify: Annotated[JobNotify, Field()] = 'failure'
+    session_mode: Annotated[SessionMode, Field()] = 'shared'
+    # NOTE: the runner picks a worktree or directory by it; Huginn never reads it
+    workspace_key: Annotated[str, Field()] = ''
     output: Annotated[JsonValue, Field()] = None
     error: Annotated[str | None, Field()] = None
     created_at: Annotated[datetime | None, Field()] = None
@@ -58,7 +65,7 @@ class Job(AppEntity):
 
 class Attempt(AppEntity):
     id: Annotated[UUID, Field()]
-    job_id: Annotated[UUID, Field()]
+    run_id: Annotated[UUID, Field()]
     number: Annotated[int, Field()]
     runner: Annotated[str, Field()]
     executor: Annotated[str, Field()]
@@ -71,19 +78,19 @@ class Attempt(AppEntity):
 
 
 class JobDetail(AppEntity):
-    job: Annotated[Job, Field()]
+    run: Annotated[Job, Field()]
     attempts: Annotated[tuple[Attempt, ...], Field()]
 
 
 class JobPage(AppEntity):
-    jobs: Annotated[tuple[Job, ...], Field()]
+    runs: Annotated[tuple[Job, ...], Field()]
     # NOTE: opaque; pass it back as `cursor` for the next page, absent on the last one
     next_cursor: Annotated[str | None, Field()] = None
 
 
 class ClaimedAttempt(AppEntity):
     attempt: Annotated[Attempt, Field()]
-    job: Annotated[Job, Field()]
+    run: Annotated[Job, Field()]
     # NOTE: shown once; only its hash is stored, and it dies with the attempt
     token: Annotated[str, Field()]
 
@@ -95,7 +102,7 @@ class Lease(AppEntity):
 
 class Outcome(AppEntity):
     attempt: Annotated[AttemptStatus, Field()]
-    job: Annotated[JobStatus, Field()]
+    run: Annotated[JobStatus, Field()]
 
 
 class JobScope(AppValue):
@@ -127,6 +134,7 @@ class JobSpec(AppValue):
     origin: Annotated[tuple[str, str | None] | None, Field()] = None
     origin_scope: Annotated[JobOrigin | None, Field()] = None
     notify: Annotated[JobNotify, Field()] = 'failure'
+    session_mode: Annotated[SessionMode, Field()] = 'shared'
 
 
 class ScheduleSpec(AppValue):

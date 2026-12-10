@@ -91,7 +91,7 @@ class TurnDelegate(TurnDelegateContract):
                 notify='none',
             ),
         )
-        done = (await service.get(scope, job.id, wait=timeout_s)).job
+        done = (await service.get(scope, job.id, wait=timeout_s)).run
         if done.finished_at is None:
             await service.cancel(scope, job.id)
             return DelegatedTurn(text='', completed=False)

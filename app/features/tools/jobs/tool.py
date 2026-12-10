@@ -102,9 +102,9 @@ class JobsTool(TypedTool[JobsParams]):
                     return await self._create(params)
                 case 'list':
                     page = await self.service.list(self.scope, limit=20)
-                    if not page.jobs:
+                    if not page.runs:
                         return 'No jobs from this conversation.'
-                    return '\n'.join(_line(job) for job in page.jobs)
+                    return '\n'.join(_line(job) for job in page.runs)
                 case 'get':
                     return self._detail(
                         await self.service.get(self.scope, self._id(params)),
@@ -141,14 +141,14 @@ class JobsTool(TypedTool[JobsParams]):
         return f'Queued job {job.id} ({job.kind}) for {executor}.'
 
     def _detail(self, detail: JobDetail) -> str:
-        lines = [_line(detail.job)]
+        lines = [_line(detail.run)]
         lines.extend(
             f'  attempt {attempt.number} on {attempt.executor}: {attempt.status}'
             + (f' ({attempt.error})' if attempt.error else '')
             for attempt in detail.attempts
         )
-        if detail.job.output is not None:
-            output = json.dumps(detail.job.output, ensure_ascii=False, indent=2)
+        if detail.run.output is not None:
+            output = json.dumps(detail.run.output, ensure_ascii=False, indent=2)
             if len(output) > self.config.max_chars:
                 output = f'{output[: self.config.max_chars]}\n[truncated]'
             lines.extend(['output:', output])

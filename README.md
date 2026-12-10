@@ -549,20 +549,23 @@ api_keys:
 
 The `jobs` tool takes one `action`: `create` (a `kind` and a `prompt`), `list`, `get` or `cancel`. Each job records what its chat hears when it ends: `failure` (the default for HTTP and the CLI), `finish` (the default for agents, which also reports success) or `none`.
 
-### Managing jobs over HTTP
+### Managing runs over HTTP
 
 API keys send `Authorization: Bearer` as for chat.
 
 | Request | What it does |
 | --- | --- |
-| `POST /v1/jobs` | Queues a job: `kind`, `executors`, and optionally `payload`, `timeout_s`, `max_attempts`, `priority`, `not_before`, `expires_after_s` (default a day; `null` waits forever), `conversation` and `notify`. Answers `201` with `Location`. |
-| `GET /v1/jobs` | Lists jobs newest first. Filters: `status` (repeatable), `kind`. Pages with `limit` and the opaque `cursor` from the last page's `next_cursor`. |
-| `GET /v1/jobs/{id}` | The job and each of its attempts. `?wait=30` holds the answer until the job ends or the seconds pass. |
-| `PUT /v1/jobs/{id}/cancellation` | Cancels the job. Repeating it is safe; a job that already succeeded or failed answers `409`. |
+| `POST /v1/runs` | Queues a run: `kind`, `executors`, and optionally `payload`, `timeout_s`, `max_attempts`, `priority`, `not_before`, `expires_after_s` (default a day; `null` waits forever), `conversation`, `notify` and `session`. Answers `201` with `Location`. |
+| `GET /v1/runs` | Lists runs newest first as `{"runs": [...], "next_cursor": ...}`. Filters: `status` (repeatable), `kind`. Pages with `limit` and the opaque `cursor` from the last page's `next_cursor`. |
+| `GET /v1/runs/{id}` | `{"run": ..., "attempts": [...]}`. `?wait=30` holds the answer until the run ends or the seconds pass. |
+| `PUT /v1/runs/{id}/cancellation` | Cancels the run. Repeating it is safe; a run that already succeeded or failed answers `409`. |
 
-- `Idempotency-Key` on `POST /v1/jobs` makes a retry return the first job with `200`. The same key with a different kind, executors or payload answers `409`. Keys are scoped to the caller.
+v0.11.0 renamed `/v1/jobs` to `/v1/runs`, and the `job` fields of its answers to `run`. The old paths are gone.
+
+- `Idempotency-Key` on `POST /v1/runs` makes a retry return the first job with `200`. The same key with a different kind, executors or payload answers `409`. Keys are scoped to the caller.
 - `conversation` ties an HTTP job to one of the key's chat conversations, so the agents answering there can see and cancel it.
 - A job another caller cannot see answers `404`, not `403`.
+- Every run carries a `workspace_key` for the runner to pick a worktree, directory or container by. `session` `shared` (the default) gives every run of one conversation the key `conv:<conversation id>`; `isolated`, or a run with no `conversation`, gets its own `run:<run id>`. A run keeps its key across attempts. Huginn never touches the runner's files.
 
 ### Running jobs
 
@@ -570,7 +573,7 @@ Each claim creates an attempt and answers a token for that attempt only. Every l
 
 | Request | What it does |
 | --- | --- |
-| `POST /v1/attempts` | `{"executors": [...], "wait": 30}` with the runner token. Waits up to `wait` seconds for a job, then answers `201` with the attempt, its job and its token, or `204`. |
+| `POST /v1/attempts` | `{"executors": [...], "wait": 30}` with the runner token. Waits up to `wait` seconds for a run, then answers `201` with `{"attempt": ..., "run": ..., "token": ...}`, or `204`. |
 | `PUT /v1/attempts/{id}/lease` | Extends the lease and answers `lease_until` and whether the job was cancelled. |
 | `PUT /v1/attempts/{id}/result` | `{"status": "succeeded", "output": {...}}` or `{"status": "failed", "error": "...", "retry_after": 600}`. Sending the same result again is safe. A `finish` notification quotes `output.summary`, or `output.text` when there is no summary. |
 

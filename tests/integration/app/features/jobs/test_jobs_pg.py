@@ -70,7 +70,7 @@ pytestmark = pytest.mark.integration
 
 _RUNNER = {'Authorization': 'Bearer runner-key'}
 # NOTE: each test claims for its own executor, so jobs other tests leave behind never match
-_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(15))
+_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(40))
 _MCP = {'accept': 'application/json, text/event-stream'}
 _WEB = {'Authorization': 'Bearer web-key'}
 _OPS = {'Authorization': 'Bearer ops-key'}
@@ -178,7 +178,7 @@ class Harness:
         )
 
     async def job(self, id: UUID) -> tuple[str, str | None, bool]:
-        job = (await self.jobs.get(ADMIN, id)).job
+        job = (await self.jobs.get(ADMIN, id)).run
         return job.status, job.error, job.finished_at is not None
 
     async def overdue(self, job: UUID, **values: object) -> None:
@@ -207,7 +207,9 @@ def _config() -> HuginnConfig:
     laptop = RunnerConfig(token=SecretStr('laptop-key'), executors=('dev-codex',))
     shared = runner.model_copy(update={'executors': (*_EXECUTORS, 'dev-codex')})
     keys = {
-        'web': _key('web-key', ApiKeyJobsConfig(executors=_EXECUTORS[6:9])),
+        'web': _key(
+            'web-key', ApiKeyJobsConfig(executors=(*_EXECUTORS[6:9], *_EXECUTORS[20:]))
+        ),
         'ops': _key('ops-key', ApiKeyJobsConfig()),
         'chat': _key('chat-key', None),
     }
@@ -283,7 +285,7 @@ def _notify(token: str, text: str) -> tuple[dict[str, str], dict[str, object]]:
 
 
 def _ids(response: httpx2.Response) -> list[str]:
-    return [item['id'] for item in response.json()['jobs']]
+    return [item['id'] for item in response.json()['runs']]
 
 
 @pytest.mark.usefixtures('_migrated')
@@ -309,7 +311,7 @@ async def test_an_attempt_is_claimed_renewed_lost_and_fenced(database_url: str) 
         claimed = first.json()
         stale, stale_token = claimed['attempt']['id'], claimed['token']
         assert first.headers['location'] == f'/v1/attempts/{stale}'
-        assert claimed['job']['id'] == str(job.id)
+        assert claimed['run']['id'] == str(job.id)
         assert claimed['attempt']['number'] == 1
 
         beat = await h.renew(stale, stale_token)
@@ -340,10 +342,10 @@ async def test_an_attempt_is_claimed_renewed_lost_and_fenced(database_url: str) 
         done = await h.report(fresh, fresh_token, status='succeeded', output={'ok': 1})
         again = await h.report(fresh, fresh_token, status='succeeded', output={'ok': 1})
         flipped = await h.report(fresh, fresh_token, status='failed')
-        assert done.json() == {'attempt': 'succeeded', 'job': 'succeeded'}
+        assert done.json() == {'attempt': 'succeeded', 'run': 'succeeded'}
         assert again.json() == done.json()
         assert flipped.status_code == 409
-        assert (await h.jobs.get(ADMIN, job.id)).job.output == {'ok': 1}
+        assert (await h.jobs.get(ADMIN, job.id)).run.output == {'ok': 1}
 
 
 @pytest.mark.usefixtures('_migrated')
@@ -437,7 +439,7 @@ async def test_a_retryable_failure_queues_the_job_again(database_url: str) -> No
             error='quota spent',
             retry_after=0,
         )
-        assert retried.json() == {'attempt': 'failed', 'job': 'queued'}
+        assert retried.json() == {'attempt': 'failed', 'run': 'queued'}
 
         second = (await h.claim(executor)).json()
         final = await h.report(
@@ -448,7 +450,7 @@ async def test_a_retryable_failure_queues_the_job_again(database_url: str) -> No
             retry_after=0,
         )
         # NOTE: no attempts left, so a retry request is a final failure
-        assert final.json() == {'attempt': 'failed', 'job': 'failed'}
+        assert final.json() == {'attempt': 'failed', 'run': 'failed'}
         assert await h.job(job.id) == ('failed', 'quota spent', True)
 
 
@@ -474,7 +476,7 @@ async def test_a_cancelled_job_finishes_when_its_attempt_ends(
             status='failed',
             error='stopped',
         )
-        assert done.json() == {'attempt': 'failed', 'job': 'cancelled'}
+        assert done.json() == {'attempt': 'failed', 'run': 'cancelled'}
         assert await h.job(reported.id) == ('cancelled', None, True)
 
         abandoned = await h.create(executor, 'abandoned')
@@ -503,7 +505,7 @@ async def test_waiters_wake_on_notify(database_url: str) -> None:
         job = await h.create(executor, 'wake')
         claimed = (await claiming).json()
         # NOTE: well under the 5s poll, so the NOTIFY woke it
-        assert claimed['job']['id'] == str(job.id)
+        assert claimed['run']['id'] == str(job.id)
         assert loop.time() - started < 3
 
         started = loop.time()
@@ -511,7 +513,7 @@ async def test_waiters_wake_on_notify(database_url: str) -> None:
         await asyncio.sleep(0.5)
         await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
         detail = await waiting
-        assert detail.job.status == 'succeeded'
+        assert detail.run.status == 'succeeded'
         assert loop.time() - started < 3
 
 
@@ -522,10 +524,10 @@ async def test_api_keys_manage_only_their_own_jobs(database_url: str) -> None:
         spec = {'kind': 'digest', 'executors': [executor], 'payload': {'topic': 'ai'}}
         alice = {**_WEB, 'X-Huginn-User': 'alice'}
         keyed = {**alice, 'Idempotency-Key': 'digest-1'}
-        created = await h.client.post('/v1/jobs', headers=keyed, json=spec)
-        replayed = await h.client.post('/v1/jobs', headers=keyed, json=spec)
+        created = await h.client.post('/v1/runs', headers=keyed, json=spec)
+        replayed = await h.client.post('/v1/runs', headers=keyed, json=spec)
         clashed = await h.client.post(
-            '/v1/jobs',
+            '/v1/runs',
             headers=keyed,
             json={**spec, 'payload': {'topic': 'other'}},
         )
@@ -535,33 +537,33 @@ async def test_api_keys_manage_only_their_own_jobs(database_url: str) -> None:
             409,
         )
         job = created.json()
-        assert created.headers['location'] == f'/v1/jobs/{job["id"]}'
+        assert created.headers['location'] == f'/v1/runs/{job["id"]}'
         assert replayed.json()['id'] == job['id']
 
         bob = {**_WEB, 'X-Huginn-User': 'bob'}
-        await h.client.post('/v1/jobs', headers=bob, json=spec)
-        await h.client.post('/v1/jobs', headers=_WEB, json=spec)
+        await h.client.post('/v1/runs', headers=bob, json=spec)
+        await h.client.post('/v1/runs', headers=_WEB, json=spec)
 
-        mine = await h.client.get('/v1/jobs', headers=alice)
-        everyone = await h.client.get('/v1/jobs', headers=_WEB)
+        mine = await h.client.get('/v1/runs', headers=alice)
+        everyone = await h.client.get('/v1/runs', headers=_WEB)
         assert _ids(mine) == [job['id']]
         assert len(_ids(everyone)) == 3
-        first = await h.client.get('/v1/jobs', headers=_WEB, params={'limit': 2})
+        first = await h.client.get('/v1/runs', headers=_WEB, params={'limit': 2})
         rest = await h.client.get(
-            '/v1/jobs',
+            '/v1/runs',
             headers=_WEB,
             params={'limit': 2, 'cursor': first.json()['next_cursor']},
         )
         assert _ids(first) + _ids(rest) == _ids(everyone)
         assert rest.json()['next_cursor'] is None
 
-        path = f'/v1/jobs/{job["id"]}'
+        path = f'/v1/runs/{job["id"]}'
         assert (await h.client.get(path, headers=bob)).status_code == 404
         assert (await h.client.get(path, headers=_OPS)).status_code == 404
-        assert (await h.client.get('/v1/jobs', headers=_CHAT)).status_code == 403
-        readonly = await h.client.post('/v1/jobs', headers=_OPS, json=spec)
+        assert (await h.client.get('/v1/runs', headers=_CHAT)).status_code == 403
+        readonly = await h.client.post('/v1/runs', headers=_OPS, json=spec)
         unlisted = await h.client.post(
-            '/v1/jobs',
+            '/v1/runs',
             headers=_WEB,
             json={**spec, 'executors': ['otter/claude/work']},
         )
@@ -571,7 +573,7 @@ async def test_api_keys_manage_only_their_own_jobs(database_url: str) -> None:
         again = await h.client.put(f'{path}/cancellation', headers=alice)
         assert cancelled.json()['status'] == again.json()['status'] == 'cancelled'
         detail = (await h.client.get(path, headers=alice)).json()
-        assert (detail['job']['status'], detail['attempts']) == ('cancelled', [])
+        assert (detail['run']['status'], detail['attempts']) == ('cancelled', [])
 
 
 @pytest.mark.usefixtures('_migrated')
@@ -598,7 +600,7 @@ async def test_an_agent_manages_jobs_in_its_own_conversation(database_url: str) 
         cancel = JobsParams(action='cancel', id=job_id)
         assert 'does not exist' in await there.run(cancel)
 
-        claimed = (await h.claim(executor)).json()['job']
+        claimed = (await h.claim(executor)).json()['run']
         assert claimed['payload'] == {'prompt': 'read the paper'}
         assert claimed['notify'] == 'finish'
         assert (claimed['origin_channel'], claimed['origin_chat']) == (
@@ -725,7 +727,7 @@ async def test_a_delegated_turn_runs_as_a_job_and_resumes_its_session(
                 status='succeeded',
                 output=output,
             )
-            return claimed['job']
+            return claimed['run']
 
         first = asyncio.create_task(turn(resume=True))
         job = await answer({'text': 'hi', 'session': 's1'})
@@ -750,7 +752,7 @@ async def test_a_delegated_turn_runs_as_a_job_and_resumes_its_session(
 
         failing = asyncio.create_task(turn(resume=True))
         claimed = (await h.claim(executor, wait=5)).json()
-        assert claimed['job']['payload']['session'] == 's3'
+        assert claimed['run']['payload']['session'] == 's3'
         await h.report(
             claimed['attempt']['id'],
             claimed['token'],
@@ -764,12 +766,12 @@ async def test_a_delegated_turn_runs_as_a_job_and_resumes_its_session(
         late = await turn(resume=True, timeout_s=1)
         assert late == DelegatedTurn(text='', completed=False)
         page = await h.jobs.list(ADMIN, kind='turn', limit=1)
-        assert page.jobs[0].status == 'cancelled'
+        assert page.runs[0].status == 'cancelled'
 
         # NOTE: a turn cut off mid-run still reports its session; the next turn resumes it
         cut = asyncio.create_task(turn(resume=True, timeout_s=2))
         claimed = (await h.claim(executor, wait=5)).json()
-        assert claimed['job']['payload']['session'] == 's4'
+        assert claimed['run']['payload']['session'] == 's4'
         assert await cut == DelegatedTurn(text='', completed=False)
         await h.report(
             claimed['attempt']['id'],
@@ -821,7 +823,7 @@ async def test_any_runner_that_lists_an_executor_may_claim_its_jobs(
             json={'executors': ['dev-codex']},
         )
         workstation = await h.claim('dev-codex')
-        claimed = {laptop.json()['job']['id'], workstation.json()['job']['id']}
+        claimed = {laptop.json()['run']['id'], workstation.json()['run']['id']}
         assert claimed == {str(first.id), str(second.id)}
 
         with pytest.raises(InvalidJobError, match='no configured runner'):
@@ -1024,15 +1026,15 @@ async def test_schedules_dispatch_runner_jobs_native_turns_and_skip_missed(
         assert notes.sent == [('primary', '77', 'Morning briefing ready.')]
 
         queued = await jobs.list(ADMIN, kind='scheduled-dream')
-        assert len(queued.jobs) == 1
-        assert queued.jobs[0].origin_scope == created_job.origin_scope
-        assert queued.jobs[0].notify == 'finish'
+        assert len(queued.runs) == 1
+        assert queued.runs[0].origin_scope == created_job.origin_scope
+        assert queued.runs[0].notify == 'finish'
 
         # Missed run (2 hours late after next day's 09:00) is skipped, never re-run
         clock.current = datetime(2026, 12, 10, 3, 0, tzinfo=UTC)
         await service.dispatch()
         assert len(fake_turns.requests) == 1
-        assert len((await jobs.list(ADMIN, kind='scheduled-dream')).jobs) == 1
+        assert len((await jobs.list(ADMIN, kind='scheduled-dream')).runs) == 1
 
         remaining = await service.for_conversation(
             JobScope(

@@ -170,7 +170,7 @@ class JobService(JobServiceContract):
                 before=before,
             )
         return JobPage(
-            jobs=tuple(jobs),
+            runs=tuple(jobs),
             next_cursor=None if last is None else _encode_cursor(last),
         )
 
@@ -186,7 +186,7 @@ class JobService(JobServiceContract):
             if detail is None:
                 raise JobNotFoundError(f'job {id} does not exist')
             remaining = deadline - loop.time()
-            if detail.job.finished_at is not None or remaining <= 0:
+            if detail.run.finished_at is not None or remaining <= 0:
                 return detail
             with suppress(TimeoutError):
                 await asyncio.wait_for(woken.wait(), min(remaining, POLL))

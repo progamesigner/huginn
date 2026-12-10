@@ -37,6 +37,7 @@ from app.features.jobs.entities import (
     JobStatus,
     Lease,
     Outcome,
+    SessionMode,
 )
 from app.features.jobs.exceptions import (
     AttemptConflictError,
@@ -124,6 +125,8 @@ def _to_job(
         if record.origin_scope is None
         else JobOrigin.model_validate(record.origin_scope, strict=False),
         notify=cast(JobNotify, record.notify_policy),
+        session_mode=cast(SessionMode, record.session_mode),
+        workspace_key=record.workspace_key,
         output=record.output,
         error=record.error,
         created_at=record.created_at,
@@ -134,7 +137,7 @@ def _to_job(
 def _to_attempt(record: AgentRunAttemptRecord) -> Attempt:
     return Attempt(
         id=record.id,
-        job_id=record.agent_run_id,
+        run_id=record.agent_run_id,
         number=record.number,
         runner=record.runner,
         executor=record.executor,
@@ -258,9 +261,12 @@ class JobRepository:
             and isinstance(spec.payload.get('prompt'), str)
             else ''
         )
+        # NOTE: an HTTP run with no chat sits in its key's blank chat, which is no
+        # conversation to share, so it is isolated too
+        chat = spec.origin[1] if spec.origin else None
         workspace_key = (
             f'conv:{conversation_id}'
-            if conversation_id is not None
+            if conversation_id is not None and chat and spec.session_mode == 'shared'
             else f'run:{run_id}'
         )
         values = {
@@ -269,7 +275,7 @@ class JobRepository:
             'agent': agent,
             'runtime_kind': 'runner',
             'kind': spec.kind,
-            'session_mode': 'shared',
+            'session_mode': spec.session_mode,
             'priority': spec.priority,
             'workspace_key': workspace_key,
             'prompt': prompt,
@@ -403,7 +409,7 @@ class JobRepository:
             .order_by(AgentRunAttemptRecord.number),
         )
         return JobDetail(
-            job=await self._hydrate_one(job),
+            run=await self._hydrate_one(job),
             attempts=tuple(_to_attempt(attempt) for attempt in attempts),
         )
 
@@ -487,7 +493,7 @@ class JobRepository:
         await self.session.flush()
         return ClaimedAttempt(
             attempt=_to_attempt(attempt),
-            job=await self._hydrate_one(job),
+            run=await self._hydrate_one(job),
             token=token,
         )
 
@@ -533,7 +539,7 @@ class JobRepository:
         if attempt.status != 'running':
             # NOTE: a runner that lost the answer may send the same result again
             if attempt.status == status:
-                return Outcome(attempt=status, job=cast(JobStatus, job.status)), None
+                return Outcome(attempt=status, run=cast(JobStatus, job.status)), None
             raise AttemptConflictError(
                 f'attempt {id} already ended as {attempt.status}',
             )
@@ -564,7 +570,7 @@ class JobRepository:
         if ended:
             await self.wake('finished')
         await self.session.flush()
-        outcome = Outcome(attempt=status, job=cast(JobStatus, job.status))
+        outcome = Outcome(attempt=status, run=cast(JobStatus, job.status))
         return outcome, (await self._hydrate_one(job)) if ended else None
 
     async def sweep(self, now: datetime) -> list[Job]:
