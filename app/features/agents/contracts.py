@@ -1,6 +1,8 @@
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Generator, Iterable, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol, cast, override
@@ -32,6 +34,29 @@ type ToolSourceCollector = Callable[[], Iterable[ToolSource]]
 class ToolResult:
     text: str
     artifacts: tuple[ReplyArtifact, ...] = ()
+
+
+class GuidanceSource(Protocol):
+    async def take(self) -> Sequence[str]:
+        """Guidance given since the last call, oldest first; taking it consumes it."""
+        ...
+
+
+# NOTE: set by whoever runs the turn for a run that can be steered; subagents clear it
+_GUIDANCE = ContextVar[GuidanceSource | None]('agent_guidance', default=None)
+
+
+def current_guidance() -> GuidanceSource | None:
+    return _GUIDANCE.get()
+
+
+@contextmanager
+def guided(source: GuidanceSource | None) -> Generator[None]:
+    token = _GUIDANCE.set(source)
+    try:
+        yield
+    finally:
+        _GUIDANCE.reset(token)
 
 
 class TurnStream(Protocol):

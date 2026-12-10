@@ -1,12 +1,13 @@
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from datetime import timedelta
+from uuid import UUID
 
 from app.contracts.channels import ChannelNotifierContract
 from app.core.channels import conversation_lock_key
 from app.core.config.registry import HuginnConfig
-from app.features.agents.contracts import TurnServiceContract
+from app.features.agents.contracts import TurnServiceContract, guided
 from app.features.agents.entities import RoutingPolicy, TurnPrompt, TurnRequest
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from lib.database import DatabaseContract
@@ -23,6 +24,29 @@ DELIVERY_LEASE = timedelta(minutes=5)
 _CONV_LOCK_TTL = timedelta(seconds=30)
 _LOCK_WAIT_ATTEMPTS = 60
 _LOCK_WAIT_INTERVAL = 1.0
+# NOTE: how often a running turn looks for its run being cancelled
+WATCH_INTERVAL = 2.0
+
+
+class _Steers:
+    """The steers sent to a run, read by its turn before each model call."""
+
+    def __init__(
+        self,
+        database: DatabaseContract,
+        clock: ClockContract,
+        run: UUID,
+    ) -> None:
+        self.database = database
+        self.clock = clock
+        self.run = run
+
+    async def take(self) -> Sequence[str]:
+        async with self.database.transaction() as session:
+            return await DeliveryRepository(session).take_steers(
+                self.run,
+                self.clock.now(),
+            )
 
 
 class TriggerWorker:
@@ -43,6 +67,7 @@ class TriggerWorker:
             lambda: None
         ),
         lease: timedelta = DELIVERY_LEASE,
+        watch: float = WATCH_INTERVAL,
     ) -> None:
         self.enabled = enabled
         self.database = database
@@ -53,6 +78,7 @@ class TriggerWorker:
         self.config = config
         self.redis = redis
         self.identities = identities
+        self.watch = watch
         self.lease = lease
         self.task = None
 
@@ -100,7 +126,9 @@ class TriggerWorker:
         renewer = asyncio.create_task(self._renew_loop(claimed))
         try:
             if claimed.answer is None:
-                answer = await self._answer(claimed)
+                answer = await self._watched(claimed)
+                if answer is None:
+                    return True
                 async with self.database().transaction() as session:
                     await DeliveryRepository(session).record_answer(
                         claimed.id,
@@ -134,6 +162,26 @@ class TriggerWorker:
             with suppress(asyncio.CancelledError):
                 await renewer
         return True
+
+    async def _watched(self, claimed: ClaimedDelivery) -> str | None:
+        """The turn's answer, or None once its run was cancelled and the turn stopped."""
+        with guided(_Steers(self.database(), self.clock, claimed.id)):
+            turn = asyncio.create_task(self._answer(claimed))
+        try:
+            while True:
+                done, _ = await asyncio.wait({turn}, timeout=self.watch)
+                if done:
+                    return turn.result()
+                async with self.database().transaction() as session:
+                    if await DeliveryRepository(session).cancelled(claimed.id):
+                        break
+        finally:
+            if not turn.done():
+                turn.cancel()
+                with suppress(asyncio.CancelledError):
+                    await turn
+        self.logger.info('Stopped the turn of cancelled run %s', claimed.id)
+        return None
 
     async def _resolve_prompt(self, claimed: ClaimedDelivery) -> TurnPrompt:
         account = None

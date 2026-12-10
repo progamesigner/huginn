@@ -1,18 +1,20 @@
+import asyncio
 import hashlib
 import hmac
 import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import override
 from unittest.mock import MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx2
 import pytest
 from fastapi import FastAPI
 from pydantic import HttpUrl, SecretStr
+from sqlalchemy import select, update
 
 from app.contracts.channels import (
     ChannelNotifierContract,
@@ -22,10 +24,11 @@ from app.contracts.channels import (
 )
 from app.core.config.exceptions import InvalidConfigError
 from app.core.config.registry import HuginnConfig
-from app.features.agents.contracts import TurnServiceContract
+from app.features.agents.contracts import TurnServiceContract, current_guidance
 from app.features.agents.entities import TurnRequest, TurnScope
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.channels.config import CHANNELS, ChannelConfig, ChannelConfigList
+from app.features.jobs.sources.sqlalchemy import AgentRunRecord, AgentRunSteerRecord
 from app.features.triggers.callbacks import (
     CallbackParams,
     CallbackService,
@@ -37,6 +40,7 @@ from app.features.triggers.config import (
     GitHubTriggerConfig,
     TriggersConfig,
 )
+from app.features.triggers.entities import CallbackSpec
 from app.features.triggers.services import TriggerWorker
 from bin.server import build
 from lib.database import DatabaseContract, DatabaseManager
@@ -96,9 +100,16 @@ class _Notes(ChannelNotifierContract):
 
 
 class _RecordingTurns(TurnServiceContract):
-    def __init__(self, answer: str = 'Push reviewed.') -> None:
+    def __init__(
+        self,
+        answer: str = 'Push reviewed.',
+        hold: asyncio.Event | None = None,
+    ) -> None:
         self.answer = answer
         self.requests = list[TurnRequest]()
+        self.guidance = list[list[str]]()
+        self.started = asyncio.Event()
+        self.hold = hold
 
     @override
     async def handle(
@@ -107,6 +118,11 @@ class _RecordingTurns(TurnServiceContract):
         reply: ChannelReplyContract,
     ) -> None:
         self.requests.append(request)
+        if (source := current_guidance()) is not None:
+            self.guidance.append(list(await source.take()))
+        self.started.set()
+        if self.hold is not None:
+            await self.hold.wait()
         await reply.on_text(self.answer)
         await reply.finish()
 
@@ -183,6 +199,7 @@ async def _harness(database_url: str) -> AsyncGenerator[_Harness]:
             lambda: notes,
             clock,
             application.resolve(Logger),
+            watch=0.05,
         )
         with application.use(TriggerWorker, worker):
             app = application.resolve(RouterContract).app
@@ -390,3 +407,68 @@ async def test_an_agent_hands_out_a_callback_that_brings_the_call_back_to_its_ch
         assert 'deploy of v2' in request.prompts[0].text
         assert await h.worker.process() is True
         assert h.notes.sent == [('support_bot', '77', 'Push reviewed.')]
+
+
+async def _called_run(h: _Harness, database: DatabaseManager, chat: str) -> UUID:
+    """A callback the agent handed out, called once, as the run it queued."""
+    issued = await CallbackService(database, GUIDManager(), h.clock).issue(
+        CallbackSpec(
+            agent='scout',
+            channel='support_bot',
+            chat=chat,
+            expires_at=h.clock.now() + timedelta(hours=1),
+        ),
+    )
+    assert (await h.client.post(issued.path, content=b'ping')).status_code == 202
+    async with database.session() as session:
+        run = await session.scalar(
+            select(AgentRunRecord.id).where(AgentRunRecord.callback_id == issued.id),
+        )
+    assert run is not None
+    return run
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_an_api_run_takes_its_steers_and_stops_once_cancelled(
+    database_url: str,
+) -> None:
+    async with _harness(database_url) as h:
+        database = DatabaseManager({None: database_url})
+        try:
+            steered = await _called_run(h, database, '78')
+            async with database.transaction() as session:
+                session.add(
+                    AgentRunSteerRecord(
+                        id=uuid4(),
+                        agent_run_id=steered,
+                        text='use the v2 API',
+                    ),
+                )
+            assert await h.worker.process() is True
+            assert h.turns.guidance == [['use the v2 API']]
+            async with database.session() as session:
+                consumed = await session.scalar(
+                    select(AgentRunSteerRecord.consumed_at).where(
+                        AgentRunSteerRecord.agent_run_id == steered,
+                    ),
+                )
+            assert consumed is not None
+            assert await h.worker.process() is True
+
+            stopped = await _called_run(h, database, '79')
+            h.turns.started.clear()
+            h.turns.hold = asyncio.Event()
+            working = asyncio.create_task(h.worker.process())
+            await asyncio.wait_for(h.turns.started.wait(), 5)
+            async with database.transaction() as session:
+                await session.execute(
+                    update(AgentRunRecord)
+                    .where(AgentRunRecord.id == stopped)
+                    .values(status='cancelled', finished_at=h.clock.now()),
+                )
+            assert await asyncio.wait_for(working, 5) is True
+            assert not h.turns.hold.is_set()
+            assert await h.worker.process() is False
+            assert h.notes.sent == [('support_bot', '78', 'Push reviewed.')]
+        finally:
+            await database.dispose()

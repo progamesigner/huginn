@@ -56,6 +56,16 @@ _AGENT_RUN = table(
     schema='public',
 )
 
+_AGENT_RUN_STEER = table(
+    'agent_run_steer',
+    column('id', GUID()),
+    column('agent_run_id', GUID()),
+    column('text', Text()),
+    column('consumed_at', Timestamp()),
+    column('created_at', Timestamp()),
+    schema='public',
+)
+
 _DEFAULT_TRIGGER_TIMEOUT_S = 300
 
 
@@ -347,6 +357,33 @@ class DeliveryRepository:
             answer=answer if isinstance(answer, str) else None,
             failures=row.attempt_count,
         )
+
+    async def cancelled(self, id: UUID) -> bool:
+        status = await self.session.scalar(
+            select(_AGENT_RUN.c.status).where(_AGENT_RUN.c.id == id),
+        )
+        return bool(status == 'cancelled')
+
+    async def take_steers(self, id: UUID, now: datetime) -> list[str]:
+        """The run's unread steers, oldest first, marked read as they are handed out."""
+        rows = (
+            await self.session.execute(
+                select(_AGENT_RUN_STEER.c.id, _AGENT_RUN_STEER.c.text)
+                .where(
+                    _AGENT_RUN_STEER.c.agent_run_id == id,
+                    _AGENT_RUN_STEER.c.consumed_at.is_(None),
+                )
+                .order_by(_AGENT_RUN_STEER.c.created_at, _AGENT_RUN_STEER.c.id)
+                .with_for_update(skip_locked=True),
+            )
+        ).all()
+        if rows:
+            await self.session.execute(
+                update(_AGENT_RUN_STEER)
+                .where(_AGENT_RUN_STEER.c.id.in_([row.id for row in rows]))
+                .values(consumed_at=now),
+            )
+        return [row.text for row in rows]
 
     async def renew_lease(self, id: UUID, due: datetime) -> None:
         await self.session.execute(

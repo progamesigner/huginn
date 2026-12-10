@@ -558,8 +558,8 @@ API keys send `Authorization: Bearer` as for chat.
 | `POST /v1/runs` | Queues a run: `kind`, `executors`, and optionally `payload`, `timeout_s`, `max_attempts`, `priority`, `not_before`, `expires_after_s` (default a day; `null` waits forever), `conversation`, `notify`, `session`, `claim_timeout_s` (default 45) and `inputs` (up to 20 blob ids this caller uploaded with `POST /v1/blobs`). Answers `201` with `Location`. |
 | `GET /v1/runs` | Lists runs newest first as `{"runs": [...], "next_cursor": ...}`. Filters: `status` (repeatable), `kind`. Pages with `limit` and the opaque `cursor` from the last page's `next_cursor`. |
 | `GET /v1/runs/{id}` | `{"run": ..., "attempts": [...]}`. `?wait=30` holds the answer until the run ends or the seconds pass. |
-| `PUT /v1/runs/{id}/cancellation` | Cancels the run. Repeating it is safe; a run that already succeeded or failed answers `409`. |
-| `POST /v1/runs/{id}/steer` | `{"text": "..."}` gives a queued or running run a new instruction without starting another run. Answers `201` with the steer's `id`; a run that already ended answers `409`. |
+| `PUT /v1/runs/{id}/cancellation` | Cancels the run. Repeating it is safe; a run that already succeeded or failed answers `409`. A run Huginn answers itself stops its turn within two seconds and posts nothing. |
+| `POST /v1/runs/{id}/steer` | `{"text": "..."}` gives a queued or running run a new instruction without starting another run. Answers `201` with the steer's `id`; a run that already ended answers `409`. A run Huginn answers itself, such as one a trigger or callback queued, takes its steers before its next model call. |
 
 v0.11.0 renamed `/v1/jobs` to `/v1/runs`, the `job` fields of its answers to `run`, and the tool kind `jobs` to `runs`. The old paths and kind are gone.
 

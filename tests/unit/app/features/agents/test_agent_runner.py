@@ -15,6 +15,7 @@ from app.features.agents.contracts import (
     ToolParams,
     ToolResult,
     TypedTool,
+    guided,
 )
 from app.features.agents.entities import (
     PromptAttachment,
@@ -708,6 +709,52 @@ async def test_run_always_opens_the_first_iteration_however_small_the_budget() -
     assert output.text == 'done'
     assert output.completed is True
     assert len(llm.requests) == 1
+
+
+class Guidance:
+    def __init__(self, *batches: Sequence[str]) -> None:
+        self.batches = [list(batch) for batch in batches]
+
+    async def take(self) -> Sequence[str]:
+        return self.batches.pop(0) if self.batches else list[str]()
+
+
+def _texts(request: CompletionRequest) -> list[str]:
+    return [
+        segment.text
+        for message in request.messages
+        if message.role == 'user'
+        for segment in message.segments
+        if isinstance(segment, TextSegment)
+    ]
+
+
+async def test_guidance_reaches_the_model_before_its_next_call() -> None:
+    llm = FakeLLM(
+        [
+            [
+                ToolCallChunk(
+                    index=0,
+                    id='call_1',
+                    name='echo',
+                    arguments='{"text": "a"}',
+                ),
+                FinishChunk(reason='tool_calls'),
+            ],
+            [TextChunk(text='done'), FinishChunk(reason='stop')],
+        ],
+    )
+    runner = AgentRunner(llm, make_toolset(), ClockManager(), logger=make_logger())
+
+    with guided(Guidance([], ['use the v2 API', 'skip docs'])):
+        await runner.run(make_turn(), discard())
+
+    note = 'New guidance while you work on this: {}'
+    assert not any('New guidance' in text for text in _texts(llm.requests[0]))
+    assert _texts(llm.requests[1])[-2:] == [
+        note.format('use the v2 API'),
+        note.format('skip docs'),
+    ]
 
 
 async def test_run_records_steps_for_each_iteration(

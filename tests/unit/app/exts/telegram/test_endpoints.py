@@ -318,11 +318,11 @@ def test_inbound_names_the_vendor_that_delivered_it() -> None:
 
 
 def press(data: str, *, message: bool = True) -> bytes:
-    query: dict[str, object] = {
-        'id': 'q1',
-        'from': {'id': 456, 'is_bot': False, 'first_name': 'Han'},
-        'data': data,
-    }
+    query = dict[str, object](
+        id='q1',
+        data=data,
+        **{'from': {'id': 456, 'is_bot': False, 'first_name': 'Han'}},
+    )
     if message:
         query['message'] = {
             'message_id': 70,

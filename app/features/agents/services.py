@@ -60,6 +60,8 @@ from .contracts import (
     TranscriptServiceContract,
     TurnServiceContract,
     TurnStream,
+    current_guidance,
+    guided,
 )
 from .entities import (
     RoutedAgent,
@@ -79,6 +81,8 @@ from .router import Router
 from .tooling import ToolSet
 
 _PDF = 'application/pdf'
+
+_GUIDANCE_NOTE = 'New guidance while you work on this: {note}'
 
 _UNREACHABLE_NOTE = (
     '\n\nUnavailable for this turn, and not because the agent lacks them: {missing}.'
@@ -432,6 +436,14 @@ class AgentRunner:
                     steps=tuple(steps),
                 )
 
+            if (source := current_guidance()) is not None:
+                history.extend(
+                    Message(
+                        role='user',
+                        segments=(TextSegment(text=_GUIDANCE_NOTE.format(note=note)),),
+                    )
+                    for note in await source.take()
+                )
             draft = TurnDraft()
             try:
                 async with asyncio.timeout_at(deadline):
@@ -982,7 +994,7 @@ class SubagentRunner(SubagentServiceContract):
             tools=selected,
             depth=1,
         )
-        with execution(child_context):
+        with execution(child_context), guided(None):
             return await AgentRunner(
                 client,
                 ToolSet(selected, logger=self.logger),
