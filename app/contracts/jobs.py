@@ -3,6 +3,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
@@ -116,6 +117,22 @@ class TurnDelegateContract(ABC):
         timeout_s: int,
         claim_timeout_s: int,
     ) -> DelegatedTurn: ...
+
+
+# NOTE: the anchor kind of a run's progress message; its context names the run
+ANCHOR = 'run_progress'
+
+
+class RunControlContract(ABC):
+    """What a chat may do to the runs it started while its own turn is still busy."""
+
+    @abstractmethod
+    async def cancel(self, channel: str, chat: str) -> int:
+        """Cancel the chat's queued and running runs; answer how many."""
+
+    @abstractmethod
+    async def steer(self, channel: str, chat: str, run: UUID, text: str) -> bool:
+        """Hand a running run of the chat more guidance; False once it has ended."""
 
 
 class ScheduledTurnContract(ABC):

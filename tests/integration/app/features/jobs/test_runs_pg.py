@@ -12,10 +12,16 @@ import httpx2
 import pytest
 from sqlalchemy import func
 
-from app.contracts.jobs import DelegatedTurn, JobOrigin, RunnerUnavailableError
+from app.contracts.jobs import (
+    ANCHOR,
+    DelegatedTurn,
+    JobOrigin,
+    RunnerUnavailableError,
+)
 from app.core.channels import user_channel_prefix
 from app.features.agents.entities import TurnScope
 from app.features.jobs.entities import Job
+from app.features.jobs.turns import PROGRESS, STOPPED
 from app.features.tools.jobs.config import JobsToolConfig
 from app.features.tools.jobs.tool import JobsParams, build_jobs
 from lib.redis import RedisManager
@@ -521,3 +527,88 @@ async def test_a_run_reads_its_inputs_and_hands_back_artifacts(
         )
         assert [name for _, name, _ in events] == ['attempt', 'attachment', 'done']
         assert events[1][2]['blob'] == artifact['blob']
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_chat_steers_and_cancels_its_delegated_turn(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    executor = _EXECUTORS[37]
+    origin = JobOrigin(agent='scout', actor='u', channel='doraemon', chat='88')
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        turn = asyncio.create_task(
+            h.turns.run(
+                origin,
+                (executor,),
+                'refactor it',
+                instructions=None,
+                resume=False,
+                timeout_s=60,
+                claim_timeout_s=45,
+            ),
+        )
+        claimed = (await h.claim(executor, wait=5)).json()
+        run = UUID(claimed['run']['id'])
+
+        # NOTE: the progress message is what a person replies to in order to steer
+        channel, chat, text = h.notes.sent[-1]
+        assert (channel, chat, text) == ('doraemon', '88', PROGRESS)
+        anchor = await h.anchors.lookup('doraemon', '88', f'msg:{len(h.notes.sent)}')
+        assert anchor is not None
+        assert (anchor.kind, anchor.context) == (ANCHOR, {'run': str(run)})
+
+        assert not await h.runs.steer('doraemon', 'other', run, 'not yours')
+        assert await h.runs.steer('doraemon', '88', run, 'keep the API')
+        lease = await h.renew(claimed['attempt']['id'], claimed['token'])
+        assert [item['text'] for item in lease.json()['steers']] == ['keep the API']
+
+        assert await h.runs.cancel('doraemon', 'other') == 0
+        assert await h.runs.cancel('doraemon', '88') == 1
+        assert (await h.renew(claimed['attempt']['id'], claimed['token'])).json()[
+            'cancelled'
+        ]
+        await h.report(
+            claimed['attempt']['id'],
+            claimed['token'],
+            status='failed',
+            error='cancelled in Huginn',
+        )
+        stopped = await asyncio.wait_for(turn, 10)
+        assert stopped == DelegatedTurn(text=STOPPED, executor=executor)
+        assert not await h.runs.steer('doraemon', '88', run, 'too late')
+        assert await h.runs.cancel('doraemon', '88') == 0
+
+        # NOTE: cancelled before any runner took it, the turn still stops, not falls back
+        h.notes.posted.clear()
+        waiting = asyncio.create_task(
+            h.turns.run(
+                origin,
+                (executor,),
+                'again',
+                instructions=None,
+                resume=False,
+                timeout_s=60,
+                claim_timeout_s=45,
+            ),
+        )
+        await asyncio.wait_for(h.notes.posted.wait(), 5)
+        assert await h.runs.cancel('doraemon', '88') == 1
+        assert await asyncio.wait_for(waiting, 10) == DelegatedTurn(text=STOPPED)
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_cancel_reaches_every_run_of_the_chat_past_the_first_page(
+    database_url: str,
+) -> None:
+    executor = _EXECUTORS[40]
+    async with _harness(database_url) as h:
+        for _ in range(105):
+            await h.create(executor, origin=('doraemon', '90'))
+        other = await h.create(executor, origin=('doraemon', '91'))
+
+        assert await h.runs.cancel('doraemon', '90') == 105
+        assert await h.runs.cancel('doraemon', '90') == 0
+        assert (await h.job(other.id))[0] == 'queued'
+        assert await h.runs.cancel('doraemon', '91') == 1

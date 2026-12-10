@@ -4,6 +4,7 @@ from starlette.routing import Route
 
 from app.contracts.channels import ChannelNotifierContract
 from app.contracts.jobs import (
+    RunControlContract,
     RunStreamContract,
     ScheduledTurnContract,
     TurnDelegateContract,
@@ -20,6 +21,8 @@ from app.core.providers.router import RouterProvider
 from app.core.providers.temporal import ClockProvider
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.blobs.providers import BlobProvider
+from app.features.conversations.contracts import ConversationAnchorServiceContract
+from app.features.conversations.providers import ConversationProvider
 from lib.command import CommandContract
 from lib.container import ContainerContract, ProviderContract
 from lib.database import DatabaseContract
@@ -29,6 +32,7 @@ from lib.redis import RedisContract
 from lib.router import Router, RouterContract
 from lib.temporal import ClockContract
 
+from .chats import ChatRuns
 from .contracts import JobServiceContract, ScheduleServiceContract
 from .cooldowns import ExecutorCooldowns
 from .events import EventSequence
@@ -104,6 +108,7 @@ def _supervisor(container: ContainerContract) -> JobSupervisor:
 class JobProvider(ProviderContract):
     dependencies = (
         BlobProvider,
+        ConversationProvider,
         ClockProvider,
         ConfigProvider,
         DatabaseProvider,
@@ -126,7 +131,23 @@ class JobProvider(ProviderContract):
                 c.resolve(GUIDContract),
                 c.resolve(ClockContract),
                 ExecutorCooldowns(c.resolve(RedisContract)),
+                logger=c.resolve(Logger),
+                notifier=lambda: (
+                    c.resolve(ChannelNotifierContract)
+                    if c.bound(ChannelNotifierContract)
+                    else None
+                ),
+                anchors=lambda: (
+                    c.resolve(ConversationAnchorServiceContract)
+                    if c.bound(ConversationAnchorServiceContract)
+                    else None
+                ),
             ),
+            shared=True,
+        )
+        container.bind(
+            RunControlContract,
+            factory=lambda c: ChatRuns(lambda: c.resolve(JobServiceContract)),
             shared=True,
         )
         container.bind(

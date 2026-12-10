@@ -16,12 +16,15 @@ TurnProcessor = Callable[
     [TelegramChannelConfig, tuple[InboundMessage, ...]],
     Awaitable[None],
 ]
+# NOTE: answers True when it handled the message, which then never waits for the chat
+Control = Callable[[TelegramChannelConfig, InboundMessage], Awaitable[bool]]
 
 
 class TelegramChatActor:
     logger: Logger
     redis: RedisContract
     process: TurnProcessor
+    control: Control | None
     ttl: timedelta
 
     def __init__(
@@ -29,12 +32,14 @@ class TelegramChatActor:
         redis: RedisContract,
         process: TurnProcessor,
         *,
+        control: Control | None = None,
         ttl: timedelta = _LOCK_TTL,
         logger: Logger,
     ) -> None:
         self.logger = logger.bind(component='telegram')
         self.redis = redis
         self.process = process
+        self.control = control
         self.ttl = ttl
 
     async def handle(
@@ -42,6 +47,8 @@ class TelegramChatActor:
         channel: TelegramChannelConfig,
         message: InboundMessage,
     ) -> None:
+        if self.control is not None and await self.control(channel, message):
+            return
         lock = RedisLock(
             self.redis,
             conversation_lock_key(message.channel, message.chat),

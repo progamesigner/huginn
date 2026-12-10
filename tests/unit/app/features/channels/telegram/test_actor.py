@@ -137,3 +137,27 @@ async def test_the_claim_queues_the_port_message_itself() -> None:
     )
     assert isinstance(payload, bytes)
     assert InboundMessage.model_validate_json(payload) == message
+
+
+async def test_a_controlled_message_never_waits_for_the_busy_chat() -> None:
+    rounds, process = collector()
+    client = FakeClient(outcomes=[0])
+    seen = list[str]()
+
+    async def control(ch: TelegramChannelConfig, message: InboundMessage) -> bool:
+        seen.append(message.event)
+        return message.event == '1'
+
+    actor = TelegramChatActor(
+        make_redis(client),
+        process,
+        control=control,
+        ttl=_TTL,
+        logger=make_logger(),
+    )
+
+    await actor.handle(channel(), inbound(1))
+    assert (seen, rounds, client.evaluated) == (['1'], [], [])
+    await actor.handle(channel(), inbound(2))
+    assert seen == ['1', '2']
+    assert client.evaluated

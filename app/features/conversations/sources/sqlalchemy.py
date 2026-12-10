@@ -182,6 +182,7 @@ _ANCHOR_KINDS = (
     'external_push',
     'interaction',
     'run_notify',
+    'run_progress',
     'run_result',
     'schedule_report',
     'trigger_alert',

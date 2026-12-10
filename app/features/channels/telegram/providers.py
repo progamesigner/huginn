@@ -6,6 +6,7 @@ from app.contracts.channels import (
     ChannelMessageHandlerContract,
     ChannelNotifierContract,
 )
+from app.contracts.jobs import RunControlContract
 from app.core.config.registry import HuginnConfig
 from app.core.providers.command import CommandProvider
 from app.core.providers.config import ConfigProvider
@@ -46,6 +47,7 @@ def _actor(container: ContainerContract) -> TelegramChatActor:
     return TelegramChatActor(
         container.resolve(RedisContract),
         container.resolve(TelegramTurnProcessor).process,
+        control=container.resolve(TelegramTurnProcessor).control,
         logger=container.resolve(Logger),
     )
 
@@ -68,6 +70,11 @@ def _turns(container: ContainerContract) -> TelegramTurnProcessor:
         anchors=lambda: (
             container.resolve(ConversationAnchorServiceContract)
             if container.bound(ConversationAnchorServiceContract)
+            else None
+        ),
+        runs=lambda: (
+            container.resolve(RunControlContract)
+            if container.bound(RunControlContract)
             else None
         ),
     )

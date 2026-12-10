@@ -24,6 +24,7 @@ from app.contracts.jobs import (
     DelegatedTurn,
     DelegatedTurnError,
     JobOrigin,
+    RunControlContract,
     RunnerUnavailableError,
     TurnDelegateContract,
 )
@@ -38,6 +39,7 @@ from app.features.auth.config import (
     ApiKeyJobsConfig,
 )
 from app.features.blobs.contracts import BlobServiceContract
+from app.features.conversations.contracts import ConversationAnchorServiceContract
 from app.features.jobs import turns
 from app.features.jobs.config import RUNNERS, RunnerConfig, RunnerConfigList
 from app.features.jobs.contracts import JobServiceContract
@@ -77,7 +79,7 @@ pytestmark = pytest.mark.integration
 
 _RUNNER = {'Authorization': 'Bearer runner-key'}
 # NOTE: each test claims for its own executor, so jobs other tests leave behind never match
-_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(40))
+_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(41))
 _MCP = {'accept': 'application/json, text/event-stream'}
 _WEB = {'Authorization': 'Bearer web-key'}
 _OPS = {'Authorization': 'Bearer ops-key'}
@@ -90,6 +92,7 @@ class Notes(ChannelNotifierContract):
     def __init__(self) -> None:
         self.sent = []
         self.reactions = list[tuple[str, str, str, str]]()
+        self.posted = asyncio.Event()
 
     @override
     async def notify(
@@ -100,6 +103,7 @@ class Notes(ChannelNotifierContract):
         options: MessageOptions | None = None,
     ) -> SentMessage | None:
         self.sent.append((channel, chat, text))
+        self.posted.set()
         return SentMessage(external_id=f'msg:{len(self.sent)}')
 
     @override
@@ -160,6 +164,8 @@ class Harness:
     turns: TurnDelegateContract
     blobs: MemoryBlobs
     configured: ToolSource
+    runs: RunControlContract
+    anchors: ConversationAnchorServiceContract
 
     async def create(self, executor: str, kind: str = 'test', **changes: object) -> Job:
         spec = JobSpec(kind=kind, executors=(executor,), payload={})
@@ -312,6 +318,8 @@ async def _harness(
                     application.resolve(ToolRegistry),
                     logger=make_logger(),
                 ),
+                application.resolve(RunControlContract),
+                application.resolve(ConversationAnchorServiceContract),
             )
 
 

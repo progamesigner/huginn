@@ -1,0 +1,131 @@
+from collections.abc import Mapping
+from typing import override
+from uuid import UUID
+
+from pydantic import JsonValue
+
+from app.contracts.channels import InboundCommand, InboundMessage
+from app.contracts.jobs import ANCHOR, RunControlContract
+from app.features.channels.telegram.turns import TelegramTurnProcessor
+from app.features.conversations.contracts import ConversationAnchorServiceContract
+from app.features.conversations.entities import ConversationAnchor
+from tests.helpers.logging import make_logger
+from tests.unit.app.features.channels.telegram.test_turn_processor import (
+    FakeGateway,
+    FakeIdentities,
+    FakeTranscription,
+    FakeTurns,
+    channel,
+    commanded,
+    inbound,
+    registry,
+)
+
+_RUN = UUID('00000000-0000-7000-8000-0000000000aa')
+
+
+class Runs(RunControlContract):
+    def __init__(self, *, running: bool = True) -> None:
+        self.running = running
+        self.cancelled = list[tuple[str, str]]()
+        self.steered = list[tuple[str, str, UUID, str]]()
+
+    @override
+    async def cancel(self, channel: str, chat: str) -> int:
+        self.cancelled.append((channel, chat))
+        return 1 if self.running else 0
+
+    @override
+    async def steer(self, channel: str, chat: str, run: UUID, text: str) -> bool:
+        self.steered.append((channel, chat, run, text))
+        return self.running
+
+
+class Anchors(ConversationAnchorServiceContract):
+    def __init__(self, anchors: Mapping[str, ConversationAnchor]) -> None:
+        self.anchors = dict(anchors)
+
+    @override
+    async def record(
+        self,
+        channel: str,
+        chat: str,
+        external_message_id: str,
+        kind: str,
+        *,
+        agent: str | None = None,
+        context: Mapping[str, JsonValue] | None = None,
+    ) -> UUID:
+        raise NotImplementedError
+
+    @override
+    async def lookup(
+        self,
+        channel: str,
+        chat: str,
+        external_message_id: str,
+    ) -> ConversationAnchor | None:
+        return self.anchors.get(external_message_id)
+
+
+def _processor(gateway: FakeGateway, runs: Runs | None) -> TelegramTurnProcessor:
+    anchors = Anchors(
+        {
+            'p1': ConversationAnchor(id=_RUN, kind=ANCHOR, context={'run': str(_RUN)}),
+            'r1': ConversationAnchor(id=_RUN, kind='run_result', context={'run': 'x'}),
+        },
+    )
+    return TelegramTurnProcessor(
+        turns=FakeTurns(),
+        identities=FakeIdentities(),
+        gateway=lambda _: gateway,
+        transcription=FakeTranscription(),
+        commands=registry(),
+        logger=make_logger(),
+        anchors=lambda: anchors,
+        runs=lambda: runs,
+    )
+
+
+def _reply(to: str, text: str = 'use the v2 API') -> InboundMessage:
+    return inbound(9, text=text).model_copy(update={'reply_to': to})
+
+
+async def test_cancel_stops_the_chats_runs_and_says_so() -> None:
+    gateway, runs = FakeGateway(), Runs()
+
+    assert await _processor(gateway, runs).control(channel(), commanded(1, 'cancel'))
+    assert runs.cancelled == [('support_bot', '4242')]
+    assert gateway.replies[0].fragments == ['Cancelled 1 run.']
+
+    idle = Runs(running=False)
+    assert await _processor(gateway, idle).control(channel(), commanded(2, 'cancel'))
+    assert gateway.replies[1].fragments == ['Nothing is running here.']
+
+
+async def test_a_reply_to_the_progress_message_steers_its_run() -> None:
+    gateway, runs = FakeGateway(), Runs()
+
+    assert await _processor(gateway, runs).control(channel(), _reply('p1'))
+    assert runs.steered == [('support_bot', '4242', _RUN, 'use the v2 API')]
+    assert gateway.replies[0].fragments == ['Passed on to the run.']
+
+
+async def test_other_messages_wait_their_turn() -> None:
+    gateway, runs = FakeGateway(), Runs()
+    processor = _processor(gateway, runs)
+    stray = inbound(3).model_copy(update={'command': InboundCommand(name='new')})
+
+    for message in (inbound(1), _reply('r1'), _reply('unknown'), stray):
+        assert not await processor.control(channel(), message)
+    assert not await _processor(gateway, None).control(
+        channel(),
+        commanded(4, 'cancel'),
+    )
+    # NOTE: a run that has ended leaves the reply to start an ordinary turn
+    assert not await _processor(gateway, Runs(running=False)).control(
+        channel(),
+        _reply('p1'),
+    )
+    assert runs.cancelled == runs.steered == []
+    assert gateway.replies == []

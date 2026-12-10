@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable
+from uuid import UUID
 
 from app.contracts.channels import (
     ATTACHMENT_LIMITS,
@@ -9,6 +10,7 @@ from app.contracts.channels import (
     InboundCommand,
     InboundMessage,
 )
+from app.contracts.jobs import ANCHOR, RunControlContract
 from app.features.agents.contracts import (
     ScopedCommandsServiceContract,
     TurnServiceContract,
@@ -104,7 +106,9 @@ class TelegramTurnProcessor:
         scoped_commands: ScopedCommandsServiceContract | None = None,
         menus: TelegramMenuService | None = None,
         anchors: Callable[[], ConversationAnchorServiceContract | None] = lambda: None,
+        runs: Callable[[], RunControlContract | None] = lambda: None,
     ) -> None:
+        self.runs = runs
         self.scoped_commands = scoped_commands
         self.menus = menus
         self.anchors = anchors
@@ -155,6 +159,49 @@ class TelegramTurnProcessor:
         except Exception:
             self.logger.exception('Turn failed for chat %s', said[-1].chat)
             await self._abandon(gateway, reply, said)
+
+    async def control(
+        self,
+        channel: TelegramChannelConfig,
+        message: InboundMessage,
+    ) -> bool:
+        """Cancel or steer the chat's runs at once, ahead of the turn that waits on them."""
+        runs = self.runs()
+        if runs is None:
+            return False
+        if message.command is not None and message.command.name == 'cancel':
+            count = await runs.cancel(message.channel, message.chat)
+            await self._say(
+                channel,
+                message,
+                f'Cancelled {count} run{"" if count == 1 else "s"}.'
+                if count
+                else 'Nothing is running here.',
+            )
+            return True
+        if message.command is not None or message.reply_to is None or not message.text:
+            return False
+        anchor = await self._anchor(message.channel, message.chat, message.reply_to)
+        if anchor is None or anchor.kind != ANCHOR:
+            return False
+        run = anchor.context.get('run')
+        if not isinstance(run, str):
+            return False
+        # NOTE: once the run has ended the reply is an ordinary message for a new turn
+        if not await runs.steer(message.channel, message.chat, UUID(run), message.text):
+            return False
+        await self._say(channel, message, 'Passed on to the run.')
+        return True
+
+    async def _say(
+        self,
+        channel: TelegramChannelConfig,
+        message: InboundMessage,
+        text: str,
+    ) -> None:
+        reply = self.gateway(channel).reply(message)
+        await reply.on_text(text)
+        await reply.finish()
 
     async def _scoped(
         self,
