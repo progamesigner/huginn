@@ -137,8 +137,8 @@ class RunControlContract(ABC):
     """What a chat may do to the runs it started while its own turn is still busy."""
 
     @abstractmethod
-    async def cancel(self, channel: str, chat: str) -> int:
-        """Cancel the chat's queued and running runs; answer how many."""
+    async def cancel(self, channel: str, chat: str, run: UUID | None = None) -> int:
+        """Cancel the chat's queued and running runs, or just one; answer how many."""
 
     @abstractmethod
     async def steer(self, channel: str, chat: str, run: UUID, text: str) -> bool:

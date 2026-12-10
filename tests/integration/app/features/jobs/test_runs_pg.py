@@ -22,7 +22,7 @@ from app.contracts.jobs import (
 from app.core.channels import user_channel_prefix
 from app.features.agents.entities import TurnScope
 from app.features.jobs.entities import Job
-from app.features.jobs.turns import PROGRESS, STOPPED
+from app.features.jobs.turns import CANCEL, PROGRESS, STOPPED
 from app.features.messages.runs import RunStream
 from app.features.tools.jobs.config import JobsToolConfig
 from app.features.tools.jobs.tool import JobsParams, build_jobs
@@ -653,6 +653,10 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
         anchor = await h.anchors.lookup('doraemon', '88', f'msg:{len(h.notes.sent)}')
         assert anchor is not None
         assert (anchor.kind, anchor.context) == (ANCHOR, {'run': str(run)})
+        options = h.notes.options[-1]
+        assert options is not None
+        [button] = options.actions
+        assert (button.label, button.value) == (CANCEL, f'/cancel {run}')
 
         assert not await h.runs.steer('doraemon', 'other', run, 'not yours')
         assert await h.runs.steer('doraemon', '88', run, 'keep the API')
@@ -660,7 +664,12 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
         assert [item['text'] for item in lease.json()['steers']] == ['keep the API']
 
         assert await h.runs.cancel('doraemon', 'other') == 0
-        assert await h.runs.cancel('doraemon', '88') == 1
+        assert await h.runs.cancel('doraemon', 'other', run) == 0
+        # NOTE: the button names its run, so another run of the chat keeps going
+        bystander = await h.create(executor, origin=('doraemon', '88'))
+        assert await h.runs.cancel('doraemon', '88', run) == 1
+        assert await h.runs.cancel('doraemon', '88', run) == 0
+        assert await h.runs.cancel('doraemon', '88', bystander.id) == 1
         assert (await h.renew(claimed['attempt']['id'], claimed['token'])).json()[
             'cancelled'
         ]

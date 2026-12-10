@@ -16,9 +16,18 @@ class ChatRuns(RunControlContract):
         self.service = service
 
     @override
-    async def cancel(self, channel: str, chat: str) -> int:
+    async def cancel(self, channel: str, chat: str, run: UUID | None = None) -> int:
         scope = _scope(channel, chat)
         service = self.service()
+        if run is not None:
+            try:
+                live = (await service.get(scope, run)).run.status in {
+                    'queued',
+                    'running',
+                }
+            except JobNotFoundError:
+                return 0
+            return await _cancel(service, scope, run) if live else 0
         cancelled, cursor = 0, None
         while True:
             page = await service.list(
@@ -27,12 +36,8 @@ class ChatRuns(RunControlContract):
                 limit=100,
                 cursor=cursor,
             )
-            for run in page.runs:
-                try:
-                    await service.cancel(scope, run.id)
-                except JobNotFoundError, JobConflictError:
-                    continue
-                cancelled += 1
+            for found in page.runs:
+                cancelled += await _cancel(service, scope, found.id)
             if page.next_cursor is None:
                 return cancelled
             cursor = page.next_cursor
@@ -44,6 +49,14 @@ class ChatRuns(RunControlContract):
         except JobNotFoundError, JobConflictError:
             return False
         return True
+
+
+async def _cancel(service: JobServiceContract, scope: JobScope, run: UUID) -> int:
+    try:
+        await service.cancel(scope, run)
+    except JobNotFoundError, JobConflictError:
+        return 0
+    return 1
 
 
 def _scope(channel: str, chat: str) -> JobScope:

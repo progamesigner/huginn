@@ -315,3 +315,41 @@ def test_inbound_names_the_vendor_that_delivered_it() -> None:
     assert message is not None
     assert message.kind == 'telegram'
     assert message.channel == 'support'
+
+
+def press(data: str, *, message: bool = True) -> bytes:
+    query: dict[str, object] = {
+        'id': 'q1',
+        'from': {'id': 456, 'is_bot': False, 'first_name': 'Han'},
+        'data': data,
+    }
+    if message:
+        query['message'] = {
+            'message_id': 70,
+            'date': 1_721_600_000,
+            'chat': {'id': 123, 'type': 'group'},
+            'text': 'Working on it.',
+        }
+    return json.dumps({'update_id': 43, 'callback_query': query}).encode()
+
+
+def test_a_cancel_button_press_arrives_as_the_command_it_spells() -> None:
+    run = '00000000-0000-7000-8000-0000000000aa'
+    message = _inbound('support', press(f'/cancel {run}'), logger=make_logger())
+
+    assert message is not None
+    assert (message.chat, message.id, message.user, message.event) == (
+        '123',
+        '70',
+        '456',
+        '43',
+    )
+    assert message.command is not None
+    assert (message.command.name, message.command.args) == ('cancel', run)
+    assert not message.private
+    assert message.pressed == 'q1'
+
+
+def test_other_button_presses_are_dropped() -> None:
+    for update in (press('/new'), press('approve'), press('/cancel', message=False)):
+        assert _inbound('support', update, logger=make_logger()) is None

@@ -27,12 +27,12 @@ _RUN = UUID('00000000-0000-7000-8000-0000000000aa')
 class Runs(RunControlContract):
     def __init__(self, *, running: bool = True) -> None:
         self.running = running
-        self.cancelled = list[tuple[str, str]]()
+        self.cancelled = list[tuple[str, str, UUID | None]]()
         self.steered = list[tuple[str, str, UUID, str]]()
 
     @override
-    async def cancel(self, channel: str, chat: str) -> int:
-        self.cancelled.append((channel, chat))
+    async def cancel(self, channel: str, chat: str, run: UUID | None = None) -> int:
+        self.cancelled.append((channel, chat, run))
         return 1 if self.running else 0
 
     @override
@@ -95,12 +95,23 @@ async def test_cancel_stops_the_chats_runs_and_says_so() -> None:
     gateway, runs = FakeGateway(), Runs()
 
     assert await _processor(gateway, runs).control(channel(), commanded(1, 'cancel'))
-    assert runs.cancelled == [('support_bot', '4242')]
+    assert runs.cancelled == [('support_bot', '4242', None)]
     assert gateway.replies[0].fragments == ['Cancelled 1 run.']
 
     idle = Runs(running=False)
     assert await _processor(gateway, idle).control(channel(), commanded(2, 'cancel'))
     assert gateway.replies[1].fragments == ['Nothing is running here.']
+
+
+async def test_the_cancel_button_stops_only_the_run_it_was_posted_for() -> None:
+    gateway, runs = FakeGateway(), Runs()
+    pressed = commanded(1, 'cancel').model_copy(
+        update={'command': InboundCommand(name='cancel', args=str(_RUN))},
+    )
+
+    assert await _processor(gateway, runs).control(channel(), pressed)
+    assert runs.cancelled == [('support_bot', '4242', _RUN)]
+    assert gateway.replies[0].fragments == ['Cancelled 1 run.']
 
 
 async def test_a_reply_to_the_progress_message_steers_its_run() -> None:

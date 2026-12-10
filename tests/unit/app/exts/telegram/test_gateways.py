@@ -768,6 +768,26 @@ async def test_acknowledge_reacts_to_the_incoming_message(http: MockHTTP) -> Non
     }
 
 
+async def test_acknowledge_answers_a_button_press_instead_of_reacting(
+    http: MockHTTP,
+) -> None:
+    answered = http.post(f'{_BASE_URL}/answerCallbackQuery').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
+    )
+    reacted = http.post(f'{_BASE_URL}/setMessageReaction').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
+    )
+    pressed = make_message().model_copy(update={'pressed': 'q1'})
+
+    # NOTE: an unanswered press keeps its button spinning; the message is the bot's own
+    await make_gateway(http, FakeClock()).acknowledge(pressed)
+
+    assert json.loads(answered.calls.last.request.content) == {
+        'callback_query_id': 'q1',
+    }
+    assert not reacted.called
+
+
 async def test_abandon_replaces_the_ack_with_the_failure_reaction(
     http: MockHTTP,
 ) -> None:

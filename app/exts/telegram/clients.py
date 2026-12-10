@@ -318,6 +318,13 @@ class TelegramClient:
             bool,
         )
 
+    async def answer_callback_query(self, callback_query_id: str) -> bool:
+        return await self._post(
+            'answerCallbackQuery',
+            {'callback_query_id': callback_query_id},
+            bool,
+        )
+
     async def set_webhook(
         self,
         url: str,

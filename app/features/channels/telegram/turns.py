@@ -170,7 +170,11 @@ class TelegramTurnProcessor:
         if runs is None:
             return False
         if message.command is not None and message.command.name == 'cancel':
-            count = await runs.cancel(message.channel, message.chat)
+            count = await runs.cancel(
+                message.channel,
+                message.chat,
+                _run(message.command.args),
+            )
             await self._say(
                 channel,
                 message,
@@ -492,3 +496,11 @@ class TelegramTurnProcessor:
             policy=policy,
             prompts=tuple(prompts),
         )
+
+
+def _run(args: str) -> UUID | None:
+    """The one run a /cancel names, as its button does; None cancels them all."""
+    try:
+        return UUID(args) if args else None
+    except ValueError:
+        return None

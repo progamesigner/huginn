@@ -170,7 +170,7 @@ def test_set_webhook_registers_the_configured_base_url_with_the_channel_secret(
     assert json.loads(support.calls.last.request.content) == {
         'url': 'https://huginn.example.com/webhooks/telegram',
         'secret_token': 'support-token-secret',
-        'allowed_updates': ['message'],
+        'allowed_updates': ['message', 'callback_query'],
         'drop_pending_updates': False,
     }
     assert research.called

@@ -4,7 +4,11 @@ from datetime import timedelta
 from typing import override
 from uuid import UUID
 
-from app.contracts.channels import ChannelNotifierContract, MessageOptions
+from app.contracts.channels import (
+    ActionButton,
+    ChannelNotifierContract,
+    MessageOptions,
+)
 from app.contracts.jobs import (
     ANCHOR,
     DelegatedTurn,
@@ -32,6 +36,7 @@ STOPPED = 'Stopped as asked.'
 PROGRESS = (
     'Working on it. Reply to this message to add guidance, or send /cancel to stop.'
 )
+CANCEL = 'Cancel'
 # NOTE: after the last executor's claim window, how long an unclaimed turn still waits
 CLAIM_GRACE = timedelta(seconds=15)
 
@@ -190,7 +195,18 @@ class TurnDelegate(TurnDelegateContract):
                 origin.channel,
                 origin.chat,
                 PROGRESS,
-                MessageOptions(urgency='silent'),
+                MessageOptions(
+                    urgency='silent',
+                    # NOTE: a press arrives as this command, so it cancels this run only
+                    actions=(
+                        ActionButton(
+                            label=CANCEL,
+                            kind='decision',
+                            value=f'/cancel {run}',
+                            style='danger',
+                        ),
+                    ),
+                ),
             )
             if sent is not None and sent.external_id:
                 await anchors.record(

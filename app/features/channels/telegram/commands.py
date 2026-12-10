@@ -16,7 +16,7 @@ from .repositories import TelegramMenuRepository, TelegramWebhookRepository
 
 cli = Typer(help='Administer telegram bots.', no_args_is_help=True)
 
-_ALLOWED_UPDATES = ('message',)
+_ALLOWED_UPDATES = ('message', 'callback_query')
 
 _CHANNEL_ARGUMENT = Argument(
     help='Channel instance to act on; every telegram bot by default.',

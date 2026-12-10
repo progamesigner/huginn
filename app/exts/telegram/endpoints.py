@@ -15,13 +15,15 @@ from app.core.dependencies import Provide
 from lib.observability import Logger
 from lib.router import Depends, Header, Request, Response, Router
 
-from .types import MEDIA, WEBHOOK, Message, Update, select_photo
+from .types import MEDIA, WEBHOOK, CallbackQuery, Message, Update, select_photo
 
 _KIND = 'telegram'
 _COMMAND_ENTITY = 'bot_command'
 _COMMAND_MENTION = '@'
 _COMMAND_PREFIX = '/'
 _DIGEST_WIDTH = 12
+# NOTE: the only button press acted on today; any other is dropped, never run as a command
+_PRESSABLE = frozenset({'cancel'})
 
 router = Router()
 
@@ -102,6 +104,8 @@ def _inbound(channel: str, body: bytes, *, logger: Logger) -> InboundMessage | N
         )
         return None
 
+    if update.callback_query is not None:
+        return _pressed(channel, update, update.callback_query, logger=logger)
     message = update.message
     if message is None:
         # NOTE: an update with no message carries nothing the app can act on
@@ -124,6 +128,37 @@ def _inbound(channel: str, body: bytes, *, logger: Logger) -> InboundMessage | N
         reply_text=(
             None if replied is None else (replied.text or replied.caption or None)
         ),
+    )
+
+
+def _pressed(
+    channel: str,
+    update: Update,
+    query: CallbackQuery,
+    *,
+    logger: Logger,
+) -> InboundMessage | None:
+    """A button press, as the command its data spells, from the message that bore it."""
+    message, data = query.message, query.data or ''
+    name, _, args = data.removeprefix(_COMMAND_PREFIX).partition(' ')
+    if (
+        message is None
+        or not data.startswith(_COMMAND_PREFIX)
+        or name not in _PRESSABLE
+    ):
+        logger.info('Discarding telegram button press %s', update.update_id)
+        return None
+    return InboundMessage(
+        channel=channel,
+        chat=str(message.chat.id),
+        event=str(update.update_id),
+        id=str(message.message_id),
+        kind=_KIND,
+        private=message.chat.type == 'private',
+        text=data,
+        command=InboundCommand(name=name, args=args.strip()),
+        user=str(query.from_.id),
+        pressed=query.id,
     )
 
 

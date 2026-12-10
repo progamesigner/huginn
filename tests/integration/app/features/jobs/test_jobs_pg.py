@@ -92,6 +92,7 @@ class Notes(ChannelNotifierContract):
 
     def __init__(self) -> None:
         self.sent = []
+        self.options = list[MessageOptions | None]()
         self.reactions = list[tuple[str, str, str, str]]()
         self.posted = asyncio.Event()
 
@@ -104,6 +105,7 @@ class Notes(ChannelNotifierContract):
         options: MessageOptions | None = None,
     ) -> SentMessage | None:
         self.sent.append((channel, chat, text))
+        self.options.append(options)
         self.posted.set()
         return SentMessage(external_id=f'msg:{len(self.sent)}')
 

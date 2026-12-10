@@ -146,10 +146,18 @@ class Message(TelegramValue):
 Message.model_rebuild()
 
 
+class CallbackQuery(TelegramValue):
+    id: Annotated[str, Field()]
+    from_: Annotated[User, Field(alias='from')]
+    message: Annotated[Message | None, Field()] = None
+    data: Annotated[str | None, Field()] = None
+
+
 class Update(TelegramValue):
     update_id: Annotated[int, Field()]
     message: Annotated[Message | None, Field()] = None
     edited_message: Annotated[Message | None, Field()] = None
+    callback_query: Annotated[CallbackQuery | None, Field()] = None
 
 
 class File(TelegramValue):
