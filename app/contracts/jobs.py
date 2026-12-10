@@ -1,5 +1,7 @@
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -54,10 +56,22 @@ class DelegatedTurn(BaseModel):
     text: str
     # NOTE: False when the turn ran out of time; the job is cancelled by then
     completed: bool = True
+    # NOTE: the executor that answered, which need not be the first preference
+    executor: str | None = None
 
 
 class DelegatedTurnError(Exception):
     """The remote agent failed the turn; the message is safe to show the person."""
+
+
+# NOTE: not frozen: raising sets __traceback__, which a frozen dataclass refuses
+@dataclass
+class RunnerUnavailableError(Exception):
+    """No executor took the turn: all were resting, or none claimed it in time."""
+
+    reason: str
+    # NOTE: when the first executor comes back, if a rate limit said so
+    retry_at: datetime | None = None
 
 
 class TurnDelegateContract(ABC):
@@ -65,12 +79,13 @@ class TurnDelegateContract(ABC):
     async def run(
         self,
         origin: JobOrigin,
-        executor: str,
+        executors: Sequence[str],
         prompt: str,
         *,
         instructions: str | None,
         resume: bool,
         timeout_s: int,
+        claim_timeout_s: int,
     ) -> DelegatedTurn: ...
 
 

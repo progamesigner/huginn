@@ -24,6 +24,7 @@ from app.contracts.jobs import (
     DelegatedTurn,
     DelegatedTurnError,
     JobOrigin,
+    RunnerUnavailableError,
     TurnDelegateContract,
 )
 from app.core.config.registry import HuginnConfig
@@ -717,11 +718,12 @@ async def test_a_delegated_turn_runs_as_a_job_and_resumes_its_session(
         async def turn(*, resume: bool, timeout_s: int = 30) -> DelegatedTurn:
             return await h.turns.run(
                 origin,
-                executor,
+                (executor,),
                 'hello',
                 instructions='be brief',
                 resume=resume,
                 timeout_s=timeout_s,
+                claim_timeout_s=45,
             )
 
         async def answer(output: dict[str, str]) -> dict[str, Any]:
@@ -741,14 +743,15 @@ async def test_a_delegated_turn_runs_as_a_job_and_resumes_its_session(
             'prompt': 'hello',
             'instructions': 'be brief',
             'session': None,
+            'sessions': {executor: None},
         }
         assert job['origin_scope'] == origin.model_dump(mode='json')
-        assert await first == DelegatedTurn(text='hi')
+        assert await first == DelegatedTurn(text='hi', executor=executor)
 
         resumed = asyncio.create_task(turn(resume=True))
         job = await answer({'text': 'again', 'session': 's2'})
         assert job['payload']['session'] == 's1'
-        assert await resumed == DelegatedTurn(text='again')
+        assert await resumed == DelegatedTurn(text='again', executor=executor)
 
         fresh = asyncio.create_task(turn(resume=False))
         job = await answer({'text': 'new', 'session': 's3'})
@@ -777,7 +780,7 @@ async def test_a_delegated_turn_runs_as_a_job_and_resumes_its_session(
         cut = asyncio.create_task(turn(resume=True, timeout_s=2))
         claimed = (await h.claim(executor, wait=5)).json()
         assert claimed['run']['payload']['session'] == 's4'
-        assert await cut == DelegatedTurn(text='', completed=False)
+        assert await cut == DelegatedTurn(text='', completed=False, executor=executor)
         await h.report(
             claimed['attempt']['id'],
             claimed['token'],
@@ -796,23 +799,25 @@ async def test_a_delegated_turn_nobody_claims_fails_after_the_claim_window(
     database_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(turns, 'CLAIM_WINDOW', timedelta(seconds=1))
+    monkeypatch.setattr(turns, 'CLAIM_GRACE', timedelta(0))
     origin = JobOrigin(agent='scout', actor='u', channel='doraemon', chat='78')
     async with _harness(database_url) as h:
         pending = asyncio.create_task(
             h.turns.run(
                 origin,
-                _EXECUTORS[14],
+                (_EXECUTORS[14],),
                 'hello',
                 instructions=None,
                 resume=False,
                 timeout_s=600,
+                claim_timeout_s=1,
             ),
         )
         await asyncio.sleep(1.5)
         await h.jobs.sweep()
-        with pytest.raises(DelegatedTurnError, match='no runner claimed it'):
+        with pytest.raises(RunnerUnavailableError) as raised:
             await asyncio.wait_for(pending, 10)
+        assert raised.value.reason == 'no runner claimed it before it expired'
 
 
 @pytest.mark.usefixtures('_migrated')

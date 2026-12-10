@@ -107,6 +107,8 @@ class JobProvider(ProviderContract):
                 lambda: c.resolve(JobServiceContract),
                 c.resolve(DatabaseContract),
                 c.resolve(GUIDContract),
+                c.resolve(ClockContract),
+                ExecutorCooldowns(c.resolve(RedisContract)),
             ),
             shared=True,
         )

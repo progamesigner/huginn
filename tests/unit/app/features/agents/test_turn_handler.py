@@ -10,10 +10,12 @@ from app.contracts.jobs import (
     DelegatedTurn,
     DelegatedTurnError,
     JobOrigin,
+    RunnerUnavailableError,
     TurnDelegateContract,
 )
 from app.features.agents.config import (
     AgentConfig,
+    ApiRuntimeConfig,
     DefaultRuntimeConfig,
     DefaultsConfig,
     RunnerRuntimeConfig,
@@ -1038,9 +1040,12 @@ async def test_a_dependency_timeout_is_a_failure_not_the_turn_deadline() -> None
 
 class FakeDelegate(TurnDelegateContract):
     calls: list[dict[str, object]]
-    answer: DelegatedTurn | DelegatedTurnError
+    answer: DelegatedTurn | DelegatedTurnError | RunnerUnavailableError
 
-    def __init__(self, answer: DelegatedTurn | DelegatedTurnError) -> None:
+    def __init__(
+        self,
+        answer: DelegatedTurn | DelegatedTurnError | RunnerUnavailableError,
+    ) -> None:
         self.calls = []
         self.answer = answer
 
@@ -1048,38 +1053,45 @@ class FakeDelegate(TurnDelegateContract):
     async def run(
         self,
         origin: JobOrigin,
-        executor: str,
+        executors: Sequence[str],
         prompt: str,
         *,
         instructions: str | None,
         resume: bool,
         timeout_s: int,
+        claim_timeout_s: int,
     ) -> DelegatedTurn:
         self.calls.append(
             {
                 'origin': origin,
-                'executor': executor,
+                'executors': tuple(executors),
+                'claim_timeout_s': claim_timeout_s,
                 'prompt': prompt,
                 'instructions': instructions,
                 'resume': resume,
                 'timeout_s': timeout_s,
             },
         )
-        if isinstance(self.answer, DelegatedTurnError):
+        if isinstance(self.answer, Exception):
             raise self.answer
         return self.answer
 
 
-def delegated_handler(store: FakeStore, delegate: FakeDelegate) -> TurnHandler:
-    runtime = RunnerRuntimeConfig(kind='runner', executors=('dev-codex',))
+def delegated_handler(
+    store: FakeStore,
+    delegate: FakeDelegate,
+    llm: FakeLLM | None = None,
+    **overrides: object,
+) -> TurnHandler:
+    runtime = RunnerRuntimeConfig(kind='runner', executors=('dev-codex', 'dev-claude'))
     agent = agents()['scout'].model_copy(
-        update={'runtime': runtime, 'turn_timeout': 60},
+        update={'runtime': runtime, 'turn_timeout': 60, **overrides},
     )
     return TurnHandler(
-        llm=FakeModels(None),
+        llm=FakeModels(llm),
         router=Router(
             {'scout': agent},
-            FakeModels(None),
+            FakeModels(llm),
             DEFAULTS,
             logger=make_logger(),
         ),
@@ -1106,7 +1118,8 @@ async def test_a_job_runtime_agent_answers_through_its_executor() -> None:
                 channel='support_bot',
                 chat='4242',
             ),
-            'executor': 'dev-codex',
+            'executors': ('dev-codex', 'dev-claude'),
+            'claim_timeout_s': 45,
             'prompt': 'fix it\n\nnow',
             'instructions': 'be helpful',
             'resume': False,
@@ -1155,6 +1168,71 @@ async def test_a_failed_job_runtime_turn_tells_the_person_why() -> None:
     assert reply.finished
     assert store.transcript.recorded == [
         (('try',), 'The remote agent failed: the runner reported: out of quota'),
+    ]
+
+
+async def test_a_turn_a_later_executor_answered_names_it() -> None:
+    store = FakeStore()
+    reply = RecordingReply()
+    delegate = FakeDelegate(DelegatedTurn(text='done', executor='dev-claude'))
+
+    await delegated_handler(store, delegate).handle(request('fix'), reply)
+
+    assert reply.fragments == ['done\n\n(answered on dev-claude)']
+    assert store.transcript.recorded == [(('fix',), 'done\n\n(answered on dev-claude)')]
+
+
+async def test_without_a_fallback_the_person_hears_when_runners_return() -> None:
+    store = FakeStore()
+    reply = RecordingReply()
+    back = datetime(2026, 12, 10, 9, 30, tzinfo=UTC)
+    delegate = FakeDelegate(
+        RunnerUnavailableError('every executor is rate limited', back),
+    )
+
+    await delegated_handler(store, delegate).handle(request('fix'), reply)
+
+    assert reply.fragments == [
+        (
+            'No runner can take this now: every executor is rate limited.'
+            ' The first executor is back at 2026-12-10T09:30:00+00:00.'
+        ),
+    ]
+    assert reply.finished
+    assert store.maintained == []
+
+
+async def test_an_api_fallback_answers_when_no_runner_can() -> None:
+    store = FakeStore()
+    reply = RecordingReply()
+    delegate = FakeDelegate(RunnerUnavailableError('no runner claimed the turn'))
+    llm = answering('from the API')
+    fallback = ApiRuntimeConfig(kind='api', model='fallback-model')
+
+    await delegated_handler(store, delegate, llm, fallback=fallback).handle(
+        request('read this'),
+        reply,
+    )
+
+    note = (
+        'Runners are unavailable (no runner claimed the turn); answering with the API.'
+    )
+    assert reply.fragments == [f'{note}\n\n', 'from the API']
+    assert reply.finished
+
+
+async def test_a_runner_fallback_is_no_fallback_for_an_unavailable_runner() -> None:
+    reply = RecordingReply()
+    delegate = FakeDelegate(RunnerUnavailableError('no runner claimed the turn'))
+    fallback = RunnerRuntimeConfig(kind='runner', executors=('other',))
+
+    await delegated_handler(FakeStore(), delegate, fallback=fallback).handle(
+        request('x'),
+        reply,
+    )
+
+    assert reply.fragments == [
+        'No runner can take this now: no runner claimed the turn.',
     ]
 
 

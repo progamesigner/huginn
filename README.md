@@ -601,12 +601,22 @@ agents:
     turn_timeout: 900
     runtime:
       kind: runner
-      executor: dev-codex
+      executors:
+      - dev-codex
+      - dev-claude
+      claim_timeout: 45
+    # Answer with Huginn's own model when no runner can; leave it out for work
+    # that needs the runner's workspace.
+    fallback:
+      kind: api
+      model: claude-sonnet-5-5
 ```
 
-- Each turn queues a `turn` job with `max_attempts` 1 and waits for it up to the agent's `turn_timeout`. The chat's lock keeps one turn per chat running at a time. A turn that runs out of time cancels its job and says the answer is unfinished; a failed job's `error` becomes the reply.
-- A job no runner claims within 60 seconds expires, so the person learns that no runner is serving the executor instead of waiting out the whole `turn_timeout`.
-- The payload is `{"prompt": ..., "instructions": ..., "session": ...}`. The prompt joins the turn's message texts. Attachments arrive as text, the way a model without vision gets them: a voice note as its transcript, any other file as its one-line description.
+- Each turn queues a `turn` job over the agent's `executors`, in order, with one attempt per executor, and waits for it up to the agent's `turn_timeout`. The chat's lock keeps one turn per chat running at a time. A turn that runs out of time cancels its job and says the answer is unfinished; a failed job's `error` becomes the reply.
+- A turn no runner claims within `claim_timeout` per executor plus 15 seconds expires, so the person learns that no runner is serving the executors instead of waiting out the whole `turn_timeout`.
+- When every executor is resting after a rate limit, or no runner claimed the turn, an agent with an `api` or `default` `fallback` answers the turn with Huginn's own model and says so first. Without one, the reply says no runner can take it and, when known, when the first executor is back.
+- A turn that a later executor answered ends with `(answered on <executor>)`, because that is a different harness or account.
+- The payload is `{"prompt": ..., "instructions": ..., "session": ..., "sessions": {...}}`. `sessions` maps each executor to the session its latest turn in this chat reported, since one harness cannot resume another's session; `session` is the first executor's. The prompt joins the turn's message texts. Attachments arrive as text, the way a model without vision gets them: a voice note as its transcript, any other file as its one-line description.
 - The runner answers with `output` `{"text": ..., "session": ...}`. `text` is the reply. The latest `session` any turn of the chat reported is handed back as the next turn's `session`, so the runner can resume the same harness session. A failed or cancelled turn may report its `session` too, because the session holds what that turn began. A new chat, or one cleared with `/new`, starts with `session` `null`.
 - The agent's `tools`, `skills` and `model` are not used, but the model must still resolve, because config validation applies to every agent. Its `mcp` entries are lent to the job through the worker MCP server.
 

@@ -12,6 +12,7 @@ from app.contracts.jobs import (
     DelegatedTurn,
     DelegatedTurnError,
     JobOrigin,
+    RunnerUnavailableError,
     TurnDelegateContract,
 )
 from lib.llm import (
@@ -39,6 +40,8 @@ from lib.temporal import ClockContract, isoformat
 
 from .config import (
     AgentConfig,
+    ApiRuntimeConfig,
+    DefaultRuntimeConfig,
     DefaultsConfig,
     RunnerRuntimeConfig,
     load_instructions,
@@ -559,9 +562,27 @@ class TurnHandler(TurnServiceContract):
         )
         await reply.on_routed(agent.name)
         if isinstance(agent.config.runtime, RunnerRuntimeConfig):
-            await self._delegate(request, reply, agent, agent.config.runtime)
-            return
+            try:
+                await self._delegate(request, reply, agent, agent.config.runtime)
+                return
+            except RunnerUnavailableError as error:
+                fallback = _fallback(agent)
+                if fallback is None:
+                    await self._unavailable(request, reply, agent, error)
+                    return
+                agent = fallback
+                await reply.on_text(
+                    f'Runners are unavailable ({error.reason}); answering with the API.\n\n',
+                )
 
+        await self._native(request, reply, agent)
+
+    async def _native(
+        self,
+        request: TurnRequest,
+        reply: ChannelReplyContract,
+        agent: RoutedAgent,
+    ) -> None:
         ref = resolve_selection(
             agent.config.provider,
             agent.config.model,
@@ -721,19 +742,24 @@ class TurnHandler(TurnServiceContract):
                     memory_scope=scope.memory_scope,
                     bindings=scope.bindings,
                 ),
-                runtime.executor,
+                runtime.executors,
                 '\n\n'.join(filter(None, map(_delegated_text, request.prompts))),
                 instructions=load_instructions(agent.config),
                 resume=bool(history),
                 timeout_s=math.ceil(
                     resolve_budget(agent.config, self.defaults).turn_timeout,
                 ),
+                claim_timeout_s=math.ceil(runtime.claim_timeout),
             )
         except DelegatedTurnError as error:
             output = DelegatedTurn(text=f'The remote agent failed: {error}')
 
-        if output.text:
-            await reply.on_text(output.text)
+        text = output.text
+        # NOTE: a later executor is a different harness or account, so the person hears it
+        if text and output.executor not in {None, runtime.executor}:
+            text = f'{text}\n\n(answered on {output.executor})'
+        if text:
+            await reply.on_text(text)
         if not output.completed:
             self.logger.info('Delegated turn timed out for chat %s', request.chat)
             await reply.unfinished('timeout')
@@ -743,7 +769,27 @@ class TurnHandler(TurnServiceContract):
             request.chat,
             agent.name,
             request.prompts,
-            output.text,
+            text,
+        )
+
+    async def _unavailable(
+        self,
+        request: TurnRequest,
+        reply: ChannelReplyContract,
+        agent: RoutedAgent,
+        error: RunnerUnavailableError,
+    ) -> None:
+        text = f'No runner can take this now: {error.reason}.'
+        if error.retry_at is not None:
+            text += f' The first executor is back at {isoformat(error.retry_at)}.'
+        await reply.on_text(text)
+        await reply.finish()
+        await self.store.record(
+            request.channel,
+            request.chat,
+            agent.name,
+            request.prompts,
+            text,
         )
 
     async def _salvage(
@@ -767,6 +813,21 @@ class TurnHandler(TurnServiceContract):
                 'Could not record the failed turn for %s',
                 request.chat,
             )
+
+
+def _fallback(agent: RoutedAgent) -> RoutedAgent | None:
+    """The agent answering natively when its runners are gone, or None without one."""
+    fallback = agent.config.fallback
+    if fallback is None or isinstance(fallback, RunnerRuntimeConfig):
+        return None
+    update = dict[str, object](runtime=DefaultRuntimeConfig(), fallback=None)
+    if isinstance(fallback, ApiRuntimeConfig):
+        update |= {
+            name: value
+            for name, value in fallback.model_dump(exclude={'kind'}).items()
+            if value is not None
+        }
+    return agent.model_copy(update={'config': agent.config.model_copy(update=update)})
 
 
 async def build_tool_set(

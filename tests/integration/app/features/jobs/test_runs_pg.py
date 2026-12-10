@@ -5,9 +5,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx2
 import pytest
 from sqlalchemy import func
 
+from app.contracts.jobs import DelegatedTurn, JobOrigin, RunnerUnavailableError
 from app.features.agents.entities import TurnScope
 from app.features.jobs.entities import Job
 from app.features.tools.jobs.config import JobsToolConfig
@@ -162,7 +164,8 @@ async def test_an_agent_steers_a_job_from_its_chat(database_url: str) -> None:
 @asynccontextmanager
 async def _live(database_url: str, redis_url: str) -> AsyncGenerator[Live]:
     redis = RedisManager({None: redis_url})
-    clock = FakeClock(datetime.now(UTC))
+    # NOTE: a little ahead, so runs the database stamps meanwhile are already due
+    clock = FakeClock(datetime.now(UTC) + timedelta(seconds=5))
     try:
         async with _harness(database_url, redis=redis, clock=clock) as h:
             yield Live(h, clock)
@@ -275,3 +278,51 @@ async def test_a_rate_limit_without_a_time_rests_the_executor_five_minutes(
         assert (await h.claim(executor)).status_code == 204
         live.clock.advance(timedelta(seconds=2))
         assert (await h.claim(executor)).status_code == 201
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_turn_moves_to_the_next_executor_when_the_first_is_rate_limited(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    first, second = _EXECUTORS[30], _EXECUTORS[31]
+    origin = JobOrigin(agent='scout', actor='u', channel='doraemon', chat='81')
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+
+        async def turn() -> DelegatedTurn:
+            return await h.turns.run(
+                origin,
+                (first, second),
+                'hello',
+                instructions=None,
+                resume=False,
+                timeout_s=60,
+                claim_timeout_s=45,
+            )
+
+        pending = asyncio.create_task(turn())
+        claimed = (await h.claim(first, wait=5)).json()
+        assert claimed['run']['payload']['sessions'] == {first: None, second: None}
+        await live.fail(claimed, reason='rate_limited', retry_after=900)
+
+        handed = (await h.claim(second, wait=5)).json()
+        await h.report(
+            handed['attempt']['id'],
+            handed['token'],
+            status='succeeded',
+            output={'text': 'hi', 'session': 's9'},
+        )
+        answer = await asyncio.wait_for(pending, 10)
+        assert (answer.text, answer.executor) == ('hi', second)
+
+        await live.fail((await _rest(h, second)).json(), reason='rate_limited')
+        with pytest.raises(RunnerUnavailableError) as raised:
+            await turn()
+        assert raised.value.retry_at is not None
+        assert raised.value.retry_at > live.clock.now()
+
+
+async def _rest(h: Harness, executor: str) -> httpx2.Response:
+    await h.create(executor)
+    return await h.claim(executor)
