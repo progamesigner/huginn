@@ -101,7 +101,7 @@ def _owner(run: UUID) -> str:
     return f'run:{run}'
 
 
-def _kind(mime: str) -> BlobKind:
+def blob_kind(mime: str) -> BlobKind:
     family = mime.partition('/')[0]
     if family == 'image':
         return 'image'
@@ -425,7 +425,7 @@ class JobService(JobServiceContract):
         blobs = self.blobs()
         if blobs is None:
             raise InvalidJobError('this deployment cannot keep files for runs')
-        kind = _kind(mime)
+        kind = blob_kind(mime)
         blob = await blobs.save(
             mime,
             data,

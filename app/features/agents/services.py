@@ -12,6 +12,7 @@ from app.contracts.jobs import (
     DelegatedTurn,
     DelegatedTurnError,
     JobOrigin,
+    RunFile,
     RunnerUnavailableError,
     TurnDelegateContract,
 )
@@ -220,7 +221,7 @@ def _prompt_segments(
 
 
 def _delegated_text(prompt: TurnPrompt) -> str:
-    # NOTE: a runner takes text only; attachments go as a model without vision gets them
+    # NOTE: the files themselves go as run inputs; the text still says what each one is
     parts = [prompt.text] if prompt.text else []
     parts.extend(item.transcript or item.hint for item in prompt.attachments)
     return '\n'.join(parts)
@@ -750,6 +751,11 @@ class TurnHandler(TurnServiceContract):
                     resolve_budget(agent.config, self.defaults).turn_timeout,
                 ),
                 claim_timeout_s=math.ceil(runtime.claim_timeout),
+                files=tuple(
+                    RunFile(mime=item.mime, data=item.data, name=item.name)
+                    for prompt in request.prompts
+                    for item in prompt.attachments
+                ),
             )
         except DelegatedTurnError as error:
             output = DelegatedTurn(text=f'The remote agent failed: {error}')

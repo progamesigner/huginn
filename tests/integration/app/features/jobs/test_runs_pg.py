@@ -16,6 +16,7 @@ from app.contracts.jobs import (
     ANCHOR,
     DelegatedTurn,
     JobOrigin,
+    RunFile,
     RunnerUnavailableError,
 )
 from app.core.channels import user_channel_prefix
@@ -577,6 +578,50 @@ async def test_a_run_reads_its_inputs_and_hands_back_artifacts(
         )
         assert [name for _, name, _ in events] == ['attempt', 'attachment', 'done']
         assert events[1][2]['blob'] == artifact['blob']
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_delegated_turn_hands_the_chats_files_to_the_runner(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    executor = _EXECUTORS[39]
+    origin = JobOrigin(agent='scout', actor='u', channel='doraemon', chat='89')
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        turn = asyncio.create_task(
+            h.turns.run(
+                origin,
+                (executor,),
+                'read the spec',
+                instructions=None,
+                resume=False,
+                timeout_s=60,
+                claim_timeout_s=45,
+                files=(RunFile(mime='text/plain', data=b'spec v3', name='spec.txt'),),
+            ),
+        )
+        claimed = (await h.claim(executor, wait=5)).json()
+        [given] = claimed['run']['inputs']
+        assert (given['name'], given['mime'], given['size']) == (
+            'spec.txt',
+            'text/plain',
+            7,
+        )
+        read = await h.client.get(
+            f'/v1/attempts/{claimed["attempt"]["id"]}/blobs/{given["blob"]}',
+            headers={'Authorization': f'Bearer {claimed["token"]}'},
+        )
+        assert read.content == b'spec v3'
+        assert await h.blobs.granted(UUID(given['blob']), 'doraemon') is not None
+
+        await h.report(
+            claimed['attempt']['id'],
+            claimed['token'],
+            status='succeeded',
+            output={'text': 'read'},
+        )
+        assert (await asyncio.wait_for(turn, 10)).text == 'read'
 
 
 @pytest.mark.usefixtures('_migrated')

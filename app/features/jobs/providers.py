@@ -19,6 +19,7 @@ from app.core.providers.logging import LoggingProvider
 from app.core.providers.redis import RedisProvider
 from app.core.providers.router import RouterProvider
 from app.core.providers.temporal import ClockProvider
+from app.features.blobs.config import BLOBS
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.blobs.providers import BlobProvider
 from app.features.conversations.contracts import ConversationAnchorServiceContract
@@ -142,6 +143,12 @@ class JobProvider(ProviderContract):
                     if c.bound(ConversationAnchorServiceContract)
                     else None
                 ),
+                blobs=lambda: (
+                    c.resolve(BlobServiceContract)
+                    if c.bound(BlobServiceContract)
+                    else None
+                ),
+                retention=c.resolve(HuginnConfig).section(BLOBS).retention.inbound,
             ),
             shared=True,
         )

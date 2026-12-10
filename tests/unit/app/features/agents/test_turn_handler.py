@@ -10,6 +10,7 @@ from app.contracts.jobs import (
     DelegatedTurn,
     DelegatedTurnError,
     JobOrigin,
+    RunFile,
     RunnerUnavailableError,
     TurnDelegateContract,
 )
@@ -1060,6 +1061,7 @@ class FakeDelegate(TurnDelegateContract):
         resume: bool,
         timeout_s: int,
         claim_timeout_s: int,
+        files: Sequence[RunFile] = (),
     ) -> DelegatedTurn:
         self.calls.append(
             {
@@ -1070,6 +1072,7 @@ class FakeDelegate(TurnDelegateContract):
                 'instructions': instructions,
                 'resume': resume,
                 'timeout_s': timeout_s,
+                'files': tuple(files),
             },
         )
         if isinstance(self.answer, Exception):
@@ -1124,6 +1127,7 @@ async def test_a_job_runtime_agent_answers_through_its_executor() -> None:
             'instructions': 'be helpful',
             'resume': False,
             'timeout_s': 60,
+            'files': (),
         },
     ]
     assert reply.routed == ['scout']
@@ -1131,6 +1135,32 @@ async def test_a_job_runtime_agent_answers_through_its_executor() -> None:
     assert reply.finished
     assert store.transcript.recorded == [(('fix it', 'now'), 'done remotely')]
     assert store.maintained == []
+
+
+async def test_a_job_runtime_agent_hands_the_chats_files_to_the_run() -> None:
+    delegate = FakeDelegate(DelegatedTurn(text='read it'))
+    photo = PromptAttachment(
+        kind='image',
+        mime='image/png',
+        reference='r1',
+        unique='u1',
+        data=b'png',
+        hint='[image]',
+        name='shot.png',
+    )
+    turn = request('look')
+    turn = turn.model_copy(
+        update={
+            'prompts': (turn.prompts[0].model_copy(update={'attachments': (photo,)}),),
+        },
+    )
+
+    await delegated_handler(FakeStore(), delegate).handle(turn, RecordingReply())
+
+    assert delegate.calls[0]['files'] == (
+        RunFile(mime='image/png', data=b'png', name='shot.png'),
+    )
+    assert delegate.calls[0]['prompt'] == 'look\n[image]'
 
 
 async def test_a_job_runtime_agent_resumes_once_the_chat_has_history() -> None:

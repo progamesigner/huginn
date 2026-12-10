@@ -10,9 +10,11 @@ from app.contracts.jobs import (
     DelegatedTurn,
     DelegatedTurnError,
     JobOrigin,
+    RunFile,
     RunnerUnavailableError,
     TurnDelegateContract,
 )
+from app.features.blobs.contracts import BlobServiceContract
 from app.features.conversations.contracts import ConversationAnchorServiceContract
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
@@ -23,6 +25,7 @@ from .contracts import JobServiceContract
 from .cooldowns import ExecutorCooldowns
 from .entities import JobScope, JobSpec
 from .repositories import JobRepository
+from .services import blob_kind
 
 KIND = 'turn'
 STOPPED = 'Stopped as asked.'
@@ -50,6 +53,8 @@ class TurnDelegate(TurnDelegateContract):
     logger: Logger
     notifier: Callable[[], ChannelNotifierContract | None]
     anchors: Callable[[], ConversationAnchorServiceContract | None]
+    blobs: Callable[[], BlobServiceContract | None]
+    retention: timedelta | None
 
     def __init__(
         self,
@@ -62,6 +67,8 @@ class TurnDelegate(TurnDelegateContract):
         logger: Logger,
         notifier: Callable[[], ChannelNotifierContract | None] = lambda: None,
         anchors: Callable[[], ConversationAnchorServiceContract | None] = lambda: None,
+        blobs: Callable[[], BlobServiceContract | None] = lambda: None,
+        retention: timedelta | None = None,
     ) -> None:
         self.service = service
         self.database = database
@@ -71,6 +78,8 @@ class TurnDelegate(TurnDelegateContract):
         self.logger = logger.bind(component='jobs')
         self.notifier = notifier
         self.anchors = anchors
+        self.blobs = blobs
+        self.retention = retention
 
     @override
     async def run(
@@ -83,8 +92,10 @@ class TurnDelegate(TurnDelegateContract):
         resume: bool,
         timeout_s: int,
         claim_timeout_s: int,
+        files: Sequence[RunFile] = (),
     ) -> DelegatedTurn:
         await self._usable(executors)
+        inputs = await self._keep(origin, files)
         creator = f'agent:{origin.agent}'
         sessions = dict[str, str | None]()
         if resume:
@@ -120,6 +131,7 @@ class TurnDelegate(TurnDelegateContract):
                 },
                 timeout_s=timeout_s,
                 claim_timeout_s=claim_timeout_s,
+                inputs=inputs,
                 # NOTE: one try per executor, so a rate-limited one hands on to the next
                 max_attempts=len(executors),
                 expires_after=min(timedelta(seconds=timeout_s), window),
@@ -145,6 +157,28 @@ class TurnDelegate(TurnDelegateContract):
             raise RunnerUnavailableError(done.error or 'no runner claimed the turn')
         await self._usable(executors)
         raise DelegatedTurnError(done.error or f'the job ended {done.status}')
+
+    async def _keep(
+        self,
+        origin: JobOrigin,
+        files: Sequence[RunFile],
+    ) -> tuple[UUID, ...]:
+        """Store the chat's files where the run may read them, as the chat's own."""
+        blobs = self.blobs()
+        if not files or blobs is None:
+            return ()
+        kept = list[UUID]()
+        for file in files:
+            blob = await blobs.save(
+                file.mime,
+                file.data,
+                kind=blob_kind(file.mime),
+                filename=file.name,
+                ttl=self.retention,
+            )
+            await blobs.grant(blob.id, origin.channel, filename=file.name)
+            kept.append(blob.id)
+        return tuple(kept)
 
     async def _announce(self, origin: JobOrigin, run: UUID) -> None:
         """Post the message a person replies to in order to steer the run."""

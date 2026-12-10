@@ -104,6 +104,15 @@ class RunnerUnavailableError(Exception):
     retry_at: datetime | None = None
 
 
+# NOTE: a file the chat sent with the turn; the runner fetches it as one of the run's inputs
+class RunFile(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+
+    mime: str
+    data: bytes
+    name: str | None = None
+
+
 class TurnDelegateContract(ABC):
     @abstractmethod
     async def run(
@@ -116,6 +125,7 @@ class TurnDelegateContract(ABC):
         resume: bool,
         timeout_s: int,
         claim_timeout_s: int,
+        files: Sequence[RunFile] = (),
     ) -> DelegatedTurn: ...
 
 
