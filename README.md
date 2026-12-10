@@ -555,7 +555,7 @@ API keys send `Authorization: Bearer` as for chat.
 
 | Request | What it does |
 | --- | --- |
-| `POST /v1/runs` | Queues a run: `kind`, `executors`, and optionally `payload`, `timeout_s`, `max_attempts`, `priority`, `not_before`, `expires_after_s` (default a day; `null` waits forever), `conversation`, `notify` and `session`. Answers `201` with `Location`. |
+| `POST /v1/runs` | Queues a run: `kind`, `executors`, and optionally `payload`, `timeout_s`, `max_attempts`, `priority`, `not_before`, `expires_after_s` (default a day; `null` waits forever), `conversation`, `notify`, `session` and `claim_timeout_s` (default 45). Answers `201` with `Location`. |
 | `GET /v1/runs` | Lists runs newest first as `{"runs": [...], "next_cursor": ...}`. Filters: `status` (repeatable), `kind`. Pages with `limit` and the opaque `cursor` from the last page's `next_cursor`. |
 | `GET /v1/runs/{id}` | `{"run": ..., "attempts": [...]}`. `?wait=30` holds the answer until the run ends or the seconds pass. |
 | `PUT /v1/runs/{id}/cancellation` | Cancels the run. Repeating it is safe; a run that already succeeded or failed answers `409`. |
@@ -576,11 +576,13 @@ Each claim creates an attempt and answers a token for that attempt only. Every l
 | --- | --- |
 | `POST /v1/attempts` | `{"executors": [...], "wait": 30}` with the runner token. Waits up to `wait` seconds for a run, then answers `201` with `{"attempt": ..., "run": ..., "token": ...}`, or `204`. |
 | `PUT /v1/attempts/{id}/lease` | Extends the lease and answers `lease_until`, whether the run was cancelled, and its pending `steers` (`id`, `text`, `created_at`), oldest first. An optional `{"consumed": [steer ids]}` acknowledges the steers the harness took. |
-| `PUT /v1/attempts/{id}/result` | `{"status": "succeeded", "output": {...}}` or `{"status": "failed", "error": "...", "retry_after": 600}`. Sending the same result again is safe. A `finish` notification quotes `output.summary`, or `output.text` when there is no summary. |
+| `PUT /v1/attempts/{id}/result` | `{"status": "succeeded", "output": {...}}` or `{"status": "failed", "error": "...", "retry_after": 600}`. Add `"reason": "rate_limited"` when the subscription refused the work. Sending the same result again is safe. A `finish` notification quotes `output.summary`, or `output.text` when there is no summary. |
 
 - Waiting claims and `?wait` reads wake on a PostgreSQL `NOTIFY`, and check again every 5 seconds in case they missed one.
 - A lease lasts 90 seconds and never reaches past the job's `timeout_s`. An attempt that stops renewing is lost, and its job is queued again while attempts remain.
 - A job fails for good when it runs past `timeout_s`, when its last attempt is lost, when its runner reports a failure without `retry_after` (or has no attempts left), or when nobody claims it before it expires.
+- Executors are tried in the run's order. The first may claim at once; each later one waits one more `claim_timeout_s` while the run stays unclaimed, so a run that names `[a, b]` goes to `b` after 45 seconds if no runner took it for `a`.
+- A `rate_limited` failure rests its executor for `retry_after` seconds (5 minutes when absent) in Redis under `huginn:executor:cooldown:<executor>`. While it rests, no run is handed to it, and it no longer holds back the executors after it, so its run goes straight to the next one. Only `rate_limited` rests an executor; any other failure says nothing about the account. A rate-limited attempt still counts toward `max_attempts`, and a run that has none left fails with the time the executor comes back.
 - Huginn repeats a steer on every renewal until the runner lists it in `consumed`, so a lost answer loses nothing. The runner injects each steer once by its `id` into the running harness session, then acknowledges it on the next renewal.
 - An attempt that ended answers `409` to its token. A cancelled job tells its runner through the lease, and finishes when that attempt ends.
 - The agent running a job calls back through the worker MCP server at `/v1/worker/mcp`, with the attempt token as its bearer token. `notify_user` sends a message to the chat the job came from.

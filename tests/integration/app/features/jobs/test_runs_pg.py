@@ -1,13 +1,25 @@
 import asyncio
-from datetime import timedelta
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from sqlalchemy import func
 
 from app.features.agents.entities import TurnScope
+from app.features.jobs.entities import Job
 from app.features.tools.jobs.config import JobsToolConfig
 from app.features.tools.jobs.tool import JobsParams, build_jobs
-from tests.integration.app.features.jobs.test_jobs_pg import _EXECUTORS, _WEB, _harness
+from lib.redis import RedisManager
+from tests.helpers.clock import FakeClock
+from tests.integration.app.features.jobs.test_jobs_pg import (
+    _EXECUTORS,
+    _WEB,
+    Harness,
+    _harness,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -145,3 +157,121 @@ async def test_an_agent_steers_a_job_from_its_chat(database_url: str) -> None:
         intruder = build_jobs(h.jobs, config, elsewhere)
         denied = await intruder.run(JobsParams(action='steer', id=run, prompt='x'))
         assert denied.startswith('The jobs tool could not do that')
+
+
+@asynccontextmanager
+async def _live(database_url: str, redis_url: str) -> AsyncGenerator[Live]:
+    redis = RedisManager({None: redis_url})
+    clock = FakeClock(datetime.now(UTC))
+    try:
+        async with _harness(database_url, redis=redis, clock=clock) as h:
+            yield Live(h, clock)
+    finally:
+        await redis.dispose()
+
+
+@dataclass
+class Live:
+    h: Harness
+    clock: FakeClock
+
+    def sync(self, run: Job) -> None:
+        """Stand the clock where the database queued the run."""
+        self.clock.instant = run.not_before
+
+    async def fail(self, claimed: dict[str, Any], **body: object) -> dict[str, Any]:
+        answer = await self.h.report(
+            claimed['attempt']['id'],
+            claimed['token'],
+            status='failed',
+            **body,
+        )
+        return answer.json()
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_the_next_executor_may_claim_once_the_first_waits_a_window(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    first, second = _EXECUTORS[24], _EXECUTORS[25]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        run = await h.create(first, executors=(first, second), claim_timeout_s=45)
+        live.sync(run)
+
+        assert (await h.claim(second)).status_code == 204
+        live.clock.advance(timedelta(seconds=44))
+        assert (await h.claim(second)).status_code == 204
+        live.clock.advance(timedelta(seconds=2))
+        claimed = await h.claim(second)
+
+        assert claimed.status_code == 201
+        assert claimed.json()['run']['id'] == str(run.id)
+        assert claimed.json()['attempt']['executor'] == second
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_rate_limited_executor_rests_for_every_run_until_it_recovers(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    limited, spare, plain = _EXECUTORS[26], _EXECUTORS[27], _EXECUTORS[28]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        both = await h.create(limited, executors=(limited, spare))
+        alone = await h.create(limited)
+        live.sync(alone)
+
+        claimed = (await h.claim(limited)).json()
+        assert claimed['run']['id'] == str(both.id)
+        outcome = await live.fail(
+            claimed,
+            error='usage limit',
+            reason='rate_limited',
+            retry_after=600,
+        )
+        assert outcome == {'attempt': 'failed', 'run': 'queued'}
+
+        assert (await h.claim(limited)).status_code == 204
+        handed = (await h.claim(spare)).json()
+        assert handed['run']['id'] == str(both.id)
+        assert handed['attempt']['executor'] == spare
+        assert handed['run']['error'].startswith(f'{limited} is rate limited until')
+
+        live.clock.advance(timedelta(seconds=601))
+        recovered = (await h.claim(limited)).json()
+        assert recovered['run']['id'] == str(alone.id)
+
+        await h.create(plain)
+        broken = (await h.claim(plain)).json()
+        await live.fail(broken, error='tests failed', retry_after=60)
+        await h.create(plain)
+        assert (await h.claim(plain)).status_code == 201
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_rate_limit_without_a_time_rests_the_executor_five_minutes(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    executor = _EXECUTORS[29]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        run = await h.create(executor, max_attempts=1)
+        live.sync(run)
+        outcome = await live.fail(
+            (await h.claim(executor)).json(),
+            reason='rate_limited',
+        )
+        assert outcome == {'attempt': 'failed', 'run': 'failed'}
+        status, error, _ = await h.job(run.id)
+        assert status == 'failed'
+        assert error is not None
+        assert error.startswith(f'{executor} is rate limited until')
+
+        await h.create(executor)
+        live.clock.advance(timedelta(seconds=299))
+        assert (await h.claim(executor)).status_code == 204
+        live.clock.advance(timedelta(seconds=2))
+        assert (await h.claim(executor)).status_code == 201

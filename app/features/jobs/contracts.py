@@ -8,6 +8,7 @@ from pydantic import JsonValue
 
 from .entities import (
     ClaimedAttempt,
+    FailureReason,
     Job,
     JobDetail,
     JobPage,
@@ -83,6 +84,7 @@ class JobServiceContract(ABC):
         output: JsonValue = None,
         error: str | None = None,
         retry_after: timedelta | None = None,
+        reason: FailureReason | None = None,
     ) -> Outcome: ...
 
     @abstractmethod

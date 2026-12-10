@@ -14,6 +14,7 @@ from lib.router import Depends, Header, Query, Request, Response, Router
 from .contracts import JobServiceContract
 from .entities import (
     ClaimedAttempt,
+    FailureReason,
     Job,
     JobDetail,
     JobNotify,
@@ -41,6 +42,8 @@ class _Body(BaseModel):
 class CreateJobRequest(_Body):
     kind: Annotated[str, Field(min_length=1, max_length=64, pattern=r'^[a-z0-9._:-]+$')]
     executors: Annotated[list[Executor], Field(min_length=1, max_length=8)]
+    # NOTE: how long each executor waits unclaimed before the next in order may claim
+    claim_timeout_s: Annotated[int, Field(ge=1, le=3600)] = 45
     payload: Annotated[dict[str, JsonValue], Field()] = {}
     timeout_s: Annotated[int, Field(ge=1, le=86400)] = 1800
     max_attempts: Annotated[int, Field(ge=1, le=10)] = 2
@@ -74,6 +77,8 @@ class ResultRequest(_Body):
     error: Annotated[str | None, Field(max_length=4000)] = None
     # NOTE: a failure that may pass, such as a spent quota; omitted means final
     retry_after: Annotated[int | None, Field(ge=0, le=7 * 86400)] = None
+    # NOTE: rate_limited rests the executor for retry_after, so other runs skip it too
+    reason: Annotated[FailureReason | None, Field()] = None
 
 
 def _bearer(request: Request) -> str:
@@ -133,6 +138,7 @@ async def create(
             executors=tuple(body.executors),
             payload=body.payload,
             timeout_s=body.timeout_s,
+            claim_timeout_s=body.claim_timeout_s,
             max_attempts=body.max_attempts,
             priority=body.priority,
             not_before=body.not_before,
@@ -229,4 +235,5 @@ async def report(
         retry_after=None
         if body.retry_after is None
         else timedelta(seconds=body.retry_after),
+        reason=body.reason,
     )

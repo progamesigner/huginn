@@ -20,8 +20,10 @@ from lib.temporal import ClockContract
 
 from .config import EXECUTOR, RUNNERS
 from .contracts import JobServiceContract
+from .cooldowns import ExecutorCooldowns
 from .entities import (
     ClaimedAttempt,
+    FailureReason,
     Job,
     JobDetail,
     JobPage,
@@ -36,6 +38,8 @@ from .exceptions import ForbiddenExecutorError, InvalidJobError, JobNotFoundErro
 from .repositories import JobRepository
 
 LEASE = timedelta(seconds=90)
+# NOTE: how long an executor rests when its runner says rate limited but not for how long
+COOLDOWN = timedelta(minutes=5)
 # NOTE: a missed NOTIFY or a job whose not_before just passed waits at most this long
 POLL = 5.0
 _SUMMARY = 1000
@@ -129,6 +133,7 @@ class JobService(JobServiceContract):
         notifier: ChannelNotifierContract | None,
         logger: Logger,
         signals: Signals,
+        cooldowns: ExecutorCooldowns,
     ) -> None:
         self.database = database
         self.guid = guid
@@ -137,6 +142,7 @@ class JobService(JobServiceContract):
         self.notifier = notifier
         self.logger = logger
         self.signals = signals
+        self.cooldowns = cooldowns
 
     @override
     async def create(self, scope: JobScope, spec: JobSpec) -> tuple[Job, bool]:
@@ -228,13 +234,19 @@ class JobService(JobServiceContract):
         deadline = loop.time() + wait
         while True:
             woken = self.signals.queued.current()
-            async with self.database.transaction() as transaction:
-                claimed = await JobRepository(transaction, self.guid).claim(
-                    runner,
-                    executors,
-                    self.clock.now(),
-                    LEASE,
-                )
+            now = self.clock.now()
+            cooled = await self.cooldowns.cooled(self.served(), now)
+            usable = [executor for executor in executors if executor not in cooled]
+            claimed = None
+            if usable:
+                async with self.database.transaction() as transaction:
+                    claimed = await JobRepository(transaction, self.guid).claim(
+                        runner,
+                        usable,
+                        now,
+                        LEASE,
+                        cooled,
+                    )
             remaining = deadline - loop.time()
             if claimed is not None or remaining <= 0:
                 return claimed
@@ -290,7 +302,10 @@ class JobService(JobServiceContract):
         output: JsonValue = None,
         error: str | None = None,
         retry_after: timedelta | None = None,
+        reason: FailureReason | None = None,
     ) -> Outcome:
+        if status == 'failed' and reason == 'rate_limited':
+            retry_after, error = await self._rest(attempt, token, retry_after, error)
         async with self.database.transaction() as transaction:
             reported = await JobRepository(transaction, self.guid).report(
                 attempt,
@@ -332,6 +347,39 @@ class JobService(JobServiceContract):
         if self.notifier is None:
             raise JobNotFoundError('no channel can deliver notifications')
         await self.notifier.notify(job.origin_channel, job.origin_chat, text)
+
+    def served(self) -> set[str]:
+        return {
+            executor
+            for runner in self.config.section(RUNNERS).root.values()
+            for executor in runner.executors
+        }
+
+    async def _rest(
+        self,
+        attempt: UUID,
+        token: str,
+        retry_after: timedelta | None,
+        error: str | None,
+    ) -> tuple[timedelta, str]:
+        """Cool the attempt's executor; how long its run waits, and the error to keep."""
+        now = self.clock.now()
+        async with self.database.session() as session:
+            route = await JobRepository(session, self.guid).route(attempt, token)
+        if route is None:
+            return retry_after or COOLDOWN, error or 'rate limited'
+        executor, order = route
+        until = now + (retry_after or COOLDOWN)
+        await self.cooldowns.cool(executor, until, now)
+        cooled = await self.cooldowns.cooled(order, now)
+        # NOTE: another executor may take it at once; with all resting, the first back
+        wait = (
+            timedelta(0)
+            if any(name not in cooled for name in order)
+            else min(cooled.values()) - now
+        )
+        note = f'{executor} is rate limited until {until:%Y-%m-%d %H:%M:%S} UTC'
+        return wait, f'{note}: {error}' if error else note
 
     def _check(self, scope: JobScope, spec: JobSpec) -> None:
         check_job(self.config, scope, spec.kind, spec.executors)

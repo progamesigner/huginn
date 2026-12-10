@@ -49,6 +49,12 @@ class FakeClient:
         self.writes.append((key, value, nx, px))
         return True
 
+    async def get(self, key: str) -> bytes | None:
+        return None
+
+    async def mget(self, keys: Sequence[str]) -> list[bytes | None]:
+        return [None] * len(keys)
+
     def register_script(self, script: str) -> FakeScript:
         return FakeScript(self, script)
 

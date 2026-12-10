@@ -27,6 +27,7 @@ from lib.router import Router, RouterContract
 from lib.temporal import ClockContract
 
 from .contracts import JobServiceContract, ScheduleServiceContract
+from .cooldowns import ExecutorCooldowns
 from .schedules import ScheduleService
 from .services import JobService, Signals
 from .supervisor import JobSupervisor
@@ -46,6 +47,7 @@ def _service(container: ContainerContract) -> JobService:
         else None,
         container.resolve(Logger).bind(component='jobs'),
         container.resolve(Signals),
+        ExecutorCooldowns(container.resolve(RedisContract)),
     )
 
 

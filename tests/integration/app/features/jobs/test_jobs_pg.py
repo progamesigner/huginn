@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, override
@@ -245,6 +245,9 @@ def _config() -> HuginnConfig:
 async def _harness(
     database_url: str,
     mcp: MCPClientContract | None = None,
+    *,
+    redis: RedisContract | None = None,
+    clock: ClockContract | None = None,
 ) -> AsyncGenerator[Harness]:
     database = DatabaseManager({None: database_url})
     notes = Notes()
@@ -254,8 +257,9 @@ async def _harness(
         application.use(BlobServiceContract, MemoryBlobs()),
         application.use(HuginnConfig, _config()),
         application.use(MCPClientContract, mcp or MagicMock(spec=MCPClientContract)),
-        application.use(RedisContract, make_redis(FakeClient())),
+        application.use(RedisContract, redis or make_redis(FakeClient())),
         application.use(ChannelNotifierContract, notes),
+        application.use(ClockContract, clock) if clock else nullcontext(),
     ):
         app = application.resolve(RouterContract).app
         assert isinstance(app, FastAPI)

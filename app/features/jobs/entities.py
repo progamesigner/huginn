@@ -29,6 +29,9 @@ ATTEMPT_STATUSES = (
 type SessionMode = Literal['shared', 'isolated']
 SESSION_MODES = ('shared', 'isolated')
 
+# NOTE: a failure that rests its executor; other failures say nothing about the account
+type FailureReason = Literal['rate_limited']
+
 # NOTE: what the origin chat hears when a job ends; success is quiet unless asked
 type JobNotify = Literal['none', 'failure', 'finish']
 JOB_NOTIFY = ('none', 'failure', 'finish')
@@ -41,6 +44,7 @@ class Job(AppEntity):
     payload: Annotated[JsonValue, Field()]
     priority: Annotated[int, Field()] = 0
     timeout_s: Annotated[int, Field()]
+    claim_timeout_s: Annotated[int, Field()] = 45
     # NOTE: a cancelled job keeps its running attempt until the runner reports
     status: Annotated[JobStatus, Field()]
     attempt: Annotated[int, Field()] = 0
@@ -135,6 +139,7 @@ class JobSpec(AppValue):
     executors: Annotated[tuple[str, ...], Field()]
     payload: Annotated[JsonValue, Field()]
     timeout_s: Annotated[int, Field()] = 1800
+    claim_timeout_s: Annotated[int, Field()] = 45
     max_attempts: Annotated[int, Field()] = 2
     priority: Annotated[int, Field()] = 0
     not_before: Annotated[datetime | None, Field()] = None

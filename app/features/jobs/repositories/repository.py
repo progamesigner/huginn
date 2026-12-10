@@ -1,7 +1,7 @@
 import hashlib
 import secrets
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Literal, cast
 from uuid import UUID
@@ -13,7 +13,9 @@ from sqlalchemy import (
     and_,
     column,
     exists,
+    extract,
     func,
+    literal,
     or_,
     select,
     table,
@@ -24,6 +26,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.contracts.jobs import JobOrigin
 from app.features.jobs.entities import (
@@ -115,6 +118,7 @@ def _to_job(
         payload=record.payload,
         priority=record.priority,
         timeout_s=record.timeout_s,
+        claim_timeout_s=record.claim_timeout_s,
         status=cast(JobStatus, record.status),
         attempt=record.attempt_count,
         max_attempts=record.max_attempts,
@@ -151,6 +155,23 @@ def _to_attempt(record: AgentRunAttemptRecord) -> Attempt:
         started_at=record.started_at,
         finished_at=record.finished_at,
     )
+
+
+def _first_due(
+    order: Sequence[str],
+    offered: Collection[str],
+    cooled: Collection[str],
+    waited: timedelta,
+    window: timedelta,
+) -> str:
+    ahead = 0
+    for executor in order:
+        if executor in cooled:
+            continue
+        if executor in offered and ahead * window <= waited:
+            return executor
+        ahead += 1
+    raise JobError('the claimed job has no executor this runner may take')
 
 
 def _to_steer(record: AgentRunSteerRecord) -> Steer:
@@ -292,6 +313,7 @@ class JobRepository:
             else spec.origin_scope.model_dump(mode='json'),
             'notify_policy': spec.notify,
             'timeout_s': spec.timeout_s,
+            'claim_timeout_s': spec.claim_timeout_s,
             'max_attempts': spec.max_attempts,
             'expires_at': expires_at,
             'idempotency_key': spec.idempotency_key,
@@ -457,11 +479,29 @@ class JobRepository:
         executors: Sequence[str],
         now: datetime,
         lease: timedelta,
+        cooled: Collection[str] = (),
     ) -> ClaimedAttempt | None:
+        """Claim for one of `executors`, none of which may be in `cooled`."""
+        mine = aliased(AgentRunExecutorRecord)
+        ahead = aliased(AgentRunExecutorRecord)
+        # NOTE: each usable executor ahead of this one holds it back one claim window
+        waiting_ahead = (
+            select(func.count())
+            .where(
+                ahead.agent_run_id == mine.agent_run_id,
+                ahead.position < mine.position,
+                ahead.executor.not_in(list(cooled)) if cooled else true(),
+            )
+            .scalar_subquery()
+        )
+        waited = extract(
+            'epoch', literal(now, Timestamp()) - AgentRunRecord.not_before_at
+        )
         has_executor = exists(
             select(1).where(
-                AgentRunExecutorRecord.agent_run_id == AgentRunRecord.id,
-                AgentRunExecutorRecord.executor.in_(list(executors)),
+                mine.agent_run_id == AgentRunRecord.id,
+                mine.executor.in_(list(executors)),
+                waiting_ahead * AgentRunRecord.claim_timeout_s <= waited,
             ),
         )
         job = await self.session.scalar(
@@ -486,7 +526,13 @@ class JobRepository:
 
         run_executors = (await self._executors_for([job.id])).get(job.id, [])
         # NOTE: the job's own order wins over the runner's
-        executor = next(name for name in run_executors if name in executors)
+        executor = _first_due(
+            run_executors,
+            executors,
+            cooled,
+            now - job.not_before_at,
+            timedelta(seconds=job.claim_timeout_s),
+        )
         token = secrets.token_urlsafe(32)
         deadline = now + timedelta(seconds=job.timeout_s)
         job.status = 'running'
@@ -734,6 +780,19 @@ class JobRepository:
         )
         session = output.get('session') if isinstance(output, dict) else None
         return session if isinstance(session, str) else None
+
+    async def route(self, id: UUID, token: str) -> tuple[str, list[str]] | None:
+        """The executor this attempt runs on, and its run's executors in order."""
+        attempt = await self.session.scalar(
+            select(AgentRunAttemptRecord).where(
+                AgentRunAttemptRecord.id == id,
+                AgentRunAttemptRecord.token_hash == hash_token(token),
+            ),
+        )
+        if attempt is None:
+            return None
+        order = await self._executors_for([attempt.agent_run_id])
+        return attempt.executor, order.get(attempt.agent_run_id, [])
 
     async def running(self, token: str) -> Job | None:
         job = await self.session.scalar(

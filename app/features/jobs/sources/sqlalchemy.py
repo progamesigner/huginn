@@ -146,6 +146,7 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
             name='notify_policy_known',
         ),
         CheckConstraint('depth >= 0 AND depth <= 5', name='depth_bounds'),
+        CheckConstraint('claim_timeout_s > 0', name='claim_timeout_positive'),
         CheckConstraint(
             'num_nonnulls(schedule_id, webhook_id, callback_id, interaction_id) <= 1',
             name='single_origin_source',
@@ -189,6 +190,8 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
         Annotated[str, mapped_column(server_default=text("'failure'"))]
     ]
     timeout_s: Mapped[int]
+    # NOTE: how long each executor in order waits unclaimed before the next may claim
+    claim_timeout_s: Mapped[Annotated[int, mapped_column(server_default=text('45'))]]
     attempt_count: Mapped[Annotated[int, mapped_column(server_default=text('0'))]]
     max_attempts: Mapped[Annotated[int, mapped_column(server_default=text('1'))]]
     not_before_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
