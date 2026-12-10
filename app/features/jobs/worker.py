@@ -150,24 +150,27 @@ class WorkerMCP:
     ) -> ListToolsResult:
         _, job = await self._job(ctx)
         listed = [NOTIFY]
-        if (
-            job is not None
-            and job.origin_scope is not None
-            and self.schedules() is not None
-        ):
-            listed.append(SCHEDULES)
+        borrowed = list[Tool]()
         if lent := self._lent(job):
             tools, origin = lent
-            listed.extend(
+            borrowed.extend(
                 Tool(
                     name=tool.name,
                     description=tool.description,
                     input_schema=tool.input_schema,
                 )
                 for tool in await tools.list(origin)
-                if tool.name not in {NOTIFY.name, SCHEDULES.name}
+                if tool.name != NOTIFY.name
             )
-        return ListToolsResult(tools=listed)
+        # NOTE: an agent without its own schedules tool still manages this chat's
+        if (
+            job is not None
+            and job.origin_scope is not None
+            and self.schedules() is not None
+            and all(tool.name != SCHEDULES.name for tool in borrowed)
+        ):
+            listed.append(SCHEDULES)
+        return ListToolsResult(tools=[*listed, *borrowed])
 
     async def _call_schedules(
         self,
@@ -247,11 +250,12 @@ class WorkerMCP:
                     return _text('text must be 1 to 8000 characters', error=True)
                 await self.service().notify(token, text)
                 return _text('sent')
-            if params.name == SCHEDULES.name and job is not None:
-                return await self._call_schedules(job, arguments)
             if lent := self._lent(job):
                 tools, origin = lent
-                return _text(await tools.call(origin, params.name, arguments))
+                if any(tool.name == params.name for tool in await tools.list(origin)):
+                    return _text(await tools.call(origin, params.name, arguments))
+            if params.name == SCHEDULES.name and job is not None:
+                return await self._call_schedules(job, arguments)
         except (AppError, LookupError, MCPError, ValueError) as error:
             return _text(str(error) or type(error).__name__, error=True)
         return _text(f'unknown tool {params.name!r}', error=True)

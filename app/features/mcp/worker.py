@@ -1,6 +1,6 @@
 import json
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import override
 
 from pydantic import JsonValue
@@ -8,35 +8,39 @@ from pydantic import JsonValue
 from app.contracts.jobs import JobOrigin, WorkerTool, WorkerToolsContract
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AGENTS
+from app.features.agents.contracts import Tool, ToolSource
 from app.features.agents.entities import TurnScope
 
 from .bridge import MCPTool
 from .exceptions import UnknownWorkerToolError
-from .sources import MCPToolSource
 
 # NOTE: a job calls tools in bursts; listing every server on each call is wasted work
 TOOLS_TTL = 60.0
+# NOTE: built-in tools that act on the chat or its runs and need no live turn to work
+LENT = frozenset({'reply_segment', 'react', 'schedules', 'jobs'})
 
 
 class WorkerTools(WorkerToolsContract):
-    source: MCPToolSource
+    """The agent's own tools for a job it queued, built exactly as for its turns."""
+
+    sources: Callable[[], Sequence[ToolSource]]
     config: Callable[[], HuginnConfig]
     clock: Callable[[], float]
-    cache: dict[JobOrigin, tuple[float, dict[str, MCPTool]]]
+    cache: dict[JobOrigin, tuple[float, dict[str, Tool]]]
 
     def __init__(
         self,
-        source: MCPToolSource,
+        sources: Callable[[], Sequence[ToolSource]],
         config: Callable[[], HuginnConfig],
         *,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.source = source
+        self.sources = sources
         self.config = config
         self.clock = clock
         self.cache = {}
 
-    async def _tools(self, origin: JobOrigin) -> dict[str, MCPTool]:
+    async def _tools(self, origin: JobOrigin) -> dict[str, Tool]:
         now = self.clock()
         self.cache = {
             key: entry
@@ -49,7 +53,7 @@ class WorkerTools(WorkerToolsContract):
         self.cache[origin] = (now, tools)
         return tools
 
-    async def _collect(self, origin: JobOrigin) -> dict[str, MCPTool]:
+    async def _collect(self, origin: JobOrigin) -> dict[str, Tool]:
         agent = self.config().section(AGENTS).root.get(origin.agent)
         if agent is None:
             return {}
@@ -64,13 +68,16 @@ class WorkerTools(WorkerToolsContract):
             memory_scope=origin.memory_scope,
             bindings=origin.bindings,
         )
-        harvest = await self.source.collect(agent, scope)
-        tools = dict[str, MCPTool]()
-        # NOTE: the harness names its own server, so tools keep the server's bare
-        # names; the first server to offer a name wins
-        for _, tool in harvest.tools:
-            if isinstance(tool, MCPTool):
-                tools.setdefault(tool.tool, tool)
+        tools = dict[str, Tool]()
+        for source in self.sources():
+            harvest = await source.collect(agent, scope)
+            for name, tool in harvest.tools:
+                # NOTE: the harness names its own server, so tools keep the server's
+                # bare names; the first source to offer a name wins
+                if isinstance(tool, MCPTool):
+                    tools.setdefault(tool.tool, tool)
+                elif tool.name in LENT:
+                    tools.setdefault(name, tool)
         return tools
 
     @override

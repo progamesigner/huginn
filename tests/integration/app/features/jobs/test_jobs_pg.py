@@ -28,8 +28,8 @@ from app.contracts.jobs import (
     TurnDelegateContract,
 )
 from app.core.config.registry import HuginnConfig
-from app.features.agents.config import AGENTS, MCPRef
-from app.features.agents.contracts import TurnServiceContract
+from app.features.agents.config import AGENTS, MCPRef, ToolRef
+from app.features.agents.contracts import ToolSource, TurnServiceContract
 from app.features.agents.entities import TurnRequest, TurnScope
 from app.features.auth.config import (
     API_KEYS,
@@ -51,10 +51,15 @@ from app.features.jobs.schedules import ScheduleService, next_run
 from app.features.jobs.services import _summary
 from app.features.jobs.sources.sqlalchemy import AgentRunAttemptRecord
 from app.features.mcp.config import MCP_SERVERS, MCPServerConfig, MCPServerConfigList
+from app.features.tools.config import TOOLS, ToolConfigList
+from app.features.tools.fetch.tool import FetchToolConfig
+from app.features.tools.interactions.tool import ReactToolConfig, ReplySegmentToolConfig
 from app.features.tools.jobs.config import JobsToolConfig
 from app.features.tools.jobs.tool import JobsParams, JobsTool, build_jobs
+from app.features.tools.registry import ToolRegistry
 from app.features.tools.schedules.runner import ScheduledTurnRunner
 from app.features.tools.schedules.tool import SchedulesTool, SchedulesToolConfig
+from app.features.tools.sources import ConfiguredToolSource
 from bin.server import build
 from lib.database import DatabaseContract, DatabaseManager
 from lib.guid import GUIDContract
@@ -64,6 +69,7 @@ from lib.redis import RedisContract
 from lib.router import RouterContract
 from lib.temporal import ClockContract, Timer
 from tests.helpers.blobs import MemoryBlobs
+from tests.helpers.logging import make_logger
 from tests.helpers.redis import FakeClient, make_redis
 from tests.unit.app.features.messages.test_native_chat import api_key, make_config
 
@@ -153,6 +159,7 @@ class Harness:
     notes: Notes
     turns: TurnDelegateContract
     blobs: MemoryBlobs
+    configured: ToolSource
 
     async def create(self, executor: str, kind: str = 'test', **changes: object) -> Job:
         spec = JobSpec(kind=kind, executors=(executor,), payload={})
@@ -224,11 +231,31 @@ def _config() -> HuginnConfig:
     )
     agents = config.section(AGENTS).root
     scout = agents['scout'].model_copy(update={'mcp': (memory,)})
+    crew = scout.model_copy(
+        update={
+            'tools': (
+                ToolRef(name='say'),
+                ToolRef(name='react'),
+                ToolRef(name='runs'),
+                ToolRef(name='fetch'),
+            ),
+        },
+    )
     return replace(
         config,
         sections={
             **config.sections,
-            AGENTS.key: type(config.section(AGENTS))({**agents, 'scout': scout}),
+            AGENTS.key: type(config.section(AGENTS))(
+                {**agents, 'scout': scout, 'crew': crew},
+            ),
+            TOOLS.key: ToolConfigList(
+                {
+                    'say': ReplySegmentToolConfig(kind='reply_segment'),
+                    'react': ReactToolConfig(kind='react'),
+                    'runs': JobsToolConfig(kind='jobs', executors=_EXECUTORS[34:36]),
+                    'fetch': FetchToolConfig(kind='fetch'),
+                },
+            ),
             MCP_SERVERS.key: MCPServerConfigList(
                 {
                     'memory': MCPServerConfig(
@@ -280,6 +307,11 @@ async def _harness(
                 notes,
                 application.resolve(TurnDelegateContract),
                 blobs,
+                ConfiguredToolSource(
+                    _config(),
+                    application.resolve(ToolRegistry),
+                    logger=make_logger(),
+                ),
             )
 
 
@@ -1081,3 +1113,51 @@ async def test_schedules_dispatch_runner_jobs_native_turns_and_skip_missed(
             )
             == 1
         )
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_job_borrows_the_agents_own_chat_tools(database_url: str) -> None:
+    executor = _EXECUTORS[36]
+    async with _harness(database_url, Memory()) as h:
+        scope = TurnScope(
+            actor='identity:1',
+            agent='crew',
+            channel='doraemon',
+            chat='42',
+            handle='hanhan',
+            memory_scope='hanhan',
+        )
+        agent = _config().section(AGENTS).root['crew']
+        local = dict((await h.configured.collect(agent, scope)).tools)
+        config = JobsToolConfig(kind='jobs', executors=(executor,))
+        tool = build_jobs(h.jobs, config, scope)
+        await tool.run(JobsParams(action='create', kind='research', prompt='look'))
+        token = (await h.claim(executor)).json()['token']
+
+        listed = await _rpc(h.client, token, 'tools/list', {})
+        names = [item['name'] for item in listed['tools']]
+        # NOTE: fetch stays local: a runner has its own network and shell
+        assert set(names) == {
+            'notify_user',
+            'schedules',
+            'say',
+            'react',
+            'runs',
+            'recall_memory_notes',
+        }
+        assert len(names) == len(set(names))
+        assert {'say', 'react', 'runs', 'fetch'} <= set(local)
+        runs = next(item for item in listed['tools'] if item['name'] == 'runs')
+        assert runs['inputSchema'] == local['runs'].schema()
+
+        called = await _rpc(
+            h.client,
+            token,
+            'tools/call',
+            {'name': 'runs', 'arguments': {'action': 'list'}},
+        )
+        assert called.get('isError') is not True
+        say = {'name': 'say', 'arguments': {'text': 'halfway there'}}
+        said = await _rpc(h.client, token, 'tools/call', say)
+        assert said.get('isError') is not True
+        assert h.notes.sent[-1] == ('doraemon', '42', 'halfway there')

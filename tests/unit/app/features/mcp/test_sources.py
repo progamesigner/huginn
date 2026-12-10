@@ -234,8 +234,9 @@ async def test_worker_tools_list_each_origins_tools_once_a_minute() -> None:
     client = CountingClient({'memory': (_info('recall'),)})
     agent = _agent(MCPRef(server='memory', allow=('recall',)))
     config = HuginnConfig({AGENTS.key: AgentConfigList({'test': agent})})
+    source = MCPToolSource(client, logger=make_logger())
     tools = WorkerTools(
-        MCPToolSource(client, logger=make_logger()),
+        lambda: (source,),
         lambda: config,
         clock=lambda: now[0],
     )

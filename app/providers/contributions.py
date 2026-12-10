@@ -247,7 +247,18 @@ class MCPContributions(ProviderContract):
         container.bind(
             WorkerToolsContract,
             factory=lambda c: WorkerTools(
-                MCPToolSource(c.resolve(MCPClientContract), logger=c.resolve(Logger)),
+                # NOTE: only these sources hold tools a runner may borrow
+                lambda: (
+                    MCPToolSource(
+                        c.resolve(MCPClientContract),
+                        logger=c.resolve(Logger),
+                    ),
+                    ConfiguredToolSource(
+                        c.resolve(HuginnConfig),
+                        c.resolve(ToolRegistry),
+                        logger=c.resolve(Logger),
+                    ),
+                ),
                 lambda: c.resolve(HuginnConfig),
             ),
             shared=True,
