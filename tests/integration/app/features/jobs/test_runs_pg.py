@@ -22,6 +22,7 @@ from app.core.channels import user_channel_prefix
 from app.features.agents.entities import TurnScope
 from app.features.jobs.entities import Job
 from app.features.jobs.turns import PROGRESS, STOPPED
+from app.features.messages.runs import RunStream
 from app.features.tools.jobs.config import JobsToolConfig
 from app.features.tools.jobs.tool import JobsParams, build_jobs
 from lib.redis import RedisManager
@@ -435,6 +436,55 @@ async def test_a_run_streams_its_events_to_the_chat_that_queued_it(
         assert [frame[:2] for frame in _frames(rest.text)] == [
             (4, 'delta'),
             (5, 'done'),
+        ]
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_events_the_stream_could_not_keep_are_left_for_a_resend(
+    database_url: str,
+    redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = _EXECUTORS[38]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        spec = {'kind': 'dev', 'executors': [executor], 'conversation': 'c5'}
+        run = (await h.client.post('/v1/runs', headers=_ALICE, json=spec)).json()
+        claimed = (await h.claim(executor)).json()
+        path = f'/v1/attempts/{claimed["attempt"]["id"]}/events'
+        bearer = {'Authorization': f'Bearer {claimed["token"]}'}
+        batch = {
+            'events': [
+                {'seq': 1, 'event': 'progress', 'data': {'text': 'cloning'}},
+                {'seq': 2, 'event': 'delta', 'data': {'text': 'half'}},
+            ],
+        }
+
+        append = RunStream.append
+
+        async def broken(*_: object, **__: object) -> None:
+            raise ConnectionError
+
+        monkeypatch.setattr(RunStream, 'append', broken)
+        lost = await h.client.post(path, headers=bearer, json=batch)
+        monkeypatch.setattr(RunStream, 'append', append)
+        again = await h.client.post(path, headers=bearer, json=batch)
+
+        assert (lost.json(), again.json()) == ({'accepted': 0}, {'accepted': 2})
+        await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
+        whole = _frames(
+            (
+                await h.client.get(
+                    f'/v1/chat/turns/run-{run["id"]}/events',
+                    headers=_ALICE,
+                )
+            ).text,
+        )
+        assert [name for _, name, _ in whole] == [
+            'attempt',
+            'progress',
+            'delta',
+            'done',
         ]
 
 
