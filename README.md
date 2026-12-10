@@ -526,7 +526,7 @@ Agents, HTTP clients and the CLI all manage jobs. Each sees only its own:
 
 | Caller | Sees and cancels | May queue for |
 | --- | --- | --- |
-| An agent with a `jobs` tool | Jobs from the conversation it is answering | The tool's `executors` |
+| An agent with a `runs` tool | Jobs from the conversation it is answering | The tool's `executors` |
 | An API key with `jobs` | Jobs from its conversations; with `X-Huginn-User`, only that user's | The key's `jobs.executors` |
 | `huginn jobs` | Every job | Any executor a runner claims |
 
@@ -534,8 +534,8 @@ An empty `executors` list lets a caller read and cancel but not queue. A key wit
 
 ```yaml
 tools:
-  jobs:
-    kind: jobs
+  runs:
+    kind: runs
     executors:
     - dev-claude
     # Defaults: timeout_s 1800, max_attempts 2, notify finish.
@@ -547,7 +547,7 @@ api_keys:
       - dev-codex
 ```
 
-The `jobs` tool takes one `action`: `create` (a `kind` and a `prompt`), `list`, `get`, `cancel` or `steer` (an `id` and the new instruction as `prompt`). Each job records what its chat hears when it ends: `failure` (the default for HTTP and the CLI), `finish` (the default for agents, which also reports success) or `none`.
+The `runs` tool takes one `action`: `create` (a `kind` and a `prompt`), `list`, `get`, `cancel` or `steer` (an `id` and the new instruction as `prompt`). Each job records what its chat hears when it ends: `failure` (the default for HTTP and the CLI), `finish` (the default for agents, which also reports success) or `none`.
 
 ### Managing runs over HTTP
 
@@ -561,7 +561,7 @@ API keys send `Authorization: Bearer` as for chat.
 | `PUT /v1/runs/{id}/cancellation` | Cancels the run. Repeating it is safe; a run that already succeeded or failed answers `409`. |
 | `POST /v1/runs/{id}/steer` | `{"text": "..."}` gives a queued or running run a new instruction without starting another run. Answers `201` with the steer's `id`; a run that already ended answers `409`. |
 
-v0.11.0 renamed `/v1/jobs` to `/v1/runs`, and the `job` fields of its answers to `run`. The old paths are gone.
+v0.11.0 renamed `/v1/jobs` to `/v1/runs`, the `job` fields of its answers to `run`, and the tool kind `jobs` to `runs`. The old paths and kind are gone.
 
 - `Idempotency-Key` on `POST /v1/runs` makes a retry return the first job with `200`. The same key with a different kind, executors or payload answers `409`. Keys are scoped to the caller.
 - `conversation` ties an HTTP job to one of the key's chat conversations, so the agents answering there can see and cancel it.
@@ -592,7 +592,7 @@ Each claim creates an attempt and answers a token for that attempt only. Every l
 - Huginn repeats a steer on every renewal until the runner lists it in `consumed`, so a lost answer loses nothing. The runner injects each steer once by its `id` into the running harness session, then acknowledges it on the next renewal.
 - An attempt that ended answers `409` to its token. A cancelled job tells its runner through the lease, and finishes when that attempt ends.
 - The agent running a job calls back through the worker MCP server at `/v1/worker/mcp`, with the attempt token as its bearer token. `notify_user` sends a message to the chat the job came from.
-- A job that an agent queued with its `jobs` tool, or a turn of an agent with the `runner` runtime, also gets that agent's MCP tools, under the servers' own tool names, and its built-in `reply_segment`, `react`, `schedules` and `jobs` tools, under the names the agent gives them. Huginn builds them exactly as in chat, applying `params`, `allow`, `inject` and `bind`, so the remote agent reads and writes the same Muninn scope, replies in the same chat and cannot pick another; injected parameters stay hidden from it. Other built-in tools such as `fetch` and `browser` stay with Huginn's own turns, since a runner has its own network and shell. When the agent has no `schedules` tool, the job still manages the origin chat's schedules through Huginn's own. Huginn lists those tools once a minute per origin, so a burst of calls does not list every server each time. Jobs from the CLI or the HTTP API get only `notify_user`.
+- A job that an agent queued with its `runs` tool, or a turn of an agent with the `runner` runtime, also gets that agent's MCP tools, under the servers' own tool names, and its built-in `reply_segment`, `react`, `schedules`, `runs` and `create_callback` tools, under the names the agent gives them. Huginn builds them exactly as in chat, applying `params`, `allow`, `inject` and `bind`, so the remote agent reads and writes the same Muninn scope, replies in the same chat and cannot pick another; injected parameters stay hidden from it. Other built-in tools such as `fetch` and `browser` stay with Huginn's own turns, since a runner has its own network and shell. When the agent has no `schedules` tool, the job still manages the origin chat's schedules through Huginn's own. Huginn lists those tools once a minute per origin, so a burst of calls does not list every server each time. Jobs from the CLI or the HTTP API get only `notify_user`.
 - How many jobs a runner holds at once is the runner's choice; Huginn hands out one per claim.
 
 ### Agents that run on a runner
@@ -642,6 +642,15 @@ Declare named webhook triggers under `triggers` (see `huginn.example.yaml`). Eac
 
 - A background worker claims due deliveries in a short database transaction (leasing them with `FOR UPDATE SKIP LOCKED`), runs the configured agent turn outside any database transaction, and delivers the reply to the configured channel and chat.
 - `session: shared` (default) runs the turn in the target `(channel, chat)` conversation so follow-up replies carry the trigger's context; `session: per_delivery` isolates each delivery in its own conversation.
+
+An agent can also hand out its own one-off callback URL. Give it a tool with `kind: create_callback`. The agent picks a note, how long the URL lasts and how many calls it accepts, up to the tool's `max_ttl_s` (default 7 days) and `max_uses` (default 10). Each `POST /v1/callbacks/{token}` brings its body and the note back to the chat that asked, as a new turn for the same agent. Set `base_url` to the address callers use to reach Huginn; without it the agent gets only the path. The worker above also starts when any tool has this kind.
+
+```yaml
+tools:
+  callback:
+    kind: create_callback
+    base_url: https://huginn.example.com
+```
 
 ## Deployment
 

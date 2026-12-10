@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid7
 
+from pydantic import JsonValue
 from sqlalchemy import Integer, Text, column, select, table, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -218,6 +219,33 @@ class DeliveryRepository:
             webhook_id=record.id,
         )
         return 'accepted'
+
+    async def issue_callback(
+        self,
+        id: UUID,
+        token: str,
+        agent: str,
+        channel: str,
+        chat: str,
+        account: UUID | None,
+        context: dict[str, JsonValue],
+        max_uses: int,
+        expires_at: datetime,
+        now: datetime,
+    ) -> None:
+        self.session.add(
+            TriggerCallbackRecord(
+                id=id,
+                conversation_id=await self._upsert_conversation(channel, chat, now),
+                account_id=account,
+                agent=agent,
+                token_hash=hashlib.sha256(token.encode()).digest(),
+                context=context,
+                max_uses=max_uses,
+                expires_at=expires_at,
+            ),
+        )
+        await self.session.flush()
 
     async def accept_callback(
         self,

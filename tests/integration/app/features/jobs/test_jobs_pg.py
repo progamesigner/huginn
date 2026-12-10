@@ -62,6 +62,7 @@ from app.features.tools.registry import ToolRegistry
 from app.features.tools.schedules.runner import ScheduledTurnRunner
 from app.features.tools.schedules.tool import SchedulesTool, SchedulesToolConfig
 from app.features.tools.sources import ConfiguredToolSource
+from app.features.triggers.callbacks import CallbackToolConfig
 from bin.server import build
 from lib.database import DatabaseContract, DatabaseManager
 from lib.guid import GUIDContract
@@ -243,6 +244,7 @@ def _config() -> HuginnConfig:
                 ToolRef(name='say'),
                 ToolRef(name='react'),
                 ToolRef(name='runs'),
+                ToolRef(name='callback'),
                 ToolRef(name='fetch'),
             ),
         },
@@ -258,7 +260,8 @@ def _config() -> HuginnConfig:
                 {
                     'say': ReplySegmentToolConfig(kind='reply_segment'),
                     'react': ReactToolConfig(kind='react'),
-                    'runs': JobsToolConfig(kind='jobs', executors=_EXECUTORS[34:36]),
+                    'runs': JobsToolConfig(kind='runs', executors=_EXECUTORS[34:36]),
+                    'callback': CallbackToolConfig(kind='create_callback'),
                     'fetch': FetchToolConfig(kind='fetch'),
                 },
             ),
@@ -632,7 +635,7 @@ async def test_an_agent_manages_jobs_in_its_own_conversation(database_url: str) 
 
         def tool(chat: str, executors: tuple[str, ...] = (executor,)) -> JobsTool:
             scope = TurnScope(actor='u', agent='scout', channel='doraemon', chat=chat)
-            config = JobsToolConfig(kind='jobs', executors=executors)
+            config = JobsToolConfig(kind='runs', executors=executors)
             return build_jobs(h.jobs, config, scope)
 
         here, there = tool('100'), tool('200')
@@ -720,7 +723,7 @@ async def test_a_job_reaches_memory_as_the_agent_that_queued_it(
             handle='hanhan',
             memory_scope='hanhan',
         )
-        config = JobsToolConfig(kind='jobs', executors=(executor,))
+        config = JobsToolConfig(kind='runs', executors=(executor,))
         tool = build_jobs(h.jobs, config, scope)
         await tool.run(JobsParams(action='create', kind='research', prompt='look'))
         token = (await h.claim(executor)).json()['token']
@@ -1137,7 +1140,7 @@ async def test_a_job_borrows_the_agents_own_chat_tools(database_url: str) -> Non
         )
         agent = _config().section(AGENTS).root['crew']
         local = dict((await h.configured.collect(agent, scope)).tools)
-        config = JobsToolConfig(kind='jobs', executors=(executor,))
+        config = JobsToolConfig(kind='runs', executors=(executor,))
         tool = build_jobs(h.jobs, config, scope)
         await tool.run(JobsParams(action='create', kind='research', prompt='look'))
         token = (await h.claim(executor)).json()['token']
@@ -1151,10 +1154,11 @@ async def test_a_job_borrows_the_agents_own_chat_tools(database_url: str) -> Non
             'say',
             'react',
             'runs',
+            'callback',
             'recall_memory_notes',
         }
         assert len(names) == len(set(names))
-        assert {'say', 'react', 'runs', 'fetch'} <= set(local)
+        assert {'say', 'react', 'runs', 'callback', 'fetch'} <= set(local)
         runs = next(item for item in listed['tools'] if item['name'] == 'runs')
         assert runs['inputSchema'] == local['runs'].schema()
 

@@ -72,7 +72,7 @@ def _line(job: Job) -> str:
 
 
 class JobsTool(TypedTool[JobsParams]):
-    name = 'jobs'
+    name = 'runs'
     description = (
         'Queue long work for an agent on another machine, then check on it or cancel'
         ' it. Use it for slow research, writing or chores that should not hold up'
@@ -132,7 +132,7 @@ class JobsTool(TypedTool[JobsParams]):
                     )
                     return 'The remote agent gets that before its next step.'
         except AppError as error:
-            return f'The jobs tool could not do that: {error.message}'
+            return f'The runs tool could not do that: {error.message}'
 
     async def _create(self, params: JobsParams) -> str:
         if not self.config.executors:
@@ -192,7 +192,7 @@ def build_jobs(
     scope: TurnScope,
 ) -> JobsTool:
     if not isinstance(config, JobsToolConfig):
-        raise ToolError(f'jobs requires JobsToolConfig, got {type(config).__name__}')
+        raise ToolError(f'runs requires JobsToolConfig, got {type(config).__name__}')
     return JobsTool(
         service,
         JobScope(

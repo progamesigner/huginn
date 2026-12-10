@@ -15,20 +15,35 @@ from app.features.agents.providers import AgentProvider
 from app.features.channels.providers import ChannelProvider
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.providers import IdentityProvider
+from app.features.tools.config import TOOLS
+from app.features.tools.providers import ToolProvider
 from lib.container import ContainerContract, ProviderContract
 from lib.database import DatabaseContract
+from lib.guid import GUIDContract
 from lib.observability import Logger
 from lib.redis import RedisContract
 from lib.router import RouterContract
 from lib.temporal import ClockContract
 
+from .callbacks import KIND, CallbackService
 from .config import TRIGGERS
+from .contracts import CallbackServiceContract
 from .services import TriggerWorker
 
 
 def _enabled(container: ContainerContract) -> bool:
     try:
-        return bool(container.resolve(HuginnConfig).section(TRIGGERS).root)
+        config = container.resolve(HuginnConfig)
+    except ConfigError:
+        return False
+    try:
+        if config.section(TRIGGERS).root:
+            return True
+    except ConfigError:
+        pass
+    # NOTE: an agent that may hand out callbacks needs the worker to answer them
+    try:
+        return any(tool.kind == KIND for tool in config.section(TOOLS).root.values())
     except ConfigError:
         return False
 
@@ -66,11 +81,21 @@ class TriggerProvider(ProviderContract):
         IdentityProvider,
         LoggingProvider,
         RedisProvider,
+        ToolProvider,
     )
 
     @override
     def __call__(self, container: ContainerContract) -> None:
         container.bind(TriggerWorker, factory=_worker, shared=True, eager=True)
+        container.bind(
+            CallbackServiceContract,
+            factory=lambda c: CallbackService(
+                c.resolve(DatabaseContract),
+                c.resolve(GUIDContract),
+                c.resolve(ClockContract),
+            ),
+            shared=True,
+        )
 
 
 class TriggerEndpointProvider(ProviderContract):

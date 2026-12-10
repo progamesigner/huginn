@@ -103,7 +103,13 @@ from app.features.tools.websearch.repositories import WebSearchRepository
 from app.features.tools.websearch.tool import WebSearchTool, build_websearch
 from app.features.tools.writing.config import WritingToolConfig
 from app.features.tools.writing.tool import WriteDocumentTool, build_write_document
+from app.features.triggers.callbacks import (
+    CallbackToolConfig,
+    CreateCallbackTool,
+    build_create_callback,
+)
 from app.features.triggers.config import TRIGGERS
+from app.features.triggers.contracts import CallbackServiceContract
 from app.features.triggers.providers import TriggerProvider
 from lib.container import ContainerContract, ProviderContract
 from lib.guid import GUIDContract
@@ -282,7 +288,13 @@ class SkillContributions(ProviderContract):
 
 
 class ToolContributions(ProviderContract):
-    dependencies = (AgentProvider, BlobProvider, JobProvider, ToolProvider)
+    dependencies = (
+        AgentProvider,
+        BlobProvider,
+        JobProvider,
+        ToolProvider,
+        TriggerProvider,
+    )
 
     @override
     def __call__(self, container: ContainerContract) -> None:
@@ -320,6 +332,19 @@ class ToolContributions(ProviderContract):
                 builder=lambda config, _scope: build_fetch(
                     c.resolve(HTTPClientContract),
                     config,
+                ),
+            ),
+        )
+        container.contribute(
+            ToolKind,
+            lambda c: ToolKind(
+                CreateCallbackTool,
+                CallbackToolConfig,
+                builder=lambda config, scope: build_create_callback(
+                    c.resolve(CallbackServiceContract),
+                    c.resolve(ClockContract),
+                    config,
+                    scope,
                 ),
             ),
         )

@@ -12,7 +12,7 @@ from uuid import uuid4
 import httpx2
 import pytest
 from fastapi import FastAPI
-from pydantic import SecretStr
+from pydantic import HttpUrl, SecretStr
 
 from app.contracts.channels import (
     ChannelNotifierContract,
@@ -23,9 +23,15 @@ from app.contracts.channels import (
 from app.core.config.exceptions import InvalidConfigError
 from app.core.config.registry import HuginnConfig
 from app.features.agents.contracts import TurnServiceContract
-from app.features.agents.entities import TurnRequest
+from app.features.agents.entities import TurnRequest, TurnScope
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.channels.config import CHANNELS, ChannelConfig, ChannelConfigList
+from app.features.triggers.callbacks import (
+    CallbackParams,
+    CallbackService,
+    CallbackToolConfig,
+    build_create_callback,
+)
 from app.features.triggers.config import (
     TRIGGERS,
     GitHubTriggerConfig,
@@ -34,6 +40,7 @@ from app.features.triggers.config import (
 from app.features.triggers.services import TriggerWorker
 from bin.server import build
 from lib.database import DatabaseContract, DatabaseManager
+from lib.guid import GUIDManager
 from lib.mcp import MCPClientContract
 from lib.observability import Logger
 from lib.redis import RedisContract
@@ -337,3 +344,49 @@ async def test_named_github_triggers_verify_deduplicate_and_process(
         assert await h.worker.process() is True
         assert h.notes.sent[-1] == ('support_bot', '99', 'Push reviewed.')
         assert hashlib.sha256(beta_payload).hexdigest()
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_an_agent_hands_out_a_callback_that_brings_the_call_back_to_its_chat(
+    database_url: str,
+) -> None:
+    async with _harness(database_url) as h:
+        database = DatabaseManager({None: database_url})
+        try:
+            tool = build_create_callback(
+                CallbackService(database, GUIDManager(), h.clock),
+                h.clock,
+                CallbackToolConfig(
+                    kind='create_callback',
+                    base_url=HttpUrl('https://huginn.example'),
+                    max_uses=2,
+                ),
+                TurnScope(actor='u', agent='scout', channel='support_bot', chat='77'),
+            )
+            refused = await tool.run(CallbackParams(max_uses=3))
+            answer = await tool.run(
+                CallbackParams(note='deploy of v2', expires_in_s=3600),
+            )
+        finally:
+            await database.dispose()
+        assert refused == 'A callback may accept at most 2 calls.'
+        url = answer.split()[2]
+        assert url.startswith('https://huginn.example/v1/callbacks/')
+        assert '2026-12-09 02:00 UTC, at most 1 time(s)' in answer
+
+        path = url.removeprefix('https://huginn.example')
+        called = await h.client.post(path, content=b'{"status": "deployed"}')
+        again = await h.client.post(path, content=b'{"status": "again"}')
+        assert (called.status_code, again.status_code) == (202, 404)
+
+        assert await h.worker.process() is True
+        [request] = h.turns.requests
+        assert (request.channel, request.chat, request.policy.agent) == (
+            'support_bot',
+            '77',
+            'scout',
+        )
+        assert 'deployed' in request.prompts[0].text
+        assert 'deploy of v2' in request.prompts[0].text
+        assert await h.worker.process() is True
+        assert h.notes.sent == [('support_bot', '77', 'Push reviewed.')]

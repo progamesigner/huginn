@@ -74,8 +74,8 @@ tools:
     api_key:
       value_from:
         env: FELO_API_KEY
-  jobs:
-    kind: jobs
+  runs:
+    kind: runs
     # Where this agent may queue work; see "Jobs for runners" in the README.
     executors:
     - dev-codex

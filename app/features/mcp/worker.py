@@ -17,7 +17,7 @@ from .exceptions import UnknownWorkerToolError
 # NOTE: a job calls tools in bursts; listing every server on each call is wasted work
 TOOLS_TTL = 60.0
 # NOTE: built-in tools that act on the chat or its runs and need no live turn to work
-LENT = frozenset({'reply_segment', 'react', 'schedules', 'jobs'})
+LENT = frozenset({'reply_segment', 'react', 'schedules', 'runs', 'create_callback'})
 
 
 class WorkerTools(WorkerToolsContract):

@@ -8,7 +8,7 @@ from app.features.tools.config import ToolConfig
 
 
 class JobsToolConfig(ToolConfig):
-    kind: Annotated[Literal['jobs'], Field()]
+    kind: Annotated[Literal['runs'], Field()]
     # NOTE: where this agent may queue work; empty lets it only list, read and cancel
     executors: Annotated[tuple[Executor, ...], Field()] = ()
     timeout_s: Annotated[int, Field(ge=1, le=86400)] = 1800

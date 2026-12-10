@@ -156,7 +156,7 @@ async def test_an_agent_steers_a_job_from_its_chat(database_url: str) -> None:
     executor = _EXECUTORS[23]
     async with _harness(database_url) as h:
         scope = TurnScope(actor='u', agent='scout', channel='doraemon', chat='s1')
-        config = JobsToolConfig(kind='jobs', executors=(executor,))
+        config = JobsToolConfig(kind='runs', executors=(executor,))
         tool = build_jobs(h.jobs, config, scope)
         queued = await tool.run(JobsParams(action='create', kind='dev', prompt='go'))
         run = queued.split()[2]
@@ -170,7 +170,7 @@ async def test_an_agent_steers_a_job_from_its_chat(database_url: str) -> None:
         elsewhere = TurnScope(actor='u', agent='scout', channel='doraemon', chat='s2')
         intruder = build_jobs(h.jobs, config, elsewhere)
         denied = await intruder.run(JobsParams(action='steer', id=run, prompt='x'))
-        assert denied.startswith('The jobs tool could not do that')
+        assert denied.startswith('The runs tool could not do that')
 
 
 @asynccontextmanager
