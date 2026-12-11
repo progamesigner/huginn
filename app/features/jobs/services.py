@@ -380,8 +380,8 @@ class JobService(JobServiceContract):
         # NOTE: unwritten events stay unaccepted, so the runner sends them again
         if not shown:
             return Published(accepted=last)
-        await self.sequence.advance(attempt, fresh[-1].seq)
-        return Published(accepted=fresh[-1].seq)
+        await self.sequence.advance(attempt, fresh[shown - 1].seq)
+        return Published(accepted=fresh[shown - 1].seq)
 
     async def _inputs(self, run: UUID) -> tuple[RunInput, ...]:
         blobs = self.blobs()
@@ -577,18 +577,17 @@ class JobService(JobServiceContract):
         run: Job,
         frames: Sequence[RunFrame],
         ending: RunEnding | None = None,
-    ) -> bool:
-        """Whether the frames were written, or had nowhere to go."""
+    ) -> int:
+        """How many leading frames were written; all of them when they had nowhere to go."""
         stream = self.stream()
         if stream is None or run.origin_channel is None:
-            return True
+            return len(frames)
         # NOTE: progress is a courtesy; a lost frame must never fail the runner's call
         try:
-            await stream.append(str(run.id), run.origin_channel, frames, ending)
+            return await stream.append(str(run.id), run.origin_channel, frames, ending)
         except Exception:
             self.logger.exception('Could not stream events of run %s', run.id)
-            return False
-        return True
+            return 0
 
     async def _close(self, run: Job, outcome: Outcome) -> None:
         match outcome.run:

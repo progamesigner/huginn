@@ -72,8 +72,11 @@ class RunStreamContract(ABC):
         owner: str,
         frames: Sequence[RunFrame],
         ending: RunEnding | None = None,
-    ) -> None:
-        """Add frames, opening the stream first unless it is already running."""
+    ) -> int:
+        """Add frames in order, opening the stream first unless it is already running.
+
+        Answers how many leading frames were kept; it stops at the first it could not.
+        """
 
     @abstractmethod
     async def touch(self, stream: str) -> None:

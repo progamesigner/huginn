@@ -38,7 +38,7 @@ class RunStream(RunStreamContract):
         owner: str,
         frames: Sequence[RunFrame],
         ending: RunEnding | None = None,
-    ) -> None:
+    ) -> int:
         identifier = stream_id(stream)
         # NOTE: only Huginn writes after checking the attempt token, so one token per run
         token = identifier
@@ -49,24 +49,29 @@ class RunStream(RunStreamContract):
             token,
             None,
         ):
-            self.logger.warning('No room to stream run %s; dropping its events', stream)
-            return
+            self.logger.warning('No room to stream run %s; its events wait', stream)
+            return 0
         last = len(frames) - 1
         for index, frame in enumerate(frames):
-            written = await self.store.append(
-                identifier,
-                token,
-                encode(ServerSentEvent(event=frame.event, data=frame.data)),
-                (ending or '') if index == last else '',
-            )
-            # NOTE: the stream lapsed under a live run; start it over rather than drop it
-            if written < 0 and await self.store.open(identifier, owner, token, None):
-                await self.store.append(
+            encoded = encode(ServerSentEvent(event=frame.event, data=frame.data))
+            close = (ending or '') if index == last else ''
+            try:
+                written = await self.store.append(identifier, token, encoded, close)
+                # NOTE: the stream lapsed under a live run; start it over rather than drop it
+                if written < 0 and await self.store.open(
                     identifier,
+                    owner,
                     token,
-                    encode(ServerSentEvent(event=frame.event, data=frame.data)),
-                    (ending or '') if index == last else '',
-                )
+                    None,
+                ):
+                    written = await self.store.append(identifier, token, encoded, close)
+            except Exception:
+                self.logger.exception('Could not stream an event of run %s', stream)
+                return index
+            if written < 0:
+                self.logger.warning('Run %s lost its stream; its events wait', stream)
+                return index
+        return len(frames)
 
     @override
     async def touch(self, stream: str) -> None:

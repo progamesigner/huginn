@@ -24,6 +24,7 @@ from app.features.agents.entities import TurnScope
 from app.features.jobs.entities import Job
 from app.features.jobs.turns import CANCEL, PROGRESS, STOPPED
 from app.features.messages.runs import RunStream
+from app.features.messages.store import RedisReplayStore
 from app.features.tools.jobs.config import JobsToolConfig
 from app.features.tools.jobs.tool import JobsParams, build_jobs
 from lib.redis import RedisManager
@@ -472,6 +473,112 @@ async def test_events_the_stream_could_not_keep_are_left_for_a_resend(
         again = await h.client.post(path, headers=bearer, json=batch)
 
         assert (lost.json(), again.json()) == ({'accepted': 0}, {'accepted': 2})
+        await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
+        whole = _frames(
+            (
+                await h.client.get(
+                    f'/v1/chat/turns/run-{run["id"]}/events',
+                    headers=_ALICE,
+                )
+            ).text,
+        )
+        assert [name for _, name, _ in whole] == [
+            'attempt',
+            'progress',
+            'delta',
+            'done',
+        ]
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_events_a_lapsed_stream_dropped_are_left_for_a_resend(
+    database_url: str,
+    redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = _EXECUTORS[34]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        spec = {'kind': 'dev', 'executors': [executor], 'conversation': 'c6'}
+        run = (await h.client.post('/v1/runs', headers=_ALICE, json=spec)).json()
+        claimed = (await h.claim(executor)).json()
+        path = f'/v1/attempts/{claimed["attempt"]["id"]}/events'
+        bearer = {'Authorization': f'Bearer {claimed["token"]}'}
+        batch = {
+            'events': [
+                {'seq': 1, 'event': 'progress', 'data': {'text': 'cloning'}},
+                {'seq': 2, 'event': 'delta', 'data': {'text': 'half'}},
+            ],
+        }
+
+        async def lapsed(*_: object, **__: object) -> int:
+            return -1
+
+        async def full(*_: object, **__: object) -> bool:
+            return False
+
+        # NOTE: the stream lapsed and no room is left to open it again
+        with monkeypatch.context() as patch:
+            patch.setattr(RedisReplayStore, 'append', lapsed)
+            patch.setattr(RedisReplayStore, 'open', full)
+            lost = await h.client.post(path, headers=bearer, json=batch)
+        again = await h.client.post(path, headers=bearer, json=batch)
+
+        assert (lost.json(), again.json()) == ({'accepted': 0}, {'accepted': 2})
+        await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
+        whole = _frames(
+            (
+                await h.client.get(
+                    f'/v1/chat/turns/run-{run["id"]}/events',
+                    headers=_ALICE,
+                )
+            ).text,
+        )
+        assert [name for _, name, _ in whole] == [
+            'attempt',
+            'progress',
+            'delta',
+            'done',
+        ]
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_batch_cut_short_is_accepted_up_to_what_was_kept(
+    database_url: str,
+    redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = _EXECUTORS[35]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        spec = {'kind': 'dev', 'executors': [executor], 'conversation': 'c7'}
+        run = (await h.client.post('/v1/runs', headers=_ALICE, json=spec)).json()
+        claimed = (await h.claim(executor)).json()
+        path = f'/v1/attempts/{claimed["attempt"]["id"]}/events'
+        bearer = {'Authorization': f'Bearer {claimed["token"]}'}
+        batch = {
+            'events': [
+                {'seq': 1, 'event': 'progress', 'data': {'text': 'cloning'}},
+                {'seq': 2, 'event': 'delta', 'data': {'text': 'half'}},
+            ],
+        }
+
+        append = RedisReplayStore.append
+        calls = 0
+
+        async def flaky(self: RedisReplayStore, *args: Any) -> int:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise ConnectionError
+            return await append(self, *args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(RedisReplayStore, 'append', flaky)
+            cut = await h.client.post(path, headers=bearer, json=batch)
+        again = await h.client.post(path, headers=bearer, json=batch)
+
+        assert (cut.json(), again.json()) == ({'accepted': 1}, {'accepted': 2})
         await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
         whole = _frames(
             (
