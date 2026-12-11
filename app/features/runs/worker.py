@@ -17,18 +17,18 @@ from mcp.types import (
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app.contracts.jobs import JobOrigin, WorkerToolsContract
+from app.contracts.runs import RunOrigin, WorkerToolsContract
 from app.core.exceptions import AppError
 from app.core.recurrence import resolve_rrule
 from lib.mcp import MCPError
 
-from .contracts import JobServiceContract, ScheduleServiceContract
-from .entities import Job, JobScope, ScheduleSpec
+from .contracts import RunServiceContract, ScheduleServiceContract
+from .entities import Run, RunScope, ScheduleSpec
 
 PATH = '/v1/worker/mcp'
 NOTIFY = Tool(
     name='notify_user',
-    description='Send a message to the person this job is for, in the chat it came from.',
+    description='Send a message to the person this run is for, in the chat it came from.',
     input_schema={
         'type': 'object',
         'properties': {'text': {'type': 'string', 'minLength': 1, 'maxLength': 8000}},
@@ -38,7 +38,7 @@ NOTIFY = Tool(
 SCHEDULES = Tool(
     name='schedules',
     description=(
-        'Manage recurring schedules in the conversation this job came from. '
+        'Manage recurring schedules in the conversation this run came from. '
         'Accepts RFC 5545 rrule or a five-field cron shorthand converted to rrule.'
     ),
     input_schema={
@@ -75,7 +75,7 @@ def _text(text: str, *, error: bool = False) -> CallToolResult:
 
 
 class WorkerMCP:
-    service: Callable[[], JobServiceContract]
+    service: Callable[[], RunServiceContract]
     tools: Callable[[], WorkerToolsContract | None]
     schedules: Callable[[], ScheduleServiceContract | None]
     server: Server[Any]
@@ -86,7 +86,7 @@ class WorkerMCP:
     # NOTE: resolved per request, so starting the server needs no database
     def __init__(
         self,
-        service: Callable[[], JobServiceContract],
+        service: Callable[[], RunServiceContract],
         tools: Callable[[], WorkerToolsContract | None] = lambda: None,
         schedules: Callable[[], ScheduleServiceContract | None] = lambda: None,
     ) -> None:
@@ -95,14 +95,14 @@ class WorkerMCP:
         self.schedules = schedules
         self.task = None
         self.stop = asyncio.Event()
-        # NOTE: the low-level server, because each job token sees its own tool list
+        # NOTE: the low-level server, because each run token sees its own tool list
         self.server = Server(
             'huginn-worker',
-            instructions='Tools for a job Huginn handed to this agent.',
+            instructions='Tools for a run Huginn handed to this agent.',
             on_list_tools=self._list_tools,
             on_call_tool=self._call_tool,
         )
-        # NOTE: bearer job tokens authenticate callers; the Host check would only
+        # NOTE: bearer run tokens authenticate callers; the Host check would only
         # refuse the proxy's public hostname
         self.inner = self.server.streamable_http_app(
             streamable_http_path=PATH,
@@ -131,27 +131,30 @@ class WorkerMCP:
             ready.set()
             await self.stop.wait()
 
-    async def _job(self, ctx: ServerRequestContext[Any]) -> tuple[str, Job | None]:
+    async def _claimed_run(
+        self,
+        ctx: ServerRequestContext[Any],
+    ) -> tuple[str, Run | None]:
         request = ctx.request
         headers = getattr(request, 'headers', None)
         token = _token(None, headers.get('authorization') if headers else None)
         return token, await self.service().running(token)
 
-    def _lent(self, job: Job | None) -> tuple[WorkerToolsContract, JobOrigin] | None:
+    def _lent(self, run: Run | None) -> tuple[WorkerToolsContract, RunOrigin] | None:
         tools = self.tools()
-        if job is None or job.origin_scope is None or tools is None:
+        if run is None or run.origin_scope is None or tools is None:
             return None
-        return tools, job.origin_scope
+        return tools, run.origin_scope
 
     async def _list_tools(
         self,
         ctx: ServerRequestContext[Any],
         _params: PaginatedRequestParams | None,
     ) -> ListToolsResult:
-        _, job = await self._job(ctx)
+        _, run = await self._claimed_run(ctx)
         listed = [NOTIFY]
         borrowed = list[Tool]()
-        if lent := self._lent(job):
+        if lent := self._lent(run):
             tools, origin = lent
             borrowed.extend(
                 Tool(
@@ -164,8 +167,8 @@ class WorkerMCP:
             )
         # NOTE: an agent without its own schedules tool still manages this chat's
         if (
-            job is not None
-            and job.origin_scope is not None
+            run is not None
+            and run.origin_scope is not None
             and self.schedules() is not None
             and all(tool.name != SCHEDULES.name for tool in borrowed)
         ):
@@ -174,19 +177,19 @@ class WorkerMCP:
 
     async def _call_schedules(
         self,
-        job: Job,
+        run: Run,
         arguments: dict[str, Any],
     ) -> CallToolResult:
         scheduler = self.schedules()
-        origin = job.origin_scope
+        origin = run.origin_scope
         if scheduler is None or origin is None:
-            return _text('schedules tool is unavailable for this job', error=True)
+            return _text('schedules tool is unavailable for this run', error=True)
         action = arguments.get('action')
-        scope = JobScope(
+        scope = RunScope(
             creator=f'agent:{origin.agent}',
             channel=origin.channel,
             chat=origin.chat,
-            executors=frozenset(job.executors),
+            executors=frozenset(run.executors),
         )
         if action == 'list':
             rows = await scheduler.for_conversation(scope)
@@ -228,8 +231,8 @@ class WorkerMCP:
                     prompt=prompt,
                     executor=executor if isinstance(executor, str) else None,
                     origin_scope=origin,
-                    timeout_s=job.timeout_s,
-                    max_attempts=job.max_attempts,
+                    timeout_s=run.timeout_s,
+                    max_attempts=run.max_attempts,
                 ),
                 id=schedule_id,
             )
@@ -241,7 +244,7 @@ class WorkerMCP:
         ctx: ServerRequestContext[Any],
         params: CallToolRequestParams,
     ) -> CallToolResult:
-        token, job = await self._job(ctx)
+        token, run = await self._claimed_run(ctx)
         arguments = dict(params.arguments or {})
         try:
             if params.name == NOTIFY.name:
@@ -250,12 +253,12 @@ class WorkerMCP:
                     return _text('text must be 1 to 8000 characters', error=True)
                 await self.service().notify(token, text)
                 return _text('sent')
-            if lent := self._lent(job):
+            if lent := self._lent(run):
                 tools, origin = lent
                 if any(tool.name == params.name for tool in await tools.list(origin)):
                     return _text(await tools.call(origin, params.name, arguments))
-            if params.name == SCHEDULES.name and job is not None:
-                return await self._call_schedules(job, arguments)
+            if params.name == SCHEDULES.name and run is not None:
+                return await self._call_schedules(run, arguments)
         except (AppError, LookupError, MCPError, ValueError) as error:
             return _text(str(error) or type(error).__name__, error=True)
         return _text(f'unknown tool {params.name!r}', error=True)
@@ -266,7 +269,7 @@ class WorkerMCP:
             token = _token(dict(scope.get('headers') or []))
             if not token or await self.service().running(token) is None:
                 response = JSONResponse(
-                    {'error': 'a running job token is required'},
+                    {'error': 'a running run token is required'},
                     status_code=401,
                     headers={'WWW-Authenticate': 'Bearer'},
                 )

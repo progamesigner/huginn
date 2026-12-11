@@ -3,7 +3,7 @@ from typing import override
 from starlette.routing import Route
 
 from app.contracts.channels import ChannelNotifierContract
-from app.contracts.jobs import (
+from app.contracts.runs import (
     RunControlContract,
     RunStreamContract,
     ScheduledTurnContract,
@@ -34,27 +34,27 @@ from lib.router import Router, RouterContract
 from lib.temporal import ClockContract
 
 from .chats import ChatRuns
-from .contracts import JobServiceContract, ScheduleServiceContract
+from .contracts import RunServiceContract, ScheduleServiceContract
 from .cooldowns import ExecutorCooldowns
 from .events import EventSequence
 from .schedules import ScheduleService
-from .services import JobService, Signals
-from .supervisor import JobSupervisor
+from .services import RunService, Signals
+from .supervisor import RunSupervisor
 from .turns import TurnDelegate
 from .worker import PATH, WorkerMCP
 
 
-def _service(container: ContainerContract) -> JobService:
-    return JobService(
+def _service(container: ContainerContract) -> RunService:
+    return RunService(
         container.resolve(DatabaseContract),
         container.resolve(GUIDContract),
         container.resolve(ClockContract),
         container.resolve(HuginnConfig),
-        # NOTE: optional, so a deployment with no chat channel still runs jobs
+        # NOTE: optional, so a deployment with no chat channel still serves runs
         container.resolve(ChannelNotifierContract)
         if container.bound(ChannelNotifierContract)
         else None,
-        container.resolve(Logger).bind(component='jobs'),
+        container.resolve(Logger).bind(component='runs'),
         container.resolve(Signals),
         ExecutorCooldowns(container.resolve(RedisContract)),
         EventSequence(container.resolve(RedisContract)),
@@ -98,20 +98,20 @@ def _has_schedules(container: ContainerContract) -> bool:
     return container.resolve(ScheduledTurnContract).enabled()
 
 
-def _supervisor(container: ContainerContract) -> JobSupervisor:
-    return JobSupervisor(
-        lambda: container.resolve(JobServiceContract),
+def _supervisor(container: ContainerContract) -> RunSupervisor:
+    return RunSupervisor(
+        lambda: container.resolve(RunServiceContract),
         lambda: container.resolve(ScheduleServiceContract),
         lambda: container.resolve(RedisContract),
         lambda: container.resolve(DatabaseContract),
         container.resolve(Signals),
         lambda: container.resolve(HuginnConfig),
-        container.resolve(Logger).bind(component='jobs'),
+        container.resolve(Logger).bind(component='runs'),
         has_schedules=lambda: _has_schedules(container),
     )
 
 
-class JobProvider(ProviderContract):
+class RunProvider(ProviderContract):
     dependencies = (
         BlobProvider,
         ConversationProvider,
@@ -126,13 +126,13 @@ class JobProvider(ProviderContract):
     @override
     def __call__(self, container: ContainerContract) -> None:
         container.bind(Signals, constructor=Signals, shared=True)
-        container.bind(JobServiceContract, factory=_service, shared=True)
+        container.bind(RunServiceContract, factory=_service, shared=True)
         container.bind(ScheduleServiceContract, factory=_schedules, shared=True)
-        container.bind(JobSupervisor, factory=_supervisor, shared=True, eager=True)
+        container.bind(RunSupervisor, factory=_supervisor, shared=True, eager=True)
         container.bind(
             TurnDelegateContract,
             factory=lambda c: TurnDelegate(
-                lambda: c.resolve(JobServiceContract),
+                lambda: c.resolve(RunServiceContract),
                 c.resolve(DatabaseContract),
                 c.resolve(GUIDContract),
                 c.resolve(ClockContract),
@@ -149,14 +149,14 @@ class JobProvider(ProviderContract):
         )
         container.bind(
             RunControlContract,
-            factory=lambda c: ChatRuns(lambda: c.resolve(JobServiceContract)),
+            factory=lambda c: ChatRuns(lambda: c.resolve(RunServiceContract)),
             shared=True,
         )
         container.bind(
             WorkerMCP,
             factory=lambda c: WorkerMCP(
-                lambda: c.resolve(JobServiceContract),
-                # NOTE: bound by the MCP feature; without it a job gets only notify_user
+                lambda: c.resolve(RunServiceContract),
+                # NOTE: bound by the MCP feature; without it a run gets only notify_user
                 lambda: (
                     c.resolve(WorkerToolsContract)
                     if c.bound(WorkerToolsContract)
@@ -173,8 +173,8 @@ class JobProvider(ProviderContract):
         )
 
 
-class JobEndpointProvider(ProviderContract):
-    dependencies = (JobProvider, RouterProvider)
+class RunEndpointProvider(ProviderContract):
+    dependencies = (RunProvider, RouterProvider)
 
     @override
     def __call__(self, container: ContainerContract) -> None:
@@ -194,11 +194,11 @@ class JobEndpointProvider(ProviderContract):
         routers.include(worker)
 
 
-class JobCommandProvider(ProviderContract):
-    dependencies = (JobProvider, CommandProvider)
+class RunCommandProvider(ProviderContract):
+    dependencies = (RunProvider, CommandProvider)
 
     @override
     def __call__(self, container: ContainerContract) -> None:
         from .commands import cli
 
-        container.resolve(CommandContract).mount('jobs', cli)
+        container.resolve(CommandContract).mount('runs', cli)

@@ -4,7 +4,7 @@ from typing import Any, cast, override
 import pytest
 from pydantic import JsonValue
 
-from app.contracts.jobs import JobOrigin
+from app.contracts.runs import RunOrigin
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AGENTS, AgentConfig, AgentConfigList, MCPRef
 from app.features.agents.entities import (
@@ -240,7 +240,7 @@ async def test_worker_tools_list_each_origins_tools_once_a_minute() -> None:
         lambda: config,
         clock=lambda: now[0],
     )
-    origin = JobOrigin(agent='test', actor='user:1', channel='test', chat='1')
+    origin = RunOrigin(agent='test', actor='user:1', channel='test', chat='1')
     other = origin.model_copy(update={'chat': '2'})
 
     assert [tool.name for tool in await tools.list(origin)] == ['recall']

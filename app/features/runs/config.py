@@ -3,7 +3,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, Field, RootModel, SecretStr
 
-from app.contracts.jobs import EXECUTOR_PATTERN
+from app.contracts.runs import EXECUTOR_PATTERN
 from app.core.config.registry import HuginnConfig, SectionSpec
 from app.core.config.schema import ConfigValue
 

@@ -12,25 +12,25 @@ import httpx2
 import pytest
 from sqlalchemy import func
 
-from app.contracts.jobs import (
+from app.contracts.runs import (
     ANCHOR,
     DelegatedTurn,
-    JobOrigin,
     RunFile,
     RunnerUnavailableError,
+    RunOrigin,
 )
 from app.core.channels import user_channel_prefix
 from app.features.agents.entities import TurnScope
-from app.features.jobs.entities import Job
-from app.features.jobs.services import CANCEL, CONTROLS
-from app.features.jobs.turns import STOPPED
 from app.features.messages.runs import RunStream
 from app.features.messages.store import RedisReplayStore
-from app.features.tools.jobs.config import JobsToolConfig
-from app.features.tools.jobs.tool import JobsParams, build_jobs
+from app.features.runs.entities import Run
+from app.features.runs.services import CANCEL, CONTROLS
+from app.features.runs.turns import STOPPED
+from app.features.tools.runs.config import RunsToolConfig
+from app.features.tools.runs.tool import RunsParams, build_runs
 from lib.redis import RedisManager
 from tests.helpers.clock import FakeClock
-from tests.integration.app.features.jobs.test_jobs_pg import (
+from tests.integration.app.features.runs.test_run_queue_pg import (
     _EXECUTORS,
     _WEB,
     Harness,
@@ -154,24 +154,24 @@ async def test_steers_reach_the_runner_in_order_until_it_acks_them(
 
 
 @pytest.mark.usefixtures('_migrated')
-async def test_an_agent_steers_a_job_from_its_chat(database_url: str) -> None:
+async def test_an_agent_steers_a_run_from_its_chat(database_url: str) -> None:
     executor = _EXECUTORS[23]
     async with _harness(database_url) as h:
         scope = TurnScope(actor='u', agent='scout', channel='doraemon', chat='s1')
-        config = JobsToolConfig(kind='runs', executors=(executor,))
-        tool = build_jobs(h.jobs, config, scope)
-        queued = await tool.run(JobsParams(action='create', kind='dev', prompt='go'))
+        config = RunsToolConfig(kind='runs', executors=(executor,))
+        tool = build_runs(h.service, config, scope)
+        queued = await tool.run(RunsParams(action='create', kind='dev', prompt='go'))
         run = queued.split()[2]
 
-        answer = await tool.run(JobsParams(action='steer', id=run, prompt='also lint'))
+        answer = await tool.run(RunsParams(action='steer', id=run, prompt='also lint'))
         assert answer == 'The remote agent gets that before its next step.'
         claimed = (await h.claim(executor)).json()
         lease = (await h.renew(claimed['attempt']['id'], claimed['token'])).json()
         assert [item['text'] for item in lease['steers']] == ['also lint']
 
         elsewhere = TurnScope(actor='u', agent='scout', channel='doraemon', chat='s2')
-        intruder = build_jobs(h.jobs, config, elsewhere)
-        denied = await intruder.run(JobsParams(action='steer', id=run, prompt='x'))
+        intruder = build_runs(h.service, config, elsewhere)
+        denied = await intruder.run(RunsParams(action='steer', id=run, prompt='x'))
         assert denied.startswith('The runs tool could not do that')
 
 
@@ -192,7 +192,7 @@ class Live:
     h: Harness
     clock: FakeClock
 
-    def sync(self, run: Job) -> None:
+    def sync(self, run: Run) -> None:
         """Stand the clock where the database queued the run."""
         self.clock.instant = run.not_before
 
@@ -282,7 +282,7 @@ async def test_a_rate_limit_without_a_time_rests_the_executor_five_minutes(
             reason='rate_limited',
         )
         assert outcome == {'attempt': 'failed', 'run': 'failed'}
-        status, error, _ = await h.job(run.id)
+        status, error, _ = await h.state(run.id)
         assert status == 'failed'
         assert error is not None
         assert error.startswith(f'{executor} is rate limited until')
@@ -300,7 +300,7 @@ async def test_a_turn_moves_to_the_next_executor_when_the_first_is_rate_limited(
     redis_url: str,
 ) -> None:
     first, second = _EXECUTORS[30], _EXECUTORS[31]
-    origin = JobOrigin(agent='scout', actor='u', channel='doraemon', chat='81')
+    origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='81')
     async with _live(database_url, redis_url) as live:
         h = live.h
 
@@ -694,7 +694,7 @@ async def test_a_delegated_turn_hands_the_chats_files_to_the_runner(
     redis_url: str,
 ) -> None:
     executor = _EXECUTORS[39]
-    origin = JobOrigin(agent='scout', actor='u', channel='doraemon', chat='89')
+    origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='89')
     async with _live(database_url, redis_url) as live:
         h = live.h
         turn = asyncio.create_task(
@@ -739,7 +739,7 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executor = _EXECUTORS[37]
-    origin = JobOrigin(agent='scout', actor='u', channel='doraemon', chat='88')
+    origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='88')
     async with _live(database_url, redis_url) as live:
         h = live.h
         turn = asyncio.create_task(
@@ -768,18 +768,18 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
         [button] = options.actions
         assert (button.label, button.value) == (CANCEL, f'/cancel {run}')
 
-        assert not await h.runs.steer('doraemon', 'other', run, 'not yours')
-        assert await h.runs.steer('doraemon', '88', run, 'keep the API')
+        assert not await h.chats.steer('doraemon', 'other', run, 'not yours')
+        assert await h.chats.steer('doraemon', '88', run, 'keep the API')
         lease = await h.renew(claimed['attempt']['id'], claimed['token'])
         assert [item['text'] for item in lease.json()['steers']] == ['keep the API']
 
-        assert await h.runs.cancel('doraemon', 'other') == 0
-        assert await h.runs.cancel('doraemon', 'other', run) == 0
+        assert await h.chats.cancel('doraemon', 'other') == 0
+        assert await h.chats.cancel('doraemon', 'other', run) == 0
         # NOTE: the button names its run, so another run of the chat keeps going
         bystander = await h.create(executor, origin=('doraemon', '88'))
-        assert await h.runs.cancel('doraemon', '88', run) == 1
-        assert await h.runs.cancel('doraemon', '88', run) == 0
-        assert await h.runs.cancel('doraemon', '88', bystander.id) == 1
+        assert await h.chats.cancel('doraemon', '88', run) == 1
+        assert await h.chats.cancel('doraemon', '88', run) == 0
+        assert await h.chats.cancel('doraemon', '88', bystander.id) == 1
         assert (await h.renew(claimed['attempt']['id'], claimed['token'])).json()[
             'cancelled'
         ]
@@ -791,18 +791,18 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
         )
         stopped = await asyncio.wait_for(turn, 10)
         assert stopped == DelegatedTurn(text=STOPPED, executor=executor)
-        assert not await h.runs.steer('doraemon', '88', run, 'too late')
-        assert await h.runs.cancel('doraemon', '88') == 0
+        assert not await h.chats.steer('doraemon', '88', run, 'too late')
+        assert await h.chats.cancel('doraemon', '88') == 0
 
         # NOTE: cancelled before any runner took it, the turn still stops, not falls back
-        create, created = h.jobs.create, asyncio.Event()
+        create, created = h.service.create, asyncio.Event()
 
-        async def noted(*args: Any, **kwargs: Any) -> tuple[Job, bool]:
+        async def noted(*args: Any, **kwargs: Any) -> tuple[Run, bool]:
             made = await create(*args, **kwargs)
             created.set()
             return made
 
-        monkeypatch.setattr(h.jobs, 'create', noted)
+        monkeypatch.setattr(h.service, 'create', noted)
         waiting = asyncio.create_task(
             h.turns.run(
                 origin,
@@ -815,7 +815,7 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
             ),
         )
         await asyncio.wait_for(created.wait(), 5)
-        assert await h.runs.cancel('doraemon', '88') == 1
+        assert await h.chats.cancel('doraemon', '88') == 1
         assert await asyncio.wait_for(waiting, 10) == DelegatedTurn(text=STOPPED)
 
 
@@ -828,12 +828,12 @@ async def test_a_chat_follows_steers_and_cancels_a_run_its_agent_queued(
     async with _live(database_url, redis_url) as live:
         h = live.h
         scope = TurnScope(actor='u', agent='scout', channel='doraemon', chat='b1')
-        tool = build_jobs(
-            h.jobs,
-            JobsToolConfig(kind='runs', executors=(executor,)),
+        tool = build_runs(
+            h.service,
+            RunsToolConfig(kind='runs', executors=(executor,)),
             scope,
         )
-        queued = await tool.run(JobsParams(action='create', kind='dev', prompt='go'))
+        queued = await tool.run(RunsParams(action='create', kind='dev', prompt='go'))
         run = UUID(queued.split()[2])
         # NOTE: nothing runs yet, so there is nothing to steer or stop by reply
         assert h.notes.sent == []
@@ -863,10 +863,10 @@ async def test_a_chat_follows_steers_and_cancels_a_run_its_agent_queued(
                 ],
             },
         )
-        detail = await tool.run(JobsParams(action='get', id=str(run)))
+        detail = await tool.run(RunsParams(action='get', id=str(run)))
         assert detail.splitlines()[-1] == '  progress {"text": "cloning"}'
 
-        assert await h.runs.steer('doraemon', 'b1', run, 'also lint')
+        assert await h.chats.steer('doraemon', 'b1', run, 'also lint')
         lease = (await h.renew(claimed['attempt']['id'], claimed['token'])).json()
         assert [item['text'] for item in lease['steers']] == ['also lint']
 
@@ -877,7 +877,7 @@ async def test_a_chat_follows_steers_and_cancels_a_run_its_agent_queued(
             f'Working on dev on {executor} (attempt 2). {CONTROLS}'
         )
 
-        assert await h.runs.cancel('doraemon', 'b1', run) == 1
+        assert await h.chats.cancel('doraemon', 'b1', run) == 1
         assert (await h.renew(again['attempt']['id'], again['token'])).json()[
             'cancelled'
         ]
@@ -893,7 +893,7 @@ async def test_cancel_reaches_every_run_of_the_chat_past_the_first_page(
             await h.create(executor, origin=('doraemon', '90'))
         other = await h.create(executor, origin=('doraemon', '91'))
 
-        assert await h.runs.cancel('doraemon', '90') == 105
-        assert await h.runs.cancel('doraemon', '90') == 0
-        assert (await h.job(other.id))[0] == 'queued'
-        assert await h.runs.cancel('doraemon', '91') == 1
+        assert await h.chats.cancel('doraemon', '90') == 105
+        assert await h.chats.cancel('doraemon', '90') == 0
+        assert (await h.state(other.id))[0] == 'queued'
+        assert await h.chats.cancel('doraemon', '91') == 1

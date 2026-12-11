@@ -6,12 +6,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.contracts.channels import ReplyArtifact
-from app.contracts.jobs import (
+from app.contracts.runs import (
     DelegatedTurn,
     DelegatedTurnError,
-    JobOrigin,
     RunFile,
     RunnerUnavailableError,
+    RunOrigin,
     TurnDelegateContract,
 )
 from app.features.agents.config import (
@@ -1053,7 +1053,7 @@ class FakeDelegate(TurnDelegateContract):
     @override
     async def run(
         self,
-        origin: JobOrigin,
+        origin: RunOrigin,
         executors: Sequence[str],
         prompt: str,
         *,
@@ -1106,7 +1106,7 @@ def delegated_handler(
     )
 
 
-async def test_a_job_runtime_agent_answers_through_its_executor() -> None:
+async def test_a_runner_runtime_agent_answers_through_its_executor() -> None:
     store = FakeStore()
     reply = RecordingReply()
     delegate = FakeDelegate(DelegatedTurn(text='done remotely'))
@@ -1115,7 +1115,7 @@ async def test_a_job_runtime_agent_answers_through_its_executor() -> None:
 
     assert delegate.calls == [
         {
-            'origin': JobOrigin(
+            'origin': RunOrigin(
                 agent='scout',
                 actor='user:1',
                 channel='support_bot',
@@ -1137,7 +1137,7 @@ async def test_a_job_runtime_agent_answers_through_its_executor() -> None:
     assert store.maintained == []
 
 
-async def test_a_job_runtime_agent_hands_the_chats_files_to_the_run() -> None:
+async def test_a_runner_runtime_agent_hands_the_chats_files_to_the_run() -> None:
     delegate = FakeDelegate(DelegatedTurn(text='read it'))
     photo = PromptAttachment(
         kind='image',
@@ -1163,7 +1163,7 @@ async def test_a_job_runtime_agent_hands_the_chats_files_to_the_run() -> None:
     assert delegate.calls[0]['prompt'] == 'look\n[image]'
 
 
-async def test_a_job_runtime_agent_resumes_once_the_chat_has_history() -> None:
+async def test_a_runner_runtime_agent_resumes_once_the_chat_has_history() -> None:
     prior = (Message(role='user', segments=(TextSegment(text='earlier'),)),)
     delegate = FakeDelegate(DelegatedTurn(text='again'))
 
@@ -1175,7 +1175,7 @@ async def test_a_job_runtime_agent_resumes_once_the_chat_has_history() -> None:
     assert delegate.calls[0]['resume'] is True
 
 
-async def test_a_job_runtime_turn_that_runs_out_of_time_says_so() -> None:
+async def test_a_runner_runtime_turn_that_runs_out_of_time_says_so() -> None:
     reply = RecordingReply()
     delegate = FakeDelegate(DelegatedTurn(text='', completed=False))
 
@@ -1185,7 +1185,7 @@ async def test_a_job_runtime_turn_that_runs_out_of_time_says_so() -> None:
     assert reply.finished
 
 
-async def test_a_failed_job_runtime_turn_tells_the_person_why() -> None:
+async def test_a_failed_runner_runtime_turn_tells_the_person_why() -> None:
     store = FakeStore()
     reply = RecordingReply()
     delegate = FakeDelegate(DelegatedTurnError('the runner reported: out of quota'))
@@ -1286,7 +1286,7 @@ async def test_an_explicit_default_runtime_answers_with_the_model() -> None:
     assert reply.fragments == ['answer']
 
 
-async def test_a_job_runtime_agent_reads_attachments_as_their_text() -> None:
+async def test_a_runner_runtime_agent_reads_attachments_as_their_text() -> None:
     def attachment(kind: str, hint: str, transcript: str | None) -> PromptAttachment:
         return PromptAttachment.model_validate(
             {

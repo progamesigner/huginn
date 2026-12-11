@@ -1,7 +1,7 @@
 from datetime import timedelta
 from typing import override
 
-from app.contracts.jobs import TurnDelegateContract
+from app.contracts.runs import TurnDelegateContract
 from app.core.config.registry import HuginnConfig
 from app.core.providers.command import CommandProvider
 from app.core.providers.config import ConfigProvider
@@ -73,7 +73,7 @@ def _turns(container: ContainerContract) -> TurnHandler:
         defaults=defaults,
         default_max_completion_tokens=defaults.max_completion_tokens,
         logger=container.resolve(Logger),
-        # NOTE: bound by the jobs feature; without it a runner runtime agent cannot answer
+        # NOTE: bound by the runs feature; without it a runner runtime agent cannot answer
         delegate=container.resolve(TurnDelegateContract)
         if container.bound(TurnDelegateContract)
         else None,

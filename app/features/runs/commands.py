@@ -7,27 +7,27 @@ from uuid import UUID
 
 from lib.command import Argument, Option, Typer, echo, resolve
 
-from .contracts import JobServiceContract
-from .entities import ADMIN, Job, JobNotify, JobSpec, JobStatus
+from .contracts import RunServiceContract
+from .entities import ADMIN, Run, RunNotify, RunSpec, RunStatus
 
 cli = Typer(no_args_is_help=True, help='Queue work for Sleipnir runners.')
 
-_NOTIFY = get_args(JobNotify.__value__)
+_NOTIFY = get_args(RunNotify.__value__)
 
 
-def _line(job: Job) -> str:
+def _line(run: Run) -> str:
     origin = (
-        f'{job.origin_channel}:{job.origin_chat or "-"}' if job.origin_channel else '-'
+        f'{run.origin_channel}:{run.origin_chat or "-"}' if run.origin_channel else '-'
     )
     return (
-        f'{job.id} {job.kind} {job.status} attempt={job.attempt}/{job.max_attempts}'
-        f' by={job.created_by} origin={origin} {job.error or ""}'
+        f'{run.id} {run.kind} {run.status} attempt={run.attempt}/{run.max_attempts}'
+        f' by={run.created_by} origin={origin} {run.error or ""}'
     ).rstrip()
 
 
 @cli.command('create')
 def create(
-    kind: Annotated[str, Argument(help='What the job is, e.g. dream or test.')],
+    kind: Annotated[str, Argument(help='What the run is, e.g. dream or test.')],
     executor: Annotated[
         list[str],
         Option(
@@ -46,7 +46,7 @@ def create(
     ] = '{}',
     origin: Annotated[
         str | None,
-        Option('--origin', help='channel:chat the job belongs to and reports to.'),
+        Option('--origin', help='channel:chat the run belongs to and reports to.'),
     ] = None,
     notify: Annotated[
         str,
@@ -54,7 +54,7 @@ def create(
     ] = 'failure',
     timeout: Annotated[
         int,
-        Option('--timeout', help='Seconds the job may run.'),
+        Option('--timeout', help='Seconds the run may run.'),
     ] = 1800,
     attempts: Annotated[int, Option('--attempts', help='Claims allowed in total.')] = 2,
     priority: Annotated[int, Option('--priority', help='Higher runs first.')] = 0,
@@ -82,10 +82,10 @@ def create(
             raise SystemExit('--origin must be channel:chat')
         where = (channel, chat)
 
-    job, created = asyncio.run(
-        resolve(JobServiceContract).create(
+    run, created = asyncio.run(
+        resolve(RunServiceContract).create(
             ADMIN,
-            JobSpec(
+            RunSpec(
                 kind=kind,
                 executors=tuple(executor),
                 payload=body,
@@ -96,37 +96,37 @@ def create(
                 expires_after=timedelta(seconds=expires) if expires else None,
                 idempotency_key=key,
                 origin=where,
-                notify=cast(JobNotify, notify),
+                notify=cast(RunNotify, notify),
             ),
         ),
     )
-    echo(f'{job.id} {job.status}{"" if created else " (already queued by this key)"}')
+    echo(f'{run.id} {run.status}{"" if created else " (already queued by this key)"}')
 
 
 @cli.command('list')
-def list_jobs(
+def list_runs(
     status: Annotated[
         list[str] | None,
         Option('--status', '-s', help='Only these statuses; repeat for more.'),
     ] = None,
     kind: Annotated[str | None, Option('--kind', help='Only this kind.')] = None,
-    limit: Annotated[int, Option('--limit', help='How many recent jobs.')] = 20,
+    limit: Annotated[int, Option('--limit', help='How many recent runs.')] = 20,
 ) -> None:
     page = asyncio.run(
-        resolve(JobServiceContract).list(
+        resolve(RunServiceContract).list(
             ADMIN,
-            statuses=cast(list[JobStatus], status or []),
+            statuses=cast(list[RunStatus], status or []),
             kind=kind,
             limit=limit,
         ),
     )
-    for job in page.runs:
-        echo(_line(job))
+    for run in page.runs:
+        echo(_line(run))
 
 
 @cli.command('get')
-def get(job: Annotated[UUID, Argument(help='The job id.')]) -> None:
-    detail = asyncio.run(resolve(JobServiceContract).get(ADMIN, job))
+def get(run: Annotated[UUID, Argument(help='The run id.')]) -> None:
+    detail = asyncio.run(resolve(RunServiceContract).get(ADMIN, run))
     echo(_line(detail.run))
     for attempt in detail.attempts:
         echo(
@@ -138,6 +138,6 @@ def get(job: Annotated[UUID, Argument(help='The job id.')]) -> None:
 
 
 @cli.command('cancel')
-def cancel(job: Annotated[UUID, Argument(help='The job id.')]) -> None:
-    done = asyncio.run(resolve(JobServiceContract).cancel(ADMIN, job))
+def cancel(run: Annotated[UUID, Argument(help='The run id.')]) -> None:
+    done = asyncio.run(resolve(RunServiceContract).cancel(ADMIN, run))
     echo(f'{done.id} {done.status}')

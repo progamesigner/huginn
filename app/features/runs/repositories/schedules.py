@@ -5,11 +5,11 @@ from uuid import UUID
 from sqlalchemy import Text, column, delete, insert, or_, select, table, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.contracts.jobs import JobOrigin
-from app.features.jobs.entities import JobScope, Schedule, ScheduleSpec
-from app.features.jobs.exceptions import JobNotFoundError
-from app.features.jobs.repositories.repository import upsert_conversation
-from app.features.jobs.sources.sqlalchemy import TriggerScheduleRecord
+from app.contracts.runs import RunOrigin
+from app.features.runs.entities import RunScope, Schedule, ScheduleSpec
+from app.features.runs.exceptions import RunNotFoundError
+from app.features.runs.repositories.repository import upsert_conversation
+from app.features.runs.sources.sqlalchemy import TriggerScheduleRecord
 from lib.database import GUID
 from lib.guid import GUIDContract
 
@@ -30,7 +30,7 @@ def _to_schedule(
     origin = (
         None
         if record.origin_scope is None
-        else JobOrigin.model_validate(record.origin_scope, strict=False)
+        else RunOrigin.model_validate(record.origin_scope, strict=False)
     )
     return Schedule(
         id=record.id,
@@ -54,7 +54,7 @@ class ScheduleRepository:
         self.session = session
         self.guid = guid
 
-    async def for_conversation(self, scope: JobScope) -> list[Schedule]:
+    async def for_conversation(self, scope: RunScope) -> list[Schedule]:
         if scope.channel is None or scope.chat is None:
             return []
         rows = await self.session.execute(
@@ -78,13 +78,13 @@ class ScheduleRepository:
 
     async def save(
         self,
-        scope: JobScope,
+        scope: RunScope,
         spec: ScheduleSpec,
         due: datetime,
         id: UUID | None,
     ) -> Schedule:
         if scope.channel is None or scope.chat is None:
-            raise JobNotFoundError('Schedule requires a conversation.')
+            raise RunNotFoundError('Schedule requires a conversation.')
         conversation_id = await upsert_conversation(
             self.session,
             self.guid,
@@ -133,14 +133,14 @@ class ScheduleRepository:
             )
         saved = await self.session.scalar(statement.returning(TriggerScheduleRecord))
         if saved is None:
-            raise JobNotFoundError(
+            raise RunNotFoundError(
                 f'Schedule {id} does not exist in this conversation.',
             )
         return _to_schedule(saved, scope.channel, scope.chat)
 
-    async def delete(self, scope: JobScope, id: UUID) -> None:
+    async def delete(self, scope: RunScope, id: UUID) -> None:
         if scope.channel is None or scope.chat is None:
-            raise JobNotFoundError(
+            raise RunNotFoundError(
                 f'Schedule {id} does not exist in this conversation.',
             )
         conversation_id = await self.session.scalar(
@@ -150,7 +150,7 @@ class ScheduleRepository:
             ),
         )
         if conversation_id is None:
-            raise JobNotFoundError(
+            raise RunNotFoundError(
                 f'Schedule {id} does not exist in this conversation.',
             )
         removed = await self.session.scalar(
@@ -162,7 +162,7 @@ class ScheduleRepository:
             .returning(TriggerScheduleRecord.id),
         )
         if removed is None:
-            raise JobNotFoundError(
+            raise RunNotFoundError(
                 f'Schedule {id} does not exist in this conversation.',
             )
 

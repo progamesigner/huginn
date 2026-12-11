@@ -1,6 +1,6 @@
 from typing import override
 
-from app.contracts.jobs import RunStreamContract
+from app.contracts.runs import RunStreamContract
 from app.core.config.registry import HuginnConfig
 from app.core.providers.guid import GUIDProvider
 from app.core.providers.redis import RedisProvider

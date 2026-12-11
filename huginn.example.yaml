@@ -76,7 +76,7 @@ tools:
         env: FELO_API_KEY
   runs:
     kind: runs
-    # Where this agent may queue work; see "Jobs for runners" in the README.
+    # Where this agent may queue work; see "Runs for runners" in the README.
     executors:
     - dev-codex
   schedules:
@@ -225,7 +225,7 @@ agents:
       You are concierge. Greet the user and hand off to scout for
       research questions; answer simple questions yourself.
 
-  # runtime runner: every turn runs as a job on the runner serving the executor,
+  # runtime runner: every turn is a run on the runner serving the executor,
   # with this agent's mcp entries lent to it. Omitted, runtime is kind: default.
   dev:
     description: Works in repositories on the runner machine.
@@ -243,7 +243,7 @@ agents:
       bind:
         user: handle
 
-# Runners that claim queued jobs; see "Jobs for runners" in the README.
+# Runners that claim queued runs; see "Runs for runners" in the README.
 runners:
   workstation:
     token:
@@ -261,7 +261,7 @@ api_keys:
     - scout
     - concierge
     agent: scout
-    jobs:
+    runs:
       executors:
       - dev-codex
 

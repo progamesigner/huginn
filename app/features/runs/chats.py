@@ -2,17 +2,17 @@ from collections.abc import Callable
 from typing import override
 from uuid import UUID
 
-from app.contracts.jobs import RunControlContract
+from app.contracts.runs import RunControlContract
 
-from .contracts import JobServiceContract
-from .entities import JobScope
-from .exceptions import JobConflictError, JobNotFoundError
+from .contracts import RunServiceContract
+from .entities import RunScope
+from .exceptions import RunConflictError, RunNotFoundError
 
 
 class ChatRuns(RunControlContract):
-    service: Callable[[], JobServiceContract]
+    service: Callable[[], RunServiceContract]
 
-    def __init__(self, service: Callable[[], JobServiceContract]) -> None:
+    def __init__(self, service: Callable[[], RunServiceContract]) -> None:
         self.service = service
 
     @override
@@ -25,7 +25,7 @@ class ChatRuns(RunControlContract):
                     'queued',
                     'running',
                 }
-            except JobNotFoundError:
+            except RunNotFoundError:
                 return 0
             return await _cancel(service, scope, run) if live else 0
         cancelled, cursor = 0, None
@@ -46,22 +46,22 @@ class ChatRuns(RunControlContract):
     async def steer(self, channel: str, chat: str, run: UUID, text: str) -> bool:
         try:
             await self.service().steer(_scope(channel, chat), run, text)
-        except JobNotFoundError, JobConflictError:
+        except RunNotFoundError, RunConflictError:
             return False
         return True
 
 
-async def _cancel(service: JobServiceContract, scope: JobScope, run: UUID) -> int:
+async def _cancel(service: RunServiceContract, scope: RunScope, run: UUID) -> int:
     try:
         await service.cancel(scope, run)
-    except JobNotFoundError, JobConflictError:
+    except RunNotFoundError, RunConflictError:
         return 0
     return 1
 
 
-def _scope(channel: str, chat: str) -> JobScope:
+def _scope(channel: str, chat: str) -> RunScope:
     # NOTE: no executors: the chat reads, cancels and steers but queues nothing here
-    return JobScope(
+    return RunScope(
         creator=f'chat:{channel}',
         executors=frozenset(),
         channel=channel,

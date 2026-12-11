@@ -2,9 +2,9 @@ from typing import override
 
 from app.features.channels.providers import ChannelEndpointProvider
 from app.features.conversations.providers import ConversationEndpointProvider
-from app.features.jobs.providers import JobEndpointProvider
 from app.features.messages.providers import MessageEndpointProvider
 from app.features.probes.providers import ProbesEndpointProvider
+from app.features.runs.providers import RunEndpointProvider
 from app.features.triggers.providers import TriggerEndpointProvider
 from lib.container import ContainerContract, ProviderContract
 
@@ -15,7 +15,7 @@ class HuginnEndpointProvider(ProviderContract):
     dependencies = (
         ChannelEndpointProvider,
         ConversationEndpointProvider,
-        JobEndpointProvider,
+        RunEndpointProvider,
         MessageEndpointProvider,
         ProbesEndpointProvider,
         TelegramEndpointProvider,

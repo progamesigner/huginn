@@ -134,8 +134,7 @@ class InboundMessage(BaseModel):
     private: bool = False
     reply_to: str | None = None
     reply_text: str | None = None
-    # NOTE: a button press's vendor id; the press is answered rather than reacted to
-    pressed: str | None = None
+    callback_query_id: str | None = None
 
 
 class ChannelMessageHandlerContract(ABC):

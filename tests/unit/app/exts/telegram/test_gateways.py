@@ -777,7 +777,7 @@ async def test_acknowledge_answers_a_button_press_instead_of_reacting(
     reacted = http.post(f'{_BASE_URL}/setMessageReaction').mock(
         return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
     )
-    pressed = make_message().model_copy(update={'pressed': 'q1'})
+    pressed = make_message().model_copy(update={'callback_query_id': 'q1'})
 
     # NOTE: an unanswered press keeps its button spinning; the message is the bot's own
     await make_gateway(http, FakeClock()).acknowledge(pressed)

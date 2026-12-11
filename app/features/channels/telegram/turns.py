@@ -10,7 +10,7 @@ from app.contracts.channels import (
     InboundCommand,
     InboundMessage,
 )
-from app.contracts.jobs import ANCHOR, RunControlContract
+from app.contracts.runs import ANCHOR, RunControlContract
 from app.features.agents.contracts import (
     ScopedCommandsServiceContract,
     TurnServiceContract,

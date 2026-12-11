@@ -4,12 +4,12 @@ from datetime import timedelta
 from typing import override
 from uuid import UUID
 
-from app.contracts.jobs import (
+from app.contracts.runs import (
     DelegatedTurn,
     DelegatedTurnError,
-    JobOrigin,
     RunFile,
     RunnerUnavailableError,
+    RunOrigin,
     TurnDelegateContract,
 )
 from app.features.blobs.contracts import BlobServiceContract
@@ -18,10 +18,10 @@ from lib.guid import GUIDContract
 from lib.observability import Logger
 from lib.temporal import ClockContract
 
-from .contracts import JobServiceContract
+from .contracts import RunServiceContract
 from .cooldowns import ExecutorCooldowns
-from .entities import JobScope, JobSpec
-from .repositories import JobRepository
+from .entities import RunScope, RunSpec
+from .repositories import RunRepository
 from .services import blob_kind
 
 KIND = 'turn'
@@ -39,7 +39,7 @@ class TurnDelegate(TurnDelegateContract):
     first executor's, for runners that serve only one.
     """
 
-    service: Callable[[], JobServiceContract]
+    service: Callable[[], RunServiceContract]
     database: DatabaseContract
     guid: GUIDContract
     clock: ClockContract
@@ -50,7 +50,7 @@ class TurnDelegate(TurnDelegateContract):
 
     def __init__(
         self,
-        service: Callable[[], JobServiceContract],
+        service: Callable[[], RunServiceContract],
         database: DatabaseContract,
         guid: GUIDContract,
         clock: ClockContract,
@@ -65,14 +65,14 @@ class TurnDelegate(TurnDelegateContract):
         self.guid = guid
         self.clock = clock
         self.cooldowns = cooldowns
-        self.logger = logger.bind(component='jobs')
+        self.logger = logger.bind(component='runs')
         self.blobs = blobs
         self.retention = retention
 
     @override
     async def run(
         self,
-        origin: JobOrigin,
+        origin: RunOrigin,
         executors: Sequence[str],
         prompt: str,
         *,
@@ -88,7 +88,7 @@ class TurnDelegate(TurnDelegateContract):
         sessions = dict[str, str | None]()
         if resume:
             async with self.database.session() as transaction:
-                repository = JobRepository(transaction, self.guid)
+                repository = RunRepository(transaction, self.guid)
                 for executor in executors:
                     sessions[executor] = await repository.last_session(
                         creator,
@@ -98,7 +98,7 @@ class TurnDelegate(TurnDelegateContract):
                     )
 
         # NOTE: the executor comes from the agent's config, not from a model
-        scope = JobScope(
+        scope = RunScope(
             creator=creator,
             executors=None,
             channel=origin.channel,
@@ -106,9 +106,9 @@ class TurnDelegate(TurnDelegateContract):
         )
         window = timedelta(seconds=claim_timeout_s) * len(executors) + CLAIM_GRACE
         service = self.service()
-        job, _ = await service.create(
+        run, _ = await service.create(
             scope,
-            JobSpec(
+            RunSpec(
                 kind=KIND,
                 executors=tuple(executors),
                 payload={
@@ -129,11 +129,11 @@ class TurnDelegate(TurnDelegateContract):
                 notify='none',
             ),
         )
-        detail = await service.get(scope, job.id, wait=timeout_s)
+        detail = await service.get(scope, run.id, wait=timeout_s)
         done = detail.run
         executor = detail.attempts[-1].executor if detail.attempts else None
         if done.finished_at is None:
-            await service.cancel(scope, job.id)
+            await service.cancel(scope, run.id)
             return DelegatedTurn(text='', completed=False, executor=executor)
         if done.status == 'succeeded':
             return DelegatedTurn(text=_text(done.output), executor=executor)
@@ -143,11 +143,11 @@ class TurnDelegate(TurnDelegateContract):
         if not detail.attempts:
             raise RunnerUnavailableError(done.error or 'no runner claimed the turn')
         await self._usable(executors)
-        raise DelegatedTurnError(done.error or f'the job ended {done.status}')
+        raise DelegatedTurnError(done.error or f'the run ended {done.status}')
 
     async def _keep(
         self,
-        origin: JobOrigin,
+        origin: RunOrigin,
         files: Sequence[RunFile],
     ) -> tuple[UUID, ...]:
         """Store the chat's files where the run may read them, as the chat's own."""

@@ -3,13 +3,13 @@ from app.core.config.exceptions import ConfigError
 from app.core.exceptions import AppError
 
 
-class JobError(Exception):
+class RunError(Exception):
     pass
 
 
-class JobNotFoundError(AppError):
+class RunNotFoundError(AppError):
     status = 404
-    code = Code.JOB_NOT_FOUND
+    code = Code.RUN_NOT_FOUND
 
 
 class ForbiddenExecutorError(AppError):
@@ -17,9 +17,9 @@ class ForbiddenExecutorError(AppError):
     code = Code.FORBIDDEN_EXECUTOR
 
 
-class JobConflictError(AppError):
+class RunConflictError(AppError):
     status = 409
-    code = Code.JOB_CONFLICT
+    code = Code.RUN_CONFLICT
 
 
 class AttemptConflictError(AppError):
@@ -27,12 +27,12 @@ class AttemptConflictError(AppError):
     code = Code.ATTEMPT_CONFLICT
 
 
-class InvalidJobError(AppError):
+class InvalidRunError(AppError):
     status = 400
     code = Code.INVALID_JOB
 
 
-class ForbiddenJobsError(AppError):
+class ForbiddenRunsError(AppError):
     status = 403
     code = Code.FORBIDDEN_JOBS
 

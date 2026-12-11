@@ -158,7 +158,7 @@ def _pressed(
         text=data,
         command=InboundCommand(name=name, args=args.strip()),
         user=str(query.from_.id),
-        pressed=query.id,
+        callback_query_id=query.id,
     )
 
 

@@ -6,7 +6,7 @@ from app.contracts.channels import (
     ChannelMessageHandlerContract,
     ChannelNotifierContract,
 )
-from app.contracts.jobs import RunControlContract
+from app.contracts.runs import RunControlContract
 from app.core.config.registry import HuginnConfig
 from app.core.providers.command import CommandProvider
 from app.core.providers.config import ConfigProvider

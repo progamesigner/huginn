@@ -16,7 +16,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.records import AppRecord, TimestampRecordMixin
-from app.features.jobs.entities import JOB_NOTIFY
+from app.features.runs.entities import RUN_NOTIFY
 from lib.database import Timestamp
 
 _SCHEDULE_STATUSES = ('active', 'cancelled', 'completed', 'paused')
@@ -142,7 +142,7 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
         ),
         CheckConstraint(column('status').in_(_RUN_STATUSES), name='status_known'),
         CheckConstraint(
-            column('notify_policy').in_(JOB_NOTIFY),
+            column('notify_policy').in_(RUN_NOTIFY),
             name='notify_policy_known',
         ),
         CheckConstraint('depth >= 0 AND depth <= 5', name='depth_bounds'),

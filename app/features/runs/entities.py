@@ -4,12 +4,12 @@ from uuid import UUID
 
 from pydantic import Field, JsonValue
 
-from app.contracts.jobs import JobOrigin
+from app.contracts.runs import RunOrigin
 from app.core.schema import AppEntity, AppValue
 from app.features.blobs.entities import BlobKind
 
-type JobStatus = Literal['queued', 'running', 'succeeded', 'failed', 'cancelled']
-JOB_STATUSES = (
+type RunStatus = Literal['queued', 'running', 'succeeded', 'failed', 'cancelled']
+RUN_STATUSES = (
     'queued',
     'running',
     'succeeded',
@@ -33,9 +33,9 @@ SESSION_MODES = ('shared', 'isolated')
 # NOTE: a failure that rests its executor; other failures say nothing about the account
 type FailureReason = Literal['rate_limited']
 
-# NOTE: what the origin chat hears when a job ends; success is quiet unless asked
-type JobNotify = Literal['none', 'failure', 'finish']
-JOB_NOTIFY = ('none', 'failure', 'finish')
+# NOTE: what the origin chat hears when a run ends; success is quiet unless asked
+type RunNotify = Literal['none', 'failure', 'finish']
+RUN_NOTIFY = ('none', 'failure', 'finish')
 
 
 # NOTE: a file the run may read; the runner fetches the bytes with its attempt token
@@ -56,7 +56,7 @@ class Artifact(AppEntity):
     url: Annotated[str, Field()]
 
 
-class Job(AppEntity):
+class Run(AppEntity):
     id: Annotated[UUID, Field()]
     kind: Annotated[str, Field()]
     executors: Annotated[tuple[str, ...], Field()]
@@ -64,8 +64,8 @@ class Job(AppEntity):
     priority: Annotated[int, Field()] = 0
     timeout_s: Annotated[int, Field()]
     claim_timeout_s: Annotated[int, Field()] = 45
-    # NOTE: a cancelled job keeps its running attempt until the runner reports
-    status: Annotated[JobStatus, Field()]
+    # NOTE: a cancelled run keeps its running attempt until the runner reports
+    status: Annotated[RunStatus, Field()]
     attempt: Annotated[int, Field()] = 0
     max_attempts: Annotated[int, Field()]
     not_before: Annotated[datetime, Field()]
@@ -74,9 +74,9 @@ class Job(AppEntity):
     created_by: Annotated[str, Field()]
     origin_channel: Annotated[str | None, Field()] = None
     origin_chat: Annotated[str | None, Field()] = None
-    # NOTE: set only by an agent's jobs tool; the job borrows that agent's MCP tools
-    origin_scope: Annotated[JobOrigin | None, Field()] = None
-    notify: Annotated[JobNotify, Field()] = 'failure'
+    # NOTE: set only by an agent's runs tool; the run borrows that agent's MCP tools
+    origin_scope: Annotated[RunOrigin | None, Field()] = None
+    notify: Annotated[RunNotify, Field()] = 'failure'
     session_mode: Annotated[SessionMode, Field()] = 'shared'
     # NOTE: the runner picks a worktree or directory by it; Huginn never reads it
     workspace_key: Annotated[str, Field()] = ''
@@ -102,20 +102,20 @@ class Attempt(AppEntity):
     finished_at: Annotated[datetime | None, Field()] = None
 
 
-class JobDetail(AppEntity):
-    run: Annotated[Job, Field()]
+class RunDetail(AppEntity):
+    run: Annotated[Run, Field()]
     attempts: Annotated[tuple[Attempt, ...], Field()]
 
 
-class JobPage(AppEntity):
-    runs: Annotated[tuple[Job, ...], Field()]
+class RunPage(AppEntity):
+    runs: Annotated[tuple[Run, ...], Field()]
     # NOTE: opaque; pass it back as `cursor` for the next page, absent on the last one
     next_cursor: Annotated[str | None, Field()] = None
 
 
 class ClaimedAttempt(AppEntity):
     attempt: Annotated[Attempt, Field()]
-    run: Annotated[Job, Field()]
+    run: Annotated[Run, Field()]
     # NOTE: shown once; only its hash is stored, and it dies with the attempt
     token: Annotated[str, Field()]
 
@@ -159,10 +159,10 @@ class Published(AppEntity):
 
 class Outcome(AppEntity):
     attempt: Annotated[AttemptStatus, Field()]
-    run: Annotated[JobStatus, Field()]
+    run: Annotated[RunStatus, Field()]
 
 
-class JobScope(AppValue):
+class RunScope(AppValue):
     creator: Annotated[str, Field()]
     # NOTE: None means any executor (the CLI); empty means read and cancel only
     executors: Annotated[frozenset[str] | None, Field()]
@@ -175,10 +175,10 @@ class JobScope(AppValue):
         return self.channel is None and self.channel_prefix is None
 
 
-ADMIN = JobScope(creator='cli', executors=None)
+ADMIN = RunScope(creator='cli', executors=None)
 
 
-class JobSpec(AppValue):
+class RunSpec(AppValue):
     kind: Annotated[str, Field()]
     executors: Annotated[tuple[str, ...], Field()]
     payload: Annotated[JsonValue, Field()]
@@ -190,8 +190,8 @@ class JobSpec(AppValue):
     expires_after: Annotated[timedelta | None, Field()] = timedelta(days=1)
     idempotency_key: Annotated[str | None, Field()] = None
     origin: Annotated[tuple[str, str | None] | None, Field()] = None
-    origin_scope: Annotated[JobOrigin | None, Field()] = None
-    notify: Annotated[JobNotify, Field()] = 'failure'
+    origin_scope: Annotated[RunOrigin | None, Field()] = None
+    notify: Annotated[RunNotify, Field()] = 'failure'
     session_mode: Annotated[SessionMode, Field()] = 'shared'
     inputs: Annotated[tuple[UUID, ...], Field()] = ()
 
@@ -201,9 +201,9 @@ class ScheduleSpec(AppValue):
     timezone: Annotated[str, Field()]
     prompt: Annotated[str, Field()]
     kind: Annotated[str, Field()] = 'turn'
-    # NOTE: None schedules a native agent turn; an executor name schedules a runner job
+    # NOTE: None schedules a native agent turn; an executor name schedules a runner run
     executor: Annotated[str | None, Field()] = None
-    origin_scope: Annotated[JobOrigin | None, Field()] = None
+    origin_scope: Annotated[RunOrigin | None, Field()] = None
     timeout_s: Annotated[int, Field()] = 1800
     max_attempts: Annotated[int, Field()] = 2
 
@@ -219,6 +219,6 @@ class Schedule(AppEntity):
     executor: Annotated[str | None, Field()] = None
     kind: Annotated[str, Field()]
     prompt: Annotated[str, Field()]
-    origin_scope: Annotated[JobOrigin | None, Field()] = None
+    origin_scope: Annotated[RunOrigin | None, Field()] = None
     timeout_s: Annotated[int, Field()]
     max_attempts: Annotated[int, Field()]

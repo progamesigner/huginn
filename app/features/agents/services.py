@@ -8,12 +8,12 @@ from uuid import uuid4
 from structlog.contextvars import bound_contextvars, get_contextvars
 
 from app.contracts.channels import ChannelReplyContract, ReplyArtifact, ToolPhase
-from app.contracts.jobs import (
+from app.contracts.runs import (
     DelegatedTurn,
     DelegatedTurnError,
-    JobOrigin,
     RunFile,
     RunnerUnavailableError,
+    RunOrigin,
     TurnDelegateContract,
 )
 from lib.llm import (
@@ -744,7 +744,7 @@ class TurnHandler(TurnServiceContract):
         history = await self.store.history(request.channel, request.chat)
         try:
             output = await self.delegate.run(
-                JobOrigin(
+                RunOrigin(
                     agent=scope.agent,
                     actor=scope.actor,
                     channel=scope.channel,

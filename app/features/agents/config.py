@@ -6,7 +6,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, Field, JsonValue, RootModel, model_validator
 
 from app.contracts.auth import RouterEngine
-from app.contracts.jobs import Executor
+from app.contracts.runs import Executor
 from app.core.config.providers import decision_providers, llm_providers
 from app.core.config.registry import HuginnConfig, SectionSpec
 from app.core.config.schema import ConfigValue

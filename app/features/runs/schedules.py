@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from typing import override
 from uuid import UUID
 
-from app.contracts.jobs import JobOrigin, ScheduledTurnContract
+from app.contracts.runs import RunOrigin, ScheduledTurnContract
 from app.core.config.registry import HuginnConfig
 from app.core.recurrence import coerce_rrule, next_occurrence
 from lib.database import DatabaseContract
@@ -15,11 +15,11 @@ from lib.temporal import ClockContract
 
 from .config import RUNNERS
 from .contracts import ScheduleServiceContract
-from .entities import JobScope, JobSpec, Schedule, ScheduleSpec
-from .exceptions import InvalidJobError
-from .repositories import JobRepository
+from .entities import RunScope, RunSpec, Schedule, ScheduleSpec
+from .exceptions import InvalidRunError
+from .repositories import RunRepository
 from .repositories.schedules import ScheduleRepository
-from .services import check_job
+from .services import check_run
 
 # NOTE: schedules overdue past this window are skipped so downtime never triggers catch-up runs
 MISSED_GRACE = timedelta(minutes=5)
@@ -35,15 +35,15 @@ def next_run(
     try:
         candidate = next_occurrence(expr, timezone, after, dtstart=dtstart)
     except ValueError as error:
-        raise InvalidJobError(str(error)) from error
+        raise InvalidRunError(str(error)) from error
     if candidate is None:
-        raise InvalidJobError(
+        raise InvalidRunError(
             f'Schedule has no upcoming occurrences: {expr!r} in {timezone!r}',
         )
     return candidate
 
 
-def _agent_name(creator: str, origin: JobOrigin | None) -> str | None:
+def _agent_name(creator: str, origin: RunOrigin | None) -> str | None:
     if origin is not None:
         return origin.agent
     if creator.startswith('agent:'):
@@ -58,7 +58,7 @@ class _PendingTurn:
     channel: str
     chat: str
     prompt: str
-    origin: JobOrigin | None
+    origin: RunOrigin | None
 
 
 class ScheduleService(ScheduleServiceContract):
@@ -111,30 +111,30 @@ class ScheduleService(ScheduleServiceContract):
                 )
 
     @override
-    async def for_conversation(self, scope: JobScope) -> list[Schedule]:
+    async def for_conversation(self, scope: RunScope) -> list[Schedule]:
         async with self.database.session() as session:
             return await ScheduleRepository(session, self.guid).for_conversation(scope)
 
     @override
     async def save(
         self,
-        scope: JobScope,
+        scope: RunScope,
         spec: ScheduleSpec,
         id: UUID | None = None,
     ) -> Schedule:
         if not scope.channel or not scope.chat or not spec.prompt.strip():
-            raise InvalidJobError('A schedule needs a conversation and a prompt.')
+            raise InvalidRunError('A schedule needs a conversation and a prompt.')
         if spec.executor is not None:
-            check_job(self.config, scope, spec.kind, (spec.executor,))
+            check_run(self.config, scope, spec.kind, (spec.executor,))
         else:
             agent = _agent_name(scope.creator, spec.origin_scope)
             runner = self.turns()
             if agent is None or (runner is not None and not runner.accepts(agent)):
-                raise InvalidJobError('A native schedule needs a configured agent.')
+                raise InvalidRunError('A native schedule needs a configured agent.')
         try:
             normalized = coerce_rrule(spec.rrule)
         except ValueError as error:
-            raise InvalidJobError(str(error)) from error
+            raise InvalidRunError(str(error)) from error
         due = next_run(normalized, spec.timezone, self.clock.now())
         canonical = spec.model_copy(update={'rrule': normalized})
         async with self.database.transaction() as session:
@@ -146,7 +146,7 @@ class ScheduleService(ScheduleServiceContract):
             )
 
     @override
-    async def delete(self, scope: JobScope, id: UUID) -> None:
+    async def delete(self, scope: RunScope, id: UUID) -> None:
         async with self.database.transaction() as session:
             await ScheduleRepository(session, self.guid).delete(scope, id)
 
@@ -161,7 +161,7 @@ class ScheduleService(ScheduleServiceContract):
         pending_turns = list[_PendingTurn]()
         async with self.database.transaction() as session:
             due = await ScheduleRepository(session, self.guid).due(now, executors)
-            jobs = JobRepository(session, self.guid)
+            runs = RunRepository(session, self.guid)
             for record, channel, chat in due:
                 due_at = record.next_run_at or now
                 following = next_occurrence(
@@ -190,10 +190,10 @@ class ScheduleService(ScheduleServiceContract):
                 origin = (
                     None
                     if record.origin_scope is None
-                    else JobOrigin.model_validate(record.origin_scope, strict=False)
+                    else RunOrigin.model_validate(record.origin_scope, strict=False)
                 )
                 if record.executor is not None:
-                    spec = JobSpec(
+                    spec = RunSpec(
                         kind=record.kind,
                         executors=(record.executor,),
                         payload={'prompt': record.prompt},
@@ -204,7 +204,7 @@ class ScheduleService(ScheduleServiceContract):
                         notify='finish',
                         idempotency_key=f'schedule:{record.id}:{due_at.isoformat()}',
                     )
-                    await jobs.create(
+                    await runs.create(
                         spec,
                         f'agent:{record.agent}',
                         now + timedelta(days=1),

@@ -9,15 +9,15 @@ from lib.observability import Logger
 from lib.redis import RedisContract, RedisLock
 
 from .config import RUNNERS
-from .contracts import JobServiceContract, ScheduleServiceContract
+from .contracts import RunServiceContract, ScheduleServiceContract
 from .repositories.repository import CHANNEL
 from .services import POLL, Signals
 
 SWEEP = 15.0
 
 
-class JobSupervisor:
-    service: Callable[[], JobServiceContract]
+class RunSupervisor:
+    service: Callable[[], RunServiceContract]
     schedules: Callable[[], ScheduleServiceContract]
     redis: Callable[[], RedisContract]
     database: Callable[[], DatabaseContract]
@@ -30,7 +30,7 @@ class JobSupervisor:
     # NOTE: resolved lazily, so an app with no runners or schedules starts without a database
     def __init__(
         self,
-        service: Callable[[], JobServiceContract],
+        service: Callable[[], RunServiceContract],
         schedules: Callable[[], ScheduleServiceContract],
         redis: Callable[[], RedisContract],
         database: Callable[[], DatabaseContract],
@@ -87,7 +87,7 @@ class JobSupervisor:
                         if 'finished' in payloads:
                             self.signals.finished.fire()
             except Exception:
-                self.logger.exception('Job listener lost its connection; retrying')
+                self.logger.exception('Run listener lost its connection; retrying')
             await asyncio.sleep(POLL)
 
     async def _sweep(self) -> None:
@@ -95,7 +95,7 @@ class JobSupervisor:
             try:
                 await self.service().sweep()
             except Exception:
-                self.logger.exception('Job sweep failed')
+                self.logger.exception('Run sweep failed')
             await asyncio.sleep(SWEEP)
 
     async def _dispatch(self) -> None:

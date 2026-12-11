@@ -5,7 +5,7 @@ from typing import override
 
 from pydantic import JsonValue
 
-from app.contracts.jobs import JobOrigin, WorkerTool, WorkerToolsContract
+from app.contracts.runs import RunOrigin, WorkerTool, WorkerToolsContract
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AGENTS
 from app.features.agents.contracts import Tool, ToolSource
@@ -14,19 +14,19 @@ from app.features.agents.entities import TurnScope
 from .bridge import MCPTool
 from .exceptions import UnknownWorkerToolError
 
-# NOTE: a job calls tools in bursts; listing every server on each call is wasted work
+# NOTE: a run calls tools in bursts; listing every server on each call is wasted work
 TOOLS_TTL = 60.0
 # NOTE: built-in tools that act on the chat or its runs and need no live turn to work
 LENT = frozenset({'reply_segment', 'react', 'schedules', 'runs', 'create_callback'})
 
 
 class WorkerTools(WorkerToolsContract):
-    """The agent's own tools for a job it queued, built exactly as for its turns."""
+    """The agent's own tools for a run it queued, built exactly as for its turns."""
 
     sources: Callable[[], Sequence[ToolSource]]
     config: Callable[[], HuginnConfig]
     clock: Callable[[], float]
-    cache: dict[JobOrigin, tuple[float, dict[str, Tool]]]
+    cache: dict[RunOrigin, tuple[float, dict[str, Tool]]]
 
     def __init__(
         self,
@@ -40,7 +40,7 @@ class WorkerTools(WorkerToolsContract):
         self.clock = clock
         self.cache = {}
 
-    async def _tools(self, origin: JobOrigin) -> dict[str, Tool]:
+    async def _tools(self, origin: RunOrigin) -> dict[str, Tool]:
         now = self.clock()
         self.cache = {
             key: entry
@@ -53,7 +53,7 @@ class WorkerTools(WorkerToolsContract):
         self.cache[origin] = (now, tools)
         return tools
 
-    async def _collect(self, origin: JobOrigin) -> dict[str, Tool]:
+    async def _collect(self, origin: RunOrigin) -> dict[str, Tool]:
         agent = self.config().section(AGENTS).root.get(origin.agent)
         if agent is None:
             return {}
@@ -81,7 +81,7 @@ class WorkerTools(WorkerToolsContract):
         return tools
 
     @override
-    async def list(self, origin: JobOrigin) -> tuple[WorkerTool, ...]:
+    async def list(self, origin: RunOrigin) -> tuple[WorkerTool, ...]:
         listed = list[WorkerTool]()
         for name, tool in (await self._tools(origin)).items():
             schema = tool.schema()
@@ -97,7 +97,7 @@ class WorkerTools(WorkerToolsContract):
     @override
     async def call(
         self,
-        origin: JobOrigin,
+        origin: RunOrigin,
         name: str,
         arguments: Mapping[str, JsonValue],
     ) -> str:

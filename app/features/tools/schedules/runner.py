@@ -10,7 +10,7 @@ from app.contracts.channels import (
     ToolPhase,
     TurnEnding,
 )
-from app.contracts.jobs import JobOrigin, ScheduledTurnContract
+from app.contracts.runs import RunOrigin, ScheduledTurnContract
 from app.core.channels import conversation_lock_key
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AGENTS
@@ -92,7 +92,7 @@ class ScheduledTurnRunner(ScheduledTurnContract):
         channel: str,
         chat: str,
         prompt: str,
-        origin: JobOrigin | None,
+        origin: RunOrigin | None,
     ) -> None:
         turns = self.turns()
         if turns is None:

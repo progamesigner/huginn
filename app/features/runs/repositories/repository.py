@@ -28,28 +28,28 @@ from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.contracts.jobs import JobOrigin
-from app.features.jobs.entities import (
+from app.contracts.runs import RunOrigin
+from app.features.runs.entities import (
     Attempt,
     AttemptStatus,
     ClaimedAttempt,
-    Job,
-    JobDetail,
-    JobNotify,
-    JobScope,
-    JobSpec,
-    JobStatus,
     Lease,
     Outcome,
+    Run,
+    RunDetail,
+    RunNotify,
+    RunScope,
+    RunSpec,
+    RunStatus,
     SessionMode,
     Steer,
 )
-from app.features.jobs.exceptions import (
+from app.features.runs.exceptions import (
     AttemptConflictError,
-    JobConflictError,
-    JobError,
+    RunConflictError,
+    RunError,
 )
-from app.features.jobs.sources.sqlalchemy import (
+from app.features.runs.sources.sqlalchemy import (
     AgentRunAttemptRecord,
     AgentRunExecutorRecord,
     AgentRunRecord,
@@ -58,8 +58,8 @@ from app.features.jobs.sources.sqlalchemy import (
 from lib.database import GUID, Timestamp
 from lib.guid import GUIDContract
 
-# NOTE: one PostgreSQL channel; the payload says whether a job queued or finished
-CHANNEL = 'huginn_jobs'
+# NOTE: one PostgreSQL channel; the payload says whether a run queued or finished
+CHANNEL = 'huginn_runs'
 type Signal = Literal['queued', 'finished']
 
 _CONVERSATION = table(
@@ -102,16 +102,16 @@ async def upsert_conversation(
         ),
     )
     if not isinstance(conversation_id, UUID):
-        raise JobError(f'conversation {channel}:{chat} vanished during upsert')
+        raise RunError(f'conversation {channel}:{chat} vanished during upsert')
     return conversation_id
 
 
-def _to_job(
+def _to_run(
     record: AgentRunRecord,
     executors: Sequence[str],
     origin: tuple[str, str] | None,
-) -> Job:
-    return Job(
+) -> Run:
+    return Run(
         id=record.id,
         kind=record.kind,
         executors=tuple(executors),
@@ -119,7 +119,7 @@ def _to_job(
         priority=record.priority,
         timeout_s=record.timeout_s,
         claim_timeout_s=record.claim_timeout_s,
-        status=cast(JobStatus, record.status),
+        status=cast(RunStatus, record.status),
         attempt=record.attempt_count,
         max_attempts=record.max_attempts,
         not_before=record.not_before_at,
@@ -130,8 +130,8 @@ def _to_job(
         origin_chat=(origin[1] or None) if origin else None,
         origin_scope=None
         if record.origin_scope is None
-        else JobOrigin.model_validate(record.origin_scope, strict=False),
-        notify=cast(JobNotify, record.notify_policy),
+        else RunOrigin.model_validate(record.origin_scope, strict=False),
+        notify=cast(RunNotify, record.notify_policy),
         session_mode=cast(SessionMode, record.session_mode),
         workspace_key=record.workspace_key,
         output=record.output,
@@ -171,14 +171,14 @@ def _first_due(
         if executor in offered and ahead * window <= waited:
             return executor
         ahead += 1
-    raise JobError('the claimed job has no executor this runner may take')
+    raise RunError('the claimed run has no executor this runner may take')
 
 
 def _to_steer(record: AgentRunSteerRecord) -> Steer:
     return Steer(id=record.id, text=record.text, created_at=record.created_at)
 
 
-def _visible(scope: JobScope) -> ColumnElement[bool]:
+def _visible(scope: RunScope) -> ColumnElement[bool]:
     if scope.unrestricted:
         return true()
     channels = list[ColumnElement[bool]]()
@@ -194,7 +194,7 @@ def _visible(scope: JobScope) -> ColumnElement[bool]:
     return seen
 
 
-class JobRepository:
+class RunRepository:
     session: AsyncSession
     guid: GUIDContract
 
@@ -236,7 +236,7 @@ class JobRepository:
         )
         return {conv_id: (channel, chat) for conv_id, channel, chat in rows}
 
-    async def _hydrate(self, records: Sequence[AgentRunRecord]) -> list[Job]:
+    async def _hydrate(self, records: Sequence[AgentRunRecord]) -> list[Run]:
         if not records:
             return []
         run_ids = [record.id for record in records]
@@ -248,7 +248,7 @@ class JobRepository:
         executors = await self._executors_for(run_ids)
         origins = await self._origins_for(conv_ids)
         return [
-            _to_job(
+            _to_run(
                 record,
                 executors.get(record.id, ()),
                 origins.get(record.conversation_id)
@@ -258,16 +258,16 @@ class JobRepository:
             for record in records
         ]
 
-    async def _hydrate_one(self, record: AgentRunRecord) -> Job:
+    async def _hydrate_one(self, record: AgentRunRecord) -> Run:
         return (await self._hydrate([record]))[0]
 
     async def create(
         self,
-        spec: JobSpec,
+        spec: RunSpec,
         creator: str,
         expires_at: datetime | None,
-    ) -> tuple[Job, bool]:
-        """The job, and whether this call created it rather than found it."""
+    ) -> tuple[Run, bool]:
+        """The run, and whether this call created it rather than found it."""
         run_id = self.guid.generate()
         now = datetime.now(UTC)
         conversation_id = None
@@ -348,7 +348,7 @@ class JobRepository:
             await self.session.flush()
             await self.wake('queued')
             origin = (spec.origin[0], spec.origin[1] or '') if spec.origin else None
-            return _to_job(record, spec.executors, origin), True
+            return _to_run(record, spec.executors, origin), True
 
         existing = await self.session.scalar(
             select(AgentRunRecord).where(
@@ -357,7 +357,7 @@ class JobRepository:
             ),
         )
         if existing is None:
-            raise JobError(f'job {spec.idempotency_key!r} vanished while being created')
+            raise RunError(f'run {spec.idempotency_key!r} vanished while being created')
         existing_executors = (await self._executors_for([existing.id])).get(
             existing.id,
             [],
@@ -368,8 +368,8 @@ class JobRepository:
             list(spec.executors),
             spec.payload,
         ):
-            raise JobConflictError(
-                f'idempotency key {spec.idempotency_key!r} already names job'
+            raise RunConflictError(
+                f'idempotency key {spec.idempotency_key!r} already names run'
                 f' {existing.id} with a different kind, executors or payload',
             )
         return await self._hydrate_one(existing), False
@@ -380,13 +380,13 @@ class JobRepository:
 
     async def page(
         self,
-        scope: JobScope,
+        scope: RunScope,
         *,
-        statuses: Sequence[JobStatus] = (),
+        statuses: Sequence[RunStatus] = (),
         kind: str | None = None,
         limit: int = 20,
         before: UUID | None = None,
-    ) -> tuple[list[Job], UUID | None]:
+    ) -> tuple[list[Run], UUID | None]:
         query = (
             select(AgentRunRecord)
             .outerjoin(
@@ -418,11 +418,11 @@ class JobRepository:
             ),
         )
         more = len(records) > limit
-        jobs = await self._hydrate(records[:limit])
-        return jobs, jobs[-1].id if more else None
+        runs = await self._hydrate(records[:limit])
+        return runs, runs[-1].id if more else None
 
-    async def detail(self, scope: JobScope, id: UUID) -> JobDetail | None:
-        job = await self.session.scalar(
+    async def detail(self, scope: RunScope, id: UUID) -> RunDetail | None:
+        run = await self.session.scalar(
             select(AgentRunRecord)
             .outerjoin(
                 _CONVERSATION,
@@ -430,21 +430,21 @@ class JobRepository:
             )
             .where(AgentRunRecord.id == id, _visible(scope)),
         )
-        if job is None:
+        if run is None:
             return None
         attempts = await self.session.scalars(
             select(AgentRunAttemptRecord)
             .where(AgentRunAttemptRecord.agent_run_id == id)
             .order_by(AgentRunAttemptRecord.number),
         )
-        return JobDetail(
-            run=await self._hydrate_one(job),
+        return RunDetail(
+            run=await self._hydrate_one(run),
             attempts=tuple(_to_attempt(attempt) for attempt in attempts),
         )
 
     async def _visible_for_update(
         self,
-        scope: JobScope,
+        scope: RunScope,
         id: UUID,
     ) -> AgentRunRecord | None:
         return await self.session.scalar(
@@ -457,12 +457,12 @@ class JobRepository:
             .with_for_update(of=AgentRunRecord),
         )
 
-    async def cancel(self, scope: JobScope, id: UUID, now: datetime) -> Job | None:
+    async def cancel(self, scope: RunScope, id: UUID, now: datetime) -> Run | None:
         record = await self._visible_for_update(scope, id)
         if record is None:
             return None
         if record.status in {'succeeded', 'failed'}:
-            raise JobConflictError(f'job {id} already {record.status}')
+            raise RunConflictError(f'run {id} already {record.status}')
         if record.status == 'queued':
             record.status = 'cancelled'
             record.finished_at = now
@@ -505,7 +505,7 @@ class JobRepository:
                 waiting_ahead * AgentRunRecord.claim_timeout_s <= waited,
             ),
         )
-        job = await self.session.scalar(
+        run = await self.session.scalar(
             select(AgentRunRecord)
             .where(
                 AgentRunRecord.runtime_kind == 'runner',
@@ -522,26 +522,26 @@ class JobRepository:
             .limit(1)
             .with_for_update(skip_locked=True),
         )
-        if job is None:
+        if run is None:
             return None
 
-        run_executors = (await self._executors_for([job.id])).get(job.id, [])
-        # NOTE: the job's own order wins over the runner's
+        run_executors = (await self._executors_for([run.id])).get(run.id, [])
+        # NOTE: the run's own order wins over the runner's
         executor = _first_due(
             run_executors,
             executors,
             cooled,
-            now - job.not_before_at,
-            timedelta(seconds=job.claim_timeout_s),
+            now - run.not_before_at,
+            timedelta(seconds=run.claim_timeout_s),
         )
         token = secrets.token_urlsafe(32)
-        deadline = now + timedelta(seconds=job.timeout_s)
-        job.status = 'running'
-        job.attempt_count += 1
+        deadline = now + timedelta(seconds=run.timeout_s)
+        run.status = 'running'
+        run.attempt_count += 1
         attempt = AgentRunAttemptRecord(
             id=self.guid.generate(),
-            agent_run_id=job.id,
-            number=job.attempt_count,
+            agent_run_id=run.id,
+            number=run.attempt_count,
             runner=runner,
             executor=executor,
             status='running',
@@ -554,7 +554,7 @@ class JobRepository:
         await self.session.flush()
         return ClaimedAttempt(
             attempt=_to_attempt(attempt),
-            run=await self._hydrate_one(job),
+            run=await self._hydrate_one(run),
             token=token,
         )
 
@@ -570,19 +570,19 @@ class JobRepository:
         held = await self._held(id, token)
         if held is None:
             return None
-        attempt, job = held
+        attempt, run = held
         if attempt.status != 'running':
             raise AttemptConflictError(
                 f'attempt {id} already ended as {attempt.status}',
             )
-        # NOTE: never past the deadline, so a stuck job times out even while it beats
+        # NOTE: never past the deadline, so a stuck run times out even while it beats
         attempt.lease_until = min(now + lease, attempt.deadline_at)
         if consumed:
             # NOTE: scoped to this run, so one run's token cannot ack another's steers
             await self.session.execute(
                 update(AgentRunSteerRecord)
                 .where(
-                    AgentRunSteerRecord.agent_run_id == job.id,
+                    AgentRunSteerRecord.agent_run_id == run.id,
                     AgentRunSteerRecord.id.in_(list(consumed)),
                     AgentRunSteerRecord.consumed_at.is_(None),
                 )
@@ -591,14 +591,14 @@ class JobRepository:
         await self.session.flush()
         renewed = Lease(
             lease_until=attempt.lease_until,
-            cancelled=job.status == 'cancelled',
-            steers=tuple(await self.pending_steers(job.id)),
+            cancelled=run.status == 'cancelled',
+            steers=tuple(await self.pending_steers(run.id)),
         )
-        return renewed, job.id
+        return renewed, run.id
 
     async def steer(
         self,
-        scope: JobScope,
+        scope: RunScope,
         id: UUID,
         text: str,
         account: UUID | None,
@@ -608,7 +608,7 @@ class JobRepository:
         if record is None:
             return None
         if record.status not in {'queued', 'running'}:
-            raise JobConflictError(f'job {id} already {record.status}')
+            raise RunConflictError(f'run {id} already {record.status}')
         steer = AgentRunSteerRecord(
             id=self.guid.generate(),
             agent_run_id=id,
@@ -641,16 +641,16 @@ class JobRepository:
         output: JsonValue = None,
         error: str | None = None,
         retry_after: timedelta | None = None,
-    ) -> tuple[Outcome, Job | None, Job | None] | None:
-        """The outcome, the job if this report ended it, and the job if it changed."""
+    ) -> tuple[Outcome, Run | None, Run | None] | None:
+        """The outcome, the run if this report ended it, and the run if it changed."""
         held = await self._held(id, token)
         if held is None:
             return None
-        attempt, job = held
+        attempt, record = held
         if attempt.status != 'running':
             # NOTE: a runner that lost the answer may send the same result again
             if attempt.status == status:
-                outcome = Outcome(attempt=status, run=cast(JobStatus, job.status))
+                outcome = Outcome(attempt=status, run=cast(RunStatus, record.status))
                 return outcome, None, None
             raise AttemptConflictError(
                 f'attempt {id} already ended as {attempt.status}',
@@ -660,33 +660,33 @@ class JobRepository:
         attempt.error = error
         attempt.finished_at = now
         ended = True
-        if job.status == 'cancelled':
-            job.output = output
-            job.finished_at = now
+        if record.status == 'cancelled':
+            record.output = output
+            record.finished_at = now
         elif status == 'succeeded':
-            job.status = 'succeeded'
-            job.output = output
-            job.error = None
-            job.finished_at = now
-        elif retry_after is not None and job.attempt_count < job.max_attempts:
-            job.status = 'queued'
-            job.not_before_at = now + retry_after
-            job.error = error
+            record.status = 'succeeded'
+            record.output = output
+            record.error = None
+            record.finished_at = now
+        elif retry_after is not None and record.attempt_count < record.max_attempts:
+            record.status = 'queued'
+            record.not_before_at = now + retry_after
+            record.error = error
             ended = False
             await self.wake('queued')
         else:
-            job.status = 'failed'
-            job.output = output
-            job.error = error
-            job.finished_at = now
+            record.status = 'failed'
+            record.output = output
+            record.error = error
+            record.finished_at = now
         if ended:
             await self.wake('finished')
         await self.session.flush()
-        outcome = Outcome(attempt=status, run=cast(JobStatus, job.status))
-        run = await self._hydrate_one(job)
+        outcome = Outcome(attempt=status, run=cast(RunStatus, record.status))
+        run = await self._hydrate_one(record)
         return outcome, run if ended else None, run
 
-    async def sweep(self, now: datetime) -> list[Job]:
+    async def sweep(self, now: datetime) -> list[Run]:
         ended = list[AgentRunRecord]()
 
         overdue = await self.session.scalars(
@@ -698,14 +698,14 @@ class JobRepository:
             .with_for_update(skip_locked=True),
         )
         for attempt in overdue:
-            job = await self._job(attempt.agent_run_id)
-            error = f'attempt {attempt.number} ran past its {job.timeout_s}s timeout'
+            run = await self._claimed_run(attempt.agent_run_id)
+            error = f'attempt {attempt.number} ran past its {run.timeout_s}s timeout'
             self._end(attempt, 'timed_out', error, now)
-            if job.status != 'cancelled':
-                job.status = 'failed'
-                job.error = error
-            job.finished_at = now
-            ended.append(job)
+            if run.status != 'cancelled':
+                run.status = 'failed'
+                run.error = error
+            run.finished_at = now
+            ended.append(run)
 
         lapsed = await self.session.scalars(
             select(AgentRunAttemptRecord)
@@ -716,21 +716,21 @@ class JobRepository:
             .with_for_update(skip_locked=True),
         )
         for attempt in lapsed:
-            job = await self._job(attempt.agent_run_id)
+            run = await self._claimed_run(attempt.agent_run_id)
             error = f'attempt {attempt.number} lost its lease'
             self._end(attempt, 'lost', error, now)
-            if job.status == 'cancelled':
-                job.finished_at = now
-                ended.append(job)
-            elif job.attempt_count < job.max_attempts:
-                job.status = 'queued'
-                job.error = error
+            if run.status == 'cancelled':
+                run.finished_at = now
+                ended.append(run)
+            elif run.attempt_count < run.max_attempts:
+                run.status = 'queued'
+                run.error = error
                 await self.wake('queued')
             else:
-                job.status = 'failed'
-                job.error = 'lease expired with no attempts left'
-                job.finished_at = now
-                ended.append(job)
+                run.status = 'failed'
+                run.error = 'lease expired with no attempts left'
+                run.finished_at = now
+                ended.append(run)
 
         stale = await self.session.scalars(
             select(AgentRunRecord)
@@ -741,11 +741,11 @@ class JobRepository:
             )
             .with_for_update(skip_locked=True),
         )
-        for job in stale:
-            job.status = 'failed'
-            job.error = 'no runner claimed it before it expired'
-            job.finished_at = now
-            ended.append(job)
+        for run in stale:
+            run.status = 'failed'
+            run.error = 'no runner claimed it before it expired'
+            run.finished_at = now
+            ended.append(run)
 
         if ended:
             await self.wake('finished')
@@ -786,7 +786,7 @@ class JobRepository:
         session = output.get('session') if isinstance(output, dict) else None
         return session if isinstance(session, str) else None
 
-    async def holding(self, id: UUID, token: str) -> tuple[Attempt, Job] | None:
+    async def holding(self, id: UUID, token: str) -> tuple[Attempt, Run] | None:
         """The running attempt this token holds, with its run."""
         attempt = await self.session.scalar(
             select(AgentRunAttemptRecord).where(
@@ -800,10 +800,10 @@ class JobRepository:
             raise AttemptConflictError(
                 f'attempt {id} already ended as {attempt.status}',
             )
-        job = await self.session.get(AgentRunRecord, attempt.agent_run_id)
-        if job is None:
-            raise JobError(f'job {attempt.agent_run_id} vanished under its attempt')
-        return _to_attempt(attempt), await self._hydrate_one(job)
+        run = await self.session.get(AgentRunRecord, attempt.agent_run_id)
+        if run is None:
+            raise RunError(f'run {attempt.agent_run_id} vanished under its attempt')
+        return _to_attempt(attempt), await self._hydrate_one(run)
 
     async def route(self, id: UUID, token: str) -> tuple[str, list[str]] | None:
         """The executor this attempt runs on, and its run's executors in order."""
@@ -818,8 +818,8 @@ class JobRepository:
         order = await self._executors_for([attempt.agent_run_id])
         return attempt.executor, order.get(attempt.agent_run_id, [])
 
-    async def running(self, token: str) -> Job | None:
-        job = await self.session.scalar(
+    async def running(self, token: str) -> Run | None:
+        run = await self.session.scalar(
             select(AgentRunRecord)
             .join(
                 AgentRunAttemptRecord,
@@ -830,7 +830,7 @@ class JobRepository:
                 AgentRunAttemptRecord.status == 'running',
             ),
         )
-        return None if job is None else await self._hydrate_one(job)
+        return None if run is None else await self._hydrate_one(run)
 
     async def _held(
         self,
@@ -848,13 +848,13 @@ class JobRepository:
         )
         if attempt is None:
             return None
-        return attempt, await self._job(attempt.agent_run_id)
+        return attempt, await self._claimed_run(attempt.agent_run_id)
 
-    async def _job(self, id: UUID) -> AgentRunRecord:
-        job = await self.session.get(AgentRunRecord, id, with_for_update=True)
-        if job is None:
-            raise JobError(f'job {id} vanished under its attempt')
-        return job
+    async def _claimed_run(self, id: UUID) -> AgentRunRecord:
+        run = await self.session.get(AgentRunRecord, id, with_for_update=True)
+        if run is None:
+            raise RunError(f'run {id} vanished under its attempt')
+        return run
 
     @staticmethod
     def _end(

@@ -6,28 +6,28 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from app.contracts.jobs import JobOrigin, RunFrame
+from app.contracts.runs import RunFrame, RunOrigin
 from app.core.exceptions import AppError
 from app.features.agents.contracts import ToolParams, TypedTool
 from app.features.agents.entities import TurnScope
-from app.features.jobs.contracts import JobServiceContract
-from app.features.jobs.entities import Job, JobDetail, JobNotify, JobScope, JobSpec
-from app.features.jobs.exceptions import InvalidJobError
+from app.features.runs.contracts import RunServiceContract
+from app.features.runs.entities import Run, RunDetail, RunNotify, RunScope, RunSpec
+from app.features.runs.exceptions import InvalidRunError
 from app.features.tools.exceptions import ToolError
 
-from .config import JobsToolConfig
+from .config import RunsToolConfig
 
 _EVENT_CHARS = 300
 
 
-class JobsParams(ToolParams):
+class RunsParams(ToolParams):
     action: Annotated[
         Literal['create', 'list', 'get', 'cancel', 'steer'],
         Field(
             description=(
-                'create: queue a job. list: jobs from this conversation.'
-                ' get: one job with its attempts and output. cancel: stop a job.'
-                ' steer: give a running job a new instruction.'
+                'create: queue a run. list: runs from this conversation.'
+                ' get: one run with its attempts and output. cancel: stop a run.'
+                ' steer: give a running run a new instruction.'
             ),
         ),
     ]
@@ -55,45 +55,45 @@ class JobsParams(ToolParams):
         Field(description='For create: do not start before this time (ISO 8601)'),
     ] = None
     notify: Annotated[
-        JobNotify | None,
+        RunNotify | None,
         Field(
             description='For create: tell this chat on finish, failure only, or none',
         ),
     ] = None
     id: Annotated[
         str | None,
-        Field(description='For get, cancel and steer: the job id'),
+        Field(description='For get, cancel and steer: the run id'),
     ] = None
 
 
-def _line(job: Job) -> str:
-    when = job.finished_at or job.created_at
+def _line(run: Run) -> str:
+    when = run.finished_at or run.created_at
     return (
-        f'{job.id} {job.kind} {job.status} attempt {job.attempt}/{job.max_attempts}'
-        f' ({when:%Y-%m-%d %H:%M} UTC)' + (f' error: {job.error}' if job.error else '')
+        f'{run.id} {run.kind} {run.status} attempt {run.attempt}/{run.max_attempts}'
+        f' ({when:%Y-%m-%d %H:%M} UTC)' + (f' error: {run.error}' if run.error else '')
     )
 
 
-class JobsTool(TypedTool[JobsParams]):
+class RunsTool(TypedTool[RunsParams]):
     name = 'runs'
     description = (
         'Queue long work for an agent on another machine, then check on it or cancel'
         ' it. Use it for slow research, writing or chores that should not hold up'
         ' this chat. The remote agent can message this chat while it works.'
     )
-    params = JobsParams
+    params = RunsParams
 
-    service: JobServiceContract
-    scope: JobScope
-    config: JobsToolConfig
-    origin: JobOrigin | None
+    service: RunServiceContract
+    scope: RunScope
+    config: RunsToolConfig
+    origin: RunOrigin | None
 
     def __init__(
         self,
-        service: JobServiceContract,
-        scope: JobScope,
-        config: JobsToolConfig,
-        origin: JobOrigin | None = None,
+        service: RunServiceContract,
+        scope: RunScope,
+        config: RunsToolConfig,
+        origin: RunOrigin | None = None,
     ) -> None:
         self.service = service
         self.scope = scope
@@ -101,11 +101,11 @@ class JobsTool(TypedTool[JobsParams]):
         self.origin = origin
         if config.executors:
             self.description = (
-                f'{JobsTool.description} Executors: {", ".join(config.executors)}.'
+                f'{RunsTool.description} Executors: {", ".join(config.executors)}.'
             )
 
     @override
-    async def run(self, params: JobsParams) -> str:
+    async def run(self, params: RunsParams) -> str:
         try:
             match params.action:
                 case 'create':
@@ -113,8 +113,8 @@ class JobsTool(TypedTool[JobsParams]):
                 case 'list':
                     page = await self.service.list(self.scope, limit=20)
                     if not page.runs:
-                        return 'No jobs from this conversation.'
-                    return '\n'.join(_line(job) for job in page.runs)
+                        return 'No runs from this conversation.'
+                    return '\n'.join(_line(run) for run in page.runs)
                 case 'get':
                     id = self._id(params)
                     return self._detail(
@@ -122,10 +122,10 @@ class JobsTool(TypedTool[JobsParams]):
                         await self.service.recent(self.scope, id),
                     )
                 case 'cancel':
-                    job = await self.service.cancel(self.scope, self._id(params))
-                    if job.finished_at is None:
-                        return f'Cancelled {job.id}; its remote agent is being stopped.'
-                    return f'Cancelled {job.id}.'
+                    run = await self.service.cancel(self.scope, self._id(params))
+                    if run.finished_at is None:
+                        return f'Cancelled {run.id}; its remote agent is being stopped.'
+                    return f'Cancelled {run.id}.'
                 case 'steer':
                     if not params.prompt:
                         return 'steer needs the new instruction as prompt.'
@@ -139,15 +139,15 @@ class JobsTool(TypedTool[JobsParams]):
         except AppError as error:
             return f'The runs tool could not do that: {error.message}'
 
-    async def _create(self, params: JobsParams) -> str:
+    async def _create(self, params: RunsParams) -> str:
         if not self.config.executors:
-            return 'This agent may not queue jobs, only list, read and cancel them.'
+            return 'This agent may not queue runs, only list, read and cancel them.'
         if not params.kind or not params.prompt:
             return 'create needs a kind and a prompt.'
         executor = params.executor or self.config.executors[0]
-        job, _ = await self.service.create(
+        run, _ = await self.service.create(
             self.scope,
-            JobSpec(
+            RunSpec(
                 kind=params.kind,
                 executors=(executor,),
                 payload={'prompt': params.prompt},
@@ -160,9 +160,9 @@ class JobsTool(TypedTool[JobsParams]):
                 notify=params.notify or self.config.notify,
             ),
         )
-        return f'Queued job {job.id} ({job.kind}) for {executor}.'
+        return f'Queued run {run.id} ({run.kind}) for {executor}.'
 
-    def _detail(self, detail: JobDetail, recent: Sequence[RunFrame]) -> str:
+    def _detail(self, detail: RunDetail, recent: Sequence[RunFrame]) -> str:
         lines = [_line(detail.run)]
         lines.extend(
             f'  attempt {attempt.number} on {attempt.executor}: {attempt.status}'
@@ -180,11 +180,11 @@ class JobsTool(TypedTool[JobsParams]):
         return '\n'.join(lines)
 
     @staticmethod
-    def _id(params: JobsParams) -> UUID:
+    def _id(params: RunsParams) -> UUID:
         try:
             return UUID(params.id or '')
         except ValueError as error:
-            raise InvalidJobError(f'{params.id!r} is not a job id') from error
+            raise InvalidRunError(f'{params.id!r} is not a run id') from error
 
 
 def _event(frame: RunFrame) -> str:
@@ -198,30 +198,30 @@ def _event(frame: RunFrame) -> str:
     return f'{frame.event} {text}'.rstrip()[:_EVENT_CHARS]
 
 
-def _account(origin: JobOrigin) -> UUID | None:
+def _account(origin: RunOrigin) -> UUID | None:
     try:
         return None if origin.account is None else UUID(origin.account)
     except ValueError:
         return None
 
 
-def build_jobs(
-    service: JobServiceContract,
+def build_runs(
+    service: RunServiceContract,
     config: BaseModel,
     scope: TurnScope,
-) -> JobsTool:
-    if not isinstance(config, JobsToolConfig):
-        raise ToolError(f'runs requires JobsToolConfig, got {type(config).__name__}')
-    return JobsTool(
+) -> RunsTool:
+    if not isinstance(config, RunsToolConfig):
+        raise ToolError(f'runs requires RunsToolConfig, got {type(config).__name__}')
+    return RunsTool(
         service,
-        JobScope(
+        RunScope(
             creator=f'agent:{scope.agent}',
             executors=frozenset(config.executors),
             channel=scope.channel,
             chat=scope.chat,
         ),
         config,
-        JobOrigin(
+        RunOrigin(
             agent=scope.agent,
             actor=scope.actor,
             channel=scope.channel,

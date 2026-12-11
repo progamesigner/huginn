@@ -9,9 +9,9 @@ from app.features.channels.telegram.providers import TelegramProvider
 from app.features.conversations.providers import ConversationProvider
 from app.features.identities.providers import IdentityProvider
 from app.features.interactions.providers import InteractionProvider
-from app.features.jobs.providers import JobProvider
 from app.features.mcp.providers import MCPProvider
 from app.features.messages.providers import MessageProvider
+from app.features.runs.providers import RunProvider
 from app.features.skills.providers import SkillsProvider
 from app.features.tools.providers import ToolProvider
 from app.features.triggers.providers import TriggerProvider
@@ -26,8 +26,8 @@ from .contributions import (
     ConversationContributions,
     CoreContributions,
     HookContributions,
-    JobContributions,
     MCPContributions,
+    RunContributions,
     SkillContributions,
     SubagentContributions,
     ToolContributions,
@@ -48,7 +48,7 @@ class HuginnProvider(ProviderContract):
         IdentityProvider,
         IdentityTargetsProvider,
         InteractionProvider,
-        JobProvider,
+        RunProvider,
         MCPProvider,
         MessageProvider,
         SkillsProvider,
@@ -63,7 +63,7 @@ class HuginnProvider(ProviderContract):
         ConversationContributions,
         CoreContributions,
         HookContributions,
-        JobContributions,
+        RunContributions,
         MCPContributions,
         SkillContributions,
         SubagentContributions,

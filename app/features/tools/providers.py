@@ -7,7 +7,7 @@ from app.features.agents.providers import AgentProvider
 from app.features.blobs.config import BLOBS
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.blobs.providers import BlobProvider
-from app.features.jobs.providers import JobProvider
+from app.features.runs.providers import RunProvider
 from lib.container import ContainerContract, ProviderContract
 
 from .artifacts import ArtifactWriter
@@ -39,7 +39,7 @@ class ToolProvider(ProviderContract):
     dependencies = (
         AgentProvider,
         BlobProvider,
-        JobProvider,
+        RunProvider,
         ConfigProvider,
         HTTPClientProvider,
         ToolRegistryProvider,

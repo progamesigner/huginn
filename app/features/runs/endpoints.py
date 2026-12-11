@@ -7,32 +7,32 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from app.contracts.auth import ApiClient
 from app.contracts.channels import ATTACHMENT_LIMITS
-from app.contracts.jobs import Executor
+from app.contracts.runs import Executor
 from app.core.channels import conversation_channel, user_channel_prefix
 from app.core.dependencies import Authenticated, Provide
 from app.core.exceptions import UnauthorizedError
 from lib.router import Depends, Header, Query, Request, Response, Router
 
-from .contracts import JobServiceContract
+from .contracts import RunServiceContract
 from .entities import (
     Artifact,
     ClaimedAttempt,
     FailureReason,
-    Job,
-    JobDetail,
-    JobNotify,
-    JobPage,
-    JobScope,
-    JobSpec,
-    JobStatus,
     Lease,
     Outcome,
     Published,
+    Run,
+    RunDetail,
     RunEvent,
+    RunNotify,
+    RunPage,
+    RunScope,
+    RunSpec,
+    RunStatus,
     SessionMode,
     Steer,
 )
-from .exceptions import ForbiddenJobsError, InvalidJobError, RunBlobTooLargeError
+from .exceptions import ForbiddenRunsError, InvalidRunError, RunBlobTooLargeError
 
 router = Router()
 
@@ -45,7 +45,7 @@ class _Body(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
 
-class CreateJobRequest(_Body):
+class CreateRunRequest(_Body):
     kind: Annotated[str, Field(min_length=1, max_length=64, pattern=r'^[a-z0-9._:-]+$')]
     executors: Annotated[list[Executor], Field(min_length=1, max_length=8)]
     # NOTE: how long each executor waits unclaimed before the next in order may claim
@@ -57,9 +57,9 @@ class CreateJobRequest(_Body):
     not_before: Annotated[datetime | None, Field()] = None
     # NOTE: how long it may wait unclaimed; null waits forever
     expires_after_s: Annotated[int | None, Field(ge=1)] = 86400
-    # NOTE: lets the agents in this conversation see and cancel the job too
+    # NOTE: lets the agents in this conversation see and cancel the run too
     conversation: Annotated[str | None, Field(min_length=1, max_length=256)] = None
-    notify: Annotated[JobNotify, Field()] = 'failure'
+    notify: Annotated[RunNotify, Field()] = 'failure'
     session: Annotated[SessionMode, Field()] = 'shared'
     # NOTE: blobs this caller uploaded, handed to the runner to read
     inputs: Annotated[list[UUID], Field(max_length=20)] = []
@@ -99,7 +99,7 @@ def _bearer(request: Request) -> str:
 
 
 def _runner(request: Request) -> str:
-    runner = Provide(JobServiceContract)(request).runner(_bearer(request))
+    runner = Provide(RunServiceContract)(request).runner(_bearer(request))
     if runner is None:
         raise UnauthorizedError('a valid runner token is required', headers=_CHALLENGE)
     return runner
@@ -112,15 +112,15 @@ def _attempt_token(request: Request) -> str:
     return token
 
 
-def _scope(client: Annotated[ApiClient, Depends(Authenticated())]) -> JobScope:
-    if client.job_executors is None:
-        raise ForbiddenJobsError(f'API key {client.key!r} has no access to jobs')
+def _scope(client: Annotated[ApiClient, Depends(Authenticated())]) -> RunScope:
+    if client.run_executors is None:
+        raise ForbiddenRunsError(f'API key {client.key!r} has no access to runs')
     channel = conversation_channel(client)
-    # NOTE: a key speaking for no one user sees every user's jobs under it
+    # NOTE: a key speaking for no one user sees every user's runs under it
     prefix = user_channel_prefix(client.key) if client.asserted_user is None else None
-    return JobScope(
+    return RunScope(
         creator=f'http:{channel}',
-        executors=client.job_executors,
+        executors=client.run_executors,
         channel=channel,
         channel_prefix=prefix,
     )
@@ -128,24 +128,24 @@ def _scope(client: Annotated[ApiClient, Depends(Authenticated())]) -> JobScope:
 
 type Runner = Annotated[str, Depends(_runner)]
 type AttemptToken = Annotated[str, Depends(_attempt_token)]
-type Caller = Annotated[JobScope, Depends(_scope)]
-type Jobs = Annotated[JobServiceContract, Depends(Provide(JobServiceContract))]
+type Caller = Annotated[RunScope, Depends(_scope)]
+type Runs = Annotated[RunServiceContract, Depends(Provide(RunServiceContract))]
 
 
 @router.post('/v1/runs', status_code=201)
 async def create(
-    body: CreateJobRequest,
+    body: CreateRunRequest,
     scope: Caller,
-    jobs: Jobs,
+    runs: Runs,
     response: Response,
     idempotency_key: Annotated[
         str | None,
         Header(alias='Idempotency-Key', min_length=1, max_length=255),
     ] = None,
-) -> Job:
-    job, created = await jobs.create(
+) -> Run:
+    run, created = await runs.create(
         scope,
-        JobSpec(
+        RunSpec(
             kind=body.kind,
             executors=tuple(body.executors),
             payload=body.payload,
@@ -164,22 +164,22 @@ async def create(
             inputs=tuple(body.inputs),
         ),
     )
-    response.headers['Location'] = f'/v1/runs/{job.id}'
+    response.headers['Location'] = f'/v1/runs/{run.id}'
     if not created:
         response.status_code = 200
-    return job
+    return run
 
 
 @router.get('/v1/runs')
 async def list_runs(
     scope: Caller,
-    jobs: Jobs,
-    status: Annotated[list[JobStatus] | None, Query()] = None,
+    runs: Runs,
+    status: Annotated[list[RunStatus] | None, Query()] = None,
     kind: Annotated[str | None, Query(max_length=64)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     cursor: Annotated[str | None, Query(max_length=64)] = None,
-) -> JobPage:
-    return await jobs.list(
+) -> RunPage:
+    return await runs.list(
         scope,
         statuses=status or (),
         kind=kind,
@@ -192,30 +192,30 @@ async def list_runs(
 async def get_run(
     run: UUID,
     scope: Caller,
-    jobs: Jobs,
+    runs: Runs,
     wait: Annotated[float, Query(ge=0, le=_MAX_WAIT)] = 0,
-) -> JobDetail:
-    return await jobs.get(scope, run, wait)
+) -> RunDetail:
+    return await runs.get(scope, run, wait)
 
 
 @router.put('/v1/runs/{run}/cancellation')
-async def cancel(run: UUID, scope: Caller, jobs: Jobs) -> Job:
-    return await jobs.cancel(scope, run)
+async def cancel(run: UUID, scope: Caller, runs: Runs) -> Run:
+    return await runs.cancel(scope, run)
 
 
 @router.post('/v1/runs/{run}/steer', status_code=201)
-async def steer(run: UUID, body: SteerRequest, scope: Caller, jobs: Jobs) -> Steer:
-    return await jobs.steer(scope, run, body.text)
+async def steer(run: UUID, body: SteerRequest, scope: Caller, runs: Runs) -> Steer:
+    return await runs.steer(scope, run, body.text)
 
 
 @router.post('/v1/attempts', status_code=201, response_model=None)
 async def claim(
     body: ClaimRequest,
     runner: Runner,
-    jobs: Jobs,
+    runs: Runs,
     response: Response,
 ) -> ClaimedAttempt | Response:
-    claimed = await jobs.claim(runner, body.executors, body.wait)
+    claimed = await runs.claim(runner, body.executors, body.wait)
     if claimed is None:
         return Response(status_code=204)
     response.headers['Location'] = f'/v1/attempts/{claimed.attempt.id}'
@@ -226,10 +226,10 @@ async def claim(
 async def renew(
     attempt: UUID,
     token: AttemptToken,
-    jobs: Jobs,
+    runs: Runs,
     body: RenewRequest | None = None,
 ) -> Lease:
-    return await jobs.renew(attempt, token, () if body is None else body.consumed)
+    return await runs.renew(attempt, token, () if body is None else body.consumed)
 
 
 @router.post('/v1/attempts/{attempt}/events')
@@ -237,14 +237,14 @@ async def publish(
     attempt: UUID,
     body: EventsRequest,
     token: AttemptToken,
-    jobs: Jobs,
+    runs: Runs,
 ) -> Published:
-    return await jobs.publish(attempt, token, body.events)
+    return await runs.publish(attempt, token, body.events)
 
 
 @router.get('/v1/attempts/{attempt}/blobs/{blob}', response_class=Response)
-async def fetch(attempt: UUID, blob: UUID, token: AttemptToken, jobs: Jobs) -> Response:
-    found = await jobs.fetch(attempt, token, blob)
+async def fetch(attempt: UUID, blob: UUID, token: AttemptToken, runs: Runs) -> Response:
+    found = await runs.fetch(attempt, token, blob)
     return Response(
         content=found.data,
         media_type=found.mime,
@@ -261,7 +261,7 @@ async def attach(
     attempt: UUID,
     request: Request,
     token: AttemptToken,
-    jobs: Jobs,
+    runs: Runs,
     filename: Annotated[str | None, Header(alias='X-Filename', max_length=1024)] = None,
 ) -> Artifact:
     declared = request.headers.get('content-length')
@@ -273,9 +273,9 @@ async def attach(
         if len(data) > _FILE_LIMIT:
             raise RunBlobTooLargeError(f'files are limited to {_FILE_LIMIT} bytes')
     if not data:
-        raise InvalidJobError('send the file as the request body')
+        raise InvalidRunError('send the file as the request body')
     mime = (request.headers.get('content-type') or '').partition(';')[0].strip()
-    return await jobs.attach(
+    return await runs.attach(
         attempt,
         token,
         mime or 'application/octet-stream',
@@ -289,9 +289,9 @@ async def report(
     attempt: UUID,
     body: ResultRequest,
     token: AttemptToken,
-    jobs: Jobs,
+    runs: Runs,
 ) -> Outcome:
-    return await jobs.report(
+    return await runs.report(
         attempt,
         token,
         body.status,

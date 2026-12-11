@@ -3,7 +3,7 @@ from typing import override
 from pydantic import BaseModel
 
 from app.contracts.channels import ChannelNotifierContract
-from app.contracts.jobs import ScheduledTurnContract, WorkerToolsContract
+from app.contracts.runs import ScheduledTurnContract, WorkerToolsContract
 from app.core.config.limits import LIMITS
 from app.core.config.providers import PROVIDERS
 from app.core.config.registry import HuginnConfig, SectionSpec
@@ -51,13 +51,13 @@ from app.features.identities.contracts import (
     IdentityResolutionServiceContract,
 )
 from app.features.identities.providers import IdentityProvider
-from app.features.jobs.config import build_sections as job_sections
-from app.features.jobs.contracts import JobServiceContract, ScheduleServiceContract
-from app.features.jobs.providers import JobProvider
 from app.features.mcp.config import MCP_SERVERS
 from app.features.mcp.providers import MCPProvider
 from app.features.mcp.sources import MCPToolSource
 from app.features.mcp.worker import WorkerTools
+from app.features.runs.config import build_sections as run_sections
+from app.features.runs.contracts import RunServiceContract, ScheduleServiceContract
+from app.features.runs.providers import RunProvider
 from app.features.skills.config import SKILLS, effective_skills
 from app.features.skills.providers import SkillsProvider
 from app.features.skills.repositories import SkillRepositories
@@ -84,10 +84,10 @@ from app.features.tools.interactions.tool import (
     build_react,
     build_reply_segment,
 )
-from app.features.tools.jobs.config import JobsToolConfig
-from app.features.tools.jobs.tool import JobsTool, build_jobs
 from app.features.tools.providers import ToolProvider
 from app.features.tools.registry import ToolKind, ToolRegistry
+from app.features.tools.runs.config import RunsToolConfig
+from app.features.tools.runs.tool import RunsTool, build_runs
 from app.features.tools.schedules.runner import ScheduledTurnRunner
 from app.features.tools.schedules.tool import (
     SchedulesTool,
@@ -157,12 +157,12 @@ class AuthContributions(ProviderContract):
             _section(container, spec)
 
 
-class JobContributions(ProviderContract):
-    dependencies = (JobProvider,)
+class RunContributions(ProviderContract):
+    dependencies = (RunProvider,)
 
     @override
     def __call__(self, container: ContainerContract) -> None:
-        for spec in job_sections():
+        for spec in run_sections():
             _section(container, spec)
 
 
@@ -291,7 +291,7 @@ class ToolContributions(ProviderContract):
     dependencies = (
         AgentProvider,
         BlobProvider,
-        JobProvider,
+        RunProvider,
         ToolProvider,
         TriggerProvider,
     )
@@ -351,10 +351,10 @@ class ToolContributions(ProviderContract):
         container.contribute(
             ToolKind,
             lambda c: ToolKind(
-                JobsTool,
-                JobsToolConfig,
-                builder=lambda config, scope: build_jobs(
-                    c.resolve(JobServiceContract),
+                RunsTool,
+                RunsToolConfig,
+                builder=lambda config, scope: build_runs(
+                    c.resolve(RunServiceContract),
                     config,
                     scope,
                 ),

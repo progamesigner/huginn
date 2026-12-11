@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from app.contracts.jobs import RunnerUnavailableError
+from app.contracts.runs import RunnerUnavailableError
 
 
 def test_runner_unavailable_passes_through_a_context_manager() -> None:

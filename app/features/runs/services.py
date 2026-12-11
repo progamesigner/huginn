@@ -12,7 +12,7 @@ from uuid import UUID
 from pydantic import JsonValue
 
 from app.contracts.channels import ActionButton, ChannelNotifierContract, MessageOptions
-from app.contracts.jobs import ANCHOR, RunEnding, RunFrame, RunStreamContract
+from app.contracts.runs import ANCHOR, RunEnding, RunFrame, RunStreamContract
 from app.core.config.registry import HuginnConfig
 from app.features.blobs.config import BLOBS
 from app.features.blobs.contracts import BlobServiceContract
@@ -24,39 +24,39 @@ from lib.observability import Logger
 from lib.temporal import ClockContract
 
 from .config import EXECUTOR, RUNNERS
-from .contracts import JobServiceContract
+from .contracts import RunServiceContract
 from .cooldowns import ExecutorCooldowns
 from .entities import (
     Artifact,
     Attempt,
     ClaimedAttempt,
     FailureReason,
-    Job,
-    JobDetail,
-    JobPage,
-    JobScope,
-    JobSpec,
-    JobStatus,
     Lease,
     Outcome,
     Published,
+    Run,
+    RunDetail,
     RunEvent,
     RunInput,
+    RunPage,
+    RunScope,
+    RunSpec,
+    RunStatus,
     Steer,
 )
 from .events import EventSequence
 from .exceptions import (
     ForbiddenExecutorError,
-    InvalidJobError,
-    JobNotFoundError,
+    InvalidRunError,
     RunBlobNotFoundError,
+    RunNotFoundError,
 )
-from .repositories import JobRepository
+from .repositories import RunRepository
 
 LEASE = timedelta(seconds=90)
 # NOTE: how long an executor rests when its runner says rate limited but not for how long
 COOLDOWN = timedelta(minutes=5)
-# NOTE: a missed NOTIFY or a job whose not_before just passed waits at most this long
+# NOTE: a missed NOTIFY or a run whose not_before just passed waits at most this long
 POLL = 5.0
 _SUMMARY = 1000
 CANCEL = 'Cancel'
@@ -94,7 +94,7 @@ def _decode_cursor(cursor: str) -> UUID:
     try:
         return UUID(bytes=base64.urlsafe_b64decode(cursor + '=' * (-len(cursor) % 4)))
     except (binascii.Error, ValueError) as error:
-        raise InvalidJobError(
+        raise InvalidRunError(
             f'cursor {cursor!r} is not one this API gave out',
         ) from error
 
@@ -130,16 +130,16 @@ def _summary(output: JsonValue) -> str:
     return text if len(text) <= _SUMMARY else f'{text[:_SUMMARY]}…'
 
 
-def check_job(
+def check_run(
     config: HuginnConfig,
-    scope: JobScope,
+    scope: RunScope,
     kind: str,
     executors: Sequence[str],
 ) -> None:
     if not kind.strip():
-        raise InvalidJobError('a job needs a kind')
+        raise InvalidRunError('a run needs a kind')
     if not executors:
-        raise InvalidJobError('a job needs at least one executor')
+        raise InvalidRunError('a run needs at least one executor')
     served = {
         executor
         for runner in config.section(RUNNERS).root.values()
@@ -147,17 +147,17 @@ def check_job(
     }
     for executor in executors:
         if EXECUTOR.fullmatch(executor) is None:
-            raise InvalidJobError(f'{executor!r} is not an executor name')
+            raise InvalidRunError(f'{executor!r} is not an executor name')
         if scope.executors is not None and executor not in scope.executors:
             raise ForbiddenExecutorError(
-                f'{scope.creator} may not queue jobs for {executor!r}',
+                f'{scope.creator} may not queue runs for {executor!r}',
             )
         # NOTE: refused now, rather than left queued until it expires unclaimed
         if executor not in served:
-            raise InvalidJobError(f'no configured runner claims for {executor!r}')
+            raise InvalidRunError(f'no configured runner claims for {executor!r}')
 
 
-class JobService(JobServiceContract):
+class RunService(RunServiceContract):
     def __init__(
         self,
         database: DatabaseContract,
@@ -187,26 +187,26 @@ class JobService(JobServiceContract):
         self.blobs = blobs
 
     @override
-    async def create(self, scope: JobScope, spec: JobSpec) -> tuple[Job, bool]:
+    async def create(self, scope: RunScope, spec: RunSpec) -> tuple[Run, bool]:
         self._check(scope, spec)
         names = await self._readable(scope, spec.inputs)
         expires_at = None
         if spec.expires_after is not None:
             expires_at = (spec.not_before or self.clock.now()) + spec.expires_after
         async with self.database.transaction() as transaction:
-            job, created = await JobRepository(transaction, self.guid).create(
+            run, created = await RunRepository(transaction, self.guid).create(
                 spec,
                 scope.creator,
                 expires_at,
             )
         if created and (blobs := self.blobs()) is not None:
             for blob, name in names.items():
-                await blobs.grant(blob, _owner(job.id), filename=name)
-        return job, created
+                await blobs.grant(blob, _owner(run.id), filename=name)
+        return run, created
 
     async def _readable(
         self,
-        scope: JobScope,
+        scope: RunScope,
         inputs: Sequence[UUID],
     ) -> dict[UUID, str | None]:
         """The inputs the creator may hand on, with the names it knows them by."""
@@ -214,7 +214,7 @@ class JobService(JobServiceContract):
             return {}
         blobs = self.blobs()
         if blobs is None:
-            raise InvalidJobError('this deployment cannot keep files for runs')
+            raise InvalidRunError('this deployment cannot keep files for runs')
         names = dict[UUID, str | None]()
         for blob in inputs:
             if scope.unrestricted:
@@ -236,38 +236,38 @@ class JobService(JobServiceContract):
     @override
     async def list(
         self,
-        scope: JobScope,
+        scope: RunScope,
         *,
-        statuses: Sequence[JobStatus] = (),
+        statuses: Sequence[RunStatus] = (),
         kind: str | None = None,
         limit: int = 20,
         cursor: str | None = None,
-    ) -> JobPage:
+    ) -> RunPage:
         before = None if cursor is None else _decode_cursor(cursor)
         async with self.database.session() as session:
-            jobs, last = await JobRepository(session, self.guid).page(
+            runs, last = await RunRepository(session, self.guid).page(
                 scope,
                 statuses=statuses,
                 kind=kind,
                 limit=limit,
                 before=before,
             )
-        return JobPage(
-            runs=tuple(jobs),
+        return RunPage(
+            runs=tuple(runs),
             next_cursor=None if last is None else _encode_cursor(last),
         )
 
     @override
-    async def get(self, scope: JobScope, id: UUID, wait: float = 0) -> JobDetail:
+    async def get(self, scope: RunScope, id: UUID, wait: float = 0) -> RunDetail:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait
         while True:
             # NOTE: taken before the query, so a NOTIFY during it is not lost
             woken = self.signals.finished.current()
             async with self.database.session() as session:
-                detail = await JobRepository(session, self.guid).detail(scope, id)
+                detail = await RunRepository(session, self.guid).detail(scope, id)
             if detail is None:
-                raise JobNotFoundError(f'job {id} does not exist')
+                raise RunNotFoundError(f'run {id} does not exist')
             remaining = deadline - loop.time()
             if detail.run.finished_at is not None or remaining <= 0:
                 return detail
@@ -277,7 +277,7 @@ class JobService(JobServiceContract):
     @override
     async def recent(
         self,
-        scope: JobScope,
+        scope: RunScope,
         id: UUID,
         limit: int = 5,
     ) -> tuple[RunFrame, ...]:
@@ -288,16 +288,16 @@ class JobService(JobServiceContract):
         return await stream.recent(str(id), run.origin_channel, limit)
 
     @override
-    async def cancel(self, scope: JobScope, id: UUID) -> Job:
+    async def cancel(self, scope: RunScope, id: UUID) -> Run:
         async with self.database.transaction() as transaction:
-            job = await JobRepository(transaction, self.guid).cancel(
+            run = await RunRepository(transaction, self.guid).cancel(
                 scope,
                 id,
                 self.clock.now(),
             )
-        if job is None:
-            raise JobNotFoundError(f'job {id} does not exist')
-        return job
+        if run is None:
+            raise RunNotFoundError(f'run {id} does not exist')
+        return run
 
     @override
     def runner(self, token: str) -> str | None:
@@ -329,7 +329,7 @@ class JobService(JobServiceContract):
             claimed = None
             if usable:
                 async with self.database.transaction() as transaction:
-                    claimed = await JobRepository(transaction, self.guid).claim(
+                    claimed = await RunRepository(transaction, self.guid).claim(
                         runner,
                         usable,
                         now,
@@ -373,7 +373,7 @@ class JobService(JobServiceContract):
         token: str,
         events: Sequence[RunEvent],
     ) -> Published:
-        running, job = await self._holding(attempt, token)
+        running, run = await self._holding(attempt, token)
         last = await self.sequence.last(attempt)
         fresh = sorted(
             (event for event in events if event.seq > last),
@@ -382,7 +382,7 @@ class JobService(JobServiceContract):
         if not fresh:
             return Published(accepted=last)
         shown = await self._show(
-            job,
+            run,
             [
                 RunFrame(
                     event=event.event,
@@ -422,9 +422,9 @@ class JobService(JobServiceContract):
 
     @override
     async def fetch(self, attempt: UUID, token: str, blob: UUID) -> Blob:
-        _, job = await self._holding(attempt, token)
+        _, run = await self._holding(attempt, token)
         blobs = self.blobs()
-        grant = None if blobs is None else await blobs.granted(blob, _owner(job.id))
+        grant = None if blobs is None else await blobs.granted(blob, _owner(run.id))
         found = None if blobs is None or grant is None else await blobs.load(blob)
         # NOTE: absent and forbidden answer alike, so an id says nothing about others
         if grant is None or found is None or found.data is None:
@@ -440,10 +440,10 @@ class JobService(JobServiceContract):
         data: bytes,
         name: str | None = None,
     ) -> Artifact:
-        running, job = await self._holding(attempt, token)
+        running, run = await self._holding(attempt, token)
         blobs = self.blobs()
         if blobs is None:
-            raise InvalidJobError('this deployment cannot keep files for runs')
+            raise InvalidRunError('this deployment cannot keep files for runs')
         kind = blob_kind(mime)
         blob = await blobs.save(
             mime,
@@ -451,9 +451,9 @@ class JobService(JobServiceContract):
             kind=kind,
             ttl=self.config.section(BLOBS).retention.generated,
         )
-        await blobs.grant(blob.id, _owner(job.id), filename=name)
-        if job.origin_channel is not None:
-            await blobs.grant(blob.id, job.origin_channel, filename=name)
+        await blobs.grant(blob.id, _owner(run.id), filename=name)
+        if run.origin_channel is not None:
+            await blobs.grant(blob.id, run.origin_channel, filename=name)
         artifact = Artifact(
             blob=blob.id,
             kind=kind,
@@ -464,7 +464,7 @@ class JobService(JobServiceContract):
         )
         data_ = artifact.model_dump(mode='json')
         await self._show(
-            job,
+            run,
             [
                 RunFrame(
                     event='attachment',
@@ -478,23 +478,23 @@ class JobService(JobServiceContract):
         )
         return artifact
 
-    async def _holding(self, attempt: UUID, token: str) -> tuple[Attempt, Job]:
+    async def _holding(self, attempt: UUID, token: str) -> tuple[Attempt, Run]:
         async with self.database.session() as session:
-            held = await JobRepository(session, self.guid).holding(attempt, token)
+            held = await RunRepository(session, self.guid).holding(attempt, token)
         if held is None:
-            raise JobNotFoundError(f'attempt {attempt} is not held with this token')
+            raise RunNotFoundError(f'attempt {attempt} is not held with this token')
         return held
 
     @override
     async def steer(
         self,
-        scope: JobScope,
+        scope: RunScope,
         id: UUID,
         text: str,
         account: UUID | None = None,
     ) -> Steer:
         async with self.database.transaction() as transaction:
-            steer = await JobRepository(transaction, self.guid).steer(
+            steer = await RunRepository(transaction, self.guid).steer(
                 scope,
                 id,
                 text,
@@ -502,7 +502,7 @@ class JobService(JobServiceContract):
                 self.clock.now(),
             )
         if steer is None:
-            raise JobNotFoundError(f'job {id} does not exist')
+            raise RunNotFoundError(f'run {id} does not exist')
         return steer
 
     @override
@@ -513,7 +513,7 @@ class JobService(JobServiceContract):
         consumed: Sequence[UUID] = (),
     ) -> Lease:
         async with self.database.transaction() as transaction:
-            renewed = await JobRepository(transaction, self.guid).renew(
+            renewed = await RunRepository(transaction, self.guid).renew(
                 attempt,
                 token,
                 self.clock.now(),
@@ -521,7 +521,7 @@ class JobService(JobServiceContract):
                 consumed,
             )
         if renewed is None:
-            raise JobNotFoundError(f'attempt {attempt} is not held with this token')
+            raise RunNotFoundError(f'attempt {attempt} is not held with this token')
         lease, run = renewed
         if (stream := self.stream()) is not None:
             try:
@@ -548,7 +548,7 @@ class JobService(JobServiceContract):
         if status == 'failed' and reason == 'rate_limited':
             retry_after, error = await self._rest(attempt, token, retry_after, error)
         async with self.database.transaction() as transaction:
-            reported = await JobRepository(transaction, self.guid).report(
+            reported = await RunRepository(transaction, self.guid).report(
                 attempt,
                 token,
                 status,
@@ -558,7 +558,7 @@ class JobService(JobServiceContract):
                 retry_after=retry_after,
             )
         if reported is None:
-            raise JobNotFoundError(f'attempt {attempt} is not held with this token')
+            raise RunNotFoundError(f'attempt {attempt} is not held with this token')
         outcome, ended, run = reported
         if run is not None:
             await self._close(run, outcome)
@@ -569,31 +569,31 @@ class JobService(JobServiceContract):
     @override
     async def sweep(self) -> None:
         async with self.database.transaction() as transaction:
-            ended = await JobRepository(transaction, self.guid).sweep(
+            ended = await RunRepository(transaction, self.guid).sweep(
                 self.clock.now(),
             )
-        for job in ended:
-            await self._tell(job)
+        for run in ended:
+            await self._tell(run)
 
     @override
-    async def running(self, token: str) -> Job | None:
+    async def running(self, token: str) -> Run | None:
         async with self.database.session() as session:
-            return await JobRepository(session, self.guid).running(token)
+            return await RunRepository(session, self.guid).running(token)
 
     @override
     async def notify(self, token: str, text: str) -> None:
-        job = await self.running(token)
-        if job is None:
-            raise JobNotFoundError('no running attempt holds this token')
-        if job.origin_channel is None or job.origin_chat is None:
-            raise JobNotFoundError(f'job {job.id} has no conversation to notify')
+        run = await self.running(token)
+        if run is None:
+            raise RunNotFoundError('no running attempt holds this token')
+        if run.origin_channel is None or run.origin_chat is None:
+            raise RunNotFoundError(f'run {run.id} has no conversation to notify')
         if self.notifier is None:
-            raise JobNotFoundError('no channel can deliver notifications')
-        await self.notifier.notify(job.origin_channel, job.origin_chat, text)
+            raise RunNotFoundError('no channel can deliver notifications')
+        await self.notifier.notify(run.origin_channel, run.origin_chat, text)
 
     async def _show(
         self,
-        run: Job,
+        run: Run,
         frames: Sequence[RunFrame],
         ending: RunEnding | None = None,
     ) -> int:
@@ -608,7 +608,7 @@ class JobService(JobServiceContract):
             self.logger.exception('Could not stream events of run %s', run.id)
             return 0
 
-    async def _announce(self, run: Job, attempt: Attempt) -> None:
+    async def _announce(self, run: Run, attempt: Attempt) -> None:
         """Post the message a person replies to in order to steer an agent's run."""
         notifier, anchors = self.notifier, self.anchors()
         channel, chat = run.origin_channel, run.origin_chat
@@ -650,7 +650,7 @@ class JobService(JobServiceContract):
             # NOTE: an HTTP chat has no message to reply to; its readers follow the stream
             self.logger.info('Run %s has no progress message', run.id, exc_info=True)
 
-    async def _close(self, run: Job, outcome: Outcome) -> None:
+    async def _close(self, run: Run, outcome: Outcome) -> None:
         match outcome.run:
             case 'succeeded':
                 await self._show(run, [RunFrame(event='done', data={})], 'done')
@@ -685,7 +685,7 @@ class JobService(JobServiceContract):
         """Cool the attempt's executor; how long its run waits, and the error to keep."""
         now = self.clock.now()
         async with self.database.session() as session:
-            route = await JobRepository(session, self.guid).route(attempt, token)
+            route = await RunRepository(session, self.guid).route(attempt, token)
         if route is None:
             return retry_after or COOLDOWN, error or 'rate limited'
         executor, order = route
@@ -701,25 +701,25 @@ class JobService(JobServiceContract):
         note = f'{executor} is rate limited until {until:%Y-%m-%d %H:%M:%S} UTC'
         return wait, f'{note}: {error}' if error else note
 
-    def _check(self, scope: JobScope, spec: JobSpec) -> None:
-        check_job(self.config, scope, spec.kind, spec.executors)
+    def _check(self, scope: RunScope, spec: RunSpec) -> None:
+        check_run(self.config, scope, spec.kind, spec.executors)
 
-    async def _tell(self, job: Job) -> None:
-        if job.notify == 'none' or job.status == 'cancelled':
+    async def _tell(self, run: Run) -> None:
+        if run.notify == 'none' or run.status == 'cancelled':
             return
-        if job.status == 'succeeded' and job.notify != 'finish':
+        if run.status == 'succeeded' and run.notify != 'finish':
             return
-        if job.origin_channel is None or job.origin_chat is None or not self.notifier:
+        if run.origin_channel is None or run.origin_chat is None or not self.notifier:
             return
-        if job.status == 'succeeded':
-            summary = _summary(job.output)
-            text = f'Job {job.kind} ({job.id}) finished' + (
+        if run.status == 'succeeded':
+            summary = _summary(run.output)
+            text = f'Run {run.kind} ({run.id}) finished' + (
                 f': {summary}' if summary else '.'
             )
         else:
-            text = f'Job {job.kind} ({job.id}) failed: {job.error or "no reason given"}'
-        # NOTE: the job's end is already recorded; a lost message must not undo it
+            text = f'Run {run.kind} ({run.id}) failed: {run.error or "no reason given"}'
+        # NOTE: the run's end is already recorded; a lost message must not undo it
         try:
-            await self.notifier.notify(job.origin_channel, job.origin_chat, text)
+            await self.notifier.notify(run.origin_channel, run.origin_chat, text)
         except Exception:
-            self.logger.exception('Could not report the end of job %s', job.id)
+            self.logger.exception('Could not report the end of run %s', run.id)

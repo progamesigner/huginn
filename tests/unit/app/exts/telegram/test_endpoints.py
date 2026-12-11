@@ -347,7 +347,7 @@ def test_a_cancel_button_press_arrives_as_the_command_it_spells() -> None:
     assert message.command is not None
     assert (message.command.name, message.command.args) == ('cancel', run)
     assert not message.private
-    assert message.pressed == 'q1'
+    assert message.callback_query_id == 'q1'
 
 
 def test_other_button_presses_are_dropped() -> None:

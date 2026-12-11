@@ -3,13 +3,13 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from app.contracts.jobs import Executor, JobOrigin
+from app.contracts.runs import Executor, RunOrigin
 from app.core.exceptions import AppError
 from app.core.recurrence import resolve_rrule
 from app.features.agents.contracts import ToolParams, TypedTool
 from app.features.agents.entities import TurnScope
-from app.features.jobs.contracts import ScheduleServiceContract
-from app.features.jobs.entities import JobScope, ScheduleSpec
+from app.features.runs.contracts import ScheduleServiceContract
+from app.features.runs.entities import RunScope, ScheduleSpec
 from app.features.tools.config import ToolConfig
 from app.features.tools.exceptions import ToolError
 
@@ -52,7 +52,7 @@ class ScheduleParams(ToolParams):
     kind: Annotated[
         str | None,
         Field(
-            description='Job kind for runner schedules; defaults to "turn" for native schedules.',
+            description='Run kind for runner schedules; defaults to "turn" for native schedules.',
         ),
     ] = None
     prompt: str | None = None
@@ -71,7 +71,7 @@ class SchedulesTool(TypedTool[ScheduleParams]):
         'Manage recurring schedules in this conversation. Create and update take '
         'rrule (or a five-field cron shorthand converted to rrule), timezone and prompt. '
         'Omit executor to schedule a native agent turn, '
-        'or pass an allowed executor and kind to schedule a runner job. '
+        'or pass an allowed executor and kind to schedule a runner run. '
         'Finished runs report back here.'
     )
     inherits_to_child = False
@@ -84,7 +84,7 @@ class SchedulesTool(TypedTool[ScheduleParams]):
     ) -> None:
         self.service = service
         self.config = config
-        self.origin = JobOrigin(
+        self.origin = RunOrigin(
             agent=turn.agent,
             actor=turn.actor,
             channel=turn.channel,
@@ -93,7 +93,7 @@ class SchedulesTool(TypedTool[ScheduleParams]):
             handle=turn.handle,
             memory_scope=turn.memory_scope,
         )
-        self.scope = JobScope(
+        self.scope = RunScope(
             creator=f'agent:{turn.agent}',
             channel=turn.channel,
             chat=turn.chat,

@@ -13,7 +13,7 @@ EXECUTOR_PATTERN = r'^\S{1,200}$'
 type Executor = Annotated[str, Field(pattern=EXECUTOR_PATTERN)]
 
 
-class JobOrigin(BaseModel):
+class RunOrigin(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
 
     agent: str
@@ -39,13 +39,13 @@ class WorkerToolsContract(ABC):
     @abstractmethod
     async def list(
         self,
-        origin: JobOrigin,
+        origin: RunOrigin,
     ) -> tuple[WorkerTool, ...]: ...
 
     @abstractmethod
     async def call(
         self,
-        origin: JobOrigin,
+        origin: RunOrigin,
         name: str,
         arguments: Mapping[str, JsonValue],
     ) -> str: ...
@@ -96,7 +96,7 @@ class DelegatedTurn(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
 
     text: str
-    # NOTE: False when the turn ran out of time; the job is cancelled by then
+    # NOTE: False when the turn ran out of time; the run is cancelled by then
     completed: bool = True
     # NOTE: the executor that answered, which need not be the first preference
     executor: str | None = None
@@ -129,7 +129,7 @@ class TurnDelegateContract(ABC):
     @abstractmethod
     async def run(
         self,
-        origin: JobOrigin,
+        origin: RunOrigin,
         executors: Sequence[str],
         prompt: str,
         *,
@@ -171,5 +171,5 @@ class ScheduledTurnContract(ABC):
         channel: str,
         chat: str,
         prompt: str,
-        origin: JobOrigin | None,
+        origin: RunOrigin | None,
     ) -> None: ...

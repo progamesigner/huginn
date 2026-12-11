@@ -6,60 +6,60 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
-from app.contracts.jobs import RunFrame
+from app.contracts.runs import RunFrame
 from app.features.blobs.entities import Blob
 
 from .entities import (
     Artifact,
     ClaimedAttempt,
     FailureReason,
-    Job,
-    JobDetail,
-    JobPage,
-    JobScope,
-    JobSpec,
-    JobStatus,
     Lease,
     Outcome,
     Published,
+    Run,
+    RunDetail,
     RunEvent,
+    RunPage,
+    RunScope,
+    RunSpec,
+    RunStatus,
     Schedule,
     ScheduleSpec,
     Steer,
 )
 
 
-class JobServiceContract(ABC):
+class RunServiceContract(ABC):
     @abstractmethod
-    async def create(self, scope: JobScope, spec: JobSpec) -> tuple[Job, bool]:
-        """The job, and whether this call created it rather than found it."""
+    async def create(self, scope: RunScope, spec: RunSpec) -> tuple[Run, bool]:
+        """The run, and whether this call created it rather than found it."""
 
     @abstractmethod
     async def list(
         self,
-        scope: JobScope,
+        scope: RunScope,
         *,
-        statuses: Sequence[JobStatus] = (),
+        statuses: Sequence[RunStatus] = (),
         kind: str | None = None,
         limit: int = 20,
         cursor: str | None = None,
-    ) -> JobPage: ...
+    ) -> RunPage: ...
 
     @abstractmethod
-    async def get(self, scope: JobScope, id: UUID, wait: float = 0) -> JobDetail:
-        """The job; with wait, held until it finishes or the seconds pass."""
+    async def get(self, scope: RunScope, id: UUID, wait: float = 0) -> RunDetail:
+        """The run; with wait, held until it finishes or the seconds pass."""
 
     @abstractmethod
     async def recent(
         self,
-        scope: JobScope,
+        scope: RunScope,
         id: UUID,
         limit: int = 5,
     ) -> tuple[RunFrame, ...]:
         """The run's latest events, oldest first, for one who may read the run."""
 
     @abstractmethod
-    async def cancel(self, scope: JobScope, id: UUID) -> Job: ...
+    async def cancel(self, scope: RunScope, id: UUID) -> Run: ...
 
     @abstractmethod
     def runner(self, token: str) -> str | None: ...
@@ -75,7 +75,7 @@ class JobServiceContract(ABC):
     @abstractmethod
     async def steer(
         self,
-        scope: JobScope,
+        scope: RunScope,
         id: UUID,
         text: str,
         account: UUID | None = None,
@@ -129,7 +129,7 @@ class JobServiceContract(ABC):
     async def sweep(self) -> None: ...
 
     @abstractmethod
-    async def running(self, token: str) -> Job | None: ...
+    async def running(self, token: str) -> Run | None: ...
 
     @abstractmethod
     async def notify(self, token: str, text: str) -> None: ...
@@ -137,18 +137,18 @@ class JobServiceContract(ABC):
 
 class ScheduleServiceContract(ABC):
     @abstractmethod
-    async def for_conversation(self, scope: JobScope) -> list[Schedule]: ...
+    async def for_conversation(self, scope: RunScope) -> list[Schedule]: ...
 
     @abstractmethod
     async def save(
         self,
-        scope: JobScope,
+        scope: RunScope,
         spec: ScheduleSpec,
         id: UUID | None = None,
     ) -> Schedule: ...
 
     @abstractmethod
-    async def delete(self, scope: JobScope, id: UUID) -> None: ...
+    async def delete(self, scope: RunScope, id: UUID) -> None: ...
 
     @abstractmethod
     async def dispatch(self) -> None: ...

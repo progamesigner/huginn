@@ -28,7 +28,7 @@ from app.features.agents.contracts import TurnServiceContract, current_guidance
 from app.features.agents.entities import TurnRequest, TurnScope
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.channels.config import CHANNELS, ChannelConfig, ChannelConfigList
-from app.features.jobs.sources.sqlalchemy import AgentRunRecord, AgentRunSteerRecord
+from app.features.runs.sources.sqlalchemy import AgentRunRecord, AgentRunSteerRecord
 from app.features.triggers.callbacks import (
     CallbackParams,
     CallbackService,

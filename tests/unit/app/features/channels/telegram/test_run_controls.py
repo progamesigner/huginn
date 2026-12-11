@@ -5,7 +5,7 @@ from uuid import UUID
 from pydantic import JsonValue
 
 from app.contracts.channels import InboundCommand, InboundMessage
-from app.contracts.jobs import ANCHOR, RunControlContract
+from app.contracts.runs import ANCHOR, RunControlContract
 from app.features.channels.telegram.turns import TelegramTurnProcessor
 from app.features.conversations.contracts import ConversationAnchorServiceContract
 from app.features.conversations.entities import ConversationAnchor

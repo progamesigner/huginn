@@ -3,7 +3,7 @@ from collections.abc import Sequence
 from datetime import timedelta
 from typing import override
 
-from app.contracts.jobs import RunEnding, RunFrame, RunStreamContract
+from app.contracts.runs import RunEnding, RunFrame, RunStreamContract
 from lib.observability import Logger
 from lib.router import ServerSentEvent
 

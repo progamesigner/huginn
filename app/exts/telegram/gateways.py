@@ -462,8 +462,8 @@ class TelegramGateway(ChannelGatewayContract, ChannelMenuContract):
 
     @override
     async def acknowledge(self, message: InboundMessage) -> None:
-        if message.pressed is not None:
-            await self.client.answer_callback_query(message.pressed)
+        if message.callback_query_id is not None:
+            await self.client.answer_callback_query(message.callback_query_id)
             return
         await self.client.set_message_reaction(message.chat, message.id, _ACK_EMOJI)
 
