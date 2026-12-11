@@ -594,6 +594,32 @@ async def test_a_cancelled_trigger_run_stays_cancelled_however_its_turn_ends(
             await database.dispose()
 
 
+@pytest.mark.usefixtures('_migrated')
+async def test_a_trigger_run_whose_worker_keeps_dying_stops_after_its_attempts(
+    database_url: str,
+) -> None:
+    async with _harness(database_url) as h:
+        database = DatabaseManager({None: database_url})
+        try:
+            while await h.worker.process():
+                pass
+            run = await _called_run(h, database, '85')
+            lease = timedelta(minutes=5)
+            failures = []
+            # NOTE: each claim's worker dies, so the next comes once its lease lapsed
+            for lapse in range(4):
+                now = h.clock.now() + (lease + timedelta(seconds=1)) * lapse
+                async with database.transaction() as session:
+                    claimed = await DeliveryRepository(session).claim_due(now, lease)
+                if claimed is not None:
+                    assert claimed.id == run
+                    failures.append(claimed.failures)
+            assert failures == [0, 1, 2]
+            assert await _status(database, run) == ('failed', True)
+        finally:
+            await database.dispose()
+
+
 async def _status(database: DatabaseManager, run: UUID) -> tuple[str, bool]:
     async with database.session() as session:
         record = await session.get(AgentRunRecord, run)

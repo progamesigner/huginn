@@ -759,6 +759,41 @@ async def test_guidance_reaches_the_model_before_its_next_call() -> None:
     ]
 
 
+async def test_guidance_sent_while_the_answer_streamed_gets_one_more_round() -> None:
+    llm = FakeLLM(
+        [
+            [TextChunk(text='long answer'), FinishChunk(reason='stop')],
+            [TextChunk(text='short answer'), FinishChunk(reason='stop')],
+        ],
+    )
+    runner = AgentRunner(llm, make_toolset(), ClockManager(), logger=make_logger())
+
+    with guided(Guidance([], ['keep it short'])):
+        output = await runner.run(make_turn(), discard())
+
+    assert output.text == 'short answer'
+    assert len(llm.requests) == 2
+    assert _texts(llm.requests[1])[-1] == (
+        'New guidance while you work on this: keep it short'
+    )
+
+
+async def test_guidance_sent_during_the_last_allowed_round_is_left_for_the_run() -> (
+    None
+):
+    llm = answering()
+    runner = AgentRunner(llm, make_toolset(), ClockManager(), logger=make_logger())
+    guidance = Guidance([], ['too late'])
+
+    with guided(guidance):
+        output = await runner.run(make_turn(max_iterations=1), discard())
+
+    assert output.text == 'done'
+    assert len(llm.requests) == 1
+    # NOTE: not taken, so the run lists it as unapplied instead of dropping it
+    assert guidance.batches == [['too late']]
+
+
 async def test_run_records_steps_for_each_iteration(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

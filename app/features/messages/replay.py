@@ -16,6 +16,7 @@ from .exceptions import (
     TurnNotFoundError,
 )
 from .presenters import NativePresenter, encode
+from .runs import RUN_PREFIX
 from .store import ReplayStore
 
 _MAX_BYTES = 1024 * 1024
@@ -239,6 +240,7 @@ class ReplayTurns:
         cursor: int,
     ) -> AsyncGenerator[str]:
         quiet = 0.0
+        is_run = identifier.startswith(RUN_PREFIX)
         while True:
             local = self.owned.get(identifier)
             if local is not None:
@@ -254,10 +256,15 @@ class ReplayTurns:
                 continue
             if snapshot.state != 'running':
                 return
-            if not snapshot.alive and await self.store.seal(
-                identifier,
-                'error',
-                _frame('error', {'message': 'Turn interrupted'}),
+            # NOTE: a run's stream ends only as the run does, so its readers wait instead
+            if (
+                not snapshot.alive
+                and not is_run
+                and await self.store.seal(
+                    identifier,
+                    'error',
+                    _frame('error', {'message': 'Turn interrupted'}),
+                )
             ):
                 continue
             await self._idle(local)
@@ -277,6 +284,10 @@ class ReplayTurns:
             pass
 
     async def cancel(self, identifier: str, client: ApiClient) -> None:
+        if identifier.startswith(RUN_PREFIX):
+            raise InvalidRequestError(
+                'Cancel a run with PUT /v1/runs/{run}/cancellation',
+            )
         owner = replay_owner(client)
         local = self.owned.get(identifier)
         if local is not None and local.owner == owner:

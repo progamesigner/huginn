@@ -83,13 +83,13 @@ def hash_token(token: str) -> bytes:
     return hashlib.sha256(token.encode()).digest()
 
 
-def _requeue(run: AgentRunRecord, due: datetime) -> None:
-    """Queue the run again from `due`, with a fresh window for a runner to claim it."""
+def _requeue(run: AgentRunRecord, due: datetime, executors: int) -> None:
+    """Queue the run again from `due`, with a fresh window per executor to claim it."""
     run.status = 'queued'
     run.not_before_at = due
     # NOTE: the expiry bounds the wait for a claim, not the time earlier attempts spent working
     if run.expires_at is not None:
-        window = due + timedelta(seconds=run.claim_timeout_s)
+        window = due + timedelta(seconds=run.claim_timeout_s) * max(executors, 1)
         run.expires_at = max(run.expires_at, window)
 
 
@@ -460,6 +460,9 @@ class RunRepository:
         return RunDetail(
             run=await self._hydrate_one(run),
             attempts=tuple(_to_attempt(attempt) for attempt in attempts),
+            unapplied=()
+            if run.finished_at is None
+            else tuple(await self.pending_steers(run.id)),
         )
 
     async def _visible_for_update(
@@ -717,7 +720,7 @@ class RunRepository:
             record.error = None
             record.finished_at = now
         elif retry_after is not None and record.attempt_count < record.max_attempts:
-            _requeue(record, now + retry_after)
+            _requeue(record, now + retry_after, await self._executor_count(record.id))
             record.error = error
             ended = False
             await self.wake('queued')
@@ -772,7 +775,7 @@ class RunRepository:
                 run.finished_at = now
                 ended.append(run)
             elif run.attempt_count < run.max_attempts:
-                _requeue(run, now)
+                _requeue(run, now, await self._executor_count(run.id))
                 run.error = error
                 requeued.append(run)
                 await self.wake('queued')
@@ -803,6 +806,21 @@ class RunRepository:
             await self.wake('finished')
         await self.session.flush()
         return await self._hydrate(ended), await self._hydrate(requeued)
+
+    async def _executor_count(self, run: UUID) -> int:
+        return len((await self._executors_for([run])).get(run, []))
+
+    async def unended_streams(self) -> list[tuple[UUID, str]]:
+        """Each runner run that has not ended and has a chat to stream to, with that chat."""
+        rows = await self.session.execute(
+            select(AgentRunRecord.id, _CONVERSATION.c.channel)
+            .join(_CONVERSATION, AgentRunRecord.conversation_id == _CONVERSATION.c.id)
+            .where(
+                AgentRunRecord.runtime_kind == 'runner',
+                AgentRunRecord.finished_at.is_(None),
+            ),
+        )
+        return [(run, channel) for run, channel in rows.tuples()]
 
     async def _sweep_local(self, now: datetime) -> list[AgentRunRecord]:
         """End the API runs whose process stopped before it could end them."""

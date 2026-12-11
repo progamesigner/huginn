@@ -217,6 +217,9 @@ class RunService(RunServiceContract):
         if created and (blobs := self.blobs()) is not None:
             for blob, name in names.items():
                 await blobs.grant(blob, _owner(run.id), filename=name)
+        # NOTE: open from the start, so its creator can follow it before any runner claims it
+        if created and run.runtime == 'runner' and run.origin_channel is not None:
+            await self._keep(run.id, run.origin_channel)
         return run, created
 
     async def _readable(
@@ -566,15 +569,7 @@ class RunService(RunServiceContract):
             )
         if renewed is None:
             raise RunNotFoundError(f'attempt {attempt} is not held with this token')
-        lease, run = renewed
-        if (stream := self.stream()) is not None:
-            try:
-                await stream.touch(str(run))
-            except Exception:
-                self.logger.exception(
-                    'Could not keep the stream of attempt %s',
-                    attempt,
-                )
+        lease, _ = renewed
         return lease
 
     @override
@@ -613,9 +608,12 @@ class RunService(RunServiceContract):
     @override
     async def sweep(self) -> None:
         async with self.database.transaction() as transaction:
-            ended, requeued = await RunRepository(transaction, self.guid).sweep(
-                self.clock.now(),
-            )
+            repository = RunRepository(transaction, self.guid)
+            ended, requeued = await repository.sweep(self.clock.now())
+            unended = await repository.unended_streams()
+        # NOTE: the database says which runs go on, so their streams live as long as they do
+        for run, owner in unended:
+            await self._keep(run, owner)
         for run in ended:
             await self._close(run, run.status)
             await self._tell(run)
@@ -719,21 +717,16 @@ class RunService(RunServiceContract):
             case _:
                 frame = RunFrame(event='retry', data={'message': run.error or ''})
                 await self._show(run, [frame])
-                await self._hold(run)
 
-    async def _hold(self, run: Run) -> None:
-        """Keep a queued run's stream open until a runner could next claim it."""
+    async def _keep(self, run: UUID, owner: str) -> None:
+        """Open the stream of a run that has not ended, or keep it open."""
         stream = self.stream()
         if stream is None:
             return
-        wait = max(run.not_before - self.clock.now(), timedelta(0))
         try:
-            await stream.touch(
-                str(run.id),
-                wait + timedelta(seconds=run.claim_timeout_s),
-            )
+            await stream.keep(str(run), owner)
         except Exception:
-            self.logger.exception('Could not hold the stream of run %s', run.id)
+            self.logger.exception('Could not keep the stream of run %s', run)
 
     def served(self) -> set[str]:
         return {

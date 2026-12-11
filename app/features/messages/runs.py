@@ -10,16 +10,17 @@ from lib.router import ServerSentEvent
 from .presenters import encode
 from .store import RedisReplayStore
 
-# NOTE: past a lost runner lease (90s), so only a dead attempt lets its stream lapse
+# NOTE: many sweeps (15s) long, so only a Huginn that stopped sweeping lets a run's stream lapse
 LEASE = timedelta(seconds=180)
 RETENTION = timedelta(hours=1)
 # NOTE: runs count against their own capacity, never against live chat turns
 INDEX = 'huginn:runs'
+RUN_PREFIX = 'run-'
 CAPACITY = 512
 
 
 def stream_id(run: str) -> str:
-    return f'run-{run}'
+    return f'{RUN_PREFIX}{run}'
 
 
 def _decode(frame: str) -> RunFrame:
@@ -51,16 +52,12 @@ class RunStream(RunStreamContract):
         ending: RunEnding | None = None,
     ) -> int:
         identifier = stream_id(stream)
-        # NOTE: only Huginn writes after checking the attempt token, so one token per run
-        token = identifier
         found = await self.store.read(identifier, owner, 0, 0)
-        # NOTE: a run between attempts resumes its stream rather than start it over
-        if (found is None or found.state != 'running') and not await self.store.open(
+        if found is not None and found.state != 'running':
+            return len(frames)
+        if (found is None or not found.alive) and not await self._open(
             identifier,
             owner,
-            token,
-            None,
-            keep=True,
         ):
             self.logger.warning('No room to stream run %s; its events wait', stream)
             return 0
@@ -69,23 +66,52 @@ class RunStream(RunStreamContract):
             encoded = encode(ServerSentEvent(event=frame.event, data=frame.data))
             close = (ending or '') if index == last else ''
             try:
-                written = await self.store.append(identifier, token, encoded, close)
-                # NOTE: the stream lapsed under a live run; start it over rather than drop it
-                if written < 0 and await self.store.open(
+                written = await self.store.append(
                     identifier,
-                    owner,
-                    token,
-                    None,
-                    keep=True,
-                ):
-                    written = await self.store.append(identifier, token, encoded, close)
+                    identifier,
+                    encoded,
+                    close,
+                )
+                # NOTE: the stream lapsed under a live run; resume it rather than drop the event
+                if written < 0 and await self._open(identifier, owner):
+                    written = await self.store.append(
+                        identifier,
+                        identifier,
+                        encoded,
+                        close,
+                    )
             except Exception:
                 self.logger.exception('Could not stream an event of run %s', stream)
                 return index
+            # NOTE: the run's ending is already there, so what follows it has nowhere to go
+            if written == 0:
+                return len(frames)
             if written < 0:
                 self.logger.warning('Run %s lost its stream; its events wait', stream)
                 return index
         return len(frames)
+
+    @override
+    async def keep(self, stream: str, owner: str) -> None:
+        identifier = stream_id(stream)
+        found = await self.store.read(identifier, owner, 0, 0)
+        if found is not None and found.state != 'running':
+            return
+        if (
+            found is None
+            or not found.alive
+            or await self.store.beat(
+                identifier,
+                identifier,
+            )
+            < 0
+        ):
+            await self._open(identifier, owner)
+
+    async def _open(self, identifier: str, owner: str) -> bool:
+        """Open the stream, or resume a lapsed one where it was; an ended one stays ended."""
+        # NOTE: only Huginn writes after checking the attempt token, so one token per run
+        return await self.store.open(identifier, owner, identifier, None, keep=True)
 
     @override
     async def recent(
@@ -105,12 +131,3 @@ class RunStream(RunStreamContract):
             limit,
         )
         return () if tail is None else tuple(map(_decode, tail.frames))
-
-    @override
-    async def touch(self, stream: str, hold: timedelta | None = None) -> None:
-        identifier = stream_id(stream)
-        await self.store.beat(
-            identifier,
-            identifier,
-            None if hold is None else hold + LEASE,
-        )

@@ -18,6 +18,18 @@ def upgrade() -> None:
         ),
         schema='public',
     )
+    op.create_check_constraint(
+        'ck_agent_run_finished_is_final',
+        'agent_run',
+        "finished_at IS NULL OR status IN ('succeeded', 'failed', 'cancelled')",
+        schema='public',
+    )
+    op.create_check_constraint(
+        'ck_agent_run_final_is_finished',
+        'agent_run',
+        "status NOT IN ('succeeded', 'failed') OR finished_at IS NOT NULL",
+        schema='public',
+    )
     # NOTE: every chat turn is a run, so the sweep and the prune need their own indexes
     op.create_index(
         'ix_agent_run_api_open',
@@ -40,4 +52,6 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_index('ix_agent_run_turn_finished', 'agent_run', schema='public')
     op.drop_index('ix_agent_run_api_open', 'agent_run', schema='public')
+    op.drop_constraint('ck_agent_run_final_is_finished', 'agent_run', schema='public')
+    op.drop_constraint('ck_agent_run_finished_is_final', 'agent_run', schema='public')
     op.drop_column('agent_run', 'resumes', schema='public')

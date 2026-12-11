@@ -311,6 +311,8 @@ class DeliveryRepository:
                     _AGENT_RUN.c.payload,
                     _AGENT_RUN.c.output,
                     _AGENT_RUN.c.attempt_count,
+                    _AGENT_RUN.c.max_attempts,
+                    _AGENT_RUN.c.status,
                     _CONVERSATION.c.channel,
                     _CONVERSATION.c.chat_id,
                 )
@@ -331,11 +333,23 @@ class DeliveryRepository:
         ).one_or_none()
         if row is None:
             return None
+        failures = row.attempt_count
+        # NOTE: a lapsed lease means the worker died mid-turn, so it counts as a failed try
+        if row.status == 'running':
+            failures += 1
+            if failures >= row.max_attempts:
+                await self._end(row.id, 'failed', failures, now)
+                return await self.claim_due(now, lease)
         # NOTE: lease the run before committing so no DB transaction stays open during LLM work
         await self.session.execute(
             update(_AGENT_RUN)
             .where(_AGENT_RUN.c.id == row.id)
-            .values(status='running', not_before_at=now + lease, updated_at=now),
+            .values(
+                status='running',
+                not_before_at=now + lease,
+                attempt_count=failures,
+                updated_at=now,
+            ),
         )
         payload = row.payload if isinstance(row.payload, dict) else {}
         output = row.output if isinstance(row.output, dict) else {}
@@ -350,7 +364,7 @@ class DeliveryRepository:
             session_mode=row.session_mode,
             prompt=row.prompt,
             answer=answer if isinstance(answer, str) else None,
-            failures=row.attempt_count,
+            failures=failures,
             account=row.account_id,
         )
 

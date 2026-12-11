@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
@@ -16,6 +17,7 @@ from app.contracts.runs import (
     ANCHOR,
     DelegatedTurn,
     RunFile,
+    RunFrame,
     RunnerUnavailableError,
     RunOrigin,
     RunSteer,
@@ -26,11 +28,12 @@ from app.features.identities.sources.sqlalchemy import UserRecord
 from app.features.messages.runs import RunStream
 from app.features.messages.store import RedisReplayStore
 from app.features.runs import services
-from app.features.runs.entities import Run, RunScope
-from app.features.runs.exceptions import RunNotFoundError
+from app.features.runs.entities import ADMIN, Run, RunScope
+from app.features.runs.exceptions import RunConflictError, RunNotFoundError
 from app.features.runs.locals import LocalRuns
-from app.features.runs.services import CANCEL, CONTROLS
+from app.features.runs.services import CANCEL, CONTROLS, RunService
 from app.features.runs.sources.sqlalchemy import AgentRunSteerRecord
+from app.features.runs.turns import TurnDelegate
 from app.features.tools.runs.config import RunsToolConfig
 from app.features.tools.runs.tool import RunsParams, build_runs
 from lib.guid import GUIDManager
@@ -394,16 +397,18 @@ async def test_a_run_stream_carries_on_across_attempts_and_ends_with_the_run(
         h = live.h
         run = (await h.client.post('/v1/runs', headers=_ALICE, json=spec)).json()
         lease = f'huginn:turn:run-{run["id"]}:lease'
-        await h.claim(executor)
-        # NOTE: past the runner's lease, so the sweep queues the run for another attempt
-        live.clock.instant += timedelta(seconds=100)
-        await h.service.sweep()
-
         redis = RedisManager({None: redis_url})
         try:
             async with redis.connect() as client:
-                # NOTE: held until a runner could claim it again, so readers keep waiting
-                assert await client.pttl(lease) > 200_000
+                # NOTE: open from creation, so its creator can follow it before any claim
+                assert await client.pttl(lease) > 0
+                await h.claim(executor)
+                # NOTE: past the runner's lease, so the sweep queues the run for another attempt
+                live.clock.instant += timedelta(seconds=100)
+                await client.delete(lease)
+                await h.service.sweep()
+                # NOTE: the sweep keeps an unended run's stream alive, whatever the wait
+                assert await client.pttl(lease) > 170_000
                 # NOTE: and should it lapse anyway, the next attempt carries on after it
                 await client.delete(lease)
         finally:
@@ -411,6 +416,18 @@ async def test_a_run_stream_carries_on_across_attempts_and_ends_with_the_run(
         await h.claim(executor)
         live.clock.instant += timedelta(days=1)
         await h.service.sweep()
+
+        # NOTE: the run's ending is final; a late event or a sweep cannot reopen its stream
+        anyone = RunScope(creator='cli', executors=None)
+        detail = await h.service.get(anyone, UUID(run['id']))
+        owner = detail.run.origin_channel
+        assert isinstance(h.service, RunService)
+        stream = h.service.stream()
+        assert owner is not None
+        assert stream is not None
+        late = RunFrame(event='progress', data={'message': 'late'})
+        assert await stream.append(run['id'], owner, [late]) == 1
+        await stream.keep(run['id'], owner)
 
         path = f'/v1/chat/turns/run-{run["id"]}/events'
         events = _frames((await h.client.get(path, headers=_ALICE)).text)
@@ -420,6 +437,9 @@ async def test_a_run_stream_carries_on_across_attempts_and_ends_with_the_run(
             (3, 'attempt'),
             (4, 'error'),
         ]
+        # NOTE: a run is cancelled as a run; the chat turn route would only seal its stream
+        refused = await h.client.put(f'{path[:-7]}/cancellation', headers=_ALICE)
+        assert refused.status_code == 400
 
 
 @pytest.mark.usefixtures('_migrated')
@@ -1313,3 +1333,181 @@ async def test_the_sweep_ends_a_chat_turn_its_process_left_open(
             with pytest.raises(RunNotFoundError):
                 await h.state(gone)
         assert (await h.state(kept.id))[0] == 'cancelled'
+
+
+_ENDINGS = {
+    'succeeded': ('succeeded', 1),
+    'failed': ('failed', 1),
+    'cancelled_queued': ('cancelled', 0),
+    'cancelled_running': ('cancelled', 0),
+    'lapsed': ('failed', 1),
+    'expired': ('failed', 1),
+}
+
+
+@pytest.mark.parametrize('path', list(_ENDINGS))
+@pytest.mark.usefixtures('_migrated')
+async def test_every_ending_is_final_and_told_as_its_policy_says(
+    database_url: str,
+    redis_url: str,
+    path: str,
+) -> None:
+    executor = _EXECUTORS[46 + list(_ENDINGS).index(path)]
+    status, told = _ENDINGS[path]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        run = await h.create(
+            executor,
+            origin=('doraemon', f'end-{path}'),
+            notify='finish',
+            max_attempts=1,
+            expires_after=timedelta(seconds=30),
+        )
+        live.sync(run)
+        queued = path in {'cancelled_queued', 'expired'}
+        claimed = None if queued else (await h.claim(executor)).json()
+        match path:
+            case 'succeeded':
+                assert claimed is not None
+                await h.report(
+                    claimed['attempt']['id'],
+                    claimed['token'],
+                    status='succeeded',
+                    output={'text': 'done'},
+                )
+            case 'failed':
+                assert claimed is not None
+                await live.fail(claimed)
+            case 'cancelled_queued':
+                await h.service.cancel(ADMIN, run.id)
+            case 'cancelled_running':
+                assert claimed is not None
+                await h.service.cancel(ADMIN, run.id)
+                # NOTE: a 2xx cancel wins over the runner's success that crossed it
+                await h.report(
+                    claimed['attempt']['id'],
+                    claimed['token'],
+                    status='succeeded',
+                    output={'text': 'done'},
+                )
+            case 'lapsed':
+                live.clock.advance(timedelta(seconds=100))
+                await h.service.sweep()
+            case _:
+                live.clock.advance(timedelta(seconds=31))
+                await h.service.sweep()
+
+        ended = (await h.service.get(ADMIN, run.id)).run
+        assert ended.status == status
+        assert ended.finished_at is not None
+
+        # NOTE: nothing that comes after the ending may move it or tell the chat again
+        if claimed is not None:
+            await h.report(
+                claimed['attempt']['id'],
+                claimed['token'],
+                status='succeeded',
+                output={'text': 'again'},
+            )
+        with contextlib.suppress(RunConflictError):
+            await h.service.cancel(ADMIN, run.id)
+        live.clock.advance(timedelta(days=1))
+        await h.service.sweep()
+
+        after = (await h.service.get(ADMIN, run.id)).run
+        assert (after.status, after.finished_at, after.output) == (
+            ended.status,
+            ended.finished_at,
+            ended.output,
+        )
+        assert len([note for note in h.notes.sent if str(run.id) in note[2]]) == told
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_requeued_run_leaves_every_executor_a_window_before_it_expires(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    first, second = _EXECUTORS[52], _EXECUTORS[53]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        run = await h.create(
+            first,
+            executors=(first, second),
+            claim_timeout_s=45,
+            expires_after=timedelta(seconds=100),
+        )
+        live.sync(run)
+        assert (await h.claim(first)).status_code == 201
+        # NOTE: the first lost its lease, so it is not resting and still goes first
+        live.clock.advance(timedelta(seconds=100))
+        await h.service.sweep()
+        live.clock.advance(timedelta(seconds=46))
+
+        handed = await h.claim(second)
+        assert handed.status_code == 201
+        assert handed.json()['run']['id'] == str(run.id)
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_steer_the_run_ended_before_taking_is_listed_as_unapplied(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    executor = _EXECUTORS[54]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        run = await h.create(executor)
+        live.sync(run)
+        claimed = (await h.claim(executor)).json()
+        taken = await h.service.steer(ADMIN, run.id, 'taken')
+        await h.service.steer(ADMIN, run.id, 'too late')
+        assert (await h.service.get(ADMIN, run.id)).unapplied == ()
+
+        await h.service.renew(
+            UUID(claimed['attempt']['id']),
+            claimed['token'],
+            (taken.id,),
+        )
+        await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
+
+        detail = await h.service.get(ADMIN, run.id)
+        assert [steer.text for steer in detail.unapplied] == ['too late']
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_delegated_turn_that_times_out_as_its_run_succeeds_keeps_the_answer(
+    database_url: str,
+    redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = _EXECUTORS[55]
+    origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='late-win')
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        assert isinstance(h.turns, TurnDelegate)
+        waited = h.turns._finished
+
+        async def crossed(*args: Any, **kwargs: Any) -> Any:
+            detail = await waited(*args, **kwargs)
+            # NOTE: the runner succeeds after the turn stopped waiting, before it cancels
+            claimed = (await h.claim(executor)).json()
+            await h.report(
+                claimed['attempt']['id'],
+                claimed['token'],
+                status='succeeded',
+                output={'text': 'just in time'},
+            )
+            return detail
+
+        monkeypatch.setattr(h.turns, '_finished', crossed)
+        turn = await h.turns.run(
+            origin,
+            (executor,),
+            'go',
+            instructions=None,
+            resume=False,
+            timeout_s=1,
+            claim_timeout_s=45,
+        )
+        assert (turn.text, turn.ending) == ('just in time', 'complete')

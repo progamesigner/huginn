@@ -107,11 +107,6 @@ class Attempt(AppEntity):
     finished_at: Annotated[datetime | None, Field()] = None
 
 
-class RunDetail(AppEntity):
-    run: Annotated[Run, Field()]
-    attempts: Annotated[tuple[Attempt, ...], Field()]
-
-
 class RunPage(AppEntity):
     runs: Annotated[tuple[Run, ...], Field()]
     # NOTE: opaque; pass it back as `cursor` for the next page, absent on the last one
@@ -130,6 +125,13 @@ class Steer(AppEntity):
     id: Annotated[UUID, Field()]
     text: Annotated[str, Field()]
     created_at: Annotated[datetime, Field()]
+
+
+class RunDetail(AppEntity):
+    run: Annotated[Run, Field()]
+    attempts: Annotated[tuple[Attempt, ...], Field()]
+    # NOTE: steers the run ended before taking, so a steer never vanishes without a trace
+    unapplied: Annotated[tuple[Steer, ...], Field()] = ()
 
 
 class Lease(AppEntity):

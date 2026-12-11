@@ -15,6 +15,7 @@ from app.contracts.runs import (
     LocalRunsContract,
     RunFile,
     RunnerUnavailableError,
+    RunSteer,
     TurnDelegateContract,
 )
 from app.core.watching import stop_when
@@ -265,6 +266,16 @@ def _tool_result_messages(results: tuple[ToolResultSegment, ...]) -> Iterator[Me
     return (Message(role='tool', segments=(result,)) for result in results)
 
 
+def _guidance_messages(steers: Sequence[RunSteer]) -> Iterator[Message]:
+    return (
+        Message(
+            role='user',
+            segments=(TextSegment(text=_GUIDANCE_NOTE.format(note=steer.text)),),
+        )
+        for steer in steers
+    )
+
+
 def _rolling_breakpoint(history: Sequence[Message]) -> tuple[Message, ...]:
     if not history:
         return ()
@@ -440,16 +451,9 @@ class AgentRunner:
                 )
 
             if (source := current_guidance()) is not None:
-                history.extend(
-                    Message(
-                        role='user',
-                        segments=(
-                            TextSegment(text=_GUIDANCE_NOTE.format(note=steer.text)),
-                        ),
-                    )
-                    for steer in await source.take()
-                )
+                history.extend(_guidance_messages(await source.take()))
             draft = TurnDraft()
+            late = list[RunSteer]()
             try:
                 async with asyncio.timeout_at(deadline):
                     request = CompletionRequest(
@@ -461,26 +465,35 @@ class AgentRunner:
                     await _consume(self.llm.stream(request), sink, draft)
                     tool_calls = draft.tool_calls()
 
-                    if not tool_calls:
+                    # NOTE: a steer sent while the answer streamed gets one more round
+                    if (
+                        not tool_calls
+                        and iteration + 1 < budget.max_iterations
+                        and (source := current_guidance()) is not None
+                    ):
+                        late = list(await source.take())
+                    if not tool_calls and not late:
                         self.logger.info(
                             'Turn completed after %d iterations',
                             iteration + 1,
                         )
                         return TurnOutput(text=draft.text, steps=(*steps, Step()))
 
-                    self.logger.info(
-                        'Iteration %d executing %d tool calls',
-                        iteration,
-                        len(tool_calls),
-                    )
-                    results, step = await _execute_calls(
-                        self.tools,
-                        tool_calls,
-                        budget.tool_timeout,
-                        self.clock,
-                        sink,
-                        logger=self.logger,
-                    )
+                    results, step = (), Step()
+                    if tool_calls:
+                        self.logger.info(
+                            'Iteration %d executing %d tool calls',
+                            iteration,
+                            len(tool_calls),
+                        )
+                        results, step = await _execute_calls(
+                            self.tools,
+                            tool_calls,
+                            budget.tool_timeout,
+                            self.clock,
+                            sink,
+                            logger=self.logger,
+                        )
             except TimeoutError:
                 self.logger.warning(
                     'Turn exceeded turn_timeout=%.1fs; delivering what it had',
@@ -496,6 +509,7 @@ class AgentRunner:
             steps.append(step)
             history.append(_assistant_message(text, tool_calls, tuple(draft.thinking)))
             history.extend(_tool_result_messages(results))
+            history.extend(_guidance_messages(late))
 
         self.logger.warning(
             'Turn hit max_iterations=%d without finishing',

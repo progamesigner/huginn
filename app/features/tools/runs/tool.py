@@ -189,6 +189,9 @@ class RunsTool(TypedTool[RunsParams]):
             + (f' ({attempt.error})' if attempt.error else '')
             for attempt in detail.attempts
         )
+        if detail.unapplied:
+            lines.append('steers it ended before taking:')
+            lines.extend(f'  {steer.text}' for steer in detail.unapplied)
         if recent:
             lines.append('latest events:')
             lines.extend(f'  {_event(frame)}' for frame in recent)

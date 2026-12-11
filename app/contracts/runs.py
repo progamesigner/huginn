@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -75,9 +75,10 @@ class RunStreamContract(ABC):
         frames: Sequence[RunFrame],
         ending: RunEnding | None = None,
     ) -> int:
-        """Add frames in order, opening the stream first unless it is already running.
+        """Add frames in order, opening the stream first when it is missing or lapsed.
 
         Answers how many leading frames were kept; it stops at the first it could not.
+        A stream that ended keeps its ending, so frames after it are dropped and counted.
         """
 
     @abstractmethod
@@ -90,8 +91,8 @@ class RunStreamContract(ABC):
         """The stream's last frames, oldest first; none when it is gone or not owner's."""
 
     @abstractmethod
-    async def touch(self, stream: str, hold: timedelta | None = None) -> None:
-        """Keep a quiet stream alive while its run holds a lease, or `hold` longer."""
+    async def keep(self, stream: str, owner: str) -> None:
+        """Open a run's stream, or keep it open; one that ended stays ended."""
 
 
 class RunSteer(BaseModel):

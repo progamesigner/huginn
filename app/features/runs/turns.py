@@ -133,10 +133,14 @@ class TurnDelegate(TurnDelegateContract):
             self.logger.info('Cancelling run %s; its turn was stopped', run.id)
             await asyncio.shield(self._cancel(scope, run.id))
             raise
+        gave_up = detail.run.finished_at is None
+        if gave_up:
+            await self._cancel(scope, run.id)
+            # NOTE: it may have ended just as the turn gave up, and then its own ending stands
+            detail = await service.get(scope, run.id)
         done = detail.run
         executor = detail.attempts[-1].executor if detail.attempts else None
-        if done.finished_at is None:
-            await self._cancel(scope, run.id)
+        if gave_up and done.status != 'succeeded':
             return DelegatedTurn(text='', ending='timeout', executor=executor)
         if done.status == 'succeeded':
             return DelegatedTurn(

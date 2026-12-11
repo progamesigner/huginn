@@ -147,6 +147,15 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
         ),
         CheckConstraint('depth >= 0 AND depth <= 5', name='depth_bounds'),
         CheckConstraint('claim_timeout_s > 0', name='claim_timeout_positive'),
+        # NOTE: a finished run has a final status, and a final status other than cancel is finished
+        CheckConstraint(
+            "finished_at IS NULL OR status IN ('succeeded', 'failed', 'cancelled')",
+            name='finished_is_final',
+        ),
+        CheckConstraint(
+            "status NOT IN ('succeeded', 'failed') OR finished_at IS NOT NULL",
+            name='final_is_finished',
+        ),
         CheckConstraint(
             'num_nonnulls(schedule_id, webhook_id, callback_id, interaction_id) <= 1',
             name='single_origin_source',
