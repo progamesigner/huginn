@@ -302,6 +302,141 @@ async def test_shared_history_migration_merges_agent_conversations_without_losin
         await engine.dispose()
 
 
+# NOTE: the last revision v0.10.0 shipped; v0.11.0 upgrades databases standing here
+_V0_10 = 'd4e5f6a7b804'
+_V0_10_RUN = (
+    """
+    insert into conversation (id, channel, chat_id, created_at, updated_at)
+    values (:conversation, 'doraemon', '42', now(), now())
+    """,
+    """
+    insert into agent_run
+        (id, conversation_id, agent, runtime_kind, kind, session_mode, status,
+         workspace_key, prompt, timeout_s, created_by, created_at, updated_at)
+    values (:run, :conversation, 'scout', 'runner', 'dev', 'shared', 'running',
+            :workspace, 'go', 1800, 'agent:scout', now(), now())
+    """,
+    """
+    insert into agent_run_executor (id, agent_run_id, position, executor)
+    values (:executor, :run, 0, 'workstation/codex/main')
+    """,
+    """
+    insert into agent_run_attempt
+        (id, agent_run_id, number, runner, executor, status, token_hash,
+         lease_until, deadline_at)
+    values (:attempt, :run, 1, 'workstation', 'workstation/codex/main', 'running',
+            '\\x00'::bytea, now(), now() + interval '1 hour')
+    """,
+    """
+    insert into agent_run_steer (id, agent_run_id, text, created_at)
+    values (:steer, :run, 'also lint', now())
+    """,
+    """
+    insert into blob (id, sha256, mime, size_bytes, data, kind, created_at)
+    values (:blob, 'spec', 'text/plain', 4, 'spec'::bytea, 'document', now())
+    """,
+    """
+    insert into blob_grant (id, blob_id, owner, filename, created_at)
+    values (:grant, :blob, :owner, 'spec.txt', now())
+    """,
+    """
+    insert into conversation_anchor
+        (id, conversation_id, external_message_id, kind, agent_run_id, created_at)
+    values (:anchor, :conversation, 'msg:1', 'run_result', :run, now())
+    """,
+)
+_V0_10_COUNTS = """
+select (select count(*) from agent_run), (select count(*) from agent_run_executor),
+       (select count(*) from agent_run_attempt), (select count(*) from agent_run_steer),
+       (select count(*) from blob_grant), (select count(*) from conversation_anchor)
+"""
+
+
+@_integration
+async def test_v0_11_upgrades_a_v0_10_database_with_runs_and_grants_in_place(
+    database_url: str,
+) -> None:
+    engine = create_async_engine(database_url)
+    ids = {
+        name: str(UUID(int=index))
+        for index, name in enumerate(
+            (
+                'conversation',
+                'run',
+                'executor',
+                'attempt',
+                'steer',
+                'blob',
+                'grant',
+                'anchor',
+                'progress',
+            ),
+            start=31,
+        )
+    }
+    ids |= {'workspace': f'conv:{ids["conversation"]}', 'owner': f'run:{ids["run"]}'}
+    try:
+        await _drive(engine, 'down', 'default@base')
+        await _drive(engine, 'up', _V0_10)
+        async with engine.begin() as connection:
+            for statement in _V0_10_RUN:
+                await connection.execute(text(statement), ids)
+
+        await _drive(engine, 'up', 'default@head')
+        async with engine.begin() as connection:
+            assert (await connection.execute(text(_V0_10_COUNTS))).one() == (
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+            )
+            # NOTE: a run queued before v0.11.0 keeps the fixed 45s claim window it had
+            window = await connection.execute(
+                text('select claim_timeout_s from agent_run where id = :run'),
+                ids,
+            )
+            assert window.scalar_one() == 45
+            await connection.execute(
+                text(
+                    """
+                    insert into conversation_anchor
+                        (id, conversation_id, external_message_id, kind,
+                         agent_run_id, created_at)
+                    values (:progress, :conversation, 'msg:2', 'run_progress',
+                            :run, now())
+                    """,
+                ),
+                ids,
+            )
+
+        # NOTE: v0.10.0 cannot hold a progress anchor, so only those go on the way down
+        await _drive(engine, 'down', _V0_10)
+        async with engine.connect() as connection:
+            assert (await connection.execute(text(_V0_10_COUNTS))).one() == (
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+            )
+            kinds = await connection.execute(
+                text('select kind from conversation_anchor'),
+            )
+            assert kinds.scalars().all() == ['run_result']
+    finally:
+        # NOTE: revisions older than v0.10.0 know only their own run kinds, not 'dev'
+        async with engine.begin() as connection:
+            if await connection.scalar(text("select to_regclass('agent_run')")):
+                await connection.execute(
+                    text('truncate agent_run, blob, conversation cascade'),
+                )
+        await _drive(engine, 'down', 'default@base')
+        await engine.dispose()
+
+
 def test_migration_history_has_a_single_head() -> None:
     scripts = ScriptDirectory.from_config(Config(toml_file='pyproject.toml'))
     heads = scripts.get_heads()
