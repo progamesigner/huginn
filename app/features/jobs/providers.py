@@ -69,6 +69,11 @@ def _service(container: ContainerContract) -> JobService:
             if container.bound(BlobServiceContract)
             else None
         ),
+        lambda: (
+            container.resolve(ConversationAnchorServiceContract)
+            if container.bound(ConversationAnchorServiceContract)
+            else None
+        ),
     )
 
 
@@ -133,16 +138,6 @@ class JobProvider(ProviderContract):
                 c.resolve(ClockContract),
                 ExecutorCooldowns(c.resolve(RedisContract)),
                 logger=c.resolve(Logger),
-                notifier=lambda: (
-                    c.resolve(ChannelNotifierContract)
-                    if c.bound(ChannelNotifierContract)
-                    else None
-                ),
-                anchors=lambda: (
-                    c.resolve(ConversationAnchorServiceContract)
-                    if c.bound(ConversationAnchorServiceContract)
-                    else None
-                ),
                 blobs=lambda: (
                     c.resolve(BlobServiceContract)
                     if c.bound(BlobServiceContract)

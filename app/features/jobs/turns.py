@@ -4,13 +4,7 @@ from datetime import timedelta
 from typing import override
 from uuid import UUID
 
-from app.contracts.channels import (
-    ActionButton,
-    ChannelNotifierContract,
-    MessageOptions,
-)
 from app.contracts.jobs import (
-    ANCHOR,
     DelegatedTurn,
     DelegatedTurnError,
     JobOrigin,
@@ -19,7 +13,6 @@ from app.contracts.jobs import (
     TurnDelegateContract,
 )
 from app.features.blobs.contracts import BlobServiceContract
-from app.features.conversations.contracts import ConversationAnchorServiceContract
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.observability import Logger
@@ -33,10 +26,6 @@ from .services import blob_kind
 
 KIND = 'turn'
 STOPPED = 'Stopped as asked.'
-PROGRESS = (
-    'Working on it. Reply to this message to add guidance, or send /cancel to stop.'
-)
-CANCEL = 'Cancel'
 # NOTE: after the last executor's claim window, how long an unclaimed turn still waits
 CLAIM_GRACE = timedelta(seconds=15)
 
@@ -56,8 +45,6 @@ class TurnDelegate(TurnDelegateContract):
     clock: ClockContract
     cooldowns: ExecutorCooldowns
     logger: Logger
-    notifier: Callable[[], ChannelNotifierContract | None]
-    anchors: Callable[[], ConversationAnchorServiceContract | None]
     blobs: Callable[[], BlobServiceContract | None]
     retention: timedelta | None
 
@@ -70,8 +57,6 @@ class TurnDelegate(TurnDelegateContract):
         cooldowns: ExecutorCooldowns,
         *,
         logger: Logger,
-        notifier: Callable[[], ChannelNotifierContract | None] = lambda: None,
-        anchors: Callable[[], ConversationAnchorServiceContract | None] = lambda: None,
         blobs: Callable[[], BlobServiceContract | None] = lambda: None,
         retention: timedelta | None = None,
     ) -> None:
@@ -81,8 +66,6 @@ class TurnDelegate(TurnDelegateContract):
         self.clock = clock
         self.cooldowns = cooldowns
         self.logger = logger.bind(component='jobs')
-        self.notifier = notifier
-        self.anchors = anchors
         self.blobs = blobs
         self.retention = retention
 
@@ -146,7 +129,6 @@ class TurnDelegate(TurnDelegateContract):
                 notify='none',
             ),
         )
-        await self._announce(origin, job.id)
         detail = await service.get(scope, job.id, wait=timeout_s)
         done = detail.run
         executor = detail.attempts[-1].executor if detail.attempts else None
@@ -184,42 +166,6 @@ class TurnDelegate(TurnDelegateContract):
             await blobs.grant(blob.id, origin.channel, filename=file.name)
             kept.append(blob.id)
         return tuple(kept)
-
-    async def _announce(self, origin: JobOrigin, run: UUID) -> None:
-        """Post the message a person replies to in order to steer the run."""
-        notifier, anchors = self.notifier(), self.anchors()
-        if notifier is None or anchors is None:
-            return
-        try:
-            sent = await notifier.notify(
-                origin.channel,
-                origin.chat,
-                PROGRESS,
-                MessageOptions(
-                    urgency='silent',
-                    # NOTE: a press arrives as this command, so it cancels this run only
-                    actions=(
-                        ActionButton(
-                            label=CANCEL,
-                            kind='decision',
-                            value=f'/cancel {run}',
-                            style='danger',
-                        ),
-                    ),
-                ),
-            )
-            if sent is not None and sent.external_id:
-                await anchors.record(
-                    origin.channel,
-                    origin.chat,
-                    sent.external_id,
-                    ANCHOR,
-                    agent=origin.agent,
-                    context={'run': str(run)},
-                )
-        except Exception:
-            # NOTE: an HTTP chat has no message to reply to; its readers follow the stream
-            self.logger.info('Run %s has no progress message', run, exc_info=True)
 
     async def _usable(self, executors: Sequence[str]) -> None:
         cooled = await self.cooldowns.cooled(executors, self.clock.now())

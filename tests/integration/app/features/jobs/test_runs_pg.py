@@ -22,7 +22,8 @@ from app.contracts.jobs import (
 from app.core.channels import user_channel_prefix
 from app.features.agents.entities import TurnScope
 from app.features.jobs.entities import Job
-from app.features.jobs.turns import CANCEL, PROGRESS, STOPPED
+from app.features.jobs.services import CANCEL, CONTROLS
+from app.features.jobs.turns import STOPPED
 from app.features.messages.runs import RunStream
 from app.features.messages.store import RedisReplayStore
 from app.features.tools.jobs.config import JobsToolConfig
@@ -735,6 +736,7 @@ async def test_a_delegated_turn_hands_the_chats_files_to_the_runner(
 async def test_a_chat_steers_and_cancels_its_delegated_turn(
     database_url: str,
     redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executor = _EXECUTORS[37]
     origin = JobOrigin(agent='scout', actor='u', channel='doraemon', chat='88')
@@ -756,7 +758,8 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
 
         # NOTE: the progress message is what a person replies to in order to steer
         channel, chat, text = h.notes.sent[-1]
-        assert (channel, chat, text) == ('doraemon', '88', PROGRESS)
+        progress = f'Working on it on {executor}. {CONTROLS}'
+        assert (channel, chat, text) == ('doraemon', '88', progress)
         anchor = await h.anchors.lookup('doraemon', '88', f'msg:{len(h.notes.sent)}')
         assert anchor is not None
         assert (anchor.kind, anchor.context) == (ANCHOR, {'run': str(run)})
@@ -792,7 +795,14 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
         assert await h.runs.cancel('doraemon', '88') == 0
 
         # NOTE: cancelled before any runner took it, the turn still stops, not falls back
-        h.notes.posted.clear()
+        create, created = h.jobs.create, asyncio.Event()
+
+        async def noted(*args: Any, **kwargs: Any) -> tuple[Job, bool]:
+            made = await create(*args, **kwargs)
+            created.set()
+            return made
+
+        monkeypatch.setattr(h.jobs, 'create', noted)
         waiting = asyncio.create_task(
             h.turns.run(
                 origin,
@@ -804,9 +814,73 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
                 claim_timeout_s=45,
             ),
         )
-        await asyncio.wait_for(h.notes.posted.wait(), 5)
+        await asyncio.wait_for(created.wait(), 5)
         assert await h.runs.cancel('doraemon', '88') == 1
         assert await asyncio.wait_for(waiting, 10) == DelegatedTurn(text=STOPPED)
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_chat_follows_steers_and_cancels_a_run_its_agent_queued(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    executor = _EXECUTORS[15]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        scope = TurnScope(actor='u', agent='scout', channel='doraemon', chat='b1')
+        tool = build_jobs(
+            h.jobs,
+            JobsToolConfig(kind='runs', executors=(executor,)),
+            scope,
+        )
+        queued = await tool.run(JobsParams(action='create', kind='dev', prompt='go'))
+        run = UUID(queued.split()[2])
+        # NOTE: nothing runs yet, so there is nothing to steer or stop by reply
+        assert h.notes.sent == []
+
+        claimed = (await h.claim(executor)).json()
+        assert h.notes.sent[-1] == (
+            'doraemon',
+            'b1',
+            f'Working on dev on {executor}. {CONTROLS}',
+        )
+        options = h.notes.options[-1]
+        assert options is not None
+        assert options.urgency == 'silent'
+        [button] = options.actions
+        assert (button.label, button.value) == (CANCEL, f'/cancel {run}')
+        anchor = await h.anchors.lookup('doraemon', 'b1', f'msg:{len(h.notes.sent)}')
+        assert anchor is not None
+        assert (anchor.kind, anchor.context) == (ANCHOR, {'run': str(run)})
+
+        # NOTE: asked how it goes, the agent reads the run's latest events
+        await h.client.post(
+            f'/v1/attempts/{claimed["attempt"]["id"]}/events',
+            headers={'Authorization': f'Bearer {claimed["token"]}'},
+            json={
+                'events': [
+                    {'seq': 1, 'event': 'progress', 'data': {'text': 'cloning'}},
+                ],
+            },
+        )
+        detail = await tool.run(JobsParams(action='get', id=str(run)))
+        assert detail.splitlines()[-1] == '  progress {"text": "cloning"}'
+
+        assert await h.runs.steer('doraemon', 'b1', run, 'also lint')
+        lease = (await h.renew(claimed['attempt']['id'], claimed['token'])).json()
+        assert [item['text'] for item in lease['steers']] == ['also lint']
+
+        # NOTE: a retry may land elsewhere, so the chat hears where it runs now
+        await live.fail(claimed, error='flaky', retry_after=0)
+        again = (await h.claim(executor)).json()
+        assert h.notes.sent[-1][2] == (
+            f'Working on dev on {executor} (attempt 2). {CONTROLS}'
+        )
+
+        assert await h.runs.cancel('doraemon', 'b1', run) == 1
+        assert (await h.renew(again['attempt']['id'], again['token'])).json()[
+            'cancelled'
+        ]
 
 
 @pytest.mark.usefixtures('_migrated')

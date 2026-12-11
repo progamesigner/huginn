@@ -1,11 +1,12 @@
 import json
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Annotated, Literal, override
 from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from app.contracts.jobs import JobOrigin
+from app.contracts.jobs import JobOrigin, RunFrame
 from app.core.exceptions import AppError
 from app.features.agents.contracts import ToolParams, TypedTool
 from app.features.agents.entities import TurnScope
@@ -15,6 +16,8 @@ from app.features.jobs.exceptions import InvalidJobError
 from app.features.tools.exceptions import ToolError
 
 from .config import JobsToolConfig
+
+_EVENT_CHARS = 300
 
 
 class JobsParams(ToolParams):
@@ -113,8 +116,10 @@ class JobsTool(TypedTool[JobsParams]):
                         return 'No jobs from this conversation.'
                     return '\n'.join(_line(job) for job in page.runs)
                 case 'get':
+                    id = self._id(params)
                     return self._detail(
-                        await self.service.get(self.scope, self._id(params)),
+                        await self.service.get(self.scope, id),
+                        await self.service.recent(self.scope, id),
                     )
                 case 'cancel':
                     job = await self.service.cancel(self.scope, self._id(params))
@@ -157,13 +162,16 @@ class JobsTool(TypedTool[JobsParams]):
         )
         return f'Queued job {job.id} ({job.kind}) for {executor}.'
 
-    def _detail(self, detail: JobDetail) -> str:
+    def _detail(self, detail: JobDetail, recent: Sequence[RunFrame]) -> str:
         lines = [_line(detail.run)]
         lines.extend(
             f'  attempt {attempt.number} on {attempt.executor}: {attempt.status}'
             + (f' ({attempt.error})' if attempt.error else '')
             for attempt in detail.attempts
         )
+        if recent:
+            lines.append('latest events:')
+            lines.extend(f'  {_event(frame)}' for frame in recent)
         if detail.run.output is not None:
             output = json.dumps(detail.run.output, ensure_ascii=False, indent=2)
             if len(output) > self.config.max_chars:
@@ -177,6 +185,17 @@ class JobsTool(TypedTool[JobsParams]):
             return UUID(params.id or '')
         except ValueError as error:
             raise InvalidJobError(f'{params.id!r} is not a job id') from error
+
+
+def _event(frame: RunFrame) -> str:
+    # NOTE: the attempt lines above already say where each event ran
+    data = {
+        key: value
+        for key, value in frame.data.items()
+        if key not in {'executor', 'attempt'}
+    }
+    text = json.dumps(data, ensure_ascii=False) if data else ''
+    return f'{frame.event} {text}'.rstrip()[:_EVENT_CHARS]
 
 
 def _account(origin: JobOrigin) -> UUID | None:

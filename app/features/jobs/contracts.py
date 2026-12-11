@@ -6,6 +6,7 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
+from app.contracts.jobs import RunFrame
 from app.features.blobs.entities import Blob
 
 from .entities import (
@@ -47,6 +48,15 @@ class JobServiceContract(ABC):
     @abstractmethod
     async def get(self, scope: JobScope, id: UUID, wait: float = 0) -> JobDetail:
         """The job; with wait, held until it finishes or the seconds pass."""
+
+    @abstractmethod
+    async def recent(
+        self,
+        scope: JobScope,
+        id: UUID,
+        limit: int = 5,
+    ) -> tuple[RunFrame, ...]:
+        """The run's latest events, oldest first, for one who may read the run."""
 
     @abstractmethod
     async def cancel(self, scope: JobScope, id: UUID) -> Job: ...

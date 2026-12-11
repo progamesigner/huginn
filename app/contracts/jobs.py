@@ -79,6 +79,15 @@ class RunStreamContract(ABC):
         """
 
     @abstractmethod
+    async def recent(
+        self,
+        stream: str,
+        owner: str,
+        limit: int,
+    ) -> tuple[RunFrame, ...]:
+        """The stream's last frames, oldest first; none when it is gone or not owner's."""
+
+    @abstractmethod
     async def touch(self, stream: str) -> None:
         """Keep a quiet stream alive while its run still holds a lease."""
 

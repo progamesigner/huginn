@@ -1,3 +1,4 @@
+import json
 from collections.abc import Sequence
 from datetime import timedelta
 from typing import override
@@ -19,6 +20,16 @@ CAPACITY = 512
 
 def stream_id(run: str) -> str:
     return f'run-{run}'
+
+
+def _decode(frame: str) -> RunFrame:
+    """A frame as `encode` wrote it: one event line and one JSON data line."""
+    fields = dict(line.split(': ', 1) for line in frame.splitlines() if ': ' in line)
+    data = json.loads(fields.get('data') or '{}')
+    return RunFrame(
+        event=fields.get('event', ''),
+        data=data if isinstance(data, dict) else {'value': data},
+    )
 
 
 class RunStream(RunStreamContract):
@@ -72,6 +83,25 @@ class RunStream(RunStreamContract):
                 self.logger.warning('Run %s lost its stream; its events wait', stream)
                 return index
         return len(frames)
+
+    @override
+    async def recent(
+        self,
+        stream: str,
+        owner: str,
+        limit: int,
+    ) -> tuple[RunFrame, ...]:
+        identifier = stream_id(stream)
+        found = await self.store.read(identifier, owner, 0, 0)
+        if found is None:
+            return ()
+        tail = await self.store.read(
+            identifier,
+            owner,
+            max(found.count - limit, 0),
+            limit,
+        )
+        return () if tail is None else tuple(map(_decode, tail.frames))
 
     @override
     async def touch(self, stream: str) -> None:

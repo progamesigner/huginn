@@ -11,12 +11,13 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
-from app.contracts.channels import ChannelNotifierContract
-from app.contracts.jobs import RunEnding, RunFrame, RunStreamContract
+from app.contracts.channels import ActionButton, ChannelNotifierContract, MessageOptions
+from app.contracts.jobs import ANCHOR, RunEnding, RunFrame, RunStreamContract
 from app.core.config.registry import HuginnConfig
 from app.features.blobs.config import BLOBS
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.blobs.entities import Blob, BlobKind
+from app.features.conversations.contracts import ConversationAnchorServiceContract
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.observability import Logger
@@ -58,6 +59,8 @@ COOLDOWN = timedelta(minutes=5)
 # NOTE: a missed NOTIFY or a job whose not_before just passed waits at most this long
 POLL = 5.0
 _SUMMARY = 1000
+CANCEL = 'Cancel'
+CONTROLS = 'Reply to this message to add guidance, or press Cancel to stop.'
 
 
 class Wakeup:
@@ -168,7 +171,9 @@ class JobService(JobServiceContract):
         sequence: EventSequence,
         stream: Callable[[], RunStreamContract | None] = lambda: None,
         blobs: Callable[[], BlobServiceContract | None] = lambda: None,
+        anchors: Callable[[], ConversationAnchorServiceContract | None] = lambda: None,
     ) -> None:
+        self.anchors = anchors
         self.database = database
         self.guid = guid
         self.clock = clock
@@ -270,6 +275,19 @@ class JobService(JobServiceContract):
                 await asyncio.wait_for(woken.wait(), min(remaining, POLL))
 
     @override
+    async def recent(
+        self,
+        scope: JobScope,
+        id: UUID,
+        limit: int = 5,
+    ) -> tuple[RunFrame, ...]:
+        run = (await self.get(scope, id)).run
+        stream = self.stream()
+        if stream is None or run.origin_channel is None:
+            return ()
+        return await stream.recent(str(id), run.origin_channel, limit)
+
+    @override
     async def cancel(self, scope: JobScope, id: UUID) -> Job:
         async with self.database.transaction() as transaction:
             job = await JobRepository(transaction, self.guid).cancel(
@@ -341,6 +359,7 @@ class JobService(JobServiceContract):
                         ),
                     ],
                 )
+                await self._announce(claimed.run, attempt)
                 return claimed
             if remaining <= 0:
                 return None
@@ -588,6 +607,48 @@ class JobService(JobServiceContract):
         except Exception:
             self.logger.exception('Could not stream events of run %s', run.id)
             return 0
+
+    async def _announce(self, run: Job, attempt: Attempt) -> None:
+        """Post the message a person replies to in order to steer an agent's run."""
+        notifier, anchors = self.notifier, self.anchors()
+        channel, chat = run.origin_channel, run.origin_chat
+        # NOTE: only an agent's runs belong to a chat; a script's run has no one to steer it
+        if run.origin_scope is None or channel is None or chat is None:
+            return
+        if notifier is None or anchors is None:
+            return
+        work = 'it' if run.kind == 'turn' else run.kind
+        again = f' (attempt {attempt.number})' if attempt.number > 1 else ''
+        try:
+            sent = await notifier.notify(
+                channel,
+                chat,
+                f'Working on {work} on {attempt.executor}{again}. {CONTROLS}',
+                MessageOptions(
+                    urgency='silent',
+                    # NOTE: a press arrives as this command, so it cancels this run only
+                    actions=(
+                        ActionButton(
+                            label=CANCEL,
+                            kind='decision',
+                            value=f'/cancel {run.id}',
+                            style='danger',
+                        ),
+                    ),
+                ),
+            )
+            if sent is not None and sent.external_id:
+                await anchors.record(
+                    channel,
+                    chat,
+                    sent.external_id,
+                    ANCHOR,
+                    agent=run.origin_scope.agent,
+                    context={'run': str(run.id)},
+                )
+        except Exception:
+            # NOTE: an HTTP chat has no message to reply to; its readers follow the stream
+            self.logger.info('Run %s has no progress message', run.id, exc_info=True)
 
     async def _close(self, run: Job, outcome: Outcome) -> None:
         match outcome.run:
