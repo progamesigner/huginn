@@ -23,11 +23,13 @@ from app.core.channels import user_channel_prefix
 from app.features.agents.entities import TurnScope
 from app.features.messages.runs import RunStream
 from app.features.messages.store import RedisReplayStore
-from app.features.runs.entities import Run
+from app.features.runs.entities import Run, RunScope
+from app.features.runs.locals import LocalRuns
 from app.features.runs.services import CANCEL, CONTROLS
 from app.features.runs.turns import STOPPED
 from app.features.tools.runs.config import RunsToolConfig
 from app.features.tools.runs.tool import RunsParams, build_runs
+from lib.guid import GUIDManager
 from lib.redis import RedisManager
 from tests.helpers.clock import FakeClock
 from tests.integration.app.features.runs.test_run_queue_pg import (
@@ -897,3 +899,54 @@ async def test_cancel_reaches_every_run_of_the_chat_past_the_first_page(
         assert await h.chats.cancel('doraemon', '90') == 0
         assert (await h.state(other.id))[0] == 'queued'
         assert await h.chats.cancel('doraemon', '91') == 1
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_chat_turn_is_a_run_the_chat_lists_steers_and_cancels(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        local = LocalRuns(h.database, GUIDManager(), live.clock)
+        origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='l1')
+        run = await local.start(origin, 'hello', source='chat', timeout_s=60)
+
+        scope = RunScope(
+            creator='chat:doraemon',
+            executors=frozenset(),
+            channel='doraemon',
+            chat='l1',
+        )
+        [listed] = (await h.service.list(scope, statuses=('running',))).runs
+        assert (listed.id, listed.runtime, listed.kind) == (run, 'api', 'turn')
+
+        assert await h.chats.steer('doraemon', 'l1', run, 'also lint')
+        assert await local.take_steers(run) == ['also lint']
+        assert await local.take_steers(run) == []
+
+        assert await h.chats.cancel('doraemon', 'l1') == 1
+        assert await local.cancelled(run)
+        # NOTE: a turn that ends on its own after the cancel still ends cancelled
+        await local.finish(run, 'succeeded')
+        assert await h.state(run) == ('cancelled', None, True)
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_chat_turn_left_running_past_its_timeout_fails_at_the_next_turn(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    async with _live(database_url, redis_url) as live:
+        local = LocalRuns(live.h.database, GUIDManager(), live.clock)
+        origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='l2')
+        lost = await local.start(origin, 'hello', source='chat', timeout_s=1)
+
+        live.clock.instant += timedelta(seconds=2)
+        await local.start(origin, 'again', source='chat', timeout_s=60)
+
+        assert await live.h.state(lost) == (
+            'failed',
+            'Huginn stopped before the turn ended',
+            True,
+        )

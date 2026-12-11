@@ -3,7 +3,7 @@ import math
 from base64 import b64encode
 from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import override
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from structlog.contextvars import bound_contextvars, get_contextvars
 
@@ -11,6 +11,8 @@ from app.contracts.channels import ChannelReplyContract, ReplyArtifact, ToolPhas
 from app.contracts.runs import (
     DelegatedTurn,
     DelegatedTurnError,
+    LocalOutcome,
+    LocalRunsContract,
     RunFile,
     RunnerUnavailableError,
     RunOrigin,
@@ -81,6 +83,8 @@ from .router import Router
 from .tooling import ToolSet
 
 _PDF = 'application/pdf'
+
+STOPPED = 'Stopped as asked.'
 
 _GUIDANCE_NOTE = 'New guidance while you work on this: {note}'
 
@@ -523,9 +527,13 @@ class TurnHandler(TurnServiceContract):
         hooks: HookRegistry | None = None,
         commands: ScopedCommandsServiceContract | None = None,
         delegate: TurnDelegateContract | None = None,
+        runs: LocalRunsContract | None = None,
+        watch: float = 2.0,
     ) -> None:
         self.commands = commands
         self.delegate = delegate
+        self.runs = runs
+        self.watch = watch
         self.hooks = hooks or HookRegistry()
         self.logger = logger.bind(component='turns')
         self.clock = clock
@@ -588,7 +596,66 @@ class TurnHandler(TurnServiceContract):
                     f'Runners are unavailable ({error.reason}); answering with the API.\n\n',
                 )
 
-        await self._native(request, reply, agent)
+        await self._tracked(request, reply, agent)
+
+    async def _tracked(
+        self,
+        request: TurnRequest,
+        reply: ChannelReplyContract,
+        agent: RoutedAgent,
+    ) -> None:
+        """The native turn as a run, so the chat can list, steer and cancel it."""
+        # NOTE: a turn that some run already guides, such as a trigger's, is that run
+        if self.runs is None or current_guidance() is not None:
+            await self._native(request, reply, agent)
+            return
+        runs = self.runs
+        run = await runs.start(
+            _origin(_turn_scope(request, agent.name, logger=self.logger)),
+            '\n\n'.join(filter(None, map(_delegated_text, request.prompts))),
+            source='chat',
+            timeout_s=math.ceil(
+                resolve_budget(agent.config, self.defaults).turn_timeout,
+            ),
+        )
+        with guided(_RunGuidance(runs, run)):
+            turn = asyncio.create_task(self._native(request, reply, agent))
+        try:
+            outcome, error = await self._watched(turn, runs, run, reply)
+        except Exception as failure:
+            await asyncio.shield(
+                runs.finish(run, 'failed', str(failure) or type(failure).__name__),
+            )
+            raise
+        except asyncio.CancelledError:
+            await asyncio.shield(runs.finish(run, 'failed', 'the turn was interrupted'))
+            raise
+        await runs.finish(run, outcome, error)
+
+    async def _watched(
+        self,
+        turn: asyncio.Task[None],
+        runs: LocalRunsContract,
+        run: UUID,
+        reply: ChannelReplyContract,
+    ) -> tuple[LocalOutcome, str | None]:
+        """How the turn ended; one whose run was cancelled is stopped and says so."""
+        stopped = False
+        try:
+            while not (await asyncio.wait({turn}, timeout=self.watch))[0]:
+                if stopped := await runs.cancelled(run):
+                    break
+        finally:
+            if not turn.done():
+                turn.cancel()
+                await asyncio.wait({turn})
+        if not stopped:
+            turn.result()
+            return 'succeeded', None
+        self.logger.info('Stopped the turn of cancelled run %s', run)
+        await reply.on_text(f'\n\n{STOPPED}')
+        await reply.finish()
+        return 'cancelled', None
 
     async def _native(
         self,
@@ -744,17 +811,7 @@ class TurnHandler(TurnServiceContract):
         history = await self.store.history(request.channel, request.chat)
         try:
             output = await self.delegate.run(
-                RunOrigin(
-                    agent=scope.agent,
-                    actor=scope.actor,
-                    channel=scope.channel,
-                    chat=scope.chat,
-                    account=scope.account,
-                    handle=scope.handle,
-                    display_name=scope.display_name,
-                    memory_scope=scope.memory_scope,
-                    bindings=scope.bindings,
-                ),
+                _origin(scope),
                 runtime.executors,
                 '\n\n'.join(filter(None, map(_delegated_text, request.prompts))),
                 instructions=load_instructions(agent.config),
@@ -870,6 +927,31 @@ async def build_tool_set(
             tools.add(name, tool)
 
     return tools, tuple(unreachable)
+
+
+class _RunGuidance:
+    """The steers sent to a turn's run, read before each model call."""
+
+    def __init__(self, runs: LocalRunsContract, run: UUID) -> None:
+        self.runs = runs
+        self.run = run
+
+    async def take(self) -> Sequence[str]:
+        return await self.runs.take_steers(self.run)
+
+
+def _origin(scope: TurnScope) -> RunOrigin:
+    return RunOrigin(
+        agent=scope.agent,
+        actor=scope.actor,
+        channel=scope.channel,
+        chat=scope.chat,
+        account=scope.account,
+        handle=scope.handle,
+        display_name=scope.display_name,
+        memory_scope=scope.memory_scope,
+        bindings=scope.bindings,
+    )
 
 
 def _turn_scope(

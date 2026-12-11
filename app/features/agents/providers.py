@@ -1,7 +1,7 @@
 from datetime import timedelta
 from typing import override
 
-from app.contracts.runs import TurnDelegateContract
+from app.contracts.runs import LocalRunsContract, TurnDelegateContract
 from app.core.config.registry import HuginnConfig
 from app.core.providers.command import CommandProvider
 from app.core.providers.config import ConfigProvider
@@ -76,6 +76,10 @@ def _turns(container: ContainerContract) -> TurnHandler:
         # NOTE: bound by the runs feature; without it a runner runtime agent cannot answer
         delegate=container.resolve(TurnDelegateContract)
         if container.bound(TurnDelegateContract)
+        else None,
+        # NOTE: bound by the runs feature; without it a native turn is no run
+        runs=container.resolve(LocalRunsContract)
+        if container.bound(LocalRunsContract)
         else None,
     )
 

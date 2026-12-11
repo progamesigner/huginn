@@ -4,6 +4,7 @@ from starlette.routing import Route
 
 from app.contracts.channels import ChannelNotifierContract
 from app.contracts.runs import (
+    LocalRunsContract,
     RunControlContract,
     RunStreamContract,
     ScheduledTurnContract,
@@ -37,6 +38,7 @@ from .chats import ChatRuns
 from .contracts import RunServiceContract, ScheduleServiceContract
 from .cooldowns import ExecutorCooldowns
 from .events import EventSequence
+from .locals import LocalRuns
 from .schedules import ScheduleService
 from .services import RunService, Signals
 from .supervisor import RunSupervisor
@@ -144,6 +146,15 @@ class RunProvider(ProviderContract):
                     else None
                 ),
                 retention=c.resolve(HuginnConfig).section(BLOBS).retention.inbound,
+            ),
+            shared=True,
+        )
+        container.bind(
+            LocalRunsContract,
+            factory=lambda c: LocalRuns(
+                c.resolve(DatabaseContract),
+                c.resolve(GUIDContract),
+                c.resolve(ClockContract),
             ),
             shared=True,
         )

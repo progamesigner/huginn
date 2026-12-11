@@ -157,6 +157,43 @@ class RunControlContract(ABC):
         """Hand a running run of the chat more guidance; False once it has ended."""
 
 
+# NOTE: the PostgreSQL channel whose `queued` and `finished` notices wake run waiters
+RUN_CHANNEL = 'huginn_runs'
+
+type LocalOutcome = Literal['succeeded', 'failed', 'cancelled']
+
+
+class LocalRunsContract(ABC):
+    """The runs Huginn answers in its own process, such as a turn a person asked for."""
+
+    @abstractmethod
+    async def start(
+        self,
+        origin: RunOrigin,
+        prompt: str,
+        *,
+        source: str,
+        timeout_s: int,
+    ) -> UUID:
+        """Record a running run for the turn and answer its id."""
+
+    @abstractmethod
+    async def take_steers(self, run: UUID) -> Sequence[str]:
+        """The run's unread steers, oldest first, marked read as they are handed out."""
+
+    @abstractmethod
+    async def cancelled(self, run: UUID) -> bool: ...
+
+    @abstractmethod
+    async def finish(
+        self,
+        run: UUID,
+        outcome: LocalOutcome,
+        error: str | None = None,
+    ) -> None:
+        """End the run; one cancelled meanwhile stays cancelled whatever the turn did."""
+
+
 class ScheduledTurnContract(ABC):
     @abstractmethod
     def enabled(self) -> bool: ...

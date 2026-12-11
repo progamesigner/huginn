@@ -2,6 +2,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import override
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 
@@ -9,6 +10,8 @@ from app.contracts.channels import ReplyArtifact
 from app.contracts.runs import (
     DelegatedTurn,
     DelegatedTurnError,
+    LocalOutcome,
+    LocalRunsContract,
     RunFile,
     RunnerUnavailableError,
     RunOrigin,
@@ -28,6 +31,7 @@ from app.features.agents.contracts import (
     ToolSource,
     ToolSourceRegistry,
     TranscriptServiceContract,
+    guided,
 )
 from app.features.agents.entities import (
     PromptAttachment,
@@ -1321,3 +1325,116 @@ async def test_a_runner_runtime_agent_reads_attachments_as_their_text() -> None:
     await delegated_handler(FakeStore(), delegate).handle(turn, RecordingReply())
 
     assert delegate.calls[0]['prompt'] == '[image 800x600]\n\nand this\nfix the build'
+
+
+class FakeLocalRuns(LocalRunsContract):
+    def __init__(self, *steers: str, cancel: bool = False) -> None:
+        self.run = UUID(int=7)
+        self.started = list[tuple[RunOrigin, str, str]]()
+        self.steers = list(steers)
+        self.cancel = cancel
+        self.ended = list[tuple[LocalOutcome, str | None]]()
+
+    @override
+    async def start(
+        self,
+        origin: RunOrigin,
+        prompt: str,
+        *,
+        source: str,
+        timeout_s: int,
+    ) -> UUID:
+        self.started.append((origin, prompt, source))
+        return self.run
+
+    @override
+    async def take_steers(self, run: UUID) -> Sequence[str]:
+        taken = tuple(self.steers)
+        self.steers.clear()
+        return taken
+
+    @override
+    async def cancelled(self, run: UUID) -> bool:
+        return self.cancel
+
+    @override
+    async def finish(
+        self,
+        run: UUID,
+        outcome: LocalOutcome,
+        error: str | None = None,
+    ) -> None:
+        self.ended.append((outcome, error))
+
+
+class Unguided:
+    async def take(self) -> Sequence[str]:
+        return ()
+
+
+def tracked_handler(
+    llm: FakeLLM | StallingLLM | None,
+    runs: FakeLocalRuns,
+) -> TurnHandler:
+    return TurnHandler(
+        llm=FakeModels(llm),
+        router=Router(agents(), FakeModels(llm), DEFAULTS, logger=make_logger()),
+        sources=ToolSourceRegistry(),
+        store=FakeStore(),
+        clock=ClockManager(),
+        logger=make_logger(),
+        runs=runs,
+        watch=0.01,
+    )
+
+
+async def test_a_native_turn_is_a_run_that_reads_its_steers() -> None:
+    llm = answering('done')
+    runs = FakeLocalRuns('keep it short')
+    reply = RecordingReply()
+
+    await tracked_handler(llm, runs).handle(request('hello'), reply)
+
+    origin, prompt, source = runs.started[0]
+    assert (origin.agent, origin.channel, origin.chat, prompt, source) == (
+        'scout',
+        'support_bot',
+        '4242',
+        'hello',
+        'chat',
+    )
+    assert 'keep it short' in str(llm.requests[0].messages)
+    assert runs.ended == [('succeeded', None)]
+    assert reply.fragments == ['done']
+
+
+async def test_cancelling_a_native_turns_run_stops_the_turn() -> None:
+    runs = FakeLocalRuns(cancel=True)
+    reply = RecordingReply()
+
+    await tracked_handler(StallingLLM('half '), runs).handle(request('hello'), reply)
+
+    assert runs.ended == [('cancelled', None)]
+    assert reply.fragments[-1] == '\n\nStopped as asked.'
+    assert reply.finished
+
+
+async def test_a_native_turn_that_fails_fails_its_run() -> None:
+    runs = FakeLocalRuns()
+
+    with pytest.raises(UnservableModelError):
+        await tracked_handler(None, runs).handle(request('hello'), RecordingReply())
+
+    assert runs.ended[0][0] == 'failed'
+
+
+async def test_a_turn_another_run_guides_starts_no_run_of_its_own() -> None:
+    runs = FakeLocalRuns()
+
+    with guided(Unguided()):
+        await tracked_handler(answering(), runs).handle(
+            request('hello'),
+            RecordingReply(),
+        )
+
+    assert runs.started == []

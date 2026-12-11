@@ -26,6 +26,9 @@ ATTEMPT_STATUSES = (
     'timed_out',
 )
 
+# NOTE: api runs are answered by Huginn itself; runner runs wait for a runner to claim
+type RunRuntime = Literal['api', 'runner']
+
 # NOTE: shared runs of one conversation reuse its workspace; isolated runs get their own
 type SessionMode = Literal['shared', 'isolated']
 SESSION_MODES = ('shared', 'isolated')
@@ -59,6 +62,7 @@ class Artifact(AppEntity):
 class Run(AppEntity):
     id: Annotated[UUID, Field()]
     kind: Annotated[str, Field()]
+    runtime: Annotated[RunRuntime, Field()] = 'runner'
     executors: Annotated[tuple[str, ...], Field()]
     payload: Annotated[JsonValue, Field()]
     priority: Annotated[int, Field()] = 0

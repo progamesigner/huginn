@@ -28,7 +28,7 @@ from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.contracts.runs import RunOrigin
+from app.contracts.runs import RUN_CHANNEL, LocalOutcome, RunOrigin
 from app.features.runs.entities import (
     Attempt,
     AttemptStatus,
@@ -38,6 +38,7 @@ from app.features.runs.entities import (
     Run,
     RunDetail,
     RunNotify,
+    RunRuntime,
     RunScope,
     RunSpec,
     RunStatus,
@@ -58,8 +59,7 @@ from app.features.runs.sources.sqlalchemy import (
 from lib.database import GUID, Timestamp
 from lib.guid import GUIDContract
 
-# NOTE: one PostgreSQL channel; the payload says whether a run queued or finished
-CHANNEL = 'huginn_runs'
+CHANNEL = RUN_CHANNEL
 type Signal = Literal['queued', 'finished']
 
 _CONVERSATION = table(
@@ -71,6 +71,13 @@ _CONVERSATION = table(
     column('updated_at', Timestamp()),
     schema='public',
 )
+
+
+def _account(account: str | None) -> UUID | None:
+    try:
+        return None if account is None else UUID(account)
+    except ValueError:
+        return None
 
 
 def hash_token(token: str) -> bytes:
@@ -114,6 +121,7 @@ def _to_run(
     return Run(
         id=record.id,
         kind=record.kind,
+        runtime=cast(RunRuntime, record.runtime_kind),
         executors=tuple(executors),
         payload=record.payload,
         priority=record.priority,
@@ -393,7 +401,7 @@ class RunRepository:
                 _CONVERSATION,
                 AgentRunRecord.conversation_id == _CONVERSATION.c.id,
             )
-            .where(AgentRunRecord.runtime_kind == 'runner', _visible(scope))
+            .where(_visible(scope))
         )
         if statuses:
             query = query.where(AgentRunRecord.status.in_(statuses))
@@ -855,6 +863,108 @@ class RunRepository:
         if run is None:
             raise RunError(f'run {id} vanished under its attempt')
         return run
+
+    async def start_local(
+        self,
+        origin: RunOrigin,
+        prompt: str,
+        *,
+        creator: str,
+        timeout_s: int,
+        now: datetime,
+    ) -> UUID:
+        """A running API run for a turn this process answers now."""
+        conversation_id = await upsert_conversation(
+            self.session,
+            self.guid,
+            origin.channel,
+            origin.chat,
+        )
+        # NOTE: a turn outlives no turn timeout, so one still running past it was cut off
+        stale = await self.session.scalars(
+            select(AgentRunRecord)
+            .where(
+                AgentRunRecord.conversation_id == conversation_id,
+                AgentRunRecord.runtime_kind == 'api',
+                AgentRunRecord.status.in_(('running', 'cancelled')),
+                AgentRunRecord.finished_at.is_(None),
+                AgentRunRecord.created_by == creator,
+                AgentRunRecord.created_at
+                + func.make_interval(0, 0, 0, 0, 0, 0, AgentRunRecord.timeout_s)
+                <= now,
+            )
+            .with_for_update(skip_locked=True),
+        )
+        for record in stale:
+            if record.status == 'running':
+                record.status = 'failed'
+                record.error = 'Huginn stopped before the turn ended'
+            record.finished_at = now
+        run_id = self.guid.generate()
+        self.session.add(
+            AgentRunRecord(
+                id=run_id,
+                conversation_id=conversation_id,
+                account_id=_account(origin.account),
+                agent=origin.agent,
+                runtime_kind='api',
+                kind='turn',
+                session_mode='shared',
+                status='running',
+                workspace_key=f'conv:{conversation_id}',
+                prompt=prompt,
+                payload={},
+                origin_scope=origin.model_dump(mode='json'),
+                notify_policy='none',
+                timeout_s=timeout_s,
+                attempt_count=1,
+                max_attempts=1,
+                not_before_at=now,
+                created_by=creator,
+                created_at=now,
+                updated_at=now,
+            ),
+        )
+        await self.session.flush()
+        return run_id
+
+    async def take_steers(self, run: UUID, now: datetime) -> list[str]:
+        records = list(
+            await self.session.scalars(
+                select(AgentRunSteerRecord)
+                .where(
+                    AgentRunSteerRecord.agent_run_id == run,
+                    AgentRunSteerRecord.consumed_at.is_(None),
+                )
+                .order_by(AgentRunSteerRecord.created_at, AgentRunSteerRecord.id)
+                .with_for_update(skip_locked=True),
+            ),
+        )
+        for record in records:
+            record.consumed_at = now
+        return [record.text for record in records]
+
+    async def status(self, run: UUID) -> str | None:
+        return await self.session.scalar(
+            select(AgentRunRecord.status).where(AgentRunRecord.id == run),
+        )
+
+    async def finish_local(
+        self,
+        run: UUID,
+        outcome: LocalOutcome,
+        error: str | None,
+        now: datetime,
+    ) -> None:
+        record = await self.session.get(AgentRunRecord, run, with_for_update=True)
+        if record is None or record.finished_at is not None:
+            return
+        if record.status != 'cancelled':
+            record.status = outcome
+            record.error = error
+        record.finished_at = now
+        record.updated_at = now
+        await self.wake('finished')
 
     @staticmethod
     def _end(
