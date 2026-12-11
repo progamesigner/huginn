@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import Text, column, delete, insert, or_, select, table, update
@@ -82,6 +82,7 @@ class ScheduleRepository:
         spec: ScheduleSpec,
         due: datetime,
         id: UUID | None,
+        now: datetime,
     ) -> Schedule:
         if scope.channel is None or scope.chat is None:
             raise RunNotFoundError('Schedule requires a conversation.')
@@ -96,7 +97,6 @@ class ScheduleRepository:
             if spec.origin_scope is not None
             else scope.creator.removeprefix('agent:') or scope.creator
         )
-        now = datetime.now(UTC)
         values = {
             'agent': agent,
             'rrule': spec.rrule,

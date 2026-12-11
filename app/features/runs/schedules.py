@@ -135,7 +135,8 @@ class ScheduleService(ScheduleServiceContract):
             normalized = coerce_rrule(spec.rrule)
         except ValueError as error:
             raise InvalidRunError(str(error)) from error
-        due = next_run(normalized, spec.timezone, self.clock.now())
+        now = self.clock.now()
+        due = next_run(normalized, spec.timezone, now)
         canonical = spec.model_copy(update={'rrule': normalized})
         async with self.database.transaction() as session:
             return await ScheduleRepository(session, self.guid).save(
@@ -143,6 +144,7 @@ class ScheduleService(ScheduleServiceContract):
                 canonical,
                 due,
                 id,
+                now,
             )
 
     @override
