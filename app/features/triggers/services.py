@@ -5,6 +5,7 @@ from datetime import timedelta
 from uuid import UUID
 
 from app.contracts.channels import ChannelNotifierContract
+from app.contracts.runs import RUN_CHANNEL
 from app.core.channels import conversation_lock_key
 from app.core.config.registry import HuginnConfig
 from app.features.agents.contracts import TurnServiceContract, guided
@@ -49,8 +50,13 @@ class _Steers:
             )
 
 
+# NOTE: a missed NOTIFY, a retry or a lease that just lapsed waits at most this long
+POLL = 2.0
+
+
 class TriggerWorker:
     task: asyncio.Task[None] | None
+    queued: asyncio.Event
 
     def __init__(
         self,
@@ -81,6 +87,7 @@ class TriggerWorker:
         self.watch = watch
         self.lease = lease
         self.task = None
+        self.queued = asyncio.Event()
 
     async def start(self) -> None:
         if self.enabled():
@@ -93,15 +100,35 @@ class TriggerWorker:
             self.task = None
 
     async def _run(self) -> None:
+        listener = asyncio.create_task(self._listen())
+        try:
+            while True:
+                self.queued.clear()
+                try:
+                    if await self.process():
+                        continue
+                except Exception:
+                    self.logger.exception(
+                        'Trigger worker could not process the delivery queue',
+                    )
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self.queued.wait(), POLL)
+        finally:
+            listener.cancel()
+            await asyncio.gather(listener, return_exceptions=True)
+
+    async def _listen(self) -> None:
         while True:
             try:
-                if await self.process():
-                    continue
+                async with self.database().listen(RUN_CHANNEL) as listener:
+                    # NOTE: notifications sent while disconnected are gone; look once
+                    self.queued.set()
+                    while not listener.closed:
+                        if 'queued' in await listener.wait(POLL):
+                            self.queued.set()
             except Exception:
-                self.logger.exception(
-                    'Trigger worker could not process the delivery queue',
-                )
-            await asyncio.sleep(2)
+                self.logger.exception('Trigger listener lost its connection; retrying')
+            await asyncio.sleep(POLL)
 
     async def _renew_loop(self, claimed: ClaimedDelivery) -> None:
         interval = max(self.lease.total_seconds() / 2.0, 1.0)

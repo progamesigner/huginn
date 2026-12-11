@@ -530,6 +530,8 @@ Agents, HTTP clients and the CLI all manage runs. Each sees only its own:
 | An API key with `runs` | Runs from its conversations; with `X-Huginn-User`, only that user's | The key's `runs.executors` |
 | `huginn runs` | Every run | Any executor a runner claims |
 
+Every message a person sends is a run as well. A turn that Huginn answers itself is a `turn` run with `runtime` `api`; a turn of an agent with the `runner` runtime is the runner run it queues. The turn still answers at once, under the chat's lock, so it adds no wait. While it works, the chat's `/cancel`, a steer and `GET /v1/runs` treat it like any other run. Triggers and callbacks queue `api` runs too, and PostgreSQL `NOTIFY` wakes the worker that answers them.
+
 An empty `executors` list lets a caller read and cancel but not queue. A key without `runs` gets `403` on every runs request. Huginn refuses a run whose executors no configured runner claims, so a typo fails at once instead of waiting a day to expire.
 
 ```yaml

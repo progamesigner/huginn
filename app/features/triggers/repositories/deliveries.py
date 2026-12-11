@@ -7,10 +7,11 @@ from typing import cast
 from uuid import UUID, uuid7
 
 from pydantic import JsonValue
-from sqlalchemy import Integer, Text, column, select, table, update
+from sqlalchemy import Integer, Text, column, func, select, table, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.contracts.runs import RUN_CHANNEL
 from app.features.triggers.config import TriggerConfig
 from app.features.triggers.sources.sqlalchemy import (
     TriggerCallbackRecord,
@@ -167,6 +168,8 @@ class DeliveryRepository:
                 index_elements=['created_by', 'idempotency_key'],
             ),
         )
+        # NOTE: delivered on commit, so the woken worker sees the run
+        await self.session.execute(select(func.pg_notify(RUN_CHANNEL, 'queued')))
 
     async def accept(
         self,

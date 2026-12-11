@@ -41,7 +41,7 @@ from app.features.triggers.config import (
     TriggersConfig,
 )
 from app.features.triggers.entities import CallbackSpec
-from app.features.triggers.services import TriggerWorker
+from app.features.triggers.services import POLL, TriggerWorker
 from bin.server import build
 from lib.database import DatabaseContract, DatabaseManager
 from lib.guid import GUIDManager
@@ -471,4 +471,23 @@ async def test_an_api_run_takes_its_steers_and_stops_once_cancelled(
             assert await h.worker.process() is False
             assert h.notes.sent == [('support_bot', '78', 'Push reviewed.')]
         finally:
+            await database.dispose()
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_queued_api_run_wakes_the_idle_worker_before_its_poll(
+    database_url: str,
+) -> None:
+    async with _harness(database_url) as h:
+        database = DatabaseManager({None: database_url})
+        h.worker.enabled = lambda: True
+        try:
+            await h.worker.start()
+            # NOTE: past the worker's first look, so only the NOTIFY can wake it in time
+            await asyncio.sleep(0.3)
+            h.turns.started.clear()
+            await _called_run(h, database, '80')
+            await asyncio.wait_for(h.turns.started.wait(), POLL / 2)
+        finally:
+            await h.worker.dispose()
             await database.dispose()
