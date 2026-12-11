@@ -1,6 +1,7 @@
 from typing import override
 
 from app.contracts.channels import ChannelNotifierContract
+from app.contracts.runs import LocalRunsContract
 from app.core.config.exceptions import ConfigError
 from app.core.config.registry import HuginnConfig
 from app.core.providers.config import ConfigProvider
@@ -54,6 +55,7 @@ def _worker(container: ContainerContract) -> TriggerWorker:
         lambda: container.resolve(DatabaseContract),
         lambda: container.resolve(TurnServiceContract),
         lambda: container.resolve(ChannelNotifierContract),
+        lambda: container.resolve(LocalRunsContract),
         container.resolve(ClockContract),
         container.resolve(Logger).bind(component='triggers'),
         config=lambda: (

@@ -9,29 +9,17 @@ from app.core.schema import AppEntity, AppValue
 from app.features.blobs.entities import BlobKind
 
 type RunStatus = Literal['queued', 'running', 'succeeded', 'failed', 'cancelled']
-RUN_STATUSES = (
-    'queued',
-    'running',
-    'succeeded',
-    'failed',
-    'cancelled',
-)
 
 type AttemptStatus = Literal['running', 'succeeded', 'failed', 'lost', 'timed_out']
-ATTEMPT_STATUSES = (
-    'running',
-    'succeeded',
-    'failed',
-    'lost',
-    'timed_out',
-)
+
+# NOTE: the kind of a run that answers one chat turn, whoever or whatever asked
+TURN = 'turn'
 
 # NOTE: api runs are answered by Huginn itself; runner runs wait for a runner to claim
 type RunRuntime = Literal['api', 'runner']
 
 # NOTE: shared runs of one conversation reuse its workspace; isolated runs get their own
 type SessionMode = Literal['shared', 'isolated']
-SESSION_MODES = ('shared', 'isolated')
 
 # NOTE: a failure that rests its executor; other failures say nothing about the account
 type FailureReason = Literal['rate_limited']
@@ -78,7 +66,7 @@ class Run(AppEntity):
     created_by: Annotated[str, Field()]
     origin_channel: Annotated[str | None, Field()] = None
     origin_chat: Annotated[str | None, Field()] = None
-    # NOTE: set only by an agent's runs tool; the run borrows that agent's MCP tools
+    # NOTE: set when an agent or its turn queued the run, which borrows that agent's MCP tools
     origin_scope: Annotated[RunOrigin | None, Field()] = None
     notify: Annotated[RunNotify, Field()] = 'failure'
     session_mode: Annotated[SessionMode, Field()] = 'shared'

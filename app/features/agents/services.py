@@ -15,9 +15,9 @@ from app.contracts.runs import (
     LocalRunsContract,
     RunFile,
     RunnerUnavailableError,
-    RunOrigin,
     TurnDelegateContract,
 )
+from app.core.watching import stop_when
 from lib.llm import (
     CompletionChunk,
     CompletionRequest,
@@ -53,6 +53,7 @@ from .config import (
 from .contracts import (
     ExecutionContext,
     HookRegistry,
+    RunGuidance,
     ScopedCommandsServiceContract,
     SubagentDefinition,
     SubagentServiceContract,
@@ -83,8 +84,6 @@ from .router import Router
 from .tooling import ToolSet
 
 _PDF = 'application/pdf'
-
-STOPPED = 'Stopped as asked.'
 
 _GUIDANCE_NOTE = 'New guidance while you work on this: {note}'
 
@@ -611,14 +610,14 @@ class TurnHandler(TurnServiceContract):
             return
         runs = self.runs
         run = await runs.start(
-            _origin(_turn_scope(request, agent.name, logger=self.logger)),
+            _turn_scope(request, agent.name, logger=self.logger).run_origin(),
             '\n\n'.join(filter(None, map(_delegated_text, request.prompts))),
             source='chat',
             timeout_s=math.ceil(
                 resolve_budget(agent.config, self.defaults).turn_timeout,
             ),
         )
-        with guided(_RunGuidance(runs, run)):
+        with guided(RunGuidance(runs, run)):
             turn = asyncio.create_task(self._native(request, reply, agent))
         try:
             outcome, error = await self._watched(turn, runs, run, reply)
@@ -628,7 +627,8 @@ class TurnHandler(TurnServiceContract):
             )
             raise
         except asyncio.CancelledError:
-            await asyncio.shield(runs.finish(run, 'failed', 'the turn was interrupted'))
+            # NOTE: whoever holds the turn stopped it, such as a chat client's cancel
+            await asyncio.shield(runs.finish(run, 'cancelled'))
             raise
         await runs.finish(run, outcome, error)
 
@@ -640,20 +640,17 @@ class TurnHandler(TurnServiceContract):
         reply: ChannelReplyContract,
     ) -> tuple[LocalOutcome, str | None]:
         """How the turn ended; one whose run was cancelled is stopped and says so."""
-        stopped = False
-        try:
-            while not (await asyncio.wait({turn}, timeout=self.watch))[0]:
-                if stopped := await runs.cancelled(run):
-                    break
-        finally:
-            if not turn.done():
-                turn.cancel()
-                await asyncio.wait({turn})
+        stopped = await stop_when(
+            turn,
+            lambda: runs.cancelled(run),
+            self.watch,
+            logger=self.logger,
+        )
         if not stopped:
             turn.result()
             return 'succeeded', None
         self.logger.info('Stopped the turn of cancelled run %s', run)
-        await reply.on_text(f'\n\n{STOPPED}')
+        await reply.unfinished('cancelled')
         await reply.finish()
         return 'cancelled', None
 
@@ -811,7 +808,7 @@ class TurnHandler(TurnServiceContract):
         history = await self.store.history(request.channel, request.chat)
         try:
             output = await self.delegate.run(
-                _origin(scope),
+                scope.run_origin(),
                 runtime.executors,
                 '\n\n'.join(filter(None, map(_delegated_text, request.prompts))),
                 instructions=load_instructions(agent.config),
@@ -825,6 +822,9 @@ class TurnHandler(TurnServiceContract):
                     for prompt in request.prompts
                     for item in prompt.attachments
                 ),
+                guidance=None
+                if (source := current_guidance()) is None
+                else source.take,
             )
         except DelegatedTurnError as error:
             output = DelegatedTurn(text=f'The remote agent failed: {error}')
@@ -835,9 +835,15 @@ class TurnHandler(TurnServiceContract):
             text = f'{text}\n\n(answered on {output.executor})'
         if text:
             await reply.on_text(text)
-        if not output.completed:
-            self.logger.info('Delegated turn timed out for chat %s', request.chat)
-            await reply.unfinished('timeout')
+        for artifact in output.artifacts:
+            await reply.on_artifact(artifact)
+        if output.ending != 'complete':
+            self.logger.info(
+                'Delegated turn ended %s for chat %s',
+                output.ending,
+                request.chat,
+            )
+            await reply.unfinished(output.ending)
         await reply.finish()
         await self.store.record(
             request.channel,
@@ -845,6 +851,7 @@ class TurnHandler(TurnServiceContract):
             agent.name,
             request.prompts,
             text,
+            output.artifacts,
         )
 
     async def _unavailable(
@@ -927,31 +934,6 @@ async def build_tool_set(
             tools.add(name, tool)
 
     return tools, tuple(unreachable)
-
-
-class _RunGuidance:
-    """The steers sent to a turn's run, read before each model call."""
-
-    def __init__(self, runs: LocalRunsContract, run: UUID) -> None:
-        self.runs = runs
-        self.run = run
-
-    async def take(self) -> Sequence[str]:
-        return await self.runs.take_steers(self.run)
-
-
-def _origin(scope: TurnScope) -> RunOrigin:
-    return RunOrigin(
-        agent=scope.agent,
-        actor=scope.actor,
-        channel=scope.channel,
-        chat=scope.chat,
-        account=scope.account,
-        handle=scope.handle,
-        display_name=scope.display_name,
-        memory_scope=scope.memory_scope,
-        bindings=scope.bindings,
-    )
 
 
 def _turn_scope(

@@ -11,7 +11,12 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
-from app.contracts.channels import ActionButton, ChannelNotifierContract, MessageOptions
+from app.contracts.channels import (
+    ActionButton,
+    ChannelNotifierContract,
+    MessageOptions,
+    ReplyArtifact,
+)
 from app.contracts.runs import ANCHOR, RunEnding, RunFrame, RunStreamContract
 from app.core.config.registry import HuginnConfig
 from app.features.blobs.config import BLOBS
@@ -27,6 +32,7 @@ from .config import EXECUTOR, RUNNERS
 from .contracts import RunServiceContract
 from .cooldowns import ExecutorCooldowns
 from .entities import (
+    TURN,
     Artifact,
     Attempt,
     ClaimedAttempt,
@@ -102,6 +108,11 @@ def _decode_cursor(cursor: str) -> UUID:
 def _owner(run: UUID) -> str:
     """The grant owner that lets a run read a file."""
     return f'run:{run}'
+
+
+def _made(run: UUID) -> str:
+    """The grant owner that lists the files a run made, apart from those it read."""
+    return f'artifacts:{run}'
 
 
 def blob_kind(mime: str) -> BlobKind:
@@ -190,14 +201,16 @@ class RunService(RunServiceContract):
     async def create(self, scope: RunScope, spec: RunSpec) -> tuple[Run, bool]:
         self._check(scope, spec)
         names = await self._readable(scope, spec.inputs)
+        now = self.clock.now()
         expires_at = None
         if spec.expires_after is not None:
-            expires_at = (spec.not_before or self.clock.now()) + spec.expires_after
+            expires_at = (spec.not_before or now) + spec.expires_after
         async with self.database.transaction() as transaction:
             run, created = await RunRepository(transaction, self.guid).create(
                 spec,
                 scope.creator,
                 expires_at,
+                now,
             )
         if created and (blobs := self.blobs()) is not None:
             for blob, name in names.items():
@@ -242,6 +255,7 @@ class RunService(RunServiceContract):
         kind: str | None = None,
         limit: int = 20,
         cursor: str | None = None,
+        skip_kinds: Sequence[str] = (),
     ) -> RunPage:
         before = None if cursor is None else _decode_cursor(cursor)
         async with self.database.session() as session:
@@ -251,6 +265,7 @@ class RunService(RunServiceContract):
                 kind=kind,
                 limit=limit,
                 before=before,
+                skip_kinds=skip_kinds,
             )
         return RunPage(
             runs=tuple(runs),
@@ -452,6 +467,7 @@ class RunService(RunServiceContract):
             ttl=self.config.section(BLOBS).retention.generated,
         )
         await blobs.grant(blob.id, _owner(run.id), filename=name)
+        await blobs.grant(blob.id, _made(run.id), filename=name)
         if run.origin_channel is not None:
             await blobs.grant(blob.id, run.origin_channel, filename=name)
         artifact = Artifact(
@@ -477,6 +493,29 @@ class RunService(RunServiceContract):
             ],
         )
         return artifact
+
+    @override
+    async def artifacts(self, run: UUID) -> tuple[ReplyArtifact, ...]:
+        blobs = self.blobs()
+        if blobs is None:
+            return ()
+        made = list[ReplyArtifact]()
+        for grant in await blobs.granted_to(_made(run)):
+            blob = await blobs.load(grant.blob_id)
+            # NOTE: a file past its retention is gone; the rest still go out
+            if blob is None or blob.data is None:
+                continue
+            made.append(
+                ReplyArtifact(
+                    blob=str(blob.id),
+                    kind=blob.kind,
+                    mime=blob.mime,
+                    size=blob.size,
+                    data=blob.data,
+                    name=grant.filename,
+                ),
+            )
+        return tuple(made)
 
     async def _holding(self, attempt: UUID, token: str) -> tuple[Attempt, Run]:
         async with self.database.session() as session:
@@ -617,7 +656,7 @@ class RunService(RunServiceContract):
             return
         if notifier is None or anchors is None:
             return
-        work = 'it' if run.kind == 'turn' else run.kind
+        work = 'it' if run.kind == TURN else run.kind
         again = f' (attempt {attempt.number})' if attempt.number > 1 else ''
         try:
             sent = await notifier.notify(
@@ -721,5 +760,24 @@ class RunService(RunServiceContract):
         # NOTE: the run's end is already recorded; a lost message must not undo it
         try:
             await self.notifier.notify(run.origin_channel, run.origin_chat, text)
+            if run.status == 'succeeded':
+                for artifact in await self.artifacts(run.id):
+                    await self._hand(run, artifact)
         except Exception:
             self.logger.exception('Could not report the end of run %s', run.id)
+
+    async def _hand(self, run: Run, artifact: ReplyArtifact) -> None:
+        if (
+            self.notifier is None
+            or run.origin_channel is None
+            or run.origin_chat is None
+        ):
+            return
+        channel, chat = run.origin_channel, run.origin_chat
+        if not await self.notifier.send_artifact(channel, chat, artifact):
+            name = artifact.name or artifact.kind
+            await self.notifier.notify(
+                channel,
+                chat,
+                f'{name} is too large to send here; it is at /v1/blobs/{artifact.blob}.',
+            )

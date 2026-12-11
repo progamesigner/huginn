@@ -43,9 +43,16 @@ class ChatRuns(RunControlContract):
             cursor = page.next_cursor
 
     @override
-    async def steer(self, channel: str, chat: str, run: UUID, text: str) -> bool:
+    async def steer(
+        self,
+        channel: str,
+        chat: str,
+        run: UUID,
+        text: str,
+        account: UUID | None = None,
+    ) -> bool:
         try:
-            await self.service().steer(_scope(channel, chat), run, text)
+            await self.service().steer(_scope(channel, chat), run, text, account)
         except RunNotFoundError, RunConflictError:
             return False
         return True

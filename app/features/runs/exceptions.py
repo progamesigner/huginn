@@ -29,12 +29,12 @@ class AttemptConflictError(AppError):
 
 class InvalidRunError(AppError):
     status = 400
-    code = Code.INVALID_JOB
+    code = Code.INVALID_RUN
 
 
 class ForbiddenRunsError(AppError):
     status = 403
-    code = Code.FORBIDDEN_JOBS
+    code = Code.FORBIDDEN_RUNS
 
 
 class RunBlobNotFoundError(AppError):

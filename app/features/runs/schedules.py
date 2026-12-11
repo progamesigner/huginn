@@ -210,6 +210,7 @@ class ScheduleService(ScheduleServiceContract):
                         spec,
                         f'agent:{record.agent}',
                         now + timedelta(days=1),
+                        now,
                     )
                 else:
                     agent = _agent_name(f'agent:{record.agent}', origin)

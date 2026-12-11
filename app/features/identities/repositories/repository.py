@@ -270,6 +270,12 @@ class IdentityRepository:
             return None
         return _to_user(record, await self.list_bindings(record.id))
 
+    async def find_user_by_id(self, id: UUID) -> User | None:
+        record = await self.session.get(UserRecord, id)
+        if record is None:
+            return None
+        return _to_user(record, await self.list_bindings(record.id))
+
     async def find_linked(
         self,
         provider: str,

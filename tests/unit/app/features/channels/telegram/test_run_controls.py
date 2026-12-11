@@ -11,6 +11,7 @@ from app.features.conversations.contracts import ConversationAnchorServiceContra
 from app.features.conversations.entities import ConversationAnchor
 from tests.helpers.logging import make_logger
 from tests.unit.app.features.channels.telegram.test_turn_processor import (
+    _LINKED,
     FakeGateway,
     FakeIdentities,
     FakeTranscription,
@@ -29,6 +30,7 @@ class Runs(RunControlContract):
         self.running = running
         self.cancelled = list[tuple[str, str, UUID | None]]()
         self.steered = list[tuple[str, str, UUID, str]]()
+        self.accounts = list[UUID | None]()
 
     @override
     async def cancel(self, channel: str, chat: str, run: UUID | None = None) -> int:
@@ -36,8 +38,16 @@ class Runs(RunControlContract):
         return 1 if self.running else 0
 
     @override
-    async def steer(self, channel: str, chat: str, run: UUID, text: str) -> bool:
+    async def steer(
+        self,
+        channel: str,
+        chat: str,
+        run: UUID,
+        text: str,
+        account: UUID | None = None,
+    ) -> bool:
         self.steered.append((channel, chat, run, text))
+        self.accounts.append(account)
         return self.running
 
 
@@ -68,7 +78,11 @@ class Anchors(ConversationAnchorServiceContract):
         return self.anchors.get(external_message_id)
 
 
-def _processor(gateway: FakeGateway, runs: Runs | None) -> TelegramTurnProcessor:
+def _processor(
+    gateway: FakeGateway,
+    runs: Runs | None,
+    identities: FakeIdentities | None = None,
+) -> TelegramTurnProcessor:
     anchors = Anchors(
         {
             'p1': ConversationAnchor(id=_RUN, kind=ANCHOR, context={'run': str(_RUN)}),
@@ -77,7 +91,7 @@ def _processor(gateway: FakeGateway, runs: Runs | None) -> TelegramTurnProcessor
     )
     return TelegramTurnProcessor(
         turns=FakeTurns(),
-        identities=FakeIdentities(),
+        identities=identities or FakeIdentities(),
         gateway=lambda _: gateway,
         transcription=FakeTranscription(),
         commands=registry(),
@@ -116,9 +130,12 @@ async def test_the_cancel_button_stops_only_the_run_it_was_posted_for() -> None:
 
 async def test_a_reply_to_the_progress_message_steers_its_run() -> None:
     gateway, runs = FakeGateway(), Runs()
+    identities = FakeIdentities(linked=frozenset({'77'}))
 
-    assert await _processor(gateway, runs).control(channel(), _reply('p1'))
+    assert await _processor(gateway, runs, identities).control(channel(), _reply('p1'))
     assert runs.steered == [('support_bot', '4242', _RUN, 'use the v2 API')]
+    # NOTE: the steer remembers who in the chat gave it
+    assert runs.accounts == [_LINKED]
     assert gateway.replies[0].fragments == ['Passed on to the run.']
 
 

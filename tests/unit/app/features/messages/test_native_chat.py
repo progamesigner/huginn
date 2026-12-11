@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, cast, override
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx2
 import pytest
@@ -43,6 +43,7 @@ from app.features.messages.handlers import ChatHandlers
 from app.features.messages.replay import ReplayTurns
 from app.features.messages.services import _policy
 from app.features.messages.store import RedisReplayStore, ReplayStore, record_name
+from app.features.runs.supervisor import RunSupervisor
 from bin.server import build
 from lib.mcp import MCPClientContract
 from lib.redis import RedisContract, RedisManager
@@ -186,6 +187,8 @@ async def asgi_app(
         application.use(RedisContract, redis or make_redis(FakeClient())),
         application.use(ReplayStore, store or MemoryReplayStore()),
         application.use(TurnServiceContract, turns),
+        # NOTE: these tests replay turns in Redis; no database backs them for the sweep
+        application.use(RunSupervisor, AsyncMock(spec=RunSupervisor)),
     ):
         app = application.resolve(RouterContract).app
         assert isinstance(app, FastAPI)

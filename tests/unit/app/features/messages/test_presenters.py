@@ -52,6 +52,17 @@ def test_an_unfinished_event_names_why_the_answer_stops_short() -> None:
     )
 
 
+def test_a_turn_the_chat_stopped_ends_cancelled_and_never_done() -> None:
+    presenter = NativePresenter()
+    events = [UnfinishedEvent(ending='cancelled'), DoneEvent()]
+
+    framed_text = ''.join(
+        encode(presented) for event in events for presented in presenter.present(event)
+    )
+
+    assert framed_text == 'event: cancelled\ndata: {}\n\n'
+
+
 def test_an_error_event_carries_its_message() -> None:
     assert framed(ErrorEvent(message='it broke')) == (
         'event: error\ndata: {"message": "it broke"}\n\n'

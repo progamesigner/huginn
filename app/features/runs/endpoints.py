@@ -11,6 +11,8 @@ from app.contracts.runs import Executor
 from app.core.channels import conversation_channel, user_channel_prefix
 from app.core.dependencies import Authenticated, Provide
 from app.core.exceptions import UnauthorizedError
+from app.features.identities.contracts import IdentityResolutionServiceContract
+from app.features.identities.entities import LinkedPrincipal
 from lib.router import Depends, Header, Query, Request, Response, Router
 
 from .contracts import RunServiceContract
@@ -130,6 +132,10 @@ type Runner = Annotated[str, Depends(_runner)]
 type AttemptToken = Annotated[str, Depends(_attempt_token)]
 type Caller = Annotated[RunScope, Depends(_scope)]
 type Runs = Annotated[RunServiceContract, Depends(Provide(RunServiceContract))]
+type Identities = Annotated[
+    IdentityResolutionServiceContract,
+    Depends(Provide(IdentityResolutionServiceContract)),
+]
 
 
 @router.post('/v1/runs', status_code=201)
@@ -204,8 +210,26 @@ async def cancel(run: UUID, scope: Caller, runs: Runs) -> Run:
 
 
 @router.post('/v1/runs/{run}/steer', status_code=201)
-async def steer(run: UUID, body: SteerRequest, scope: Caller, runs: Runs) -> Steer:
-    return await runs.steer(scope, run, body.text)
+async def steer(
+    run: UUID,
+    body: SteerRequest,
+    scope: Caller,
+    runs: Runs,
+    client: Annotated[ApiClient, Depends(Authenticated())],
+    identities: Identities,
+) -> Steer:
+    return await runs.steer(scope, run, body.text, await _account(client, identities))
+
+
+async def _account(
+    client: ApiClient,
+    identities: IdentityResolutionServiceContract,
+) -> UUID | None:
+    """The account of the person a key speaks for, when that person is linked."""
+    if client.asserted_user is None:
+        return None
+    principal = await identities.resolve('http', client.key, client.asserted_user)
+    return principal.user_id if isinstance(principal, LinkedPrincipal) else None
 
 
 @router.post('/v1/attempts', status_code=201, response_model=None)

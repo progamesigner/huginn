@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 import httpx2
 from pydantic import JsonValue, SecretStr, TypeAdapter
 
-from app.contracts.channels import ATTACHMENT_LIMITS, MessageOptions
+from app.contracts.channels import ATTACHMENT_LIMITS, MessageOptions, ReplyArtifact
 from app.core.rendering import build_telegram_reply_markup, render_telegram_html
 from lib.http import HTTPClientContract
 
@@ -20,6 +20,8 @@ from .types import (
     TelegramResponse,
     Upload,
     WebhookInfo,
+    select_upload,
+    upload_limit,
 )
 
 MAX_ATTEMPTS = 3
@@ -164,6 +166,15 @@ class TelegramClient:
         )
         parsed = TelegramResponse.model_validate_json(response)
         return Message.model_validate(parsed.result)
+
+    async def send_artifact(self, chat_id: int | str, artifact: ReplyArtifact) -> bool:
+        """Send a file as the upload its kind fits; False when it is over that limit."""
+        upload = select_upload(artifact.kind, artifact.mime)
+        if artifact.size > upload_limit(upload):
+            return False
+        name = artifact.name or artifact.kind
+        await self.send_file(chat_id, upload, name, artifact.data, artifact.mime)
+        return True
 
     async def send_message(
         self,

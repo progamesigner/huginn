@@ -3,6 +3,7 @@ from typing import override
 from app.contracts.channels import (
     ChannelNotifierContract,
     MessageOptions,
+    ReplyArtifact,
     SentMessage,
 )
 from app.core.config.registry import HuginnConfig
@@ -54,3 +55,17 @@ class TelegramNotifier(ChannelNotifierContract):
                 f'channel {channel!r} is not a configured telegram channel',
             )
         await self.repository.react(configured.token, chat, message_id, emoji)
+
+    @override
+    async def send_artifact(
+        self,
+        channel: str,
+        chat: str,
+        artifact: ReplyArtifact,
+    ) -> bool:
+        configured = self.config.section(CHANNELS).root.get(channel)
+        if not isinstance(configured, TelegramChannelConfig):
+            raise ChannelError(
+                f'channel {channel!r} is not a configured telegram channel',
+            )
+        return await self.repository.send_file(configured.token, chat, artifact)

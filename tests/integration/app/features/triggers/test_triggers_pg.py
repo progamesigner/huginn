@@ -20,14 +20,18 @@ from app.contracts.channels import (
     ChannelNotifierContract,
     ChannelReplyContract,
     MessageOptions,
+    ReplyArtifact,
     SentMessage,
 )
+from app.contracts.runs import RUN_CHANNEL, LocalRunsContract
 from app.core.config.exceptions import InvalidConfigError
 from app.core.config.registry import HuginnConfig
 from app.features.agents.contracts import TurnServiceContract, current_guidance
 from app.features.agents.entities import TurnRequest, TurnScope
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.channels.config import CHANNELS, ChannelConfig, ChannelConfigList
+from app.features.identities.contracts import IdentityResolutionServiceContract
+from app.features.identities.sources.sqlalchemy import UserRecord
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, AgentRunSteerRecord
 from app.features.triggers.callbacks import (
     CallbackParams,
@@ -41,6 +45,7 @@ from app.features.triggers.config import (
     TriggersConfig,
 )
 from app.features.triggers.entities import CallbackSpec
+from app.features.triggers.repositories.deliveries import DeliveryRepository
 from app.features.triggers.services import POLL, TriggerWorker
 from bin.server import build
 from lib.database import DatabaseContract, DatabaseManager
@@ -51,6 +56,7 @@ from lib.redis import RedisContract
 from lib.router import RouterContract
 from lib.temporal import ClockContract, Timer
 from tests.helpers.blobs import MemoryBlobs
+from tests.helpers.listening import listeners, listening
 from tests.helpers.redis import FakeClient, make_redis
 from tests.unit.app.features.messages.test_native_chat import api_key, make_config
 
@@ -76,6 +82,7 @@ class _Notes(ChannelNotifierContract):
     def __init__(self) -> None:
         self.sent = list[tuple[str, str, str]]()
         self.reactions = list[tuple[str, str, str, str]]()
+        self.files = list[tuple[str, str, ReplyArtifact]]()
 
     @override
     async def notify(
@@ -97,6 +104,16 @@ class _Notes(ChannelNotifierContract):
         emoji: str,
     ) -> None:
         self.reactions.append((channel, chat, message_id, emoji))
+
+    @override
+    async def send_artifact(
+        self,
+        channel: str,
+        chat: str,
+        artifact: ReplyArtifact,
+    ) -> bool:
+        self.files.append((channel, chat, artifact))
+        return True
 
 
 class _RecordingTurns(TurnServiceContract):
@@ -197,8 +214,10 @@ async def _harness(database_url: str) -> AsyncGenerator[_Harness]:
             lambda: database,
             lambda: turns,
             lambda: notes,
+            lambda: application.resolve(LocalRunsContract),
             clock,
             application.resolve(Logger),
+            identities=lambda: application.resolve(IdentityResolutionServiceContract),
             watch=0.05,
         )
         with application.use(TriggerWorker, worker):
@@ -482,12 +501,98 @@ async def test_a_queued_api_run_wakes_the_idle_worker_before_its_poll(
         database = DatabaseManager({None: database_url})
         h.worker.enabled = lambda: True
         try:
+            before = await listeners(database, RUN_CHANNEL)
             await h.worker.start()
             # NOTE: past the worker's first look, so only the NOTIFY can wake it in time
-            await asyncio.sleep(0.3)
+            await listening(database, RUN_CHANNEL, before + 1)
             h.turns.started.clear()
             await _called_run(h, database, '80')
             await asyncio.wait_for(h.turns.started.wait(), POLL / 2)
         finally:
             await h.worker.dispose()
             await database.dispose()
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_callback_turn_speaks_for_the_person_who_handed_it_out(
+    database_url: str,
+) -> None:
+    async with _harness(database_url) as h:
+        database = DatabaseManager({None: database_url})
+        try:
+            person = uuid4()
+            handle = f'cb-{person.hex[:8]}'
+            async with database.transaction() as session:
+                session.add(
+                    UserRecord(
+                        id=person,
+                        handle=handle,
+                        display_name='Han',
+                        created_at=h.clock.now(),
+                        updated_at=h.clock.now(),
+                    ),
+                )
+            issued = await CallbackService(database, GUIDManager(), h.clock).issue(
+                CallbackSpec(
+                    agent='scout',
+                    channel='support_bot',
+                    chat='81',
+                    account=person,
+                    expires_at=h.clock.now() + timedelta(hours=1),
+                ),
+            )
+            assert (
+                await h.client.post(issued.path, content=b'ping')
+            ).status_code == 202
+
+            assert await h.worker.process() is True
+            prompt = h.turns.requests[-1].prompts[0]
+            assert (prompt.account, prompt.handle) == (str(person), handle)
+        finally:
+            await database.dispose()
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_cancelled_trigger_run_stays_cancelled_however_its_turn_ends(
+    database_url: str,
+) -> None:
+    async with _harness(database_url) as h:
+        database = DatabaseManager({None: database_url})
+        try:
+            for chat, end in (('82', 'notified'), ('83', 'failed')):
+                # NOTE: runs other tests left due would be claimed first
+                while await h.worker.process():
+                    pass
+                run = await _called_run(h, database, chat)
+                async with database.transaction() as session:
+                    claimed = await DeliveryRepository(session).claim_due(
+                        h.clock.now(),
+                        timedelta(minutes=5),
+                    )
+                assert claimed is not None
+                assert claimed.id == run
+                assert await _status(database, run) == ('running', False)
+
+                # NOTE: the chat cancels while the worker still holds the run
+                async with database.transaction() as session:
+                    await session.execute(
+                        update(AgentRunRecord)
+                        .where(AgentRunRecord.id == run)
+                        .values(status='cancelled'),
+                    )
+                async with database.transaction() as session:
+                    deliveries = DeliveryRepository(session)
+                    if end == 'notified':
+                        await deliveries.mark_notified(run, h.clock.now())
+                    else:
+                        await deliveries.record_failure(run, 1, h.clock.now())
+                assert await _status(database, run) == ('cancelled', True)
+        finally:
+            await database.dispose()
+
+
+async def _status(database: DatabaseManager, run: UUID) -> tuple[str, bool]:
+    async with database.session() as session:
+        record = await session.get(AgentRunRecord, run)
+    assert record is not None
+    return record.status, record.finished_at is not None

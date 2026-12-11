@@ -25,6 +25,7 @@ from app.features.blobs.contracts import BlobServiceContract
 from app.features.blobs.providers import BlobProvider
 from app.features.conversations.contracts import ConversationAnchorServiceContract
 from app.features.conversations.providers import ConversationProvider
+from app.features.identities.providers import IdentityProvider
 from lib.command import CommandContract
 from lib.container import ContainerContract, ProviderContract
 from lib.database import DatabaseContract
@@ -117,6 +118,7 @@ class RunProvider(ProviderContract):
     dependencies = (
         BlobProvider,
         ConversationProvider,
+        IdentityProvider,
         ClockProvider,
         ConfigProvider,
         DatabaseProvider,

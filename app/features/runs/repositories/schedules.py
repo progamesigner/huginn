@@ -91,6 +91,7 @@ class ScheduleRepository:
             self.guid,
             scope.channel,
             scope.chat,
+            now,
         )
         agent = (
             spec.origin_scope.agent

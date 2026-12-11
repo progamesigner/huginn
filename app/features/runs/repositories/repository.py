@@ -2,7 +2,7 @@ import hashlib
 import secrets
 from collections import defaultdict
 from collections.abc import Collection, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Literal, cast
 from uuid import UUID
 
@@ -30,6 +30,7 @@ from sqlalchemy.orm import aliased
 
 from app.contracts.runs import RUN_CHANNEL, LocalOutcome, RunOrigin
 from app.features.runs.entities import (
+    TURN,
     Attempt,
     AttemptStatus,
     ClaimedAttempt,
@@ -57,10 +58,11 @@ from app.features.runs.sources.sqlalchemy import (
     AgentRunSteerRecord,
 )
 from lib.database import GUID, Timestamp
-from lib.guid import GUIDContract
+from lib.guid import GUIDContract, parse_guid
 
-CHANNEL = RUN_CHANNEL
 type Signal = Literal['queued', 'finished']
+# NOTE: past its timeout a turn still records and tidies its chat before it ends its run
+LOCAL_GRACE_S = 60
 
 _CONVERSATION = table(
     'conversation',
@@ -73,13 +75,6 @@ _CONVERSATION = table(
 )
 
 
-def _account(account: str | None) -> UUID | None:
-    try:
-        return None if account is None else UUID(account)
-    except ValueError:
-        return None
-
-
 def hash_token(token: str) -> bytes:
     return hashlib.sha256(token.encode()).digest()
 
@@ -89,8 +84,8 @@ async def upsert_conversation(
     guid: GUIDContract,
     channel: str,
     chat: str,
+    now: datetime,
 ) -> UUID:
-    now = datetime.now(UTC)
     await session.execute(
         insert(_CONVERSATION)
         .values(
@@ -274,10 +269,10 @@ class RunRepository:
         spec: RunSpec,
         creator: str,
         expires_at: datetime | None,
+        now: datetime,
     ) -> tuple[Run, bool]:
         """The run, and whether this call created it rather than found it."""
         run_id = self.guid.generate()
-        now = datetime.now(UTC)
         conversation_id = None
         if spec.origin and spec.origin[0]:
             conversation_id = await upsert_conversation(
@@ -285,6 +280,7 @@ class RunRepository:
                 self.guid,
                 spec.origin[0],
                 spec.origin[1] or '',
+                now,
             )
         agent = (
             spec.origin_scope.agent
@@ -297,8 +293,7 @@ class RunRepository:
             and isinstance(spec.payload.get('prompt'), str)
             else ''
         )
-        # NOTE: an HTTP run with no chat sits in its key's blank chat, which is no
-        # conversation to share, so it is isolated too
+        # NOTE: an HTTP run with no chat sits in its key's blank chat, so it is isolated too
         chat = spec.origin[1] if spec.origin else None
         workspace_key = (
             f'conv:{conversation_id}'
@@ -329,8 +324,7 @@ class RunRepository:
             'created_at': now,
             'updated_at': now,
         }
-        if spec.not_before is not None:
-            values['not_before_at'] = spec.not_before
+        values['not_before_at'] = spec.not_before or now
         inserted = (
             insert(AgentRunRecord)
             .values(**values)
@@ -384,7 +378,7 @@ class RunRepository:
 
     async def wake(self, signal: Signal) -> None:
         # NOTE: delivered on commit, so a woken waiter sees the row
-        await self.session.execute(select(func.pg_notify(CHANNEL, signal)))
+        await self.session.execute(select(func.pg_notify(RUN_CHANNEL, signal)))
 
     async def page(
         self,
@@ -394,6 +388,7 @@ class RunRepository:
         kind: str | None = None,
         limit: int = 20,
         before: UUID | None = None,
+        skip_kinds: Sequence[str] = (),
     ) -> tuple[list[Run], UUID | None]:
         query = (
             select(AgentRunRecord)
@@ -407,6 +402,8 @@ class RunRepository:
             query = query.where(AgentRunRecord.status.in_(statuses))
         if kind is not None:
             query = query.where(AgentRunRecord.kind == kind)
+        if skip_kinds:
+            query = query.where(AgentRunRecord.kind.not_in(list(skip_kinds)))
         if before is not None:
             cursor = (
                 select(AgentRunRecord.created_at, AgentRunRecord.id)
@@ -755,10 +752,53 @@ class RunRepository:
             run.finished_at = now
             ended.append(run)
 
+        ended.extend(await self._sweep_local(now))
         if ended:
             await self.wake('finished')
         await self.session.flush()
         return await self._hydrate(ended)
+
+    async def _sweep_local(self, now: datetime) -> list[AgentRunRecord]:
+        """End the API runs whose process stopped before it could end them."""
+        triggered = AgentRunRecord.created_by.startswith('trigger:')
+        # NOTE: a chat turn outlives no turn timeout, so one still open past it was cut off
+        cut_off = (
+            AgentRunRecord.created_at
+            + func.make_interval(
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                AgentRunRecord.timeout_s + LOCAL_GRACE_S,
+            )
+            <= now
+        )
+        # NOTE: a running trigger run comes back to the worker once its lease lapses
+        abandoned = and_(
+            AgentRunRecord.status == 'cancelled',
+            AgentRunRecord.not_before_at <= now,
+        )
+        records = list(
+            await self.session.scalars(
+                select(AgentRunRecord)
+                .where(
+                    AgentRunRecord.runtime_kind == 'api',
+                    AgentRunRecord.status.in_(('running', 'cancelled')),
+                    AgentRunRecord.finished_at.is_(None),
+                    or_(and_(~triggered, cut_off), and_(triggered, abandoned)),
+                )
+                .with_for_update(skip_locked=True),
+            ),
+        )
+        for record in records:
+            if record.status == 'running':
+                record.status = 'failed'
+                record.error = 'Huginn stopped before the turn ended'
+            record.finished_at = now
+            record.updated_at = now
+        return records
 
     async def last_session(
         self,
@@ -879,36 +919,17 @@ class RunRepository:
             self.guid,
             origin.channel,
             origin.chat,
+            now,
         )
-        # NOTE: a turn outlives no turn timeout, so one still running past it was cut off
-        stale = await self.session.scalars(
-            select(AgentRunRecord)
-            .where(
-                AgentRunRecord.conversation_id == conversation_id,
-                AgentRunRecord.runtime_kind == 'api',
-                AgentRunRecord.status.in_(('running', 'cancelled')),
-                AgentRunRecord.finished_at.is_(None),
-                AgentRunRecord.created_by == creator,
-                AgentRunRecord.created_at
-                + func.make_interval(0, 0, 0, 0, 0, 0, AgentRunRecord.timeout_s)
-                <= now,
-            )
-            .with_for_update(skip_locked=True),
-        )
-        for record in stale:
-            if record.status == 'running':
-                record.status = 'failed'
-                record.error = 'Huginn stopped before the turn ended'
-            record.finished_at = now
         run_id = self.guid.generate()
         self.session.add(
             AgentRunRecord(
                 id=run_id,
                 conversation_id=conversation_id,
-                account_id=_account(origin.account),
+                account_id=parse_guid(origin.account),
                 agent=origin.agent,
                 runtime_kind='api',
-                kind='turn',
+                kind=TURN,
                 session_mode='shared',
                 status='running',
                 workspace_key=f'conv:{conversation_id}',

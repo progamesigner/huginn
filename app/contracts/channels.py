@@ -14,7 +14,7 @@ ATTACHMENT_LIMITS = MappingProxyType(
     },
 )
 type ToolPhase = Literal['started', 'finished', 'failed']
-type TurnEnding = Literal['complete', 'timeout', 'exhausted']
+type TurnEnding = Literal['complete', 'timeout', 'exhausted', 'cancelled']
 type BlockKind = Literal[
     'collapsible',
     'kv_list',
@@ -227,3 +227,12 @@ class ChannelNotifierContract(ABC):
         message_id: str,
         emoji: str,
     ) -> None: ...
+
+    @abstractmethod
+    async def send_artifact(
+        self,
+        channel: str,
+        chat: str,
+        artifact: ReplyArtifact,
+    ) -> bool:
+        """Send a file; False when the channel takes no file that large."""

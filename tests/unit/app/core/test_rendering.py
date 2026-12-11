@@ -7,6 +7,7 @@ from app.contracts.channels import (
     ChannelNotifierContract,
     ContentBlock,
     MessageOptions,
+    ReplyArtifact,
     SentMessage,
 )
 from app.core.rendering import (
@@ -28,6 +29,7 @@ class _StubNotifier(ChannelNotifierContract):
     def __init__(self) -> None:
         self.sent = list[tuple[str, str, str, MessageOptions | None]]()
         self.reactions = list[tuple[str, str, str, str]]()
+        self.files = list[tuple[str, str, ReplyArtifact]]()
 
     @override
     async def notify(
@@ -49,6 +51,16 @@ class _StubNotifier(ChannelNotifierContract):
         emoji: str,
     ) -> None:
         self.reactions.append((channel, chat, message_id, emoji))
+
+    @override
+    async def send_artifact(
+        self,
+        channel: str,
+        chat: str,
+        artifact: ReplyArtifact,
+    ) -> bool:
+        self.files.append((channel, chat, artifact))
+        return True
 
 
 def test_pack_buttons_puts_decisions_first_and_wraps_long_labels() -> None:

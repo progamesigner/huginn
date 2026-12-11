@@ -1,3 +1,4 @@
+from app.contracts.runs import RunOrigin
 from app.features.agents.config import BindingSource
 from app.features.agents.entities import TurnScope, resolve_bindings
 
@@ -130,4 +131,30 @@ def test_v2_namespaced_and_service_bindings() -> None:
     }
     assert (
         resolve_bindings({}, {'workspace': 'binding.notion.workspace'}, current) is None
+    )
+
+
+def test_a_run_a_turn_queues_acts_for_the_same_person_with_the_same_bindings() -> None:
+    scope = TurnScope(
+        actor='telegram:primary:7',
+        agent='scout',
+        channel='primary',
+        chat='77',
+        account='acc-7',
+        handle='han',
+        display_name='Han',
+        memory_scope='han-vault',
+        bindings=(('muninn', 'user', 'han'),),
+    )
+
+    assert scope.run_origin() == RunOrigin(
+        agent='scout',
+        actor='telegram:primary:7',
+        channel='primary',
+        chat='77',
+        account='acc-7',
+        handle='han',
+        display_name='Han',
+        memory_scope='han-vault',
+        bindings=(('muninn', 'user', 'han'),),
     )

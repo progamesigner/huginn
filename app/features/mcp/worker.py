@@ -72,8 +72,7 @@ class WorkerTools(WorkerToolsContract):
         for source in self.sources():
             harvest = await source.collect(agent, scope)
             for name, tool in harvest.tools:
-                # NOTE: the harness names its own server, so tools keep the server's
-                # bare names; the first source to offer a name wins
+                # NOTE: the harness names the server, so tools keep bare names; the first wins
                 if isinstance(tool, MCPTool):
                     tools.setdefault(tool.tool, tool)
                 elif tool.name in LENT:

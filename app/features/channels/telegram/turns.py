@@ -191,8 +191,16 @@ class TelegramTurnProcessor:
         run = anchor.context.get('run')
         if not isinstance(run, str):
             return False
+        principal = await self._actor(channel, message)
+        account = principal.user_id if isinstance(principal, LinkedPrincipal) else None
         # NOTE: once the run has ended the reply is an ordinary message for a new turn
-        if not await runs.steer(message.channel, message.chat, UUID(run), message.text):
+        if not await runs.steer(
+            message.channel,
+            message.chat,
+            UUID(run),
+            message.text,
+            account,
+        ):
             return False
         await self._say(channel, message, 'Passed on to the run.')
         return True

@@ -382,7 +382,7 @@ A browser front end talks to Huginn over HTTP and receives the answer as a strea
 
 | Surface | Path | Shape |
 | --- | --- | --- |
-| Native | `POST /v1/chat` | `event: opened \| routed \| delta \| tool \| attachment \| unfinished \| done \| error`, each with a JSON payload |
+| Native | `POST /v1/chat` | `event: opened \| routed \| delta \| tool \| attachment \| unfinished \| done \| cancelled \| error`, each with a JSON payload |
 | OpenAI-compatible | `POST /openai/v1/chat/completions` | `data: {chat.completion.chunk}` … `data: [DONE]`, or one `chat.completion` body when `stream` is false |
 | Anthropic-compatible | `POST /anthropic/v1/messages` | `message_start` / `content_block_delta` / `message_delta` / `message_stop`, or one `message` body when `stream` is false |
 
@@ -457,7 +457,7 @@ Such a turn is not a failure. The answer stands, and the caller is told why it e
 
 | Surface | How it reports an unfinished turn |
 | --- | --- |
-| Native | Emits an `unfinished` event naming the ending before `done`. |
+| Native | Emits an `unfinished` event naming the ending before `done`. A turn the chat stopped ends with `cancelled` instead, and no `done`. |
 | Compatible | Carry it on the stop reason they already have (`finish_reason: length`, `stop_reason: max_tokens`). |
 | Telegram | Appends a plain sentence inviting the reader to ask for the rest. |
 
@@ -530,7 +530,7 @@ Agents, HTTP clients and the CLI all manage runs. Each sees only its own:
 | An API key with `runs` | Runs from its conversations; with `X-Huginn-User`, only that user's | The key's `runs.executors` |
 | `huginn runs` | Every run | Any executor a runner claims |
 
-Every message a person sends is a run as well. A turn that Huginn answers itself is a `turn` run with `runtime` `api`; a turn of an agent with the `runner` runtime is the runner run it queues. The turn still answers at once, under the chat's lock, so it adds no wait. While it works, the chat's `/cancel`, a steer and `GET /v1/runs` treat it like any other run. Triggers and callbacks queue `api` runs too, and PostgreSQL `NOTIFY` wakes the worker that answers them.
+Every message a person sends is a run as well. A turn that Huginn answers itself is a `turn` run with `runtime` `api`; a turn of an agent with the `runner` runtime is the runner run it queues. The turn still answers at once, under the chat's lock, so it adds no wait. While it works, the chat's `/cancel`, `GET /v1/runs` and a steer through `POST /v1/runs/{id}/steer` treat it like any other run. In Telegram, steering by reply needs a progress message, and only a runner run posts one. Triggers and callbacks queue `api` runs too, and PostgreSQL `NOTIFY` wakes the worker that answers them. A turn whose process stopped before it ended is failed by the sweep a minute after its timeout.
 
 An empty `executors` list lets a caller read and cancel but not queue. A key without `runs` gets `403` on every runs request. Huginn refuses a run whose executors no configured runner claims, so a typo fails at once instead of waiting a day to expire.
 
@@ -549,7 +549,7 @@ api_keys:
       - dev-codex
 ```
 
-The `runs` tool takes one `action`: `create` (a `kind` and a `prompt`), `list`, `get`, `cancel` or `steer` (an `id` and the new instruction as `prompt`). `get` also shows the run's latest five events, so the agent can say how the work is going while the chat goes on. Each run records what its chat hears when it ends: `failure` (the default for HTTP and the CLI), `finish` (the default for agents, which also reports success) or `none`.
+The `runs` tool takes one `action`: `create` (a `kind` and a `prompt`), `list`, `get`, `cancel` or `steer` (an `id` and the new instruction as `prompt`). `get` also shows the run's latest five events, so the agent can say how the work is going while the chat goes on. The tool manages the work beside the chat: `list` leaves out the chat's own turns, and the tool will not get, cancel or steer one. Each run records what its chat hears when it ends: `failure` (the default for HTTP and the CLI), `finish` (the default for agents, which also reports success) or `none`. With `finish`, a run that succeeded also sends the chat the files its runner made, after the message. A file too large for the channel arrives as its `/v1/blobs/{id}` path instead.
 
 ### Managing runs over HTTP
 
@@ -560,10 +560,10 @@ API keys send `Authorization: Bearer` as for chat.
 | `POST /v1/runs` | Queues a run: `kind`, `executors`, and optionally `payload`, `timeout_s`, `max_attempts`, `priority`, `not_before`, `expires_after_s` (default a day; `null` waits forever), `conversation`, `notify`, `session`, `claim_timeout_s` (default 45) and `inputs` (up to 20 blob ids this caller uploaded with `POST /v1/blobs`). Answers `201` with `Location`. |
 | `GET /v1/runs` | Lists runs newest first as `{"runs": [...], "next_cursor": ...}`. Filters: `status` (repeatable), `kind`. Pages with `limit` and the opaque `cursor` from the last page's `next_cursor`. |
 | `GET /v1/runs/{id}` | `{"run": ..., "attempts": [...]}`. `?wait=30` holds the answer until the run ends or the seconds pass. |
-| `PUT /v1/runs/{id}/cancellation` | Cancels the run. Repeating it is safe; a run that already succeeded or failed answers `409`. A run Huginn answers itself stops its turn within two seconds and posts nothing. |
-| `POST /v1/runs/{id}/steer` | `{"text": "..."}` gives a queued or running run a new instruction without starting another run. Answers `201` with the steer's `id`; a run that already ended answers `409`. A run Huginn answers itself, such as one a trigger or callback queued, takes its steers before its next model call. |
+| `PUT /v1/runs/{id}/cancellation` | Cancels the run. Repeating it is safe; a run that already succeeded or failed answers `409`. A run Huginn answers itself stops its turn within two seconds. A chat turn then ends as cancelled: `/v1/chat` readers get `cancelled` and Telegram says "Stopped as asked." A trigger or callback turn posts nothing. |
+| `POST /v1/runs/{id}/steer` | `{"text": "..."}` gives a queued or running run a new instruction without starting another run. Answers `201` with the steer's `id`; a run that already ended answers `409`. A run Huginn answers itself, such as one a trigger or callback queued, takes its steers before its next model call. The steer records who gave it: the linked account behind `X-Huginn-User`, or in Telegram the person who replied. |
 
-v0.11.0 renamed `/v1/jobs` to `/v1/runs`, the `job` fields of its answers to `run`, the tool kind `jobs` to `runs`, the API key setting `jobs` to `runs` and the `huginn jobs` commands to `huginn runs`. The old names are gone.
+v0.11.0 renamed `/v1/jobs` to `/v1/runs`, the `job` fields of its answers to `run`, the tool kind `jobs` to `runs`, the API key setting `jobs` to `runs`, the `huginn jobs` commands to `huginn runs`, and the errors `INVALID_JOB` and `FORBIDDEN_JOBS` to `INVALID_RUN` and `FORBIDDEN_RUNS` (their codes, 15 and 16, stay). The old names are gone.
 
 - `Idempotency-Key` on `POST /v1/runs` makes a retry return the first run with `200`. The same key with a different kind, executors or payload answers `409`. Keys are scoped to the caller.
 - `conversation` ties an HTTP run to one of the key's chat conversations, so the agents answering there can see and cancel it.
@@ -645,7 +645,7 @@ Declare named webhook triggers under `triggers` (see `huginn.example.yaml`). Eac
 - A background worker claims due deliveries in a short database transaction (leasing them with `FOR UPDATE SKIP LOCKED`), runs the configured agent turn outside any database transaction, and delivers the reply to the configured channel and chat.
 - `session: shared` (default) runs the turn in the target `(channel, chat)` conversation so follow-up replies carry the trigger's context; `session: per_delivery` isolates each delivery in its own conversation.
 
-An agent can also hand out its own one-off callback URL. Give it a tool with `kind: create_callback`. The agent picks a note, how long the URL lasts and how many calls it accepts, up to the tool's `max_ttl_s` (default 7 days) and `max_uses` (default 10). Each `POST /v1/callbacks/{token}` brings its body and the note back to the chat that asked, as a new turn for the same agent. Set `base_url` to the address callers use to reach Huginn; without it the agent gets only the path. The worker above also starts when any tool has this kind.
+An agent can also hand out its own one-off callback URL. Give it a tool with `kind: create_callback`. The agent picks a note, how long the URL lasts and how many calls it accepts, up to the tool's `max_ttl_s` (default 7 days) and `max_uses` (default 10). Each `POST /v1/callbacks/{token}` brings its body and the note back to the chat that asked, as a new turn for the same agent. That turn answers for the person whose turn handed out the URL, with that person's memory and bindings. Set `base_url` to the address callers use to reach Huginn; without it the agent gets only the path. The worker above also starts when any tool has this kind.
 
 ```yaml
 tools:

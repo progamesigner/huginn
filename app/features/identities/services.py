@@ -284,6 +284,12 @@ class PrincipalResolver(IdentityResolutionServiceContract):
             repository = IdentityRepository(session, self.guid, self.clock)
             return await repository.find_user(handle)
 
+    @override
+    async def find_by_id(self, id: UUID) -> User | None:
+        async with self.database.session() as session:
+            repository = IdentityRepository(session, self.guid, self.clock)
+            return await repository.find_user_by_id(id)
+
 
 class IdentityResolver:
     def __init__(self, repository: IdentityRepository) -> None:

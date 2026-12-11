@@ -1,7 +1,6 @@
 import secrets
 from datetime import timedelta
 from typing import Annotated, Literal, override
-from uuid import UUID
 
 from pydantic import BaseModel, Field, HttpUrl
 
@@ -10,7 +9,7 @@ from app.features.agents.entities import TurnScope
 from app.features.tools.config import ToolConfig
 from app.features.tools.exceptions import ToolError
 from lib.database import DatabaseContract
-from lib.guid import GUIDContract
+from lib.guid import GUIDContract, parse_guid
 from lib.temporal import ClockContract
 
 from .contracts import CallbackServiceContract
@@ -112,7 +111,7 @@ class CreateCallbackTool(TypedTool[CallbackParams]):
                 agent=self.scope.agent,
                 channel=self.scope.channel,
                 chat=self.scope.chat,
-                account=_account(self.scope.account),
+                account=parse_guid(self.scope.account),
                 note=params.note,
                 max_uses=params.max_uses,
                 expires_at=self.clock.now() + timedelta(seconds=params.expires_in_s),
@@ -123,13 +122,6 @@ class CreateCallbackTool(TypedTool[CallbackParams]):
             f'POST to {base.rstrip("/")}{issued.path} until '
             f'{issued.expires_at:%Y-%m-%d %H:%M} UTC, at most {issued.max_uses} time(s).'
         )
-
-
-def _account(account: str | None) -> UUID | None:
-    try:
-        return None if account is None else UUID(account)
-    except ValueError:
-        return None
 
 
 def build_create_callback(

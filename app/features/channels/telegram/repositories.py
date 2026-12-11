@@ -2,7 +2,7 @@ from collections.abc import Sequence
 
 from pydantic import SecretStr
 
-from app.contracts.channels import MessageOptions, SentMessage
+from app.contracts.channels import MessageOptions, ReplyArtifact, SentMessage
 from app.exts.telegram.clients import TelegramClient, webhook_url
 from lib.http import HTTPClientContract
 from lib.temporal import from_epoch
@@ -105,3 +105,12 @@ class TelegramNotifyRepository:
     ) -> None:
         client = TelegramClient(http=self.http, bot_token=token)
         await client.set_message_reaction(chat, message_id, emoji)
+
+    async def send_file(
+        self,
+        token: SecretStr,
+        chat: str,
+        artifact: ReplyArtifact,
+    ) -> bool:
+        client = TelegramClient(http=self.http, bot_token=token)
+        return await client.send_artifact(chat, artifact)

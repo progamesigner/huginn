@@ -4,6 +4,7 @@ import httpx2
 import pytest
 from pydantic import SecretStr
 
+from app.contracts.channels import ReplyArtifact
 from app.exts.telegram.clients import TelegramClient, retry_after, webhook_url
 from app.exts.telegram.exceptions import MediaTooLargeError, MediaUnavailableError
 from app.exts.telegram.types import MessageEntity, Upload
@@ -425,6 +426,30 @@ async def test_send_file_uploads_the_bytes_as_multipart(http: MockHTTP) -> None:
     assert b'Content-Type: image/png' in body
     assert b'\x89PNG bytes' in body
     assert message.message_id == 7
+
+
+async def test_send_artifact_sends_a_file_it_may_and_refuses_one_too_large(
+    http: MockHTTP,
+) -> None:
+    route = http.post(f'{_BASE_URL}/sendPhoto').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
+    )
+    chart = ReplyArtifact(
+        blob='b1',
+        kind='image',
+        mime='image/png',
+        size=3,
+        data=b'png',
+        name='chart.png',
+    )
+    client = make_client(http)
+
+    assert await client.send_artifact(123, chart)
+    assert b'filename="chart.png"' in route.calls.last.request.content
+
+    huge = chart.model_copy(update={'size': 1 << 40})
+    assert not await client.send_artifact(123, huge)
+    assert route.call_count == 1
 
 
 @pytest.mark.parametrize(

@@ -7,6 +7,7 @@ from pydantic import Field, JsonValue
 
 from app.contracts.auth import RouterEngine
 from app.contracts.channels import AttachmentKind, TurnEnding
+from app.contracts.runs import RunOrigin
 from app.core.config.types import parse_service_binding
 from app.core.schema import AppEntity, AppValue
 from lib.llm import Message, ModelCapabilities
@@ -133,6 +134,20 @@ class TurnScope(AppValue):
     memory_scope: Annotated[str | None, Field()] = None
     bindings: Annotated[tuple[tuple[str, str, str], ...], Field()] = ()
     document_blobs: Annotated[frozenset[str], Field()] = frozenset()
+
+    def run_origin(self) -> RunOrigin:
+        """Who a run this turn queues acts for, so it borrows the same tools and scope."""
+        return RunOrigin(
+            agent=self.agent,
+            actor=self.actor,
+            channel=self.channel,
+            chat=self.chat,
+            account=self.account,
+            handle=self.handle,
+            display_name=self.display_name,
+            memory_scope=self.memory_scope,
+            bindings=self.bindings,
+        )
 
     def service_binding(self, service: str, key: str) -> str | None:
         for bound_service, bound_key, bound_value in self.bindings:

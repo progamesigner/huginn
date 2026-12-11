@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import override
 from unittest.mock import AsyncMock
@@ -1066,6 +1066,7 @@ class FakeDelegate(TurnDelegateContract):
         timeout_s: int,
         claim_timeout_s: int,
         files: Sequence[RunFile] = (),
+        guidance: Callable[[], Awaitable[Sequence[str]]] | None = None,
     ) -> DelegatedTurn:
         self.calls.append(
             {
@@ -1077,6 +1078,7 @@ class FakeDelegate(TurnDelegateContract):
                 'resume': resume,
                 'timeout_s': timeout_s,
                 'files': tuple(files),
+                'steers': () if guidance is None else tuple(await guidance()),
             },
         )
         if isinstance(self.answer, Exception):
@@ -1132,6 +1134,7 @@ async def test_a_runner_runtime_agent_answers_through_its_executor() -> None:
             'resume': False,
             'timeout_s': 60,
             'files': (),
+            'steers': (),
         },
     ]
     assert reply.routed == ['scout']
@@ -1181,7 +1184,7 @@ async def test_a_runner_runtime_agent_resumes_once_the_chat_has_history() -> Non
 
 async def test_a_runner_runtime_turn_that_runs_out_of_time_says_so() -> None:
     reply = RecordingReply()
-    delegate = FakeDelegate(DelegatedTurn(text='', completed=False))
+    delegate = FakeDelegate(DelegatedTurn(text='', ending='timeout'))
 
     await delegated_handler(FakeStore(), delegate).handle(request('slow'), reply)
 
@@ -1415,7 +1418,7 @@ async def test_cancelling_a_native_turns_run_stops_the_turn() -> None:
     await tracked_handler(StallingLLM('half '), runs).handle(request('hello'), reply)
 
     assert runs.ended == [('cancelled', None)]
-    assert reply.fragments[-1] == '\n\nStopped as asked.'
+    assert reply.endings == ['cancelled']
     assert reply.finished
 
 
@@ -1438,3 +1441,27 @@ async def test_a_turn_another_run_guides_starts_no_run_of_its_own() -> None:
         )
 
     assert runs.started == []
+
+
+async def test_a_guided_runner_turn_hands_its_steers_on_and_shows_its_files() -> None:
+    drawn = ReplyArtifact(
+        blob='b1',
+        kind='image',
+        mime='image/png',
+        size=3,
+        data=b'png',
+        name='plot.png',
+    )
+    delegate = FakeDelegate(DelegatedTurn(text='done', artifacts=(drawn,)))
+    store = FakeStore()
+    reply = RecordingReply()
+
+    class Steers:
+        async def take(self) -> Sequence[str]:
+            return ('use pg 18',)
+
+    with guided(Steers()):
+        await delegated_handler(store, delegate).handle(request('go'), reply)
+
+    assert delegate.calls[0]['steers'] == ('use pg 18',)
+    assert reply.artifacts == [drawn]

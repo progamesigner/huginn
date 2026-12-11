@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Callable
 from datetime import timedelta
 
+from app.contracts.runs import RUN_CHANNEL
 from app.core.config.exceptions import ConfigError
 from app.core.config.registry import HuginnConfig
 from lib.database import DatabaseContract
@@ -10,7 +11,6 @@ from lib.redis import RedisContract, RedisLock
 
 from .config import RUNNERS
 from .contracts import RunServiceContract, ScheduleServiceContract
-from .repositories.repository import CHANNEL
 from .services import POLL, Signals
 
 SWEEP = 15.0
@@ -59,10 +59,11 @@ class RunSupervisor:
             scheduled = self.has_schedules()
         except ConfigError:
             scheduled = False
-        tasks = list[asyncio.Task[None]]()
-        if runners:
-            tasks.append(asyncio.create_task(self._listen()))
-            tasks.append(asyncio.create_task(self._sweep()))
+        # NOTE: every chat turn is a run, so waiters and the sweep are needed without runners
+        tasks = [
+            asyncio.create_task(self._listen()),
+            asyncio.create_task(self._sweep()),
+        ]
         if runners or scheduled:
             tasks.append(asyncio.create_task(self._dispatch()))
         self.tasks = tasks
@@ -76,7 +77,7 @@ class RunSupervisor:
     async def _listen(self) -> None:
         while True:
             try:
-                async with self.database().listen(CHANNEL) as listener:
+                async with self.database().listen(RUN_CHANNEL) as listener:
                     # NOTE: notifications sent while disconnected are gone; look once
                     self.signals.queued.fire()
                     self.signals.finished.fire()

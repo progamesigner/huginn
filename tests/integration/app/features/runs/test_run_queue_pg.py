@@ -18,9 +18,11 @@ from app.contracts.channels import (
     ChannelNotifierContract,
     ChannelReplyContract,
     MessageOptions,
+    ReplyArtifact,
     SentMessage,
 )
 from app.contracts.runs import (
+    RUN_CHANNEL,
     DelegatedTurn,
     DelegatedTurnError,
     RunControlContract,
@@ -72,6 +74,8 @@ from lib.redis import RedisContract
 from lib.router import RouterContract
 from lib.temporal import ClockContract, Timer
 from tests.helpers.blobs import MemoryBlobs
+from tests.helpers.clock import FakeClock
+from tests.helpers.listening import listening
 from tests.helpers.logging import make_logger
 from tests.helpers.redis import FakeClient, make_redis
 from tests.unit.app.features.messages.test_native_chat import api_key, make_config
@@ -94,6 +98,7 @@ class Notes(ChannelNotifierContract):
         self.sent = []
         self.options = list[MessageOptions | None]()
         self.reactions = list[tuple[str, str, str, str]]()
+        self.files = list[tuple[str, str, ReplyArtifact]]()
         self.posted = asyncio.Event()
 
     @override
@@ -118,6 +123,16 @@ class Notes(ChannelNotifierContract):
         emoji: str,
     ) -> None:
         self.reactions.append((channel, chat, message_id, emoji))
+
+    @override
+    async def send_artifact(
+        self,
+        channel: str,
+        chat: str,
+        artifact: ReplyArtifact,
+    ) -> bool:
+        self.files.append((channel, chat, artifact))
+        return True
 
 
 def _schema() -> dict[str, JsonValue]:
@@ -550,8 +565,7 @@ async def test_a_cancelled_run_finishes_when_its_attempt_ends(
 async def test_waiters_wake_on_notify(database_url: str) -> None:
     executor = _EXECUTORS[5]
     async with _harness(database_url) as h:
-        # NOTE: give the supervisor's LISTEN connection time to open
-        await asyncio.sleep(0.5)
+        await listening(h.database, RUN_CHANNEL)
         loop = asyncio.get_running_loop()
         started = loop.time()
         claiming = asyncio.create_task(h.claim(executor, wait=20))
@@ -820,7 +834,7 @@ async def test_a_delegated_turn_runs_as_a_run_and_resumes_its_session(
             await failing
 
         late = await turn(resume=True, timeout_s=1)
-        assert late == DelegatedTurn(text='', completed=False)
+        assert late == DelegatedTurn(text='', ending='timeout')
         page = await h.service.list(ADMIN, kind='turn', limit=1)
         assert page.runs[0].status == 'cancelled'
 
@@ -828,7 +842,7 @@ async def test_a_delegated_turn_runs_as_a_run_and_resumes_its_session(
         cut = asyncio.create_task(turn(resume=True, timeout_s=2))
         claimed = (await h.claim(executor, wait=5)).json()
         assert claimed['run']['payload']['session'] == 's4'
-        assert await cut == DelegatedTurn(text='', completed=False, executor=executor)
+        assert await cut == DelegatedTurn(text='', ending='timeout', executor=executor)
         await h.report(
             claimed['attempt']['id'],
             claimed['token'],
@@ -849,7 +863,8 @@ async def test_a_delegated_turn_nobody_claims_fails_after_the_claim_window(
 ) -> None:
     monkeypatch.setattr(turns, 'CLAIM_GRACE', timedelta(0))
     origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='78')
-    async with _harness(database_url) as h:
+    clock = FakeClock(datetime.now(UTC))
+    async with _harness(database_url, clock=clock) as h:
         pending = asyncio.create_task(
             h.turns.run(
                 origin,
@@ -861,7 +876,13 @@ async def test_a_delegated_turn_nobody_claims_fails_after_the_claim_window(
                 claim_timeout_s=1,
             ),
         )
-        await asyncio.sleep(1.5)
+        for _ in range(200):
+            page = await h.service.list(ADMIN, statuses=('queued',), kind='turn')
+            if any(run.origin_chat == '78' for run in page.runs):
+                break
+            await asyncio.sleep(0.05)
+        # NOTE: past the one-second claim window by the service's clock, not the wall's
+        clock.instant += timedelta(seconds=2)
         await h.service.sweep()
         with pytest.raises(RunnerUnavailableError) as raised:
             await asyncio.wait_for(pending, 10)

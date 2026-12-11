@@ -1,14 +1,14 @@
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import timedelta
-from uuid import UUID
 
 from app.contracts.channels import ChannelNotifierContract
-from app.contracts.runs import RUN_CHANNEL
+from app.contracts.runs import RUN_CHANNEL, LocalRunsContract
 from app.core.channels import conversation_lock_key
 from app.core.config.registry import HuginnConfig
-from app.features.agents.contracts import TurnServiceContract, guided
+from app.core.watching import stop_when
+from app.features.agents.contracts import RunGuidance, TurnServiceContract, guided
 from app.features.agents.entities import RoutingPolicy, TurnPrompt, TurnRequest
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from lib.database import DatabaseContract
@@ -27,29 +27,6 @@ _LOCK_WAIT_ATTEMPTS = 60
 _LOCK_WAIT_INTERVAL = 1.0
 # NOTE: how often a running turn looks for its run being cancelled
 WATCH_INTERVAL = 2.0
-
-
-class _Steers:
-    """The steers sent to a run, read by its turn before each model call."""
-
-    def __init__(
-        self,
-        database: DatabaseContract,
-        clock: ClockContract,
-        run: UUID,
-    ) -> None:
-        self.database = database
-        self.clock = clock
-        self.run = run
-
-    async def take(self) -> Sequence[str]:
-        async with self.database.transaction() as session:
-            return await DeliveryRepository(session).take_steers(
-                self.run,
-                self.clock.now(),
-            )
-
-
 # NOTE: a missed NOTIFY, a retry or a lease that just lapsed waits at most this long
 POLL = 2.0
 
@@ -64,6 +41,7 @@ class TriggerWorker:
         database: Callable[[], DatabaseContract],
         turns: Callable[[], TurnServiceContract],
         notifier: Callable[[], ChannelNotifierContract],
+        runs: Callable[[], LocalRunsContract],
         clock: ClockContract,
         logger: Logger,
         *,
@@ -79,6 +57,7 @@ class TriggerWorker:
         self.database = database
         self.turns = turns
         self.notifier = notifier
+        self.runs = runs
         self.clock = clock
         self.logger = logger
         self.config = config
@@ -135,9 +114,11 @@ class TriggerWorker:
         while True:
             await asyncio.sleep(interval)
             async with self.database().transaction() as session:
+                now = self.clock.now()
                 await DeliveryRepository(session).renew_lease(
                     claimed.id,
-                    self.clock.now() + self.lease,
+                    now + self.lease,
+                    now,
                 )
 
     async def process(self) -> bool:
@@ -157,10 +138,12 @@ class TriggerWorker:
                 if answer is None:
                     return True
                 async with self.database().transaction() as session:
+                    now = self.clock.now()
                     await DeliveryRepository(session).record_answer(
                         claimed.id,
                         answer,
-                        self.clock.now(),
+                        now,
+                        now,
                     )
             else:
                 await self.notifier().notify(
@@ -169,7 +152,10 @@ class TriggerWorker:
                     claimed.answer,
                 )
                 async with self.database().transaction() as session:
-                    await DeliveryRepository(session).mark_notified(claimed.id)
+                    await DeliveryRepository(session).mark_notified(
+                        claimed.id,
+                        self.clock.now(),
+                    )
         except Exception:
             failures = claimed.failures + 1
             async with self.database().transaction() as session:
@@ -192,22 +178,19 @@ class TriggerWorker:
 
     async def _watched(self, claimed: ClaimedDelivery) -> str | None:
         """The turn's answer, or None once its run was cancelled and the turn stopped."""
-        with guided(_Steers(self.database(), self.clock, claimed.id)):
+        runs = self.runs()
+        with guided(RunGuidance(runs, claimed.id)):
             turn = asyncio.create_task(self._answer(claimed))
-        try:
-            while True:
-                done, _ = await asyncio.wait({turn}, timeout=self.watch)
-                if done:
-                    return turn.result()
-                async with self.database().transaction() as session:
-                    if await DeliveryRepository(session).cancelled(claimed.id):
-                        break
-        finally:
-            if not turn.done():
-                turn.cancel()
-                with suppress(asyncio.CancelledError):
-                    await turn
+        stopped = await stop_when(
+            turn,
+            lambda: runs.cancelled(claimed.id),
+            self.watch,
+            logger=self.logger,
+        )
+        if not stopped:
+            return turn.result()
         self.logger.info('Stopped the turn of cancelled run %s', claimed.id)
+        await runs.finish(claimed.id, 'cancelled')
         return None
 
     async def _resolve_prompt(self, claimed: ClaimedDelivery) -> TurnPrompt:
@@ -218,16 +201,23 @@ class TriggerWorker:
         bindings = tuple[tuple[str, str, str], ...]()
         cfg = self.config()
         identities = self.identities()
-        if cfg is not None and identities is not None:
-            trigger = cfg.section(TRIGGERS).root.get(claimed.trigger_name)
-            if trigger is not None and trigger.as_handle:
-                user = await identities.find_by_handle(trigger.as_handle)
-                if user is not None:
-                    account = str(user.id)
-                    handle = user.handle
-                    display_name = user.display_name
-                    memory_scope = user.memory_scope
-                    bindings = user.bindings
+        trigger = (
+            None
+            if cfg is None
+            else cfg.section(TRIGGERS).root.get(claimed.trigger_name)
+        )
+        user = None
+        if identities is not None and trigger is not None and trigger.as_handle:
+            user = await identities.find_by_handle(trigger.as_handle)
+        elif identities is not None and claimed.account is not None:
+            # NOTE: a callback answers for the person whose agent handed it out
+            user = await identities.find_by_id(claimed.account)
+        if user is not None:
+            account = str(user.id)
+            handle = user.handle
+            display_name = user.display_name
+            memory_scope = user.memory_scope
+            bindings = user.bindings
         return TurnPrompt(
             actor=f'trigger:{claimed.trigger_name}',
             text=claimed.prompt,

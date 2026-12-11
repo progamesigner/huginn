@@ -1,11 +1,13 @@
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
+
+from app.contracts.channels import ReplyArtifact, TurnEnding
 
 # NOTE: opaque to Huginn; a runner names what it can run and Huginn only matches names
 EXECUTOR_PATTERN = r'^\S{1,200}$'
@@ -96,10 +98,11 @@ class DelegatedTurn(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
 
     text: str
-    # NOTE: False when the turn ran out of time; the run is cancelled by then
-    completed: bool = True
+    # NOTE: timeout when the turn ran out of time, cancelled when the chat stopped it
+    ending: TurnEnding = 'complete'
     # NOTE: the executor that answered, which need not be the first preference
     executor: str | None = None
+    artifacts: tuple[ReplyArtifact, ...] = ()
 
 
 class DelegatedTurnError(Exception):
@@ -138,7 +141,9 @@ class TurnDelegateContract(ABC):
         timeout_s: int,
         claim_timeout_s: int,
         files: Sequence[RunFile] = (),
-    ) -> DelegatedTurn: ...
+        guidance: Callable[[], Awaitable[Sequence[str]]] | None = None,
+    ) -> DelegatedTurn:
+        """The runner's answer; `guidance` yields steers given to an outer run meanwhile."""
 
 
 # NOTE: the anchor kind of a run's progress message; its context names the run
@@ -153,7 +158,14 @@ class RunControlContract(ABC):
         """Cancel the chat's queued and running runs, or just one; answer how many."""
 
     @abstractmethod
-    async def steer(self, channel: str, chat: str, run: UUID, text: str) -> bool:
+    async def steer(
+        self,
+        channel: str,
+        chat: str,
+        run: UUID,
+        text: str,
+        account: UUID | None = None,
+    ) -> bool:
         """Hand a running run of the chat more guidance; False once it has ended."""
 
 

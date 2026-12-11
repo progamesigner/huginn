@@ -6,6 +6,7 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
+from app.contracts.channels import ReplyArtifact
 from app.contracts.runs import RunFrame
 from app.features.blobs.entities import Blob
 
@@ -43,6 +44,7 @@ class RunServiceContract(ABC):
         kind: str | None = None,
         limit: int = 20,
         cursor: str | None = None,
+        skip_kinds: Sequence[str] = (),
     ) -> RunPage: ...
 
     @abstractmethod
@@ -124,6 +126,10 @@ class RunServiceContract(ABC):
         name: str | None = None,
     ) -> Artifact:
         """Keep a file the run made, for the run and the client that queued it."""
+
+    @abstractmethod
+    async def artifacts(self, run: UUID) -> tuple[ReplyArtifact, ...]:
+        """The files the run's attempts made, oldest first."""
 
     @abstractmethod
     async def sweep(self) -> None: ...

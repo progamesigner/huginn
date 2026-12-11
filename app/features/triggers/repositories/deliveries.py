@@ -2,7 +2,7 @@ import hashlib
 import hmac
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid7
 
@@ -57,16 +57,6 @@ _AGENT_RUN = table(
     schema='public',
 )
 
-_AGENT_RUN_STEER = table(
-    'agent_run_steer',
-    column('id', GUID()),
-    column('agent_run_id', GUID()),
-    column('text', Text()),
-    column('consumed_at', Timestamp()),
-    column('created_at', Timestamp()),
-    schema='public',
-)
-
 _DEFAULT_TRIGGER_TIMEOUT_S = 300
 
 
@@ -82,6 +72,7 @@ class ClaimedDelivery:
     prompt: str
     answer: str | None
     failures: int
+    account: UUID | None = None
 
 
 class DeliveryRepository:
@@ -168,8 +159,7 @@ class DeliveryRepository:
                 index_elements=['created_by', 'idempotency_key'],
             ),
         )
-        # NOTE: delivered on commit, so the woken worker sees the run
-        await self.session.execute(select(func.pg_notify(RUN_CHANNEL, 'queued')))
+        await self._wake('queued')
 
     async def accept(
         self,
@@ -309,10 +299,12 @@ class DeliveryRepository:
         now: datetime,
         lease: timedelta,
     ) -> ClaimedDelivery | None:
+        """A queued run, or a running one whose lease lapsed, now running for `lease`."""
         row = (
             await self.session.execute(
                 select(
                     _AGENT_RUN.c.id,
+                    _AGENT_RUN.c.account_id,
                     _AGENT_RUN.c.agent,
                     _AGENT_RUN.c.session_mode,
                     _AGENT_RUN.c.prompt,
@@ -328,7 +320,7 @@ class DeliveryRepository:
                 )
                 .where(
                     _AGENT_RUN.c.runtime_kind == 'api',
-                    _AGENT_RUN.c.status == 'queued',
+                    _AGENT_RUN.c.status.in_(('queued', 'running')),
                     _AGENT_RUN.c.created_by.startswith('trigger:'),
                     _AGENT_RUN.c.not_before_at <= now,
                 )
@@ -343,7 +335,7 @@ class DeliveryRepository:
         await self.session.execute(
             update(_AGENT_RUN)
             .where(_AGENT_RUN.c.id == row.id)
-            .values(not_before_at=now + lease, updated_at=now),
+            .values(status='running', not_before_at=now + lease, updated_at=now),
         )
         payload = row.payload if isinstance(row.payload, dict) else {}
         output = row.output if isinstance(row.output, dict) else {}
@@ -359,40 +351,14 @@ class DeliveryRepository:
             prompt=row.prompt,
             answer=answer if isinstance(answer, str) else None,
             failures=row.attempt_count,
+            account=row.account_id,
         )
 
-    async def cancelled(self, id: UUID) -> bool:
-        status = await self.session.scalar(
-            select(_AGENT_RUN.c.status).where(_AGENT_RUN.c.id == id),
-        )
-        return bool(status == 'cancelled')
-
-    async def take_steers(self, id: UUID, now: datetime) -> list[str]:
-        """The run's unread steers, oldest first, marked read as they are handed out."""
-        rows = (
-            await self.session.execute(
-                select(_AGENT_RUN_STEER.c.id, _AGENT_RUN_STEER.c.text)
-                .where(
-                    _AGENT_RUN_STEER.c.agent_run_id == id,
-                    _AGENT_RUN_STEER.c.consumed_at.is_(None),
-                )
-                .order_by(_AGENT_RUN_STEER.c.created_at, _AGENT_RUN_STEER.c.id)
-                .with_for_update(skip_locked=True),
-            )
-        ).all()
-        if rows:
-            await self.session.execute(
-                update(_AGENT_RUN_STEER)
-                .where(_AGENT_RUN_STEER.c.id.in_([row.id for row in rows]))
-                .values(consumed_at=now),
-            )
-        return [row.text for row in rows]
-
-    async def renew_lease(self, id: UUID, due: datetime) -> None:
+    async def renew_lease(self, id: UUID, due: datetime, now: datetime) -> None:
         await self.session.execute(
             update(_AGENT_RUN)
-            .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'queued')
-            .values(not_before_at=due, updated_at=datetime.now(UTC)),
+            .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
+            .values(not_before_at=due, updated_at=now),
         )
 
     async def record_answer(
@@ -400,30 +366,21 @@ class DeliveryRepository:
         id: UUID,
         answer: str,
         due: datetime,
+        now: datetime,
     ) -> None:
         await self.session.execute(
             update(_AGENT_RUN)
-            .where(_AGENT_RUN.c.id == id)
+            .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
             .values(
                 output={'answer': answer},
                 not_before_at=due,
                 attempt_count=0,
-                updated_at=datetime.now(UTC),
-            ),
-        )
-
-    async def mark_notified(self, id: UUID) -> None:
-        now = datetime.now(UTC)
-        await self.session.execute(
-            update(_AGENT_RUN)
-            .where(_AGENT_RUN.c.id == id)
-            .values(
-                status='succeeded',
-                attempt_count=0,
-                finished_at=now,
                 updated_at=now,
             ),
         )
+
+    async def mark_notified(self, id: UUID, now: datetime) -> None:
+        await self._end(id, 'succeeded', 0, now)
 
     async def record_failure(
         self,
@@ -433,24 +390,49 @@ class DeliveryRepository:
         *,
         max_attempts: int = 3,
     ) -> None:
-        if failures < max_attempts:
-            await self.session.execute(
-                update(_AGENT_RUN)
-                .where(_AGENT_RUN.c.id == id)
-                .values(
-                    attempt_count=failures,
-                    not_before_at=now + timedelta(seconds=30 * failures),
-                    updated_at=now,
-                ),
+        if failures >= max_attempts:
+            await self._end(id, 'failed', failures, now)
+            return
+        # NOTE: a cancel while the turn failed wins; the run is not queued again
+        requeued = await self.session.scalar(
+            update(_AGENT_RUN)
+            .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
+            .values(
+                status='queued',
+                attempt_count=failures,
+                not_before_at=now + timedelta(seconds=30 * failures),
+                updated_at=now,
             )
+            .returning(_AGENT_RUN.c.id),
+        )
+        if requeued is not None:
+            await self._wake('queued')
         else:
-            await self.session.execute(
-                update(_AGENT_RUN)
-                .where(_AGENT_RUN.c.id == id)
-                .values(
-                    status='failed',
-                    attempt_count=failures,
-                    finished_at=now,
-                    updated_at=now,
-                ),
+            await self._end(id, 'cancelled', failures, now)
+
+    async def _end(self, id: UUID, status: str, failures: int, now: datetime) -> None:
+        """End a running run as `status`; one cancelled meanwhile stays cancelled."""
+        await self.session.execute(
+            update(_AGENT_RUN)
+            .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
+            .values(
+                status=status,
+                attempt_count=failures,
+                finished_at=now,
+                updated_at=now,
+            ),
+        )
+        await self.session.execute(
+            update(_AGENT_RUN)
+            .where(
+                _AGENT_RUN.c.id == id,
+                _AGENT_RUN.c.status == 'cancelled',
+                _AGENT_RUN.c.finished_at.is_(None),
             )
+            .values(finished_at=now, updated_at=now),
+        )
+        await self._wake('finished')
+
+    async def _wake(self, signal: str) -> None:
+        # NOTE: delivered on commit, so a woken waiter sees the run
+        await self.session.execute(select(func.pg_notify(RUN_CHANNEL, signal)))

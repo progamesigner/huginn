@@ -6,10 +6,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol, cast, override
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 
 from app.contracts.channels import ChannelReplyContract, ReplyArtifact, ToolPhase
+from app.contracts.runs import LocalRunsContract
 from lib.llm import Message, ModelRef
 
 from .config import AgentConfig
@@ -57,6 +59,18 @@ def guided(source: GuidanceSource | None) -> Generator[None]:
         yield
     finally:
         _GUIDANCE.reset(token)
+
+
+class RunGuidance(GuidanceSource):
+    """The steers sent to a run, read by its turn before each model call."""
+
+    def __init__(self, runs: LocalRunsContract, run: UUID) -> None:
+        self.runs = runs
+        self.run = run
+
+    @override
+    async def take(self) -> Sequence[str]:
+        return await self.runs.take_steers(self.run)
 
 
 class TurnStream(Protocol):

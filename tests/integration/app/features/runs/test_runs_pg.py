@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -26,7 +26,6 @@ from app.features.messages.store import RedisReplayStore
 from app.features.runs.entities import Run, RunScope
 from app.features.runs.locals import LocalRuns
 from app.features.runs.services import CANCEL, CONTROLS
-from app.features.runs.turns import STOPPED
 from app.features.tools.runs.config import RunsToolConfig
 from app.features.tools.runs.tool import RunsParams, build_runs
 from lib.guid import GUIDManager
@@ -691,6 +690,31 @@ async def test_a_run_reads_its_inputs_and_hands_back_artifacts(
 
 
 @pytest.mark.usefixtures('_migrated')
+async def test_a_background_run_hands_the_chat_the_files_it_made(
+    database_url: str,
+) -> None:
+    executor = _EXECUTORS[8]
+    async with _harness(database_url) as h:
+        await h.create(executor, origin=('doraemon', '92'), notify='finish')
+        claimed = (await h.claim(executor)).json()
+        made = await h.client.post(
+            f'/v1/attempts/{claimed["attempt"]["id"]}/blobs',
+            headers={
+                'Authorization': f'Bearer {claimed["token"]}',
+                'Content-Type': 'text/markdown',
+                'X-Filename': 'digest.md',
+            },
+            content=b'# digest',
+        )
+        assert made.status_code == 201
+        await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
+
+        [(channel, chat, artifact)] = h.notes.files
+        assert (channel, chat, artifact.name) == ('doraemon', '92', 'digest.md')
+        assert artifact.data == b'# digest'
+
+
+@pytest.mark.usefixtures('_migrated')
 async def test_a_delegated_turn_hands_the_chats_files_to_the_runner(
     database_url: str,
     redis_url: str,
@@ -732,6 +756,52 @@ async def test_a_delegated_turn_hands_the_chats_files_to_the_runner(
             output={'text': 'read'},
         )
         assert (await asyncio.wait_for(turn, 10)).text == 'read'
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_guided_delegated_turn_forwards_steers_and_dies_with_its_caller(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    executor = _EXECUTORS[11]
+    origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='93')
+    steers = [['keep the API']]
+
+    async def guidance() -> Sequence[str]:
+        return steers.pop() if steers else ()
+
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        turn = asyncio.create_task(
+            h.turns.run(
+                origin,
+                (executor,),
+                'refactor it',
+                instructions=None,
+                resume=False,
+                timeout_s=60,
+                claim_timeout_s=45,
+                guidance=guidance,
+            ),
+        )
+        claimed = (await h.claim(executor, wait=5)).json()
+        run = UUID(claimed['run']['id'])
+        lease = (await h.renew(claimed['attempt']['id'], claimed['token'])).json()
+        for _ in range(100):
+            if lease['steers']:
+                break
+            await asyncio.sleep(0.1)
+            lease = (await h.renew(claimed['attempt']['id'], claimed['token'])).json()
+        assert [item['text'] for item in lease['steers']] == ['keep the API']
+
+        # NOTE: whoever waits on the turn gives up, such as a trigger worker cancelling it
+        turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+        assert (await h.state(run))[0] == 'cancelled'
+        assert (await h.renew(claimed['attempt']['id'], claimed['token'])).json()[
+            'cancelled'
+        ]
 
 
 @pytest.mark.usefixtures('_migrated')
@@ -792,7 +862,7 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
             error='cancelled in Huginn',
         )
         stopped = await asyncio.wait_for(turn, 10)
-        assert stopped == DelegatedTurn(text=STOPPED, executor=executor)
+        assert stopped == DelegatedTurn(text='', ending='cancelled', executor=executor)
         assert not await h.chats.steer('doraemon', '88', run, 'too late')
         assert await h.chats.cancel('doraemon', '88') == 0
 
@@ -818,7 +888,10 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
         )
         await asyncio.wait_for(created.wait(), 5)
         assert await h.chats.cancel('doraemon', '88') == 1
-        assert await asyncio.wait_for(waiting, 10) == DelegatedTurn(text=STOPPED)
+        assert await asyncio.wait_for(waiting, 10) == DelegatedTurn(
+            text='',
+            ending='cancelled',
+        )
 
 
 @pytest.mark.usefixtures('_migrated')
@@ -933,20 +1006,62 @@ async def test_a_chat_turn_is_a_run_the_chat_lists_steers_and_cancels(
 
 
 @pytest.mark.usefixtures('_migrated')
-async def test_a_chat_turn_left_running_past_its_timeout_fails_at_the_next_turn(
+async def test_the_runs_tool_leaves_the_chats_own_turns_alone(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    executor = _EXECUTORS[7]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        local = LocalRuns(h.database, GUIDManager(), live.clock)
+        origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='t1')
+        scope = TurnScope(actor='u', agent='scout', channel='doraemon', chat='t1')
+        tool = build_runs(
+            h.service,
+            RunsToolConfig(kind='runs', executors=(executor,)),
+            scope,
+        )
+        queued = await tool.run(RunsParams(action='create', kind='dev', prompt='go'))
+        # NOTE: more turns than a page holds, so the tool must page past them
+        turns = [
+            await local.start(origin, f'turn {n}', source='chat', timeout_s=60)
+            for n in range(25)
+        ]
+
+        listed = await tool.run(RunsParams(action='list'))
+        assert queued.split()[2] in listed
+        assert all(str(turn) not in listed for turn in turns)
+        for action in ('get', 'cancel', 'steer'):
+            refused = await tool.run(
+                RunsParams(action=action, id=str(turns[0]), prompt='stop'),
+            )
+            assert refused.startswith('The runs tool could not do that')
+        assert await h.state(turns[0]) == ('running', None, False)
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_the_sweep_ends_a_chat_turn_its_process_left_open(
     database_url: str,
     redis_url: str,
 ) -> None:
     async with _live(database_url, redis_url) as live:
-        local = LocalRuns(live.h.database, GUIDManager(), live.clock)
+        h = live.h
+        local = LocalRuns(h.database, GUIDManager(), live.clock)
         origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='l2')
         lost = await local.start(origin, 'hello', source='chat', timeout_s=1)
+        stopped = await local.start(origin, 'again', source='chat', timeout_s=1)
+        assert await h.chats.cancel('doraemon', 'l2', stopped) == 1
 
-        live.clock.instant += timedelta(seconds=2)
-        await local.start(origin, 'again', source='chat', timeout_s=60)
+        # NOTE: still within the grace a turn gets to record its answer
+        live.clock.instant += timedelta(seconds=30)
+        await h.service.sweep()
+        assert await h.state(lost) == ('running', None, False)
 
-        assert await live.h.state(lost) == (
+        live.clock.instant += timedelta(seconds=60)
+        await h.service.sweep()
+        assert await h.state(lost) == (
             'failed',
             'Huginn stopped before the turn ended',
             True,
         )
+        assert await h.state(stopped) == ('cancelled', None, True)

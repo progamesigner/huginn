@@ -60,6 +60,7 @@ class Presenter(ABC):
 class NativePresenter(Presenter):
     def __init__(self, turn: str | None = None) -> None:
         self.turn = turn
+        self.stopped = False
 
     @override
     def present(self, event: TurnEvent) -> Iterator[ServerSentEvent]:
@@ -86,10 +87,15 @@ class NativePresenter(Presenter):
                     event='attachment',
                     data=event.model_dump(mode='json'),
                 )
+            # NOTE: a stopped turn ends as a client's own cancel ends it, not as done
+            case UnfinishedEvent(ending='cancelled'):
+                self.stopped = True
+                yield ServerSentEvent(event='cancelled', data={})
             case UnfinishedEvent(ending=ending):
                 yield ServerSentEvent(event='unfinished', data={'ending': ending})
             case DoneEvent():
-                yield ServerSentEvent(event='done', data={})
+                if not self.stopped:
+                    yield ServerSentEvent(event='done', data={})
             case ErrorEvent(message=message):
                 yield ServerSentEvent(event='error', data={'message': message})
             case PingEvent():

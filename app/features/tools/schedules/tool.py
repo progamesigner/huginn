@@ -3,7 +3,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from app.contracts.runs import Executor, RunOrigin
+from app.contracts.runs import Executor
 from app.core.exceptions import AppError
 from app.core.recurrence import resolve_rrule
 from app.features.agents.contracts import ToolParams, TypedTool
@@ -84,15 +84,7 @@ class SchedulesTool(TypedTool[ScheduleParams]):
     ) -> None:
         self.service = service
         self.config = config
-        self.origin = RunOrigin(
-            agent=turn.agent,
-            actor=turn.actor,
-            channel=turn.channel,
-            chat=turn.chat,
-            account=turn.account,
-            handle=turn.handle,
-            memory_scope=turn.memory_scope,
-        )
+        self.origin = turn.run_origin()
         self.scope = RunScope(
             creator=f'agent:{turn.agent}',
             channel=turn.channel,

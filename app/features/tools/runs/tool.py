@@ -11,9 +11,17 @@ from app.core.exceptions import AppError
 from app.features.agents.contracts import ToolParams, TypedTool
 from app.features.agents.entities import TurnScope
 from app.features.runs.contracts import RunServiceContract
-from app.features.runs.entities import Run, RunDetail, RunNotify, RunScope, RunSpec
+from app.features.runs.entities import (
+    TURN,
+    Run,
+    RunDetail,
+    RunNotify,
+    RunScope,
+    RunSpec,
+)
 from app.features.runs.exceptions import InvalidRunError
 from app.features.tools.exceptions import ToolError
+from lib.guid import parse_guid
 
 from .config import RunsToolConfig
 
@@ -111,18 +119,26 @@ class RunsTool(TypedTool[RunsParams]):
                 case 'create':
                     return await self._create(params)
                 case 'list':
-                    page = await self.service.list(self.scope, limit=20)
+                    # NOTE: every chat turn is a run too; this tool is for the work beside them
+                    page = await self.service.list(
+                        self.scope,
+                        limit=20,
+                        skip_kinds=(TURN,),
+                    )
                     if not page.runs:
                         return 'No runs from this conversation.'
                     return '\n'.join(_line(run) for run in page.runs)
                 case 'get':
-                    id = self._id(params)
+                    id = await self._background(params)
                     return self._detail(
                         await self.service.get(self.scope, id),
                         await self.service.recent(self.scope, id),
                     )
                 case 'cancel':
-                    run = await self.service.cancel(self.scope, self._id(params))
+                    run = await self.service.cancel(
+                        self.scope,
+                        await self._background(params),
+                    )
                     if run.finished_at is None:
                         return f'Cancelled {run.id}; its remote agent is being stopped.'
                     return f'Cancelled {run.id}.'
@@ -131,9 +147,11 @@ class RunsTool(TypedTool[RunsParams]):
                         return 'steer needs the new instruction as prompt.'
                     await self.service.steer(
                         self.scope,
-                        self._id(params),
+                        await self._background(params),
                         params.prompt,
-                        None if self.origin is None else _account(self.origin),
+                        None
+                        if self.origin is None
+                        else parse_guid(self.origin.account),
                     )
                     return 'The remote agent gets that before its next step.'
         except AppError as error:
@@ -179,6 +197,13 @@ class RunsTool(TypedTool[RunsParams]):
             lines.extend(['output:', output])
         return '\n'.join(lines)
 
+    async def _background(self, params: RunsParams) -> UUID:
+        """The id of a run beside the chat; a chat turn, even this one, is not the tool's."""
+        id = self._id(params)
+        if (await self.service.get(self.scope, id)).run.kind == TURN:
+            raise InvalidRunError(f'{id} is a chat turn, not a run this tool manages')
+        return id
+
     @staticmethod
     def _id(params: RunsParams) -> UUID:
         try:
@@ -198,13 +223,6 @@ def _event(frame: RunFrame) -> str:
     return f'{frame.event} {text}'.rstrip()[:_EVENT_CHARS]
 
 
-def _account(origin: RunOrigin) -> UUID | None:
-    try:
-        return None if origin.account is None else UUID(origin.account)
-    except ValueError:
-        return None
-
-
 def build_runs(
     service: RunServiceContract,
     config: BaseModel,
@@ -221,13 +239,5 @@ def build_runs(
             chat=scope.chat,
         ),
         config,
-        RunOrigin(
-            agent=scope.agent,
-            actor=scope.actor,
-            channel=scope.channel,
-            chat=scope.chat,
-            account=scope.account,
-            handle=scope.handle,
-            memory_scope=scope.memory_scope,
-        ),
+        scope.run_origin(),
     )

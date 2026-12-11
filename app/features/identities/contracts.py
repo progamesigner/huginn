@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from uuid import UUID
 
 from lib.result import Result
 
@@ -27,6 +28,9 @@ class IdentityResolutionServiceContract(ABC):
     ) -> Principal: ...
 
     async def find_by_handle(self, handle: str) -> User | None:
+        return None
+
+    async def find_by_id(self, id: UUID) -> User | None:
         return None
 
 

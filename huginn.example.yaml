@@ -233,7 +233,14 @@ agents:
     turn_timeout: 900
     runtime:
       kind: runner
-      executor: dev-codex
+      executors:
+      - dev-codex
+      claim_timeout: 45
+    # Answer with Huginn's own model when no runner can; leave it out for work
+    # that needs the runner's workspace.
+    fallback:
+      kind: api
+      model: claude-sonnet-5
     mcp:
     - server: memory
       allow:
