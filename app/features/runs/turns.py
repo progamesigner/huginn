@@ -11,6 +11,7 @@ from app.contracts.runs import (
     RunFile,
     RunnerUnavailableError,
     RunOrigin,
+    RunSteer,
     TurnDelegateContract,
 )
 from app.features.blobs.contracts import BlobServiceContract
@@ -83,7 +84,8 @@ class TurnDelegate(TurnDelegateContract):
         timeout_s: int,
         claim_timeout_s: int,
         files: Sequence[RunFile] = (),
-        guidance: Callable[[], Awaitable[Sequence[str]]] | None = None,
+        guidance: Callable[[], Awaitable[Sequence[RunSteer]]] | None = None,
+        on_run: Callable[[UUID], Awaitable[None]] | None = None,
     ) -> DelegatedTurn:
         await self._usable(executors)
         inputs = await self._keep(origin, files)
@@ -132,6 +134,8 @@ class TurnDelegate(TurnDelegateContract):
                 notify='none',
             ),
         )
+        if on_run is not None:
+            await on_run(run.id)
         try:
             detail = await self._finished(scope, run.id, timeout_s, guidance)
         except asyncio.CancelledError:
@@ -163,7 +167,7 @@ class TurnDelegate(TurnDelegateContract):
         scope: RunScope,
         run: UUID,
         timeout_s: int,
-        guidance: Callable[[], Awaitable[Sequence[str]]] | None,
+        guidance: Callable[[], Awaitable[Sequence[RunSteer]]] | None,
     ) -> RunDetail:
         """The run once it ends or `timeout_s` passes, handed the steers given meanwhile."""
         service = self.service()
@@ -175,9 +179,9 @@ class TurnDelegate(TurnDelegateContract):
             detail = await service.get(scope, run, wait=max(0.0, min(STEER_POLL, left)))
             if detail.run.finished_at is not None or left <= 0:
                 return detail
-            for text in await guidance():
+            for steer in await guidance():
                 try:
-                    await service.steer(scope, run, text)
+                    await service.steer(scope, run, steer.text, steer.account)
                 except RunConflictError:
                     return await service.get(scope, run)
 

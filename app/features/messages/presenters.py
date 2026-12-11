@@ -14,6 +14,7 @@ from .entities import (
     OpenedEvent,
     PingEvent,
     RoutedEvent,
+    RunEvent,
     TextEvent,
     ToolEvent,
     TurnEvent,
@@ -75,6 +76,9 @@ class NativePresenter(Presenter):
                 )
             case RoutedEvent(agent=agent):
                 yield ServerSentEvent(event='routed', data={'agent': agent})
+            # NOTE: names the run to steer or cancel through /v1/runs while the turn goes on
+            case RunEvent(run=run):
+                yield ServerSentEvent(event='run', data={'run': run})
             case TextEvent(text=text):
                 yield ServerSentEvent(event='delta', data={'text': text})
             case ToolEvent(name=name, phase=phase):
@@ -123,6 +127,9 @@ class OpenAIPresenter(Presenter):
                 yield self._chunk(self._delta(text))
             case AttachmentEvent():
                 yield self._chunk(self._delta(attachment_link(event)))
+            # NOTE: a stopped turn is not a truncated one, so no client should ask for more
+            case UnfinishedEvent(ending='cancelled'):
+                pass
             case UnfinishedEvent():
                 self.finish = _OPENAI_UNFINISHED
             case DoneEvent():
@@ -182,6 +189,8 @@ class AnthropicPresenter(Presenter):
                 yield from self._text(text)
             case AttachmentEvent():
                 yield from self._text(attachment_link(event))
+            case UnfinishedEvent(ending='cancelled'):
+                pass
             case UnfinishedEvent():
                 self.stop = _ANTHROPIC_UNFINISHED
             case DoneEvent():

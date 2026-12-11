@@ -128,6 +128,17 @@ async def test_the_cancel_button_stops_only_the_run_it_was_posted_for() -> None:
     assert gateway.replies[0].fragments == ['Cancelled 1 run.']
 
 
+async def test_a_cancel_naming_no_run_stops_nothing() -> None:
+    gateway, runs = FakeGateway(), Runs()
+    typo = commanded(1, 'cancel').model_copy(
+        update={'command': InboundCommand(name='cancel', args='the research')},
+    )
+
+    assert await _processor(gateway, runs).control(channel(), typo)
+    assert runs.cancelled == []
+    assert gateway.replies[0].fragments[0].startswith('That is not a run id.')
+
+
 async def test_a_reply_to_the_progress_message_steers_its_run() -> None:
     gateway, runs = FakeGateway(), Runs()
     identities = FakeIdentities(linked=frozenset({'77'}))

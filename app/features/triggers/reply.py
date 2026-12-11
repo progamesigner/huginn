@@ -1,4 +1,5 @@
 from typing import override
+from uuid import UUID
 
 from app.contracts.channels import (
     ChannelReplyContract,
@@ -26,6 +27,10 @@ class TriggerReply(ChannelReplyContract):
 
     @override
     async def on_routed(self, agent: str) -> None:
+        pass
+
+    @override
+    async def on_run(self, run: UUID) -> None:
         pass
 
     @override

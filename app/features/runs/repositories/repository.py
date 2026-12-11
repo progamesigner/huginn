@@ -12,6 +12,7 @@ from sqlalchemy import (
     Text,
     and_,
     column,
+    delete,
     exists,
     extract,
     func,
@@ -28,7 +29,7 @@ from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.contracts.runs import RUN_CHANNEL, LocalOutcome, RunOrigin
+from app.contracts.runs import RUN_CHANNEL, LocalOutcome, RunOrigin, RunSteer
 from app.features.runs.entities import (
     TURN,
     Attempt,
@@ -63,6 +64,9 @@ from lib.guid import GUIDContract, parse_guid
 type Signal = Literal['queued', 'finished']
 # NOTE: past its timeout a turn still records and tidies its chat before it ends its run
 LOCAL_GRACE_S = 60
+# NOTE: a finished chat turn is only worth listing for a while; its words live in the chat
+TURN_RETENTION = timedelta(days=7)
+PRUNE_BATCH = 500
 
 _CONVERSATION = table(
     'conversation',
@@ -77,6 +81,16 @@ _CONVERSATION = table(
 
 def hash_token(token: str) -> bytes:
     return hashlib.sha256(token.encode()).digest()
+
+
+def _requeue(run: AgentRunRecord, due: datetime) -> None:
+    """Queue the run again from `due`, with a fresh window for a runner to claim it."""
+    run.status = 'queued'
+    run.not_before_at = due
+    # NOTE: the expiry bounds the wait for a claim, not the time earlier attempts spent working
+    if run.expires_at is not None:
+        window = due + timedelta(seconds=run.claim_timeout_s)
+        run.expires_at = max(run.expires_at, window)
 
 
 async def upsert_conversation(
@@ -674,8 +688,7 @@ class RunRepository:
             record.error = None
             record.finished_at = now
         elif retry_after is not None and record.attempt_count < record.max_attempts:
-            record.status = 'queued'
-            record.not_before_at = now + retry_after
+            _requeue(record, now + retry_after)
             record.error = error
             ended = False
             await self.wake('queued')
@@ -691,8 +704,10 @@ class RunRepository:
         run = await self._hydrate_one(record)
         return outcome, run if ended else None, run
 
-    async def sweep(self, now: datetime) -> list[Run]:
+    async def sweep(self, now: datetime) -> tuple[list[Run], list[Run]]:
+        """The runs the sweep ended, and those it queued again for another attempt."""
         ended = list[AgentRunRecord]()
+        requeued = list[AgentRunRecord]()
 
         overdue = await self.session.scalars(
             select(AgentRunAttemptRecord)
@@ -728,8 +743,9 @@ class RunRepository:
                 run.finished_at = now
                 ended.append(run)
             elif run.attempt_count < run.max_attempts:
-                run.status = 'queued'
+                _requeue(run, now)
                 run.error = error
+                requeued.append(run)
                 await self.wake('queued')
             else:
                 run.status = 'failed'
@@ -753,10 +769,11 @@ class RunRepository:
             ended.append(run)
 
         ended.extend(await self._sweep_local(now))
+        await self._prune(now)
         if ended:
             await self.wake('finished')
         await self.session.flush()
-        return await self._hydrate(ended)
+        return await self._hydrate(ended), await self._hydrate(requeued)
 
     async def _sweep_local(self, now: datetime) -> list[AgentRunRecord]:
         """End the API runs whose process stopped before it could end them."""
@@ -799,6 +816,23 @@ class RunRepository:
             record.finished_at = now
             record.updated_at = now
         return records
+
+    async def _prune(self, now: datetime) -> None:
+        """Delete a batch of chat turns Huginn answered and finished long ago."""
+        old = (
+            select(AgentRunRecord.id)
+            .where(
+                AgentRunRecord.runtime_kind == 'api',
+                AgentRunRecord.kind == TURN,
+                AgentRunRecord.created_by.startswith('chat:'),
+                AgentRunRecord.finished_at < now - TURN_RETENTION,
+            )
+            .limit(PRUNE_BATCH)
+            .with_for_update(skip_locked=True)
+        )
+        await self.session.execute(
+            delete(AgentRunRecord).where(AgentRunRecord.id.in_(old.scalar_subquery())),
+        )
 
     async def last_session(
         self,
@@ -949,7 +983,7 @@ class RunRepository:
         await self.session.flush()
         return run_id
 
-    async def take_steers(self, run: UUID, now: datetime) -> list[str]:
+    async def take_steers(self, run: UUID, now: datetime) -> list[RunSteer]:
         records = list(
             await self.session.scalars(
                 select(AgentRunSteerRecord)
@@ -963,7 +997,9 @@ class RunRepository:
         )
         for record in records:
             record.consumed_at = now
-        return [record.text for record in records]
+        return [
+            RunSteer(text=record.text, account=record.account_id) for record in records
+        ]
 
     async def status(self, run: UUID) -> str | None:
         return await self.session.scalar(

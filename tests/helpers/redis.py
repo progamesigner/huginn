@@ -133,7 +133,12 @@ class MemoryReplayStore(ReplayStore):
         return 1
 
     @override
-    async def beat(self, identifier: str, token: str) -> int:
+    async def beat(
+        self,
+        identifier: str,
+        token: str,
+        lease: timedelta | None = None,
+    ) -> int:
         turn = self.turns[identifier]
         if turn.lease != token:
             return -1

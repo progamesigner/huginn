@@ -11,7 +11,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, JsonValue
 
 from app.contracts.channels import ChannelReplyContract, ReplyArtifact, ToolPhase
-from app.contracts.runs import LocalRunsContract
+from app.contracts.runs import LocalRunsContract, RunSteer
 from lib.llm import Message, ModelRef
 
 from .config import AgentConfig
@@ -39,7 +39,7 @@ class ToolResult:
 
 
 class GuidanceSource(Protocol):
-    async def take(self) -> Sequence[str]:
+    async def take(self) -> Sequence[RunSteer]:
         """Guidance given since the last call, oldest first; taking it consumes it."""
         ...
 
@@ -69,7 +69,7 @@ class RunGuidance(GuidanceSource):
         self.run = run
 
     @override
-    async def take(self) -> Sequence[str]:
+    async def take(self) -> Sequence[RunSteer]:
         return await self.runs.take_steers(self.run)
 
 

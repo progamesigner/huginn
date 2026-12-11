@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from types import MappingProxyType
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, SecretStr
 
@@ -154,6 +155,10 @@ class ChannelReplyContract(ABC):
 
     @abstractmethod
     async def on_routed(self, agent: str) -> None: ...
+
+    @abstractmethod
+    async def on_run(self, run: UUID) -> None:
+        """The turn is this run, which its reader may steer or cancel by id."""
 
     @abstractmethod
     async def on_text(self, fragment: str) -> None: ...

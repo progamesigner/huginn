@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, Coroutine
 from typing import override
+from uuid import UUID
 
 from app.contracts.channels import (
     ChannelReplyContract,
@@ -16,6 +17,7 @@ from .entities import (
     ErrorEvent,
     PingEvent,
     RoutedEvent,
+    RunEvent,
     TextEvent,
     ToolEvent,
     TurnEvent,
@@ -63,6 +65,10 @@ class QueuedReply(ChannelReplyContract):
     @override
     async def on_routed(self, agent: str) -> None:
         await self.events.put(RoutedEvent(agent=agent))
+
+    @override
+    async def on_run(self, run: UUID) -> None:
+        await self.events.put(RunEvent(run=str(run)))
 
     @override
     async def on_text(self, fragment: str) -> None:

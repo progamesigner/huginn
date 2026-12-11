@@ -4,12 +4,18 @@ from app.features.messages.entities import (
     OpenedEvent,
     PingEvent,
     RoutedEvent,
+    RunEvent,
     TextEvent,
     ToolEvent,
     TurnEvent,
     UnfinishedEvent,
 )
-from app.features.messages.presenters import NativePresenter, encode
+from app.features.messages.presenters import (
+    AnthropicPresenter,
+    NativePresenter,
+    OpenAIPresenter,
+    encode,
+)
 
 
 def framed(event: TurnEvent) -> str:
@@ -28,6 +34,10 @@ def test_the_routed_event_names_the_agent() -> None:
     assert framed(RoutedEvent(agent='scout')) == (
         'event: routed\ndata: {"agent": "scout"}\n\n'
     )
+
+
+def test_the_run_event_names_the_run_to_steer_or_cancel() -> None:
+    assert framed(RunEvent(run='r-1')) == 'event: run\ndata: {"run": "r-1"}\n\n'
 
 
 def test_a_text_fragment_becomes_a_delta() -> None:
@@ -83,3 +93,15 @@ def test_a_multiline_fragment_stays_one_frame() -> None:
 
     assert framed_text == 'event: delta\ndata: {"text": "one\\ntwo"}\n\n'
     assert framed_text.count('\n\n') == 1
+
+
+def test_compatible_surfaces_end_a_stopped_turn_as_a_normal_stop() -> None:
+    # NOTE: `length` or `max_tokens` would read as cut short and invite a continuation
+    for ending, finish in (('cancelled', 'stop'), ('timeout', 'length')):
+        openai = OpenAIPresenter('c-1', 0, 'scout')
+        list(openai.present(UnfinishedEvent(ending=ending)))
+        assert openai.finish == finish
+    for ending, stop in (('cancelled', 'end_turn'), ('timeout', 'max_tokens')):
+        anthropic = AnthropicPresenter('m-1', 'scout')
+        list(anthropic.present(UnfinishedEvent(ending=ending)))
+        assert anthropic.stop == stop

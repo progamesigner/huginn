@@ -10,6 +10,7 @@ from pydantic import Field, JsonValue
 from structlog.contextvars import bound_contextvars, get_contextvars
 
 from app.contracts.channels import AttachmentKind, ReplyArtifact, ToolPhase
+from app.contracts.runs import RunSteer
 from app.features.agents.contracts import (
     ToolOutput,
     ToolParams,
@@ -715,8 +716,9 @@ class Guidance:
     def __init__(self, *batches: Sequence[str]) -> None:
         self.batches = [list(batch) for batch in batches]
 
-    async def take(self) -> Sequence[str]:
-        return self.batches.pop(0) if self.batches else list[str]()
+    async def take(self) -> Sequence[RunSteer]:
+        batch = self.batches.pop(0) if self.batches else []
+        return [RunSteer(text=text) for text in batch]
 
 
 def _texts(request: CompletionRequest) -> list[str]:

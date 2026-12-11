@@ -15,6 +15,7 @@ from app.contracts.runs import (
     RunFile,
     RunnerUnavailableError,
     RunOrigin,
+    RunSteer,
     TurnDelegateContract,
 )
 from app.features.agents.config import (
@@ -1066,7 +1067,8 @@ class FakeDelegate(TurnDelegateContract):
         timeout_s: int,
         claim_timeout_s: int,
         files: Sequence[RunFile] = (),
-        guidance: Callable[[], Awaitable[Sequence[str]]] | None = None,
+        guidance: Callable[[], Awaitable[Sequence[RunSteer]]] | None = None,
+        on_run: Callable[[UUID], Awaitable[None]] | None = None,
     ) -> DelegatedTurn:
         self.calls.append(
             {
@@ -1351,8 +1353,8 @@ class FakeLocalRuns(LocalRunsContract):
         return self.run
 
     @override
-    async def take_steers(self, run: UUID) -> Sequence[str]:
-        taken = tuple(self.steers)
+    async def take_steers(self, run: UUID) -> Sequence[RunSteer]:
+        taken = tuple(RunSteer(text=text) for text in self.steers)
         self.steers.clear()
         return taken
 
@@ -1371,7 +1373,7 @@ class FakeLocalRuns(LocalRunsContract):
 
 
 class Unguided:
-    async def take(self) -> Sequence[str]:
+    async def take(self) -> Sequence[RunSteer]:
         return ()
 
 
@@ -1409,6 +1411,8 @@ async def test_a_native_turn_is_a_run_that_reads_its_steers() -> None:
     assert 'keep it short' in str(llm.requests[0].messages)
     assert runs.ended == [('succeeded', None)]
     assert reply.fragments == ['done']
+    # NOTE: the reader learns the run's id, to steer or cancel it while it works
+    assert len(reply.runs) == 1
 
 
 async def test_cancelling_a_native_turns_run_stops_the_turn() -> None:
@@ -1457,11 +1461,13 @@ async def test_a_guided_runner_turn_hands_its_steers_on_and_shows_its_files() ->
     reply = RecordingReply()
 
     class Steers:
-        async def take(self) -> Sequence[str]:
-            return ('use pg 18',)
+        async def take(self) -> Sequence[RunSteer]:
+            return (RunSteer(text='use pg 18', account=UUID(int=9)),)
 
     with guided(Steers()):
         await delegated_handler(store, delegate).handle(request('go'), reply)
 
-    assert delegate.calls[0]['steers'] == ('use pg 18',)
+    assert delegate.calls[0]['steers'] == (
+        RunSteer(text='use pg 18', account=UUID(int=9)),
+    )
     assert reply.artifacts == [drawn]

@@ -2,7 +2,7 @@ from collections.abc import Sequence
 from typing import override
 from uuid import UUID
 
-from app.contracts.runs import LocalOutcome, LocalRunsContract, RunOrigin
+from app.contracts.runs import LocalOutcome, LocalRunsContract, RunOrigin, RunSteer
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.temporal import ClockContract
@@ -44,7 +44,7 @@ class LocalRuns(LocalRunsContract):
             )
 
     @override
-    async def take_steers(self, run: UUID) -> Sequence[str]:
+    async def take_steers(self, run: UUID) -> Sequence[RunSteer]:
         async with self.database.transaction() as session:
             return await RunRepository(session, self.guid).take_steers(
                 run,

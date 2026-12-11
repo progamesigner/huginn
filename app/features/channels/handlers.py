@@ -19,6 +19,7 @@ type ResolverFactory = Callable[[], IdentityResolutionServiceContract]
 
 _LINK_PREFIX = 'link_'
 
+_CANCEL = 'Stop the work going on here; add a run id to stop only that run.'
 _COMPACT = 'Summarise this chat now to free up context.'
 _HELP = 'List the commands I understand.'
 _IDENTITY = 'Show which account this chat is linked to.'
@@ -63,6 +64,7 @@ class CommandHandlers:
         self.management = management
 
     def commands(self) -> Iterator[Command]:
+        yield Command('cancel', _CANCEL, self.cancel)
         yield Command('compact', _COMPACT, self.compact)
         yield Command('help', _HELP, self.help)
         yield Command('new', _NEW, self.new)
@@ -72,6 +74,10 @@ class CommandHandlers:
         yield Command('identity', _IDENTITY, self.identity)
         yield Command('register', _REGISTER, self.register)
         yield Command('start', _START, self.start)
+
+    async def cancel(self, command: InboundCommand, message: InboundMessage) -> str:
+        # NOTE: a channel with runs stops them before commands are read; this one has none
+        return 'Nothing is running here.'
 
     async def compact(self, command: InboundCommand, message: InboundMessage) -> str:
         folded = await self.conversations().compact(message.channel, message.chat)

@@ -148,6 +148,7 @@ async def test_help_lists_every_registered_command_with_its_description() -> Non
     # a second list that drifts from it
     assert answer.splitlines() == [
         'Here is what I understand:',
+        '/cancel — Stop the work going on here; add a run id to stop only that run.',
         '/compact — Summarise this chat now to free up context.',
         '/displayname — Update your display name.',
         '/help — List the commands I understand.',

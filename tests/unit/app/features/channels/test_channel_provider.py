@@ -12,6 +12,7 @@ async def test_the_channel_provider_registers_the_command_set() -> None:
     registry = container.resolve(CommandRegistry)
 
     assert registry.names() == (
+        'cancel',
         'compact',
         'displayname',
         'help',

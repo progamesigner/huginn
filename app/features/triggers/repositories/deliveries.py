@@ -368,7 +368,7 @@ class DeliveryRepository:
         due: datetime,
         now: datetime,
     ) -> None:
-        await self.session.execute(
+        kept = await self.session.scalar(
             update(_AGENT_RUN)
             .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
             .values(
@@ -376,8 +376,13 @@ class DeliveryRepository:
                 not_before_at=due,
                 attempt_count=0,
                 updated_at=now,
-            ),
+            )
+            .returning(_AGENT_RUN.c.id),
         )
+        # NOTE: cancelled while the turn answered, so it ends now instead of at its lease
+        if kept is None:
+            await self._finish_cancelled(id, now)
+            await self._wake('finished')
 
     async def mark_notified(self, id: UUID, now: datetime) -> None:
         await self._end(id, 'succeeded', 0, now)
@@ -422,6 +427,10 @@ class DeliveryRepository:
                 updated_at=now,
             ),
         )
+        await self._finish_cancelled(id, now)
+        await self._wake('finished')
+
+    async def _finish_cancelled(self, id: UUID, now: datetime) -> None:
         await self.session.execute(
             update(_AGENT_RUN)
             .where(
@@ -431,7 +440,6 @@ class DeliveryRepository:
             )
             .values(finished_at=now, updated_at=now),
         )
-        await self._wake('finished')
 
     async def _wake(self, signal: str) -> None:
         # NOTE: delivered on commit, so a woken waiter sees the run

@@ -1,0 +1,73 @@
+from typing import override
+from unittest.mock import MagicMock
+
+from app.contracts.channels import (
+    ChannelNotifierContract,
+    ChannelReplyContract,
+    MessageOptions,
+    ReplyArtifact,
+    SentMessage,
+    TurnEnding,
+)
+from app.features.agents.contracts import TurnServiceContract
+from app.features.agents.entities import TurnRequest
+from app.features.tools.schedules.runner import ScheduledTurnRunner
+
+
+class Turns(TurnServiceContract):
+    def __init__(self, ending: TurnEnding | None) -> None:
+        self.ending = ending
+
+    @override
+    async def handle(self, request: TurnRequest, reply: ChannelReplyContract) -> None:
+        await reply.on_text('half an ans')
+        if self.ending is not None:
+            await reply.unfinished(self.ending)
+        await reply.finish()
+
+
+class Notes(ChannelNotifierContract):
+    def __init__(self) -> None:
+        self.sent = list[str]()
+
+    @override
+    async def notify(
+        self,
+        channel: str,
+        chat: str,
+        text: str,
+        options: MessageOptions | None = None,
+    ) -> SentMessage | None:
+        self.sent.append(text)
+        return None
+
+    @override
+    async def react(self, channel: str, chat: str, message_id: str, emoji: str) -> None:
+        pass
+
+    @override
+    async def send_artifact(
+        self,
+        channel: str,
+        chat: str,
+        artifact: ReplyArtifact,
+    ) -> bool:
+        return True
+
+
+async def test_a_scheduled_turn_the_chat_stopped_posts_nothing() -> None:
+    for ending, posted in (
+        (None, ['half an ans']),
+        ('timeout', ['half an ans']),
+        ('cancelled', []),
+    ):
+        notes = Notes()
+        runner = ScheduledTurnRunner(
+            MagicMock(),
+            lambda e=ending: Turns(e),
+            lambda n=notes: n,
+        )
+
+        await runner.run('scout', 'support_bot', '4242', 'digest', None)
+
+        assert notes.sent == posted

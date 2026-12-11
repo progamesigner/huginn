@@ -79,8 +79,8 @@ async def test_a_listener_hands_over_payloads_and_times_out_otherwise() -> None:
     connection.is_closed.return_value = False
     listener = Listener(connection)
 
-    listener.wake(connection, 1, 'jobs', 'queued')
-    listener.wake(connection, 1, 'jobs', 'finished')
+    listener.wake(connection, 1, 'runs', 'queued')
+    listener.wake(connection, 1, 'runs', 'finished')
 
     assert await listener.wait(1) == ['queued', 'finished']
     assert await listener.wait(0.01) == []

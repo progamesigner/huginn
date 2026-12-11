@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Callable
 from datetime import timedelta
 from typing import override
+from uuid import UUID
 
 from app.contracts.channels import (
     ChannelNotifierContract,
@@ -28,6 +29,7 @@ _LOCK_WAIT_INTERVAL = 1.0
 class _ScheduleReply(ChannelReplyContract):
     def __init__(self) -> None:
         self.fragments = list[str]()
+        self.stopped = False
 
     @override
     async def abandon(self) -> None:
@@ -46,6 +48,10 @@ class _ScheduleReply(ChannelReplyContract):
         pass
 
     @override
+    async def on_run(self, run: UUID) -> None:
+        pass
+
+    @override
     async def on_text(self, fragment: str) -> None:
         self.fragments.append(fragment)
 
@@ -55,7 +61,8 @@ class _ScheduleReply(ChannelReplyContract):
 
     @override
     async def unfinished(self, ending: TurnEnding) -> None:
-        pass
+        # NOTE: a turn the chat stopped posts nothing, as a stopped chat turn shows no more
+        self.stopped = self.stopped or ending == 'cancelled'
 
 
 class ScheduledTurnRunner(ScheduledTurnContract):
@@ -145,5 +152,5 @@ class ScheduledTurnRunner(ScheduledTurnContract):
 
         answer = ''.join(reply.fragments).strip()
         notifier = self.notifier()
-        if answer and notifier is not None:
+        if answer and notifier is not None and not reply.stopped:
             await notifier.notify(channel, chat, answer)

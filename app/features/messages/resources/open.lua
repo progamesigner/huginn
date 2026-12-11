@@ -1,5 +1,6 @@
 -- KEYS: meta, events, lease, index
--- ARGV: owner, token, lease ms, retention ms, capacity, id, idempotency record or empty
+-- ARGV: owner, token, lease ms, retention ms, capacity, id, idempotency record or empty,
+--       '1' to keep the events a lapsed turn already has
 if ARGV[7] ~= '' and (redis.call('hget', ARGV[7], 'claim') ~= ARGV[6] or redis.call('hget', ARGV[7], 'turn') ~= '') then
     return -1
 end
@@ -9,7 +10,9 @@ if redis.call('zcard', KEYS[4]) >= tonumber(ARGV[5]) then
     return 0
 end
 
-redis.call('del', KEYS[1], KEYS[2])
+if ARGV[8] ~= '1' then
+    redis.call('del', KEYS[1], KEYS[2])
+end
 redis.call('hset', KEYS[1], 'owner', ARGV[1], 'state', 'running')
 redis.call('set', KEYS[3], ARGV[2], 'px', ARGV[3])
 redis.call('zadd', KEYS[4], now() + ARGV[4], ARGV[6])

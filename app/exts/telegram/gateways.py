@@ -3,6 +3,7 @@ from bisect import bisect_right
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import timedelta
 from typing import Literal, override
+from uuid import UUID
 
 import httpx2
 from pydantic import JsonValue, SecretStr
@@ -237,6 +238,10 @@ class TelegramReply(ChannelReplyContract):
 
     # NOTE: only queues the text; the writer task talks to telegram, so a slow or
     # throttled request never holds up the model stream that feeds this
+    @override
+    async def on_run(self, run: UUID) -> None:
+        pass
+
     @override
     async def on_text(self, fragment: str) -> None:
         if self.writer is not None and self.writer.done():

@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -90,8 +90,17 @@ class RunStreamContract(ABC):
         """The stream's last frames, oldest first; none when it is gone or not owner's."""
 
     @abstractmethod
-    async def touch(self, stream: str) -> None:
-        """Keep a quiet stream alive while its run still holds a lease."""
+    async def touch(self, stream: str, hold: timedelta | None = None) -> None:
+        """Keep a quiet stream alive while its run holds a lease, or `hold` longer."""
+
+
+class RunSteer(BaseModel):
+    """An instruction given to a running run, and the account of whoever gave it."""
+
+    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+
+    text: str
+    account: UUID | None = None
 
 
 class DelegatedTurn(BaseModel):
@@ -141,9 +150,13 @@ class TurnDelegateContract(ABC):
         timeout_s: int,
         claim_timeout_s: int,
         files: Sequence[RunFile] = (),
-        guidance: Callable[[], Awaitable[Sequence[str]]] | None = None,
+        guidance: Callable[[], Awaitable[Sequence[RunSteer]]] | None = None,
+        on_run: Callable[[UUID], Awaitable[None]] | None = None,
     ) -> DelegatedTurn:
-        """The runner's answer; `guidance` yields steers given to an outer run meanwhile."""
+        """The runner's answer; `guidance` yields steers given to an outer run meanwhile.
+
+        `on_run` hears the id of the run once it is queued.
+        """
 
 
 # NOTE: the anchor kind of a run's progress message; its context names the run
@@ -190,7 +203,7 @@ class LocalRunsContract(ABC):
         """Record a running run for the turn and answer its id."""
 
     @abstractmethod
-    async def take_steers(self, run: UUID) -> Sequence[str]:
+    async def take_steers(self, run: UUID) -> Sequence[RunSteer]:
         """The run's unread steers, oldest first, marked read as they are handed out."""
 
     @abstractmethod

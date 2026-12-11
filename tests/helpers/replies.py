@@ -1,4 +1,5 @@
 from typing import override
+from uuid import UUID
 
 from app.contracts.channels import (
     ChannelReplyContract,
@@ -15,6 +16,7 @@ class RecordingReply(ChannelReplyContract):
     finished: bool
     fragments: list[str]
     routed: list[str]
+    runs: list[UUID]
     tools: list[tuple[str, ToolPhase]]
 
     def __init__(self) -> None:
@@ -24,6 +26,7 @@ class RecordingReply(ChannelReplyContract):
         self.finished = False
         self.fragments = []
         self.routed = []
+        self.runs = []
         self.tools = []
 
     @override
@@ -41,6 +44,10 @@ class RecordingReply(ChannelReplyContract):
     @override
     async def on_routed(self, agent: str) -> None:
         self.routed.append(agent)
+
+    @override
+    async def on_run(self, run: UUID) -> None:
+        self.runs.append(run)
 
     @override
     async def on_text(self, fragment: str) -> None:

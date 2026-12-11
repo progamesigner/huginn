@@ -164,6 +164,18 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
             'parent_run_id',
             postgresql_where=text('parent_run_id IS NOT NULL'),
         ),
+        Index(
+            'ix_agent_run_api_open',
+            'created_at',
+            postgresql_where=text("runtime_kind = 'api' AND finished_at IS NULL"),
+        ),
+        Index(
+            'ix_agent_run_turn_finished',
+            'finished_at',
+            postgresql_where=text(
+                "runtime_kind = 'api' AND kind = 'turn' AND finished_at IS NOT NULL",
+            ),
+        ),
     )
 
     conversation_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]

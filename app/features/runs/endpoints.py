@@ -33,6 +33,7 @@ from .entities import (
     RunStatus,
     SessionMode,
     Steer,
+    check_kind,
 )
 from .exceptions import ForbiddenRunsError, InvalidRunError, RunBlobTooLargeError
 
@@ -149,6 +150,7 @@ async def create(
         Header(alias='Idempotency-Key', min_length=1, max_length=255),
     ] = None,
 ) -> Run:
+    check_kind(body.kind)
     run, created = await runs.create(
         scope,
         RunSpec(

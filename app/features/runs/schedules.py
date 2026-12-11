@@ -15,7 +15,7 @@ from lib.temporal import ClockContract
 
 from .config import RUNNERS
 from .contracts import ScheduleServiceContract
-from .entities import RunScope, RunSpec, Schedule, ScheduleSpec
+from .entities import RunScope, RunSpec, Schedule, ScheduleSpec, check_kind
 from .exceptions import InvalidRunError
 from .repositories import RunRepository
 from .repositories.schedules import ScheduleRepository
@@ -125,6 +125,7 @@ class ScheduleService(ScheduleServiceContract):
         if not scope.channel or not scope.chat or not spec.prompt.strip():
             raise InvalidRunError('A schedule needs a conversation and a prompt.')
         if spec.executor is not None:
+            check_kind(spec.kind)
             check_run(self.config, scope, spec.kind, (spec.executor,))
         else:
             agent = _agent_name(scope.creator, spec.origin_scope)

@@ -136,7 +136,7 @@ class _RecordingTurns(TurnServiceContract):
     ) -> None:
         self.requests.append(request)
         if (source := current_guidance()) is not None:
-            self.guidance.append(list(await source.take()))
+            self.guidance.append([steer.text for steer in await source.take()])
         self.started.set()
         if self.hold is not None:
             await self.hold.wait()
@@ -559,7 +559,7 @@ async def test_a_cancelled_trigger_run_stays_cancelled_however_its_turn_ends(
     async with _harness(database_url) as h:
         database = DatabaseManager({None: database_url})
         try:
-            for chat, end in (('82', 'notified'), ('83', 'failed')):
+            for chat, end in (('82', 'notified'), ('83', 'failed'), ('84', 'answered')):
                 # NOTE: runs other tests left due would be claimed first
                 while await h.worker.process():
                     pass
@@ -584,6 +584,9 @@ async def test_a_cancelled_trigger_run_stays_cancelled_however_its_turn_ends(
                     deliveries = DeliveryRepository(session)
                     if end == 'notified':
                         await deliveries.mark_notified(run, h.clock.now())
+                    elif end == 'answered':
+                        now = h.clock.now()
+                        await deliveries.record_answer(run, 'too late', now, now)
                     else:
                         await deliveries.record_failure(run, 1, h.clock.now())
                 assert await _status(database, run) == ('cancelled', True)

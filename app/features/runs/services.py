@@ -64,6 +64,8 @@ LEASE = timedelta(seconds=90)
 COOLDOWN = timedelta(minutes=5)
 # NOTE: a missed NOTIFY or a run whose not_before just passed waits at most this long
 POLL = 5.0
+# NOTE: the claiming runner waits on this message, so a slow channel must not hold it
+ANNOUNCE = 5.0
 _SUMMARY = 1000
 CANCEL = 'Cancel'
 CONTROLS = 'Reply to this message to add guidance, or press Cancel to stop.'
@@ -312,6 +314,9 @@ class RunService(RunServiceContract):
             )
         if run is None:
             raise RunNotFoundError(f'run {id} does not exist')
+        # NOTE: a running run ends when its runner reports, which closes the stream then
+        if run.finished_at is not None:
+            await self._close(run, run.status)
         return run
 
     @override
@@ -600,7 +605,7 @@ class RunService(RunServiceContract):
             raise RunNotFoundError(f'attempt {attempt} is not held with this token')
         outcome, ended, run = reported
         if run is not None:
-            await self._close(run, outcome)
+            await self._close(run, outcome.run)
         if ended is not None:
             await self._tell(ended)
         return outcome
@@ -608,11 +613,14 @@ class RunService(RunServiceContract):
     @override
     async def sweep(self) -> None:
         async with self.database.transaction() as transaction:
-            ended = await RunRepository(transaction, self.guid).sweep(
+            ended, requeued = await RunRepository(transaction, self.guid).sweep(
                 self.clock.now(),
             )
         for run in ended:
+            await self._close(run, run.status)
             await self._tell(run)
+        for run in requeued:
+            await self._close(run, run.status)
 
     @override
     async def running(self, token: str) -> Run | None:
@@ -659,38 +667,43 @@ class RunService(RunServiceContract):
         work = 'it' if run.kind == TURN else run.kind
         again = f' (attempt {attempt.number})' if attempt.number > 1 else ''
         try:
-            sent = await notifier.notify(
-                channel,
-                chat,
-                f'Working on {work} on {attempt.executor}{again}. {CONTROLS}',
-                MessageOptions(
-                    urgency='silent',
-                    # NOTE: a press arrives as this command, so it cancels this run only
-                    actions=(
-                        ActionButton(
-                            label=CANCEL,
-                            kind='decision',
-                            value=f'/cancel {run.id}',
-                            style='danger',
-                        ),
-                    ),
-                ),
-            )
-            if sent is not None and sent.external_id:
-                await anchors.record(
+            async with asyncio.timeout(ANNOUNCE):
+                sent = await notifier.notify(
                     channel,
                     chat,
-                    sent.external_id,
-                    ANCHOR,
-                    agent=run.origin_scope.agent,
-                    context={'run': str(run.id)},
+                    f'Working on {work} on {attempt.executor}{again}. {CONTROLS}',
+                    MessageOptions(
+                        urgency='silent',
+                        # NOTE: a press arrives as this command, so it cancels this run only
+                        actions=(
+                            ActionButton(
+                                label=CANCEL,
+                                kind='decision',
+                                value=f'/cancel {run.id}',
+                                style='danger',
+                            ),
+                        ),
+                    ),
                 )
+                if sent is not None and sent.external_id:
+                    await anchors.record(
+                        channel,
+                        chat,
+                        sent.external_id,
+                        ANCHOR,
+                        agent=run.origin_scope.agent,
+                        context={'run': str(run.id)},
+                    )
         except Exception:
             # NOTE: an HTTP chat has no message to reply to; its readers follow the stream
             self.logger.info('Run %s has no progress message', run.id, exc_info=True)
 
-    async def _close(self, run: Run, outcome: Outcome) -> None:
-        match outcome.run:
+    async def _close(self, run: Run, status: RunStatus) -> None:
+        """End a runner run's stream as the run ended, or mark a retry when it is queued."""
+        # NOTE: a run Huginn answers itself streams as its chat turn, not as a run
+        if run.runtime != 'runner':
+            return
+        match status:
             case 'succeeded':
                 await self._show(run, [RunFrame(event='done', data={})], 'done')
             case 'cancelled':
@@ -706,6 +719,21 @@ class RunService(RunServiceContract):
             case _:
                 frame = RunFrame(event='retry', data={'message': run.error or ''})
                 await self._show(run, [frame])
+                await self._hold(run)
+
+    async def _hold(self, run: Run) -> None:
+        """Keep a queued run's stream open until a runner could next claim it."""
+        stream = self.stream()
+        if stream is None:
+            return
+        wait = max(run.not_before - self.clock.now(), timedelta(0))
+        try:
+            await stream.touch(
+                str(run.id),
+                wait + timedelta(seconds=run.claim_timeout_s),
+            )
+        except Exception:
+            self.logger.exception('Could not hold the stream of run %s', run.id)
 
     def served(self) -> set[str]:
         return {

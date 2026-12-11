@@ -54,11 +54,13 @@ class RunStream(RunStreamContract):
         # NOTE: only Huginn writes after checking the attempt token, so one token per run
         token = identifier
         found = await self.store.read(identifier, owner, 0, 0)
+        # NOTE: a run between attempts resumes its stream rather than start it over
         if (found is None or found.state != 'running') and not await self.store.open(
             identifier,
             owner,
             token,
             None,
+            keep=True,
         ):
             self.logger.warning('No room to stream run %s; its events wait', stream)
             return 0
@@ -74,6 +76,7 @@ class RunStream(RunStreamContract):
                     owner,
                     token,
                     None,
+                    keep=True,
                 ):
                     written = await self.store.append(identifier, token, encoded, close)
             except Exception:
@@ -104,6 +107,10 @@ class RunStream(RunStreamContract):
         return () if tail is None else tuple(map(_decode, tail.frames))
 
     @override
-    async def touch(self, stream: str) -> None:
+    async def touch(self, stream: str, hold: timedelta | None = None) -> None:
         identifier = stream_id(stream)
-        await self.store.beat(identifier, identifier)
+        await self.store.beat(
+            identifier,
+            identifier,
+            None if hold is None else hold + LEASE,
+        )

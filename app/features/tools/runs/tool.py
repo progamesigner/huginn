@@ -18,6 +18,7 @@ from app.features.runs.entities import (
     RunNotify,
     RunScope,
     RunSpec,
+    check_kind,
 )
 from app.features.runs.exceptions import InvalidRunError
 from app.features.tools.exceptions import ToolError
@@ -162,6 +163,7 @@ class RunsTool(TypedTool[RunsParams]):
             return 'This agent may not queue runs, only list, read and cancel them.'
         if not params.kind or not params.prompt:
             return 'create needs a kind and a prompt.'
+        check_kind(params.kind)
         executor = params.executor or self.config.executors[0]
         run, _ = await self.service.create(
             self.scope,

@@ -27,7 +27,7 @@ class RunSupervisor:
     logger: Logger
     tasks: list[asyncio.Task[None]]
 
-    # NOTE: resolved lazily, so an app with no runners or schedules starts without a database
+    # NOTE: resolved lazily, so the app starts before the database answers
     def __init__(
         self,
         service: Callable[[], RunServiceContract],

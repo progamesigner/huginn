@@ -31,6 +31,7 @@ from app.features.conversations.entities import ConversationAnchor
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import LinkedPrincipal, Principal
 from lib.documents import SUPPORTED_MIMES
+from lib.guid import parse_guid
 from lib.observability import Logger
 
 from .config import TelegramChannelConfig
@@ -43,6 +44,7 @@ _UNHEARD = 'I could not read that voice message; please send it as text.'
 _UNREADABLE = 'I can only read text, photos, voice messages and supported documents.'
 _TOO_LARGE = 'That file is too large for me to read.'
 _UNSUPPORTED = 'I cannot read that file type.'
+_NOT_A_RUN = 'That is not a run id. Send /cancel alone to stop every run here.'
 
 
 def _decline_note(messages: tuple[InboundMessage, ...]) -> str:
@@ -170,11 +172,13 @@ class TelegramTurnProcessor:
         if runs is None:
             return False
         if message.command is not None and message.command.name == 'cancel':
-            count = await runs.cancel(
-                message.channel,
-                message.chat,
-                _run(message.command.args),
-            )
+            args = message.command.args.strip()
+            run = parse_guid(args) if args else None
+            # NOTE: a mistyped id must not stop every run of the chat
+            if args and run is None:
+                await self._say(channel, message, _NOT_A_RUN)
+                return True
+            count = await runs.cancel(message.channel, message.chat, run)
             await self._say(
                 channel,
                 message,
@@ -504,11 +508,3 @@ class TelegramTurnProcessor:
             policy=policy,
             prompts=tuple(prompts),
         )
-
-
-def _run(args: str) -> UUID | None:
-    """The one run a /cancel names, as its button does; None cancels them all."""
-    try:
-        return UUID(args) if args else None
-    except ValueError:
-        return None

@@ -1,3 +1,4 @@
+import re
 from datetime import datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
@@ -8,12 +9,24 @@ from app.contracts.runs import RunOrigin
 from app.core.schema import AppEntity, AppValue
 from app.features.blobs.entities import BlobKind
 
+from .exceptions import InvalidRunError
+
 type RunStatus = Literal['queued', 'running', 'succeeded', 'failed', 'cancelled']
 
 type AttemptStatus = Literal['running', 'succeeded', 'failed', 'lost', 'timed_out']
 
 # NOTE: the kind of a run that answers one chat turn, whoever or whatever asked
 TURN = 'turn'
+KIND = re.compile(r'[a-z0-9._:-]{1,64}')
+
+
+def check_kind(kind: str) -> None:
+    """Refuse a kind a caller may not queue: malformed, or the one chat turns keep."""
+    if not KIND.fullmatch(kind):
+        raise InvalidRunError(f'{kind!r} is not a run kind; use a-z, 0-9 and ._:-')
+    if kind == TURN:
+        raise InvalidRunError(f"'{TURN}' is kept for chat turns; name the work instead")
+
 
 # NOTE: api runs are answered by Huginn itself; runner runs wait for a runner to claim
 type RunRuntime = Literal['api', 'runner']

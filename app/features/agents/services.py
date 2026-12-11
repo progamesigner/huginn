@@ -443,9 +443,11 @@ class AgentRunner:
                 history.extend(
                     Message(
                         role='user',
-                        segments=(TextSegment(text=_GUIDANCE_NOTE.format(note=note)),),
+                        segments=(
+                            TextSegment(text=_GUIDANCE_NOTE.format(note=steer.text)),
+                        ),
                     )
-                    for note in await source.take()
+                    for steer in await source.take()
                 )
             draft = TurnDraft()
             try:
@@ -617,6 +619,7 @@ class TurnHandler(TurnServiceContract):
                 resolve_budget(agent.config, self.defaults).turn_timeout,
             ),
         )
+        await reply.on_run(run)
         with guided(RunGuidance(runs, run)):
             turn = asyncio.create_task(self._native(request, reply, agent))
         try:
@@ -825,6 +828,7 @@ class TurnHandler(TurnServiceContract):
                 guidance=None
                 if (source := current_guidance()) is None
                 else source.take,
+                on_run=reply.on_run,
             )
         except DelegatedTurnError as error:
             output = DelegatedTurn(text=f'The remote agent failed: {error}')

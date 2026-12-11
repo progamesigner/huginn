@@ -78,7 +78,12 @@ class ReplayStore(ABC):
         """1 appended, 0 already ended, -1 the token no longer holds the turn."""
 
     @abstractmethod
-    async def beat(self, identifier: str, token: str) -> int:
+    async def beat(
+        self,
+        identifier: str,
+        token: str,
+        lease: timedelta | None = None,
+    ) -> int:
         """1 alive, 0 alive and cancellation requested, -1 the token lost the turn."""
 
     @abstractmethod
@@ -154,7 +159,10 @@ class RedisReplayStore(ReplayStore):
         owner: str,
         token: str,
         key: str | None,
+        *,
+        keep: bool = False,
     ) -> bool:
+        """Open the turn; with keep, a lapsed one resumes after the events it already has."""
         opened = await self._run(
             'open',
             self._keys(identifier),
@@ -165,6 +173,7 @@ class RedisReplayStore(ReplayStore):
             self.capacity,
             identifier,
             '' if key is None else record_name(owner, key),
+            '1' if keep else '',
         )
         if opened == -1:
             raise IdempotencyConflictError(
@@ -194,14 +203,19 @@ class RedisReplayStore(ReplayStore):
         )
 
     @override
-    async def beat(self, identifier: str, token: str) -> int:
+    async def beat(
+        self,
+        identifier: str,
+        token: str,
+        lease: timedelta | None = None,
+    ) -> int:
         return cast(
             int,
             await self._run(
                 'beat',
                 self._keys(identifier),
                 token,
-                _milliseconds(self.lease),
+                _milliseconds(self.lease if lease is None else lease),
                 _milliseconds(self.retention),
                 identifier,
             ),

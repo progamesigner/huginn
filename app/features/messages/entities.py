@@ -14,6 +14,10 @@ class RoutedEvent(AppValue):
     agent: Annotated[str, Field()]
 
 
+class RunEvent(AppValue):
+    run: Annotated[str, Field()]
+
+
 class TextEvent(AppValue):
     text: Annotated[str, Field()]
 
@@ -52,6 +56,7 @@ class PingEvent(AppValue):
 type TurnEvent = (
     OpenedEvent
     | RoutedEvent
+    | RunEvent
     | TextEvent
     | ToolEvent
     | AttachmentEvent
