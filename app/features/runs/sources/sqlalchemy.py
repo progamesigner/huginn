@@ -184,6 +184,7 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
     runtime_kind: Mapped[str]
     kind: Mapped[str]
     session_mode: Mapped[Annotated[str, mapped_column(server_default=text("'shared'"))]]
+    resumes: Mapped[Annotated[bool, mapped_column(server_default=text('false'))]]
     status: Mapped[Annotated[str, mapped_column(server_default=text("'queued'"))]]
     priority: Mapped[Annotated[int, mapped_column(server_default=text('0'))]]
     depth: Mapped[Annotated[int, mapped_column(server_default=text('0'))]]

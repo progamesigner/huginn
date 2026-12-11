@@ -467,6 +467,85 @@ async def test_a_slow_channel_does_not_hold_up_a_runners_claim(
         assert claimed.status_code == 201
 
 
+@pytest.mark.usefixtures('_migrated')
+async def test_a_chat_workspace_runs_one_attempt_at_a_time(database_url: str) -> None:
+    executor = _EXECUTORS[44]
+    async with _harness(database_url) as h:
+        first = await h.create(executor, origin=('doraemon', 'w1'))
+        second = await h.create(executor, origin=('doraemon', 'w1'))
+        elsewhere = await h.create(executor, origin=('doraemon', 'w2'))
+        apart = [
+            await h.create(executor, origin=('doraemon', 'w1'), session_mode='isolated')
+            for _ in range(2)
+        ]
+
+        claimed = [(await h.claim(executor)).json() for _ in range(4)]
+        assert [item['run']['id'] for item in claimed] == [
+            str(first.id),
+            str(elsewhere.id),
+            str(apart[0].id),
+            str(apart[1].id),
+        ]
+        # NOTE: the chat's second run waits for the workspace its first run still holds
+        assert (await h.claim(executor)).status_code == 204
+
+        await h.report(
+            claimed[0]['attempt']['id'],
+            claimed[0]['token'],
+            status='succeeded',
+        )
+        after = (await h.claim(executor)).json()
+        assert after['run']['id'] == str(second.id)
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_delegated_turn_resumes_the_session_its_previous_turn_left(
+    database_url: str,
+) -> None:
+    executor = _EXECUTORS[45]
+    origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='w3')
+    async with _harness(database_url) as h:
+
+        def turn(resume: bool) -> asyncio.Task[DelegatedTurn]:
+            return asyncio.create_task(
+                h.turns.run(
+                    origin,
+                    (executor,),
+                    'go on',
+                    instructions=None,
+                    resume=resume,
+                    timeout_s=60,
+                    claim_timeout_s=45,
+                ),
+            )
+
+        earlier = turn(resume=False)
+        first = (await h.claim(executor, wait=5)).json()
+        assert first['run']['payload']['session'] is None
+        # NOTE: queued while the first still works, so only the claim can know its session
+        later = turn(resume=True)
+        await asyncio.sleep(0.2)
+        assert (await h.claim(executor)).status_code == 204
+        await h.report(
+            first['attempt']['id'],
+            first['token'],
+            status='succeeded',
+            output={'text': 'one', 'session': 's1'},
+        )
+        await asyncio.wait_for(earlier, 10)
+
+        second = (await h.claim(executor, wait=5)).json()
+        assert second['run']['payload']['session'] == 's1'
+        assert second['run']['payload']['sessions'] == {executor: 's1'}
+        await h.report(
+            second['attempt']['id'],
+            second['token'],
+            status='succeeded',
+            output={'text': 'two', 'session': 's2'},
+        )
+        assert (await asyncio.wait_for(later, 10)).text == 'two'
+
+
 async def _rest(h: Harness, executor: str) -> httpx2.Response:
     await h.create(executor)
     return await h.claim(executor)

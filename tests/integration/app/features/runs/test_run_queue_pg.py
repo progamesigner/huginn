@@ -84,7 +84,7 @@ pytestmark = pytest.mark.integration
 
 _RUNNER = {'Authorization': 'Bearer runner-key'}
 # NOTE: each test claims for its own executor, so runs other tests leave behind never match
-_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(44))
+_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(48))
 _MCP = {'accept': 'application/json, text/event-stream'}
 _WEB = {'Authorization': 'Bearer web-key'}
 _OPS = {'Authorization': 'Bearer ops-key'}
@@ -735,7 +735,7 @@ async def test_a_run_reaches_memory_as_the_agent_that_queued_it(
             actor='identity:1',
             agent='scout',
             channel='doraemon',
-            chat='42',
+            chat='43',
             handle='hanhan',
             memory_scope='hanhan',
         )
@@ -763,7 +763,7 @@ async def test_a_run_reaches_memory_as_the_agent_that_queued_it(
         assert hidden['isError'] is True
         assert len(memory.calls) == 1
 
-        await h.create(executor, origin=('doraemon', '42'))
+        await h.create(executor, origin=('doraemon', '45'))
         plain = (await h.claim(executor)).json()['token']
         bare = await _rpc(h.client, plain, 'tools/list', {})
         assert [item['name'] for item in bare['tools']] == ['notify_user']
@@ -1157,7 +1157,7 @@ async def test_a_run_borrows_the_agents_own_chat_tools(database_url: str) -> Non
             actor='identity:1',
             agent='crew',
             channel='doraemon',
-            chat='42',
+            chat='44',
             handle='hanhan',
             memory_scope='hanhan',
         )
@@ -1195,4 +1195,4 @@ async def test_a_run_borrows_the_agents_own_chat_tools(database_url: str) -> Non
         say = {'name': 'say', 'arguments': {'text': 'halfway there'}}
         said = await _rpc(h.client, token, 'tools/call', say)
         assert said.get('isError') is not True
-        assert h.notes.sent[-1] == ('doraemon', '42', 'halfway there')
+        assert h.notes.sent[-1] == ('doraemon', '44', 'halfway there')

@@ -24,7 +24,6 @@ from .contracts import RunServiceContract
 from .cooldowns import ExecutorCooldowns
 from .entities import TURN, RunDetail, RunScope, RunSpec
 from .exceptions import RunConflictError
-from .repositories import RunRepository
 from .services import blob_kind
 
 # NOTE: after the last executor's claim window, how long an unclaimed turn still waits
@@ -37,9 +36,10 @@ class TurnDelegate(TurnDelegateContract):
     """Queues an agent turn for a runner and waits for its answer.
 
     The runner gets `{prompt, instructions, session, sessions}` and reports
-    `{text, session}`. `sessions` maps each executor to the session its latest turn in
-    this chat reported, since one harness cannot resume another's; `session` is the
-    first executor's, for runners that serve only one.
+    `{text, session}`. `sessions` maps each executor to the session its latest run in
+    the chat's workspace reported, since one harness cannot resume another's; `session`
+    is the first executor's, for runners that serve only one. Both are read when a
+    runner claims the turn, after the chat's previous run has ended.
     """
 
     service: Callable[[], RunServiceContract]
@@ -90,17 +90,6 @@ class TurnDelegate(TurnDelegateContract):
         await self._usable(executors)
         inputs = await self._keep(origin, files)
         creator = f'agent:{origin.agent}'
-        sessions = dict[str, str | None]()
-        if resume:
-            async with self.database.session() as transaction:
-                repository = RunRepository(transaction, self.guid)
-                for executor in executors:
-                    sessions[executor] = await repository.last_session(
-                        creator,
-                        origin.channel,
-                        origin.chat,
-                        executor,
-                    )
 
         # NOTE: the executor comes from the agent's config, not from a model
         scope = RunScope(
@@ -119,12 +108,13 @@ class TurnDelegate(TurnDelegateContract):
                 payload={
                     'prompt': prompt,
                     'instructions': instructions,
-                    'session': sessions.get(executors[0]),
-                    'sessions': {name: sessions.get(name) for name in executors},
+                    'session': None,
+                    'sessions': dict.fromkeys(executors),
                 },
                 timeout_s=timeout_s,
                 claim_timeout_s=claim_timeout_s,
                 inputs=inputs,
+                resumes=resume,
                 # NOTE: one try per executor, so a rate-limited one hands on to the next
                 max_attempts=len(executors),
                 expires_after=min(timedelta(seconds=timeout_s), window),

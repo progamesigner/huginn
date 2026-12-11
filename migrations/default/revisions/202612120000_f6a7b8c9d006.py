@@ -8,6 +8,16 @@ depends_on = None
 
 
 def upgrade() -> None:
+    op.add_column(
+        'agent_run',
+        sa.Column(
+            'resumes',
+            sa.Boolean(),
+            nullable=False,
+            server_default=sa.text('false'),
+        ),
+        schema='public',
+    )
     # NOTE: every chat turn is a run, so the sweep and the prune need their own indexes
     op.create_index(
         'ix_agent_run_api_open',
@@ -30,3 +40,4 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_index('ix_agent_run_turn_finished', 'agent_run', schema='public')
     op.drop_index('ix_agent_run_api_open', 'agent_run', schema='public')
+    op.drop_column('agent_run', 'resumes', schema='public')

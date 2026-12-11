@@ -199,6 +199,8 @@ class RunSpec(AppValue):
     notify: Annotated[RunNotify, Field()] = 'failure'
     session_mode: Annotated[SessionMode, Field()] = 'shared'
     inputs: Annotated[tuple[UUID, ...], Field()] = ()
+    # NOTE: a delegated turn picks its sessions up at claim, from the workspace's last run
+    resumes: Annotated[bool, Field()] = False
 
 
 class ScheduleSpec(AppValue):

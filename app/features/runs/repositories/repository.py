@@ -321,6 +321,7 @@ class RunRepository:
             'runtime_kind': 'runner',
             'kind': spec.kind,
             'session_mode': spec.session_mode,
+            'resumes': spec.resumes,
             'priority': spec.priority,
             'workspace_key': workspace_key,
             'prompt': prompt,
@@ -524,12 +525,24 @@ class RunRepository:
                 waiting_ahead * AgentRunRecord.claim_timeout_s <= waited,
             ),
         )
+        busy = aliased(AgentRunRecord)
+        # NOTE: one attempt per workspace at a time, so a chat's runs share its session in turn
+        workspace_busy = exists(
+            select(1)
+            .select_from(busy)
+            .join(AgentRunAttemptRecord, AgentRunAttemptRecord.agent_run_id == busy.id)
+            .where(
+                busy.workspace_key == AgentRunRecord.workspace_key,
+                AgentRunAttemptRecord.status == 'running',
+            ),
+        )
         run = await self.session.scalar(
             select(AgentRunRecord)
             .where(
                 AgentRunRecord.runtime_kind == 'runner',
                 AgentRunRecord.status == 'queued',
                 has_executor,
+                ~workspace_busy,
                 AgentRunRecord.not_before_at <= now,
                 AgentRunRecord.attempt_count < AgentRunRecord.max_attempts,
                 or_(
@@ -543,6 +556,20 @@ class RunRepository:
         )
         if run is None:
             return None
+        # NOTE: two claims may each see the workspace idle; the second to lock it backs off
+        await self.session.execute(
+            select(func.pg_advisory_xact_lock(func.hashtext(run.workspace_key))),
+        )
+        if await self.session.scalar(
+            select(
+                exists().where(
+                    AgentRunAttemptRecord.agent_run_id == AgentRunRecord.id,
+                    AgentRunRecord.workspace_key == run.workspace_key,
+                    AgentRunAttemptRecord.status == 'running',
+                ),
+            ),
+        ):
+            return None
 
         run_executors = (await self._executors_for([run.id])).get(run.id, [])
         # NOTE: the run's own order wins over the runner's
@@ -553,6 +580,8 @@ class RunRepository:
             now - run.not_before_at,
             timedelta(seconds=run.claim_timeout_s),
         )
+        if run.resumes:
+            run.payload = await self._resumed(run, run_executors)
         token = secrets.token_urlsafe(32)
         deadline = now + timedelta(seconds=run.timeout_s)
         run.status = 'running'
@@ -834,35 +863,40 @@ class RunRepository:
             delete(AgentRunRecord).where(AgentRunRecord.id.in_(old.scalar_subquery())),
         )
 
-    async def last_session(
+    async def _resumed(
         self,
-        creator: str,
-        channel: str,
-        chat: str,
-        executor: str,
-    ) -> str | None:
-        """The session the latest turn of this agent and chat reported, however it ended."""
+        run: AgentRunRecord,
+        executors: Sequence[str],
+    ) -> JsonValue:
+        """The run's payload with the sessions its workspace's latest runs reported."""
+        sessions = dict[str, JsonValue]()
+        for executor in executors:
+            sessions[executor] = await self._last_session(run, executor)
+        payload = dict(run.payload) if isinstance(run.payload, dict) else {}
+        payload['session'] = sessions.get(executors[0]) if executors else None
+        payload['sessions'] = sessions
+        return payload
+
+    async def _last_session(self, run: AgentRunRecord, executor: str) -> str | None:
+        """The session the workspace's latest attempt on `executor` reported, however it ended."""
         output = await self.session.scalar(
             select(AgentRunRecord.output)
             .join(
-                _CONVERSATION,
-                AgentRunRecord.conversation_id == _CONVERSATION.c.id,
-            )
-            .join(
-                AgentRunExecutorRecord,
-                AgentRunExecutorRecord.agent_run_id == AgentRunRecord.id,
+                AgentRunAttemptRecord,
+                AgentRunAttemptRecord.agent_run_id == AgentRunRecord.id,
             )
             .where(
-                AgentRunRecord.kind == 'turn',
+                AgentRunRecord.workspace_key == run.workspace_key,
+                AgentRunRecord.id != run.id,
+                AgentRunAttemptRecord.executor == executor,
                 # NOTE: a failed or cut-off turn still left its work in the session
                 func.jsonb_typeof(type_coerce(AgentRunRecord.output, JSONB)['session'])
                 == 'string',
-                AgentRunRecord.created_by == creator,
-                _CONVERSATION.c.channel == channel,
-                _CONVERSATION.c.chat_id == chat,
-                AgentRunExecutorRecord.executor == executor,
             )
-            .order_by(AgentRunRecord.created_at.desc(), AgentRunRecord.id.desc())
+            .order_by(
+                AgentRunAttemptRecord.started_at.desc(),
+                AgentRunAttemptRecord.id.desc(),
+            )
             .limit(1),
         )
         session = output.get('session') if isinstance(output, dict) else None
