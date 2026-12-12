@@ -329,6 +329,7 @@ def press(data: str, *, message: bool = True) -> bytes:
             'date': 1_721_600_000,
             'chat': {'id': 123, 'type': 'group'},
             'text': 'Working on it.',
+            'from': {'id': 999, 'is_bot': True, 'first_name': 'Bot'},
         }
     return json.dumps({'update_id': 43, 'callback_query': query}).encode()
 
@@ -350,6 +351,36 @@ def test_a_cancel_button_press_arrives_as_the_command_it_spells() -> None:
     assert message.callback_query_id == 'q1'
 
 
-def test_other_button_presses_are_dropped() -> None:
-    for update in (press('/new'), press('approve'), press('/cancel', message=False)):
-        assert _inbound('support', update, logger=make_logger()) is None
+@pytest.mark.parametrize('data', ['approve', '/reset', '/new', '/cancelled', 'cancel'])
+def test_decision_presses_arrive_as_plain_text_replies(data: str) -> None:
+    message = _inbound('support', press(data), logger=make_logger())
+
+    assert message is not None
+    assert (message.chat, message.user, message.event) == ('123', '456', '43')
+    assert message.text == data
+    assert message.command is None
+    assert (message.reply_to, message.reply_text) == ('70', 'Working on it.')
+    assert message.callback_query_id == 'q1'
+    assert not message.private
+
+
+def test_a_press_without_a_message_is_discarded() -> None:
+    assert (
+        _inbound('support', press('/cancel', message=False), logger=make_logger())
+        is None
+    )
+
+
+def test_decision_press_replies_to_a_caption_in_a_private_chat() -> None:
+    update = json.loads(press('approve'))
+    source = update['callback_query']['message']
+    source['chat']['type'] = 'private'
+    source['caption'] = source.pop('text')
+    message = _inbound('support', json.dumps(update).encode(), logger=make_logger())
+
+    assert message is not None
+    assert message.private
+    assert message.user == '456'
+    assert message.reply_to == '70'
+    assert message.reply_text == 'Working on it.'
+    assert message.command is None

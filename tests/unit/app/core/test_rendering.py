@@ -2,6 +2,8 @@ import json
 from typing import override
 from unittest.mock import MagicMock
 
+import pytest
+
 from app.contracts.channels import (
     ActionButton,
     ChannelNotifierContract,
@@ -201,3 +203,47 @@ async def test_react_without_a_target_does_not_send_a_reaction() -> None:
     assert isinstance(result, str)
     assert 'Could not add reaction' in result
     assert not notifier.reactions
+
+
+@pytest.mark.parametrize('value', ['', 'a' * 65, '好' * 22])
+async def test_reply_segment_rejects_invalid_decision_values(value: str) -> None:
+    notifier = _StubNotifier()
+    tool = ReplySegmentTool(
+        notifier,
+        TurnScope(actor='u', agent='assistant', channel='primary', chat='42'),
+    )
+    result = await tool.invoke(
+        json.dumps(
+            {
+                'text': 'Choose',
+                'actions': [{'label': 'Yes', 'kind': 'decision', 'value': value}],
+            },
+        ),
+    )
+
+    assert isinstance(result, str)
+    assert '1-64 UTF-8 bytes' in result
+    assert notifier.sent == []
+
+
+@pytest.mark.parametrize('value', ['a' * 64, '好' * 21, '好' * 21 + 'a'])
+async def test_reply_segment_accepts_decision_values_within_byte_limit(
+    value: str,
+) -> None:
+    notifier = _StubNotifier()
+    tool = ReplySegmentTool(
+        notifier,
+        TurnScope(actor='u', agent='assistant', channel='primary', chat='42'),
+    )
+    result = await tool.invoke(
+        json.dumps(
+            {
+                'text': 'Choose',
+                'actions': [{'label': 'Yes', 'kind': 'decision', 'value': value}],
+            },
+        ),
+    )
+
+    assert isinstance(result, str)
+    assert json.loads(result)['sent']
+    assert len(notifier.sent) == 1

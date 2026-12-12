@@ -22,7 +22,7 @@ _COMMAND_ENTITY = 'bot_command'
 _COMMAND_MENTION = '@'
 _COMMAND_PREFIX = '/'
 _DIGEST_WIDTH = 12
-# NOTE: the only button press acted on today; any other is dropped, never run as a command
+# NOTE: all other button values are plain text, even when they start with a slash
 _PRESSABLE = frozenset({'cancel'})
 
 router = Router()
@@ -92,9 +92,9 @@ def _digest(body: bytes) -> str:
     return hashlib.sha256(body).hexdigest()[:_DIGEST_WIDTH]
 
 
-def _inbound(channel: str, body: bytes, *, logger: Logger) -> InboundMessage | None:
+def _update(body: bytes, *, logger: Logger) -> Update | None:
     try:
-        update = Update.model_validate_json(body)
+        return Update.model_validate_json(body)
     except ValidationError as error:
         logger.error(
             'Discarding unparseable telegram update sha256 %s: %s: %r',
@@ -104,6 +104,13 @@ def _inbound(channel: str, body: bytes, *, logger: Logger) -> InboundMessage | N
         )
         return None
 
+
+def _inbound(channel: str, body: bytes, *, logger: Logger) -> InboundMessage | None:
+    update = _update(body, logger=logger)
+    return None if update is None else _message(channel, update, logger=logger)
+
+
+def _message(channel: str, update: Update, *, logger: Logger) -> InboundMessage | None:
     if update.callback_query is not None:
         return _pressed(channel, update, update.callback_query, logger=logger)
     message = update.message
@@ -138,16 +145,17 @@ def _pressed(
     *,
     logger: Logger,
 ) -> InboundMessage | None:
-    """A button press, as the command its data spells, from the message that bore it."""
+    """A press is a text reply unless it names a pressable command."""
     message, data = query.message, query.data or ''
     name, _, args = data.removeprefix(_COMMAND_PREFIX).partition(' ')
-    if (
-        message is None
-        or not data.startswith(_COMMAND_PREFIX)
-        or name not in _PRESSABLE
-    ):
+    if message is None or not data:
         logger.info('Discarding telegram button press %s', update.update_id)
         return None
+    command = (
+        InboundCommand(name=name, args=args.strip())
+        if data.startswith(_COMMAND_PREFIX) and name in _PRESSABLE
+        else None
+    )
     return InboundMessage(
         channel=channel,
         chat=str(message.chat.id),
@@ -156,7 +164,11 @@ def _pressed(
         kind=_KIND,
         private=message.chat.type == 'private',
         text=data,
-        command=InboundCommand(name=name, args=args.strip()),
+        command=command,
+        reply_to=str(message.message_id) if command is None else None,
+        reply_text=(message.text or message.caption or None)
+        if command is None
+        else None,
         user=str(query.from_.id),
         callback_query_id=query.id,
     )
@@ -191,7 +203,10 @@ async def telegram_webhook(
         _digest(body),
     )
 
-    if (message := _inbound(channel, body, logger=logger)) is not None:
-        await handler.handle(message)
+    if (update := _update(body, logger=logger)) is not None:
+        if (message := _message(channel, update, logger=logger)) is not None:
+            await handler.handle(message)
+        elif update.callback_query is not None:
+            await handler.answer_callback(channel, update.callback_query.id)
 
     return Response(status_code=WEBHOOK.ack_status)

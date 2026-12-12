@@ -21,6 +21,7 @@ from lib.redis import RedisContract
 from lib.router import RouterContract
 from tests.helpers.http import MockHTTP
 from tests.helpers.logging import recording
+from tests.unit.app.exts.telegram.test_endpoints import press
 
 _BASE_URL = 'https://api.telegram.org/botbot-token'
 _PATH = '/webhooks/telegram'
@@ -357,3 +358,84 @@ async def test_acknowledges_but_discards_an_update_without_a_message(
     assert response.status_code == 200
     assert handler.calls == []
     assert not store
+
+
+@pytest.mark.parametrize('data', ['approve', '/reset', '/cancel run'])
+@pytest.mark.parametrize('edit_fails', [False, True])
+async def test_button_press_answers_callback_and_starts_a_turn(
+    http: MockHTTP,
+    data: str,
+    edit_fails: bool,
+) -> None:
+    actor = RecordingActor()
+    config = make_config({'support_bot': telegram('sekret')})
+    answered = http.post(f'{_BASE_URL}/answerCallbackQuery').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
+    )
+    edited = http.post(f'{_BASE_URL}/editMessageReplyMarkup').mock(
+        return_value=httpx2.Response(
+            400 if edit_fails else 200,
+            json={'ok': False, 'description': 'Cannot edit'}
+            if edit_fails
+            else {'ok': True, 'result': True},
+        ),
+    )
+    async with webhook_client(http, config, make_redis(set()), actor) as client:
+        response = await client.post(
+            _PATH,
+            headers={_HEADER: 'sekret'},
+            content=press(data),
+        )
+        async with asyncio.timeout(1):
+            await actor.finished.wait()
+        assert response.status_code == 200
+
+    assert answered.call_count == 1
+    assert actor.calls == ['43']
+    assert edited.called == (data != '/cancel run')
+
+
+@pytest.mark.parametrize('has_message', [False, True])
+async def test_discarded_press_still_answers_callback(
+    http: MockHTTP,
+    has_message: bool,
+) -> None:
+    actor = RecordingActor()
+    config = make_config({'support_bot': telegram('sekret')})
+    answered = http.post(f'{_BASE_URL}/answerCallbackQuery').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
+    )
+    async with webhook_client(http, config, make_redis(set()), actor) as client:
+        response = await client.post(
+            _PATH,
+            headers={_HEADER: 'sekret'},
+            content=press('' if has_message else 'approve', message=has_message),
+        )
+        assert response.status_code == 200
+
+    assert answered.call_count == 1
+    assert actor.calls == []
+
+
+async def test_duplicate_press_is_answered_without_another_turn(http: MockHTTP) -> None:
+    actor = RecordingActor()
+    config = make_config({'support_bot': telegram('sekret')})
+    answered = http.post(f'{_BASE_URL}/answerCallbackQuery').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
+    )
+    http.post(f'{_BASE_URL}/editMessageReplyMarkup').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
+    )
+    async with webhook_client(http, config, make_redis(set()), actor) as client:
+        for _ in range(2):
+            response = await client.post(
+                _PATH,
+                headers={_HEADER: 'sekret'},
+                content=press('approve'),
+            )
+            assert response.status_code == 200
+        async with asyncio.timeout(1):
+            await actor.finished.wait()
+
+    assert answered.call_count == 2
+    assert actor.calls == ['43']

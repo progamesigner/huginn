@@ -47,6 +47,10 @@ class FakeGateway(ChannelGatewayContract):
         self.replies = []
 
     @override
+    async def answer_callback(self, callback_query_id: str) -> None:
+        raise NotImplementedError
+
+    @override
     async def abandon(self, message: InboundMessage) -> None:
         self.abandoned.append(message.id)
 

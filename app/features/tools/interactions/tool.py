@@ -58,6 +58,15 @@ class ReplySegmentTool(TypedTool[ReplySegmentParams]):
 
     @override
     async def run(self, params: ReplySegmentParams) -> str:
+        for button in params.actions:
+            if (
+                button.kind == 'decision'
+                and not 1 <= len(button.value.encode('utf-8')) <= 64
+            ):
+                return (
+                    f'Decision button {button.label!r} value must be 1-64 UTF-8 bytes; '
+                    'use a short, non-empty value.'
+                )
         options = MessageOptions(
             urgency=params.urgency,
             sensitive=params.sensitive,

@@ -54,6 +54,19 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
         return self.gateways.gateway(channel.token)
 
     @override
+    async def answer_callback(self, channel: str, callback_query_id: str) -> None:
+        if (config := self._channel(channel)) is None:
+            return
+        try:
+            await self.gateway(config).answer_callback(callback_query_id)
+        except Exception:
+            self.logger.warning(
+                'Could not answer callback %s',
+                callback_query_id,
+                exc_info=True,
+            )
+
+    @override
     async def handle(self, message: InboundMessage) -> None:
         # NOTE: the clock starts here, before dedupe, so the measured acknowledgement
         # covers everything this service does rather than only the vendor call
@@ -63,6 +76,9 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             self.logger.error('No telegram channel named %s', message.channel)
             return
 
+        if message.callback_query_id is not None:
+            await self._acknowledge(self.gateway(channel), message, timer)
+
         if not await self._reserve(message):
             self.logger.info(
                 'Skipping duplicate update %s for %s',
@@ -71,7 +87,7 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             )
             return
 
-        self.supervisor.spawn(self._process(message, channel, timer))
+        self.supervisor.spawn(self._process(message, channel))
 
     async def _abandon(
         self,
@@ -113,12 +129,9 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
         self,
         message: InboundMessage,
         channel: TelegramChannelConfig,
-        timer: Timer,
     ) -> None:
         gateway = self.gateway(channel)
         with bound_contextvars(turn_id=uuid4().hex):
-            if message.callback_query_id is not None:
-                await self._acknowledge(gateway, message, timer)
             try:
                 await self.actor.handle(channel, message)
             except Exception:

@@ -329,6 +329,22 @@ class TelegramClient:
             bool,
         )
 
+    async def remove_inline_keyboard(
+        self,
+        chat_id: int | str,
+        message_id: int | str,
+    ) -> None:
+        await self._request(
+            self.base_url,
+            'editMessageReplyMarkup',
+            {
+                'chat_id': chat_id,
+                'message_id': message_id,
+                'reply_markup': {'inline_keyboard': []},
+            },
+            attempts=1,
+        )
+
     async def answer_callback_query(self, callback_query_id: str) -> bool:
         return await self._post(
             'answerCallbackQuery',

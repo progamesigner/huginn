@@ -1160,3 +1160,35 @@ async def test_a_private_reply_sends_its_text_as_a_message_before_a_file(
         ('sendPhoto', ''),
         ('sendMessage', 'Anything else?'),
     ]
+
+
+@pytest.mark.parametrize('edit_fails', [False, True])
+async def test_decision_acknowledgement_removes_keyboard_best_effort(
+    http: MockHTTP,
+    edit_fails: bool,
+) -> None:
+    http.post(f'{_BASE_URL}/answerCallbackQuery').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
+    )
+    edited = http.post(f'{_BASE_URL}/editMessageReplyMarkup').mock(
+        return_value=httpx2.Response(
+            400 if edit_fails else 200,
+            json={'ok': False, 'description': 'Cannot edit'}
+            if edit_fails
+            else {'ok': True, 'result': True},
+        ),
+    )
+    message = make_message().model_copy(
+        update={
+            'callback_query_id': 'q1',
+            'reply_to': '31',
+        },
+    )
+
+    await make_gateway(http, FakeClock()).acknowledge(message)
+
+    assert json.loads(edited.calls.last.request.content) == {
+        'chat_id': str(_CHAT_ID),
+        'message_id': '31',
+        'reply_markup': {'inline_keyboard': []},
+    }

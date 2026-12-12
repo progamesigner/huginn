@@ -460,9 +460,26 @@ class TelegramGateway(ChannelGatewayContract, ChannelMenuContract):
         )
 
     @override
+    async def answer_callback(self, callback_query_id: str) -> None:
+        await self.client.answer_callback_query(callback_query_id)
+
+    @override
     async def acknowledge(self, message: InboundMessage) -> None:
         if message.callback_query_id is not None:
-            await self.client.answer_callback_query(message.callback_query_id)
+            try:
+                await self.answer_callback(message.callback_query_id)
+            finally:
+                if message.command is None and message.reply_to is not None:
+                    try:
+                        await self.client.remove_inline_keyboard(
+                            message.chat,
+                            message.reply_to,
+                        )
+                    except Exception:
+                        self.logger.warning(
+                            'Could not remove decision keyboard',
+                            exc_info=True,
+                        )
 
     @override
     async def fetch(self, attachment: InboundAttachment) -> bytes:

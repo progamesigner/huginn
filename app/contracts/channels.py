@@ -140,6 +140,9 @@ class InboundMessage(BaseModel):
 
 class ChannelMessageHandlerContract(ABC):
     @abstractmethod
+    async def answer_callback(self, channel: str, callback_query_id: str) -> None: ...
+
+    @abstractmethod
     async def handle(self, message: InboundMessage) -> None: ...
 
 
@@ -176,6 +179,9 @@ class ChannelResolverContract(ABC):
 
 
 class ChannelGatewayContract(ABC):
+    @abstractmethod
+    async def answer_callback(self, callback_query_id: str) -> None: ...
+
     @abstractmethod
     async def abandon(self, message: InboundMessage) -> None: ...
 
