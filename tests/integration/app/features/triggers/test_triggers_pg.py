@@ -60,6 +60,8 @@ from tests.helpers.listening import listeners, listening
 from tests.helpers.redis import FakeClient, make_redis
 from tests.unit.app.features.messages.test_native_chat import api_key, make_config
 
+pytestmark = pytest.mark.integration
+
 _SECRET = 'github-webhook-secret'
 _BEFORE = '1' * 40
 _AFTER = '2' * 40
@@ -601,14 +603,18 @@ async def test_a_trigger_run_whose_worker_keeps_dying_stops_after_its_attempts(
     async with _harness(database_url) as h:
         database = DatabaseManager({None: database_url})
         try:
-            while await h.worker.process():
-                pass
-            run = await _called_run(h, database, '85')
             lease = timedelta(minutes=5)
-            failures = []
             # NOTE: each claim's worker dies, so the next comes once its lease lapsed
+            step = lease + timedelta(seconds=1)
+            # NOTE: runs other tests left are claimed first, as far as these claims reach
+            async with database.transaction() as session:
+                deliveries = DeliveryRepository(session)
+                while await deliveries.claim_due(h.clock.now() + 3 * step, lease):
+                    pass
+            run = await _called_run(h, database, '85')
+            failures = []
             for lapse in range(4):
-                now = h.clock.now() + (lease + timedelta(seconds=1)) * lapse
+                now = h.clock.now() + step * lapse
                 async with database.transaction() as session:
                     claimed = await DeliveryRepository(session).claim_due(now, lease)
                 if claimed is not None:
