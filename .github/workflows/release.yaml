@@ -8,26 +8,34 @@ on:
 permissions: {}
 
 jobs:
-  release:
+  verify:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 0
     - run: python3 tools/release/verify.py "$GITHUB_REF_NAME"
     - run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-    - env:
-        GH_TOKEN: ${{ github.token }}
-        PRERELEASE: ${{ contains(github.ref_name, '-') }}
-      run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes --prerelease="$PRERELEASE"
 
   publish:
-    needs: release
+    needs: verify
     permissions:
       attestations: write
       contents: read
       id-token: write
       packages: write
     uses: ./.github/workflows/publish.yaml
+
+  release:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      PRERELEASE: ${{ contains(github.ref_name, '-') }}
+    steps:
+    - run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes --prerelease="$PRERELEASE"

@@ -1,11 +1,27 @@
 repos:
-- repo: https://github.com/astral-sh/ruff-pre-commit
-  rev: v0.15.21
+- repo: local
   hooks:
   - id: ruff-check
-    args:
-    - --fix
+    name: ruff-check
+    entry: uv run ruff check --fix
+    language: system
+    types_or:
+    - python
+    - pyi
+    require_serial: true
   - id: ruff-format
+    name: ruff-format
+    entry: uv run ruff format
+    language: system
+    types_or:
+    - python
+    - pyi
+    require_serial: true
+
+- repo: https://github.com/rhysd/actionlint
+  rev: v1.7.12
+  hooks:
+  - id: actionlint
 
 - repo: https://github.com/google/yamlfmt
   rev: v0.21.0
@@ -55,6 +71,13 @@ repos:
   - id: ty
     name: ty
     entry: uv run ty check
+    language: system
+    types:
+    - python
+    pass_filenames: false
+  - id: lint-imports
+    name: lint-imports
+    entry: uv run lint-imports
     language: system
     types:
     - python

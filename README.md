@@ -648,7 +648,7 @@ docker buildx imagetools inspect ghcr.io/progamesigner/huginn:latest
 
 ### Releasing
 
-A release is a signed tag on `main`. Pushing the tag is the whole procedure, and there is nothing to click afterwards. `pyproject.toml` holds the version of record. CI refuses to publish a tag that disagrees with it or that points off `main`, so the bump and the tag travel together. Tag a commit whose checks have passed; the release does not run them again. `python3 tools/release/verify.py vX.Y.Z` checks the tag against the version locally:
+A release is a signed tag on `main`. Pushing the tag is the whole procedure, and there is nothing to click afterwards. `pyproject.toml` holds the version of record. CI refuses to publish a tag that disagrees with it or that points off `main`, so the bump and the tag travel together. Tag a commit whose checks have passed; the release does not run them again. The release checks the tag, pushes the image, and only then creates the GitHub release, so a failed publish leaves no release without an image. `python3 tools/release/verify.py vX.Y.Z` checks the tag against the version locally:
 
 ```sh
 # set version = "X.Y.Z" in pyproject.toml and commit it, then
@@ -836,10 +836,10 @@ Types are checked with `uv run ty check`. All rules run at error severity.
 
 ### Reproducing CI locally
 
-CI runs the same checks as a local run. To reproduce the whole pipeline before pushing:
+CI runs the same checks as a local run. The `lint` check runs every pre-commit hook on every file, and a hook that changes a file fails it. To reproduce the whole pipeline before pushing:
 
 ```sh
-uv run ruff check . && uv run ruff format --check . && uv run lint-imports && uv run ty check && uv run pytest -m 'not integration'
+uv run pre-commit run --all-files && uv run pytest -m 'not integration'
 ```
 
 ## Architecture
