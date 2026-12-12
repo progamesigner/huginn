@@ -66,7 +66,6 @@ COOLDOWN = timedelta(minutes=5)
 POLL = 5.0
 # NOTE: the claiming runner waits on this message, so a slow channel must not hold it
 ANNOUNCE = 5.0
-_SUMMARY = 1000
 CANCEL = 'Cancel'
 CONTROLS = 'Reply to this message to add guidance, or press Cancel to stop.'
 
@@ -140,7 +139,7 @@ def _summary(output: JsonValue) -> str:
         return ''
     else:
         text = json.dumps(output, ensure_ascii=False)
-    return text if len(text) <= _SUMMARY else f'{text[:_SUMMARY]}…'
+    return text
 
 
 def check_run(
@@ -773,11 +772,9 @@ class RunService(RunServiceContract):
             return
         if run.status == 'succeeded':
             summary = _summary(run.output)
-            text = f'Run {run.kind} ({run.id}) finished' + (
-                f': {summary}' if summary else '.'
-            )
+            text = f'Run {run.kind} finished' + (f': {summary}' if summary else '.')
         else:
-            text = f'Run {run.kind} ({run.id}) failed: {run.error or "no reason given"}'
+            text = f'Run {run.kind} failed: {run.error or "no reason given"}'
         # NOTE: the run's end is already recorded; a lost message must not undo it
         try:
             await self.notifier.notify(run.origin_channel, run.origin_chat, text)

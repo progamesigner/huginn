@@ -1518,7 +1518,11 @@ async def test_every_ending_is_final_and_told_as_its_policy_says(
             ended.finished_at,
             ended.output,
         )
-        assert len([note for note in h.notes.sent if str(run.id) in note[2]]) == told
+        notices = [
+            note[2] for note in h.notes.sent if note[:2] == ('doraemon', f'end-{path}')
+        ]
+        assert len(notices) == told
+        assert all(str(run.id) not in text for text in notices)
 
 
 @pytest.mark.usefixtures('_migrated')
