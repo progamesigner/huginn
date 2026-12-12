@@ -976,6 +976,7 @@ def _turn_scope(
         memory_scope = None
         bindings = ()
     return TurnScope(
+        message_id=prompt.message_id,
         actor=prompt.actor,
         agent=agent,
         channel=request.channel,

@@ -62,6 +62,7 @@ class WorkerTools(WorkerToolsContract):
             agent=origin.agent,
             channel=origin.channel,
             chat=origin.chat,
+            message_id=origin.message_id,
             account=origin.account,
             handle=origin.handle,
             display_name=origin.display_name,

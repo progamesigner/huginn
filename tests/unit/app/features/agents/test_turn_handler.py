@@ -347,6 +347,7 @@ def test_turn_scope_withholds_identity_when_accounts_are_mixed() -> None:
                 ),
                 TurnPrompt(
                     text='second',
+                    message_id='77',
                     actor='user:2',
                     account='account-2',
                     handle='bob',
@@ -358,6 +359,8 @@ def test_turn_scope_withholds_identity_when_accounts_are_mixed() -> None:
     scope = _turn_scope(turn, 'scout', logger=make_logger())
 
     assert scope.actor == 'user:2'
+    assert scope.message_id == '77'
+    assert scope.run_origin().message_id == '77'
     assert scope.account is None
     assert scope.handle is None
 

@@ -154,7 +154,13 @@ def test_telegram_inbound_parses_reply_to_message() -> None:
 
 async def test_reply_segment_and_react_tools_forward_to_notifier() -> None:
     notifier = _StubNotifier()
-    scope = TurnScope(actor='u', agent='assistant', channel='primary', chat='42')
+    scope = TurnScope(
+        actor='u',
+        agent='assistant',
+        channel='primary',
+        chat='42',
+        message_id='77',
+    )
     segment_tool = ReplySegmentTool(notifier, scope)
     react_tool = ReactTool(notifier, scope)
 
@@ -177,6 +183,21 @@ async def test_reply_segment_and_react_tools_forward_to_notifier() -> None:
     assert notifier.sent[0][3].urgency == 'silent'
     assert len(notifier.sent[0][3].blocks) == 1
 
+    assert await react_tool.invoke(json.dumps({'emoji': '👍'})) == 'reacted'
+    assert notifier.reactions == [('primary', '42', '77', '👍')]
+
     reacted = await react_tool.invoke(json.dumps({'emoji': '👍', 'message_id': '55'}))
     assert reacted == 'reacted'
-    assert notifier.reactions == [('primary', '42', '55', '👍')]
+    assert notifier.reactions[-1] == ('primary', '42', '55', '👍')
+
+
+async def test_react_without_a_target_does_not_send_a_reaction() -> None:
+    notifier = _StubNotifier()
+    scope = TurnScope(actor='u', agent='assistant', channel='primary', chat='42')
+    tool = ReactTool(notifier, scope)
+
+    result = await tool.invoke(json.dumps({'emoji': '👍'}))
+
+    assert isinstance(result, str)
+    assert 'Could not add reaction' in result
+    assert not notifier.reactions

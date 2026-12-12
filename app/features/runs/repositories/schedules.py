@@ -108,7 +108,7 @@ class ScheduleRepository:
             'origin_scope': (
                 None
                 if spec.origin_scope is None
-                else spec.origin_scope.model_dump(mode='json')
+                else spec.origin_scope.model_dump(mode='json', exclude={'message_id'})
             ),
             'timeout_s': spec.timeout_s,
             'max_attempts': spec.max_attempts,

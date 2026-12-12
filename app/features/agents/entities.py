@@ -128,6 +128,7 @@ class TurnScope(AppValue):
     agent: Annotated[str, Field()]
     channel: Annotated[str, Field()]
     chat: Annotated[str, Field()]
+    message_id: Annotated[str | None, Field()] = None
     account: Annotated[str | None, Field()] = None
     handle: Annotated[str | None, Field()] = None
     display_name: Annotated[str | None, Field()] = None
@@ -138,6 +139,7 @@ class TurnScope(AppValue):
     def run_origin(self) -> RunOrigin:
         """Who a run this turn queues acts for, so it borrows the same tools and scope."""
         return RunOrigin(
+            message_id=self.message_id,
             agent=self.agent,
             actor=self.actor,
             channel=self.channel,

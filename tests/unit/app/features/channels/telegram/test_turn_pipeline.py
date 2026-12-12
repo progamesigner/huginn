@@ -90,7 +90,7 @@ def update(update_id: int) -> dict[str, object]:
     return {
         'update_id': update_id,
         'message': {
-            'message_id': update_id,
+            'message_id': 1234,
             'date': 1_721_600_000,
             'chat': {'id': _CHAT_ID, 'type': 'private'},
             'from': {'id': 77, 'is_bot': False, 'first_name': 'Han'},
@@ -263,6 +263,7 @@ async def test_a_webhook_message_reaches_the_agent_turn_and_answers_in_chat(
     }
 
     request = turns.requests[0]
+    assert request.prompts[-1].message_id == '1234'
     assert [prompt.text for prompt in request.prompts] == ['hello']
     assert request.policy.agent == 'scout'
     assert request.prompts[0].actor.startswith('anonymous:')

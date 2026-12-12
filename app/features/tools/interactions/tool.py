@@ -36,7 +36,7 @@ class ReplySegmentParams(ToolParams):
 
 class ReactParams(ToolParams):
     emoji: Annotated[str, Field(min_length=1, max_length=16)]
-    message_id: Annotated[str, Field(min_length=1)]
+    message_id: Annotated[str | None, Field(min_length=1)] = None
 
 
 class ReplySegmentTool(TypedTool[ReplySegmentParams]):
@@ -85,7 +85,11 @@ class ReplySegmentTool(TypedTool[ReplySegmentParams]):
 class ReactTool(TypedTool[ReactParams]):
     name = 'react'
     params = ReactParams
-    description = 'Add a lightweight emoji reaction to a message in the current chat.'
+    description = (
+        'React to the latest incoming message with an emoji. Omit message_id for '
+        'this message. Only supply a known message_id to target another message '
+        'in the same chat. Never guess an ID.'
+    )
 
     def __init__(
         self,
@@ -97,11 +101,14 @@ class ReactTool(TypedTool[ReactParams]):
 
     @override
     async def run(self, params: ReactParams) -> str:
+        message_id = params.message_id or self.turn.message_id
+        if message_id is None:
+            return 'Could not add reaction: no incoming message. Provide a message_id.'
         try:
             await self.notifier.react(
                 self.turn.channel,
                 self.turn.chat,
-                params.message_id,
+                message_id,
                 params.emoji,
             )
             return 'reacted'

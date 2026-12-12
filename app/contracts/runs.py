@@ -22,6 +22,7 @@ class RunOrigin(BaseModel):
     actor: str
     channel: str
     chat: str
+    message_id: str | None = None
     account: str | None = None
     handle: str | None = None
     display_name: str | None = None
