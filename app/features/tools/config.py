@@ -116,6 +116,11 @@ def _tool_config_element(configs: dict[str, type[BaseModel] | None]) -> Any:
         or_,
         (_tagged(kind, model or ToolConfig) for kind, model in configs.items()),
     )
+    return _discriminated(union)
+
+
+def _discriminated(union: Any) -> Any:
+    # NOTE: through a parameter, so ty takes the runtime union as a value, not a type alias
     return Annotated[union, Discriminator(_tool_kind)]
 
 

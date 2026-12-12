@@ -68,6 +68,11 @@ def _channel_config_element(configs: dict[str, type[BaseModel]]) -> Any:
         return ChannelConfig
 
     union = reduce(or_, (_tagged(kind, model) for kind, model in configs.items()))
+    return _discriminated(union)
+
+
+def _discriminated(union: Any) -> Any:
+    # NOTE: through a parameter, so ty takes the runtime union as a value, not a type alias
     return Annotated[union, Discriminator(_channel_kind)]
 
 
