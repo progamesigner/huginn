@@ -32,6 +32,10 @@ class _ScheduleReply(ChannelReplyContract):
         self.stopped = False
 
     @override
+    async def start(self) -> None:
+        pass
+
+    @override
     async def abandon(self) -> None:
         pass
 

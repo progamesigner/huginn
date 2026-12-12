@@ -827,3 +827,30 @@ async def test_accepted_messages_are_acknowledged_before_ingest() -> None:
     gateway.fetch = checked
     await processor.process(channel(), (inbound(1), inbound(2, attachments=(photo(),))))
     assert gateway.acknowledged == ['1', '2']
+
+
+async def test_reply_starts_before_attachment_ingest() -> None:
+    gateway = FakeGateway()
+    processor = make_processor(FakeTurns(), FakeIdentities(), gateway)
+    started = False
+    reply = RecordingReply()
+
+    async def start() -> None:
+        nonlocal started
+        started = True
+
+    async def fetch(attachment: InboundAttachment) -> bytes:
+        assert started
+        return b'bytes'
+
+    async def acknowledge(message: InboundMessage) -> None:
+        assert started
+        gateway.acknowledged.append(message.id)
+
+    gateway.acknowledge = acknowledge
+    reply.start = start
+    gateway.reply = lambda message: reply
+    gateway.fetch = fetch
+    await processor.process(channel(), (inbound(1, attachments=(photo(),)),))
+    assert started
+    assert gateway.acknowledged == ['1']

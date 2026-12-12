@@ -42,6 +42,10 @@ class QueuedReply(ChannelReplyContract):
         self.events = asyncio.Queue(pending)
 
     @override
+    async def start(self) -> None:
+        pass
+
+    @override
     async def abandon(self) -> None:
         await self.events.put(ErrorEvent(message=_FAILED))
 

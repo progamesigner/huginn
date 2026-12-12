@@ -58,11 +58,9 @@ class StreamingTurns(TurnServiceContract):
     ) -> None:
         self.requests.append(request)
         try:
-            # NOTE: the real handler reports the routed agent before it calls the model,
-            # and the reply hangs its typing status off that
+            # NOTE: routing must reuse the typing task started before input preparation.
             await reply.on_routed('scout')
-            # NOTE: a real model call waits on the network, which is what lets the typing
-            # task have its turn; this fake answers from memory, so it yields once by hand
+            # NOTE: yield as a model's network call would, so the draft writer can run.
             await asyncio.sleep(0)
             await reply.on_text('the ')
             await reply.on_text('answer')
@@ -330,6 +328,9 @@ async def test_a_voice_note_with_no_transcription_configured_is_answered_anyway(
     # NOTE: this config carries an empty transcription section, which is what a
     # deployment that never set one up has
     answered = asyncio.Event()
+    http.post(f'{_BASE_URL}/sendChatAction').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
+    )
 
     def send(request: httpx2.Request) -> httpx2.Response:
         answered.set()

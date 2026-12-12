@@ -1205,3 +1205,19 @@ async def test_decision_acknowledgement_marks_the_choice_best_effort(
             'inline_keyboard': [[{'text': '✓ 同意', 'callback_data': 'huginn:chosen'}]],
         },
     }
+
+
+async def test_typing_starts_before_routing_and_keeps_one_refresh_task(
+    http: MockHTTP,
+) -> None:
+    action, refreshed = typing_route(http, calls=2)
+    reply = make_typing_reply(http, FakeClock())
+
+    await reply.start()
+    assert action.call_count == 1
+    task = reply.typing
+    await reply.on_routed('scout')
+    assert reply.typing is task
+    await observed(refreshed)
+    await reply.finish()
+    assert await settled(action) == action.call_count
