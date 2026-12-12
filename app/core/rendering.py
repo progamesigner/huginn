@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 from html import escape
+from unicodedata import east_asian_width
 
 from pydantic import JsonValue
 
@@ -108,19 +109,25 @@ def render_block_markdown(block: ContentBlock) -> str:
             return f'{heading}{block.body}'
 
 
+def _display_width(text: str) -> int:
+    return sum(2 if east_asian_width(char) in {'W', 'F'} else 1 for char in text)
+
+
 def _render_table_text(block: ContentBlock) -> str:
     all_rows = ([block.headers] if block.headers else []) + list(block.rows)
     if not all_rows:
         return ''
     col_count = max(len(row) for row in all_rows)
     widths = [
-        max((len(row[i]) for row in all_rows if i < len(row)), default=0)
+        max((_display_width(row[i]) for row in all_rows if i < len(row)), default=0)
         for i in range(col_count)
     ]
     formatted = list[str]()
     for index, row in enumerate(all_rows):
         cells = [
-            (row[i] if i < len(row) else '').ljust(widths[i]) for i in range(col_count)
+            cell + ' ' * (widths[i] - _display_width(cell))
+            for i in range(col_count)
+            for cell in (row[i] if i < len(row) else '',)
         ]
         formatted.append(' | '.join(cells).rstrip())
         if index == 0 and block.headers:

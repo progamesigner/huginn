@@ -247,3 +247,11 @@ async def test_reply_segment_accepts_decision_values_within_byte_limit(
     assert isinstance(result, str)
     assert json.loads(result)['sent']
     assert len(notifier.sent) == 1
+
+
+def test_telegram_table_aligns_wide_characters() -> None:
+    block = ContentBlock(kind='table', headers=('名稱', '量'), rows=(('A', '\uff11'),))
+
+    assert render_telegram_html('', blocks=(block,)) == (
+        '<pre>名稱 | 量\n-----+---\nA    | \uff11</pre>'
+    )
