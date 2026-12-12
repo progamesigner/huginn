@@ -692,6 +692,7 @@ async def test_a_run_must_name_a_runner_that_claims_it(database_url: str) -> Non
     with (
         application.use(DatabaseContract, DatabaseManager({None: database_url})),
         application.use(HuginnConfig, _config()),
+        application.use(RedisContract, make_redis(FakeClient())),
     ):
         runs = application.resolve(RunServiceContract)
         spec = RunSpec(kind='dream', executors=(_EXECUTORS[10],), payload={})
