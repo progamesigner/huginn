@@ -1,7 +1,7 @@
 import asyncio
 import json
 from datetime import timedelta
-from typing import Any
+from typing import TypedDict, Unpack
 
 import httpx2
 import pytest
@@ -68,11 +68,17 @@ class Sleeper:
         self.gate.set()
 
 
+class ReplyOptions(TypedDict, total=False):
+    private: bool
+    limit: int
+    draft_refresh: timedelta
+
+
 def make_reply(
     http: MockHTTP,
     clock: FakeClock,
     sleeper: Sleeper | None = None,
-    **options: Any,
+    **options: Unpack[ReplyOptions],
 ) -> TelegramReply:
     return TelegramReply(
         make_client(http),

@@ -1,7 +1,7 @@
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -28,7 +28,7 @@ from app.features.identities.sources.sqlalchemy import UserRecord
 from app.features.messages.runs import RunStream
 from app.features.messages.store import RedisReplayStore
 from app.features.runs import services
-from app.features.runs.entities import ADMIN, Run, RunScope
+from app.features.runs.entities import ADMIN, Run, RunDetail, RunScope, RunSpec
 from app.features.runs.exceptions import RunConflictError, RunNotFoundError
 from app.features.runs.locals import LocalRuns
 from app.features.runs.services import CANCEL, CONTROLS, RunService
@@ -888,12 +888,18 @@ async def test_a_batch_cut_short_is_accepted_up_to_what_was_kept(
         append = RedisReplayStore.append
         calls = 0
 
-        async def flaky(self: RedisReplayStore, *args: Any) -> int:
+        async def flaky(
+            self: RedisReplayStore,
+            identifier: str,
+            token: str,
+            frame: str,
+            ending: str,
+        ) -> int:
             nonlocal calls
             calls += 1
             if calls == 2:
                 raise ConnectionError
-            return await append(self, *args)
+            return await append(self, identifier, token, frame, ending)
 
         with monkeypatch.context() as patch:
             patch.setattr(RedisReplayStore, 'append', flaky)
@@ -1215,8 +1221,8 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
         # NOTE: cancelled before any runner took it, the turn still stops, not falls back
         create, created = h.service.create, asyncio.Event()
 
-        async def noted(*args: Any, **kwargs: Any) -> tuple[Run, bool]:
-            made = await create(*args, **kwargs)
+        async def noted(scope: RunScope, spec: RunSpec) -> tuple[Run, bool]:
+            made = await create(scope, spec)
             created.set()
             return made
 
@@ -1580,8 +1586,13 @@ async def test_a_delegated_turn_that_times_out_as_its_run_succeeds_keeps_the_ans
         assert isinstance(h.turns, TurnDelegate)
         waited = h.turns._finished
 
-        async def crossed(*args: Any, **kwargs: Any) -> Any:
-            detail = await waited(*args, **kwargs)
+        async def crossed(
+            scope: RunScope,
+            run: UUID,
+            timeout_s: int,
+            guidance: Callable[[], Awaitable[Sequence[RunSteer]]] | None,
+        ) -> RunDetail:
+            detail = await waited(scope, run, timeout_s, guidance)
             # NOTE: the runner succeeds after the turn stopped waiting, before it cancels
             claimed = (await h.claim(executor)).json()
             await h.report(

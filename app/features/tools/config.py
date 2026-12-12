@@ -1,9 +1,9 @@
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from functools import reduce
-from operator import or_
+from operator import getitem, or_
 from types import GenericAlias
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeForm, cast
 
 from pydantic import (
     BaseModel,
@@ -103,25 +103,36 @@ def _describe_tools(config: HuginnConfig) -> list[str]:
     return [f'tools: {entries or "none"}']
 
 
-def _tagged(kind: str, model: Any) -> Any:
-    return Annotated[model, Tag(kind)]
+def _tagged(kind: str, model: type[BaseModel]) -> TypeForm[BaseModel]:
+    return cast(TypeForm[BaseModel], getitem(Annotated, (model, Tag(kind))))
 
 
-def _tool_config_element(configs: dict[str, type[BaseModel] | None]) -> Any:
+def _tool_config_element(
+    configs: dict[str, type[BaseModel] | None],
+) -> TypeForm[BaseModel]:
     # NOTE: the parse model is built from the registry
     if not configs:
         return ToolConfig
 
-    union = reduce(
-        or_,
-        (_tagged(kind, model or ToolConfig) for kind, model in configs.items()),
+    models = tuple(
+        _tagged(kind, model or ToolConfig) for kind, model in configs.items()
     )
-    return _discriminated(union)
+    return _discriminated(models)
 
 
-def _discriminated(union: Any) -> Any:
-    # NOTE: through a parameter, so ty takes the runtime union as a value, not a type alias
-    return Annotated[union, Discriminator(_tool_kind)]
+def _discriminated(models: tuple[TypeForm[BaseModel], ...]) -> TypeForm[BaseModel]:
+    # NOTE: ty rejects variables in Annotated type expressions, so subscribe through getitem.
+    union = reduce(
+        cast(
+            Callable[[TypeForm[BaseModel], TypeForm[BaseModel]], TypeForm[BaseModel]],
+            or_,
+        ),
+        models,
+    )
+    return cast(
+        TypeForm[BaseModel],
+        getitem(Annotated, (union, Discriminator(_tool_kind))),
+    )
 
 
 def _tool_kind(value: object) -> str | None:
@@ -132,7 +143,7 @@ def _tool_kind(value: object) -> str | None:
             return None
 
 
-def _type_problem(annotation: Any, value: JsonValue) -> str | None:
+def _type_problem(annotation: TypeForm[object], value: JsonValue) -> str | None:
     try:
         TypeAdapter(annotation).validate_python(value)
     except ValidationError as error:

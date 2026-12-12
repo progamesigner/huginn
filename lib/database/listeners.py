@@ -1,16 +1,17 @@
 import asyncio
 from contextlib import suppress
-from typing import Any
+
+from asyncpg import Connection
 
 
 class Listener:
     """Collects the payloads PostgreSQL delivers with NOTIFY on one channel."""
 
-    connection: Any
+    connection: Connection
     event: asyncio.Event
     payloads: list[str]
 
-    def __init__(self, connection: Any) -> None:
+    def __init__(self, connection: Connection) -> None:
         self.connection = connection
         self.event = asyncio.Event()
         self.payloads = []

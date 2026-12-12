@@ -1,9 +1,9 @@
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from functools import reduce
-from operator import or_
+from operator import getitem, or_
 from types import GenericAlias
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, TypeForm, cast
 
 from pydantic import (
     BaseModel,
@@ -63,17 +63,29 @@ class ChannelConfigList(RootModel[dict[str, ChannelConfig]]):
     pass
 
 
-def _channel_config_element(configs: dict[str, type[BaseModel]]) -> Any:
+def _channel_config_element(
+    configs: dict[str, type[BaseModel]],
+) -> TypeForm[BaseModel]:
     if not configs:
         return ChannelConfig
 
-    union = reduce(or_, (_tagged(kind, model) for kind, model in configs.items()))
-    return _discriminated(union)
+    models = tuple(_tagged(kind, model) for kind, model in configs.items())
+    return _discriminated(models)
 
 
-def _discriminated(union: Any) -> Any:
-    # NOTE: through a parameter, so ty takes the runtime union as a value, not a type alias
-    return Annotated[union, Discriminator(_channel_kind)]
+def _discriminated(models: tuple[TypeForm[BaseModel], ...]) -> TypeForm[BaseModel]:
+    # NOTE: ty rejects variables in Annotated type expressions, so subscribe through getitem.
+    union = reduce(
+        cast(
+            Callable[[TypeForm[BaseModel], TypeForm[BaseModel]], TypeForm[BaseModel]],
+            or_,
+        ),
+        models,
+    )
+    return cast(
+        TypeForm[BaseModel],
+        getitem(Annotated, (union, Discriminator(_channel_kind))),
+    )
 
 
 def _channel_kind(value: object) -> str | None:
@@ -143,8 +155,8 @@ def routing_policy(channel: ChannelConfig) -> RoutingPolicy:
     )
 
 
-def _tagged(kind: str, model: Any) -> Any:
-    return Annotated[model, Tag(kind)]
+def _tagged(kind: str, model: type[BaseModel]) -> TypeForm[BaseModel]:
+    return cast(TypeForm[BaseModel], getitem(Annotated, (model, Tag(kind))))
 
 
 def _validate_agent_reference(
