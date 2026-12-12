@@ -8,48 +8,20 @@ on:
 permissions: {}
 
 jobs:
-  verify:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        fetch-depth: 0
-    - env:
-        TAG: ${{ github.ref_name }}
-      run: |
-        if [[ ! $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-          echo "::error::tag $TAG is not vMAJOR.MINOR.PATCH"
-          exit 1
-        fi
-        VERSION=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')
-        if [[ ${TAG#v} != "$VERSION" ]]; then
-          echo "::error::tag $TAG does not match pyproject.toml version $VERSION"
-          exit 1
-        fi
-        if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-          echo "::error::tag $TAG points at a commit that is not on main"
-          exit 1
-        fi
-
-  checks:
-    needs: verify
-    permissions:
-      contents: read
-    uses: ./.github/workflows/checks.yaml
-
   release:
-    needs: checks
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+    - run: python3 tools/release/verify.py "$GITHUB_REF_NAME"
+    - run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
     - env:
-        GH_REPO: ${{ github.repository }}
         GH_TOKEN: ${{ github.token }}
-        TAG: ${{ github.ref_name }}
-      run: gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+        PRERELEASE: ${{ contains(github.ref_name, '-') }}
+      run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes --prerelease="$PRERELEASE"
 
   publish:
     needs: release
@@ -59,5 +31,3 @@ jobs:
       id-token: write
       packages: write
     uses: ./.github/workflows/publish.yaml
-    with:
-      tag: ${{ github.ref_name }}

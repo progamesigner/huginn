@@ -150,12 +150,16 @@ async def test_a_voice_note_reaches_telegram_as_a_voice_bubble(http: MockHTTP) -
     assert not audio.called
 
 
-def test_gemini_speech_uses_google_defaults_and_requires_opus() -> None:
-    import pytest
+def test_gemini_speech_uses_google_defaults_and_requires_opus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from pydantic import ValidationError
 
+    from app.features.tools.speech import config as speech_config
     from app.features.tools.speech.config import SpeechToolConfig
 
+    # NOTE: the image build checks the ffmpeg it ships, so this test needs none
+    monkeypatch.setattr(speech_config, 'opus_encoder', lambda: 'ffmpeg')
     config = SpeechToolConfig(
         kind='speech',
         vendor='gemini',

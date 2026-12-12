@@ -59,14 +59,23 @@ async def test_synthesize_reports_a_refusal_with_the_vendors_reason(
         await make_client(http).synthesize('hello', 'nobody', 'opus')
 
 
-async def test_gemini_speech_converts_raw_pcm_into_opus(http: MockHTTP) -> None:
-    import shutil
+async def test_gemini_speech_converts_raw_pcm_into_opus(
+    http: MockHTTP,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from base64 import b64encode
 
+    from app.exts.speech import gemini
     from app.exts.speech.gemini import GeminiSpeechClient
 
-    if shutil.which('ffmpeg') is None:
-        pytest.skip('ffmpeg is not installed')
+    encoded_pcm = list[tuple[bytes, int]]()
+
+    async def encode_opus(data: bytes, *, sample_rate: int = 24000) -> bytes:
+        encoded_pcm.append((data, sample_rate))
+        return _OGG
+
+    # NOTE: the image build encodes with the ffmpeg it ships, so this test needs none
+    monkeypatch.setattr(gemini, 'encode_opus', encode_opus)
     route = http.post('https://speech.example/v1beta/models/test:generateContent').mock(
         return_value=httpx2.Response(
             200,
@@ -95,9 +104,8 @@ async def test_gemini_speech_converts_raw_pcm_into_opus(http: MockHTTP) -> None:
         'https://speech.example',
         'test',
     )
-    encoded = await client.synthesize('Hello', 'Kore', 'opus')
-    assert encoded.startswith(b'OggS')
-    assert b'OpusHead' in encoded
+    assert await client.synthesize('Hello', 'Kore', 'opus') == _OGG
+    assert encoded_pcm == [(b'\0\0' * 2400, 24000)]
     body = json.loads(route.calls.last.request.content)
     assert (
         body['generationConfig']['speechConfig']['voiceConfig']['prebuiltVoiceConfig'][

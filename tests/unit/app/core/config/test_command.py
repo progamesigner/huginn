@@ -1,10 +1,14 @@
 import json
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import override
 
 import pytest
 from typer.testing import CliRunner, Result
 
 from app.core.application import App
+from app.core.config.loader import load_config
+from app.core.config.registry import SectionRegistry
 from app.core.providers.bootstrap import BootstrapProvider
 from app.core.settings import HuginnSettings
 from app.providers import HuginnCommandProvider, HuginnProvider
@@ -120,3 +124,32 @@ def test_schema_prints_json_schema() -> None:
 
     assert result.exit_code == 0
     assert 'agents' in json.loads(result.output)['properties']
+
+
+class _AnyEnvironment(Mapping[str, str]):
+    """Every variable set, to a value that passes for a token and a URL alike."""
+
+    @override
+    def __getitem__(self, name: str) -> str:
+        return 'https://placeholder.test'
+
+    @override
+    def __iter__(self) -> Iterator[str]:
+        return iter(())
+
+    @override
+    def __len__(self) -> int:
+        return 0
+
+
+def test_the_example_config_is_valid() -> None:
+    container = App().build(
+        BootstrapProvider(),
+        HuginnProvider(),
+        HuginnCommandProvider(),
+    )
+    example = Path(__file__).resolve().parents[5] / 'huginn.example.yaml'
+
+    config = load_config(example, container.resolve(SectionRegistry), _AnyEnvironment())
+
+    assert 'agents' in config.sections
