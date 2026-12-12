@@ -136,6 +136,7 @@ class InboundMessage(BaseModel):
     reply_to: str | None = None
     reply_text: str | None = None
     callback_query_id: str | None = None
+    decision_label: str | None = None
 
 
 class ChannelMessageHandlerContract(ABC):

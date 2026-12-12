@@ -11,6 +11,7 @@ from lib.http import HTTPClientContract
 
 from .exceptions import MediaTooLargeError, MediaUnavailableError
 from .types import (
+    DECISION_DONE,
     MESSAGE,
     WEBHOOK,
     BotCommand,
@@ -340,10 +341,11 @@ class TelegramClient:
             bool,
         )
 
-    async def remove_inline_keyboard(
+    async def mark_decision(
         self,
         chat_id: int | str,
         message_id: int | str,
+        label: str,
     ) -> None:
         await self._request(
             self.base_url,
@@ -351,7 +353,11 @@ class TelegramClient:
             {
                 'chat_id': chat_id,
                 'message_id': message_id,
-                'reply_markup': {'inline_keyboard': []},
+                'reply_markup': {
+                    'inline_keyboard': [
+                        [{'text': f'✓ {label}', 'callback_data': DECISION_DONE}],
+                    ],
+                },
             },
             attempts=1,
         )

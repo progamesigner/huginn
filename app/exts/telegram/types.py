@@ -129,6 +129,18 @@ class MessageEntity(TelegramValue):
     custom_emoji_id: Annotated[str | None, Field()] = None
 
 
+DECISION_DONE = 'huginn:chosen'
+
+
+class InlineKeyboardButton(TelegramValue):
+    text: str
+    callback_data: str | None = None
+
+
+class InlineKeyboardMarkup(TelegramValue):
+    inline_keyboard: tuple[tuple[InlineKeyboardButton, ...], ...] = ()
+
+
 class Message(TelegramValue):
     message_id: Annotated[int, Field()]
     date: Annotated[int, Field()]
@@ -142,6 +154,7 @@ class Message(TelegramValue):
     voice: Annotated[Voice | None, Field()] = None
     document: Annotated[Document | None, Field()] = None
     reply_to_message: Annotated[Message | None, Field()] = None
+    reply_markup: InlineKeyboardMarkup | None = None
 
 
 Message.model_rebuild()

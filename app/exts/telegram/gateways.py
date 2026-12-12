@@ -440,13 +440,14 @@ class TelegramGateway(ChannelGatewayContract, ChannelMenuContract):
             finally:
                 if message.command is None and message.reply_to is not None:
                     try:
-                        await self.client.remove_inline_keyboard(
+                        await self.client.mark_decision(
                             message.chat,
                             message.reply_to,
+                            message.decision_label or message.text,
                         )
                     except Exception:
                         self.logger.warning(
-                            'Could not remove decision keyboard',
+                            'Could not mark the decision',
                             exc_info=True,
                         )
 
