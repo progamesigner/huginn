@@ -813,3 +813,17 @@ async def test_a_personal_command_resolves_the_sender_once() -> None:
         '/review draft',
         'and this',
     ]
+
+
+async def test_accepted_messages_are_acknowledged_before_ingest() -> None:
+    gateway = FakeGateway()
+    processor = make_processor(FakeTurns(), FakeIdentities(), gateway)
+    fetch = gateway.fetch
+
+    async def checked(attachment: InboundAttachment) -> bytes:
+        assert gateway.acknowledged == ['1', '2']
+        return await fetch(attachment)
+
+    gateway.fetch = checked
+    await processor.process(channel(), (inbound(1), inbound(2, attachments=(photo(),))))
+    assert gateway.acknowledged == ['1', '2']

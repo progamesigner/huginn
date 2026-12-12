@@ -450,6 +450,9 @@ class TelegramGateway(ChannelGatewayContract, ChannelMenuContract):
                             exc_info=True,
                         )
 
+        else:
+            await self.client.set_message_reaction(message.chat, message.id, '👀')
+
     @override
     async def fetch(self, attachment: InboundAttachment) -> bytes:
         return await self.client.fetch_file(

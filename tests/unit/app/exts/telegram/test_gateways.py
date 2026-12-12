@@ -753,14 +753,18 @@ def make_gateway(http: MockHTTP, clock: FakeClock) -> TelegramGateway:
     return TelegramGateway(make_client(http), clock, logger=make_logger())
 
 
-async def test_acknowledge_skips_ordinary_messages(http: MockHTTP) -> None:
+async def test_acknowledge_reacts_to_ordinary_messages(http: MockHTTP) -> None:
     route = http.post(f'{_BASE_URL}/setMessageReaction').mock(
         return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
     )
 
     await make_gateway(http, FakeClock()).acknowledge(make_message())
 
-    assert not route.called
+    assert json.loads(route.calls.last.request.content) == {
+        'chat_id': str(_CHAT_ID),
+        'message_id': '31',
+        'reaction': [{'type': 'emoji', 'emoji': '👀'}],
+    }
 
 
 async def test_acknowledge_answers_a_button_press_instead_of_reacting(

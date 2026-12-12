@@ -150,6 +150,17 @@ class TelegramTurnProcessor:
         if not said:
             return
 
+        for message in said:
+            if message.callback_query_id is None:
+                try:
+                    await gateway.acknowledge(message)
+                except Exception:
+                    self.logger.warning(
+                        'Could not acknowledge %s',
+                        message.id,
+                        exc_info=True,
+                    )
+
         reply = gateway.reply(said[-1])
         try:
             request = await self._request(channel, gateway, said, actors)
