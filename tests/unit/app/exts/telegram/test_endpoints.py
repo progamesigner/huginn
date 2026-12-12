@@ -384,3 +384,23 @@ def test_decision_press_replies_to_a_caption_in_a_private_chat() -> None:
     assert message.reply_to == '70'
     assert message.reply_text == 'Working on it.'
     assert message.command is None
+
+
+def test_decision_press_keeps_the_pressed_label() -> None:
+    update = json.loads(press('approve'))
+    update['callback_query']['message']['reply_markup'] = {
+        'inline_keyboard': [
+            [
+                {'text': '拒絕', 'callback_data': 'reject'},
+                {'text': '同意', 'callback_data': 'approve'},
+            ],
+        ],
+    }
+    message = _inbound('support', json.dumps(update).encode(), logger=make_logger())
+
+    assert message is not None
+    assert message.decision_label == '同意'
+
+
+def test_selected_decision_button_starts_no_turn() -> None:
+    assert _inbound('support', press('huginn:chosen'), logger=make_logger()) is None

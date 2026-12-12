@@ -15,7 +15,15 @@ from app.core.dependencies import Provide
 from lib.observability import Logger
 from lib.router import Depends, Header, Request, Response, Router
 
-from .types import MEDIA, WEBHOOK, CallbackQuery, Message, Update, select_photo
+from .types import (
+    DECISION_DONE,
+    MEDIA,
+    WEBHOOK,
+    CallbackQuery,
+    Message,
+    Update,
+    select_photo,
+)
 
 _KIND = 'telegram'
 _COMMAND_ENTITY = 'bot_command'
@@ -151,6 +159,8 @@ def _pressed(
     if message is None or not data:
         logger.info('Discarding telegram button press %s', update.update_id)
         return None
+    if data == DECISION_DONE:
+        return None
     command = (
         InboundCommand(name=name, args=args.strip())
         if data.startswith(_COMMAND_PREFIX) and name in _PRESSABLE
@@ -171,6 +181,17 @@ def _pressed(
         else None,
         user=str(query.from_.id),
         callback_query_id=query.id,
+        decision_label=next(
+            (
+                button.text
+                for row in message.reply_markup.inline_keyboard
+                for button in row
+                if button.callback_data == data
+            ),
+            data,
+        )
+        if message.reply_markup is not None
+        else data,
     )
 
 

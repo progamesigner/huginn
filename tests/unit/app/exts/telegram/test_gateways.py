@@ -1173,7 +1173,7 @@ async def test_a_private_reply_sends_its_text_as_a_message_before_a_file(
 
 
 @pytest.mark.parametrize('edit_fails', [False, True])
-async def test_decision_acknowledgement_removes_keyboard_best_effort(
+async def test_decision_acknowledgement_marks_the_choice_best_effort(
     http: MockHTTP,
     edit_fails: bool,
 ) -> None:
@@ -1192,6 +1192,7 @@ async def test_decision_acknowledgement_removes_keyboard_best_effort(
         update={
             'callback_query_id': 'q1',
             'reply_to': '31',
+            'decision_label': '同意',
         },
     )
 
@@ -1200,5 +1201,7 @@ async def test_decision_acknowledgement_removes_keyboard_best_effort(
     assert json.loads(edited.calls.last.request.content) == {
         'chat_id': str(_CHAT_ID),
         'message_id': '31',
-        'reply_markup': {'inline_keyboard': []},
+        'reply_markup': {
+            'inline_keyboard': [[{'text': '✓ 同意', 'callback_data': 'huginn:chosen'}]],
+        },
     }
