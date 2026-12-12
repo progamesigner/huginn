@@ -263,10 +263,17 @@ class TelegramTurnProcessor:
     ) -> None:
         try:
             await reply.abandon()
-            for message in messages:
-                await gateway.abandon(message)
         except Exception:
-            self.logger.exception('Could not report the failed turn')
+            self.logger.exception('Could not finish the partial reply')
+
+        for message in messages:
+            try:
+                await gateway.abandon(message)
+            except Exception:
+                self.logger.exception(
+                    'Could not report failure for message %s',
+                    message.id,
+                )
 
     async def _actor(
         self,

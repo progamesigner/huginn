@@ -641,8 +641,6 @@ async def test_a_failed_command_reports_on_its_own_message_and_nothing_else() ->
         (inbound(1, text='hello'), commanded(2, 'new')),
     )
 
-    # NOTE: the owner is mid-drain, so a command must not raise out of the round; the
-    # failed one wears the reaction and what was said still gets its answer
     assert gateway.abandoned == ['2']
     assert [prompt.text for prompt in turns.requests[0].prompts] == ['hello']
 
@@ -656,10 +654,30 @@ async def test_a_failed_round_reports_on_every_message_it_was_answering() -> Non
         (inbound(1), inbound(2)),
     )
 
-    # NOTE: the reply annotates the draft it already sent; the reaction tells each
-    # message of the round that its answer is not coming
     assert gateway.replies[0].abandoned
     assert gateway.abandoned == ['1', '2']
+
+
+async def test_a_failed_draft_does_not_suppress_the_failure_reply() -> None:
+    class BrokenReply(RecordingReply):
+        @override
+        async def abandon(self) -> None:
+            raise RuntimeError('edit refused')
+
+    class BrokenGateway(FakeGateway):
+        @override
+        def reply(self, message: InboundMessage) -> ChannelReplyContract:
+            return BrokenReply()
+
+    gateway = BrokenGateway()
+    turns = FakeTurns(error=RuntimeError('llm stream died'))
+
+    await make_processor(turns, FakeIdentities(), gateway).process(
+        channel(),
+        (inbound(1),),
+    )
+
+    assert gateway.abandoned == ['1']
 
 
 async def test_a_failed_round_does_not_escape_the_processor() -> None:
@@ -690,15 +708,19 @@ async def test_a_failed_report_leaves_the_round_finished() -> None:
     class RefusingGateway(FakeGateway):
         @override
         async def abandon(self, message: InboundMessage) -> None:
-            raise RuntimeError('reaction refused')
+            self.abandoned.append(message.id)
+            raise RuntimeError('reply refused')
 
+    gateway = RefusingGateway()
     processor = make_processor(
         FakeTurns(error=RuntimeError('llm stream died')),
         FakeIdentities(),
-        RefusingGateway(),
+        gateway,
     )
 
-    await processor.process(channel(), (inbound(1),))
+    await processor.process(channel(), (inbound(1), inbound(2)))
+
+    assert gateway.abandoned == ['1', '2']
 
 
 class FakeScopedCommands(ScopedCommandsServiceContract):

@@ -105,17 +105,18 @@ def make_handler(
     )
 
 
-def reactions(route: Route) -> list[str]:
-    return [
-        json.loads(call.request.content)['reaction'][0]['emoji'] for call in route.calls
-    ]
-
-
-def mock_reactions(http: MockHTTP, status: int = 200) -> Route:
-    return http.post(f'{_BASE_URL}/setMessageReaction').mock(
+def mock_report(http: MockHTTP, status: int = 200) -> Route:
+    return http.post(f'{_BASE_URL}/sendMessage').mock(
         return_value=httpx2.Response(
             status,
-            json={'ok': status == 200, 'result': True},
+            json={
+                'ok': status == 200,
+                'result': {
+                    'message_id': 8,
+                    'date': 1721600000,
+                    'chat': {'id': 4242, 'type': 'private'},
+                },
+            },
         ),
     )
 
@@ -134,36 +135,36 @@ async def run_turn(
 async def test_a_completed_turn_does_not_add_a_reaction(
     http: MockHTTP,
 ) -> None:
-    route = mock_reactions(http)
+    route = http.post(f'{_BASE_URL}/setMessageReaction')
     actor = FakeActor()
     supervisor = TaskSupervisor(logger=make_logger())
 
     await run_turn(make_handler(http, actor, supervisor), supervisor)
 
     assert actor.calls == ['7']
-    assert reactions(route) == []
+    assert not route.called
 
 
-async def test_a_crashed_turn_adds_only_the_failure_reaction(
-    http: MockHTTP,
-) -> None:
-    # NOTE: the runner is not wired yet, so every user-facing failure the plan names --
-    # the LLM dying mid-stream, an edit rejected by telegram, every tool failing --
-    # arrives here as an exception out of the turn, which is what this drives
-    route = mock_reactions(http)
+async def test_a_crashed_turn_replies_once_without_reacting(http: MockHTTP) -> None:
+    reactions = http.post(f'{_BASE_URL}/setMessageReaction')
+    report = mock_report(http)
     actor = FakeActor(error=RuntimeError('llm stream died'))
     supervisor = TaskSupervisor(logger=make_logger())
 
     await run_turn(make_handler(http, actor, supervisor), supervisor)
 
-    assert reactions(route) == ['\N{SHOCKED FACE WITH EXPLODING HEAD}']
+    assert not reactions.called
+    assert report.call_count == 1
+    body = json.loads(report.calls.last.request.content)
+    assert body['reply_parameters'] == {'message_id': 7}
+    assert 'llm stream died' not in body['text']
 
 
 async def test_a_crashed_turn_is_reported_in_the_log(
     http: MockHTTP,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    mock_reactions(http)
+    mock_report(http)
     actor = FakeActor(error=RuntimeError('llm stream died'))
     supervisor = TaskSupervisor(logger=make_logger())
     handler = make_handler(http, actor, supervisor)
@@ -194,7 +195,7 @@ async def test_a_failed_report_leaves_nothing_for_the_supervisor_to_catch(
     http: MockHTTP,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    route = mock_reactions(http, status=400)
+    route = mock_report(http, status=400)
     actor = FakeActor(error=RuntimeError('llm stream died'))
     supervisor = TaskSupervisor(logger=make_logger())
     handler = make_handler(http, actor, supervisor)
@@ -211,7 +212,6 @@ async def test_a_failed_report_leaves_nothing_for_the_supervisor_to_catch(
 
 
 async def test_each_turn_runs_under_its_own_turn_id(http: MockHTTP) -> None:
-    mock_reactions(http)
     actor = FakeActor()
     supervisor = TaskSupervisor(logger=make_logger())
     handler = make_handler(http, actor, supervisor)

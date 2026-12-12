@@ -28,9 +28,6 @@ _LIMIT = 4096
 # NOTE: the refresh runs on wall-clock time inside a background task, so these tests turn
 # it down instead of waiting out the vendor's interval
 _TYPING_INTERVAL = timedelta(seconds=0.01)
-_FAIL_TAIL = (
-    '\n\nSomething went wrong before I could finish this reply. Please ask again.'
-)
 
 
 def make_client(http: MockHTTP) -> TelegramClient:
@@ -578,7 +575,7 @@ async def test_a_rollover_does_not_report_itself_as_the_first_draft(
     assert len(drafts) == 1
 
 
-async def test_abandon_annotates_the_draft_it_already_sent(http: MockHTTP) -> None:
+async def test_abandon_does_not_repeat_the_failure_notice(http: MockHTTP) -> None:
     send = http.post(f'{_BASE_URL}/sendMessage').mock(return_value=message(7))
     edit = http.post(f'{_BASE_URL}/editMessageText').mock(return_value=message(7))
     streamer = make_reply(http, FakeClock())
@@ -587,13 +584,11 @@ async def test_abandon_annotates_the_draft_it_already_sent(http: MockHTTP) -> No
     await written(streamer, send, 1)
     await streamer.abandon()
 
-    written_ = texts(edit)
-    assert len(written_) == 1
-    assert written_[0].startswith('Half an ans')
-    assert 'ask again' in written_[0]
+    assert not edit.called
+    assert texts(send) == ['Half an ans']
 
 
-async def test_abandon_still_annotates_after_the_writer_failed(http: MockHTTP) -> None:
+async def test_abandon_preserves_text_after_the_writer_failed(http: MockHTTP) -> None:
     send = http.post(f'{_BASE_URL}/sendMessage').mock(return_value=message(7))
     edit = http.post(f'{_BASE_URL}/editMessageText').mock(
         responses=[httpx2.Response(403, json={'ok': False}), message(7)],
@@ -610,7 +605,7 @@ async def test_abandon_still_annotates_after_the_writer_failed(http: MockHTTP) -
     await written(streamer, edit, 1)
     await streamer.abandon()
 
-    assert texts(edit)[-1] == f'Half an ans{_FAIL_TAIL}'
+    assert texts(edit)[-1] == 'Half an ans'
 
 
 async def test_an_unfinished_turn_is_annotated_with_why_it_stopped(
@@ -782,23 +777,16 @@ async def test_acknowledge_answers_a_button_press_instead_of_reacting(
     assert not reacted.called
 
 
-async def test_abandon_marks_the_failed_message(
-    http: MockHTTP,
-) -> None:
-    route = http.post(f'{_BASE_URL}/setMessageReaction').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
-    )
-    gateway = make_gateway(http, FakeClock())
+async def test_abandon_replies_to_the_failed_message(http: MockHTTP) -> None:
+    send = http.post(f'{_BASE_URL}/sendMessage').mock(return_value=message(7))
 
-    await gateway.acknowledge(make_message())
-    await gateway.abandon(make_message())
+    await make_gateway(http, FakeClock()).abandon(make_message())
 
-    assert json.loads(route.calls.last.request.content) == {
+    assert send.call_count == 1
+    assert json.loads(send.calls.last.request.content) == {
         'chat_id': str(_CHAT_ID),
-        'message_id': '31',
-        'reaction': [
-            {'type': 'emoji', 'emoji': '\N{SHOCKED FACE WITH EXPLODING HEAD}'},
-        ],
+        'text': 'I could not finish processing this message. Please try again.',
+        'reply_parameters': {'message_id': 31},
     }
 
 
@@ -1153,9 +1141,7 @@ async def test_an_abandoned_private_reply_keeps_what_it_previewed(
     await written(streamer, draft, 1)
     await streamer.abandon()
 
-    (kept,) = texts(send)
-    assert kept.startswith('Half an ans')
-    assert 'ask again' in kept
+    assert texts(send) == ['Half an ans']
 
 
 async def test_a_private_reply_sends_its_text_as_a_message_before_a_file(

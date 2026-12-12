@@ -36,10 +36,7 @@ from .types import (
     utf16_offsets,
 )
 
-_FAIL_EMOJI = '🤯'
-_FAIL_NOTE = (
-    '\n\nSomething went wrong before I could finish this reply. Please ask again.'
-)
+_FAIL_NOTE = 'I could not finish processing this message. Please try again.'
 _UNSENT_NOTE = 'I made {name} but could not send it ({reason}).\n\n'
 _ENDING_NOTES = {
     'timeout': '\n\nI ran out of time before finishing this. Ask me to continue.',
@@ -171,13 +168,8 @@ class TelegramReply(ChannelReplyContract):
                 exc_info=True,
             )
 
-        # NOTE: with nothing out or owed there is nothing to annotate, and the reaction
-        # on the incoming message already carries the whole signal
-        if not self.pending:
-            return
-
-        self.pending += _FAIL_NOTE
-        await self._flush(final=True)
+        if self.pending:
+            await self._flush(final=True)
 
     @override
     async def finish(self) -> None:
@@ -461,7 +453,11 @@ class TelegramGateway(ChannelGatewayContract, ChannelMenuContract):
 
     @override
     async def abandon(self, message: InboundMessage) -> None:
-        await self.client.set_message_reaction(message.chat, message.id, _FAIL_EMOJI)
+        await self.client.send_message(
+            message.chat,
+            _FAIL_NOTE,
+            reply_to_message_id=message.id,
+        )
 
     @override
     async def acknowledge(self, message: InboundMessage) -> None:
