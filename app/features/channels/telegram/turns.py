@@ -152,6 +152,7 @@ class TelegramTurnProcessor:
 
         reply = gateway.reply(said[-1])
         try:
+            await reply.start()
             request = await self._request(channel, gateway, said, actors)
             if not request.prompts:
                 await self._decline(reply, said)

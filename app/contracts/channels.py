@@ -149,6 +149,11 @@ class ChannelMessageHandlerContract(ABC):
 
 class ChannelReplyContract(ABC):
     @abstractmethod
+    async def start(self) -> None:
+        """The channel accepted the turn, before preparing its input."""
+        ...
+
+    @abstractmethod
     async def abandon(self) -> None: ...
 
     @abstractmethod

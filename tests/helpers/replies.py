@@ -30,6 +30,10 @@ class RecordingReply(ChannelReplyContract):
         self.tools = []
 
     @override
+    async def start(self) -> None:
+        pass
+
+    @override
     async def abandon(self) -> None:
         self.abandoned = True
 

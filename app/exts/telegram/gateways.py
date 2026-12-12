@@ -190,9 +190,15 @@ class TelegramReply(ChannelReplyContract):
             self.pending += _UNSENT_NOTE.format(name=name, reason=reason)
 
     @override
+    async def start(self) -> None:
+        if self.typing is None:
+            self.typing = asyncio.create_task(self._keep_typing())
+            await asyncio.sleep(0)
+
+    @override
     async def on_routed(self, agent: str) -> None:
         self.logger.debug('Routed the turn to agent %s', agent)
-        self.typing = asyncio.create_task(self._keep_typing())
+        await self.start()
 
     # NOTE: only queues the text; the writer task talks to telegram, so a slow or
     # throttled request never holds up the model stream that feeds this

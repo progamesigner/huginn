@@ -14,6 +14,10 @@ class TriggerReply(ChannelReplyContract):
         self.fragments = list[str]()
 
     @override
+    async def start(self) -> None:
+        pass
+
+    @override
     async def abandon(self) -> None:
         pass
 

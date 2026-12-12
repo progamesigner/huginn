@@ -813,3 +813,24 @@ async def test_a_personal_command_resolves_the_sender_once() -> None:
         '/review draft',
         'and this',
     ]
+
+
+async def test_reply_starts_before_attachment_ingest() -> None:
+    gateway = FakeGateway()
+    processor = make_processor(FakeTurns(), FakeIdentities(), gateway)
+    started = False
+    reply = RecordingReply()
+
+    async def start() -> None:
+        nonlocal started
+        started = True
+
+    async def fetch(attachment: InboundAttachment) -> bytes:
+        assert started
+        return b'bytes'
+
+    reply.start = start
+    gateway.reply = lambda message: reply
+    gateway.fetch = fetch
+    await processor.process(channel(), (inbound(1, attachments=(photo(),)),))
+    assert started
