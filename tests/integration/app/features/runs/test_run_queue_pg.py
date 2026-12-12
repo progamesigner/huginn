@@ -430,7 +430,7 @@ async def test_every_way_a_run_ends_tells_its_chat(database_url: str) -> None:
         await h.claim(executor)
         await h.overdue(slow.id, deadline_at=func.now() - timedelta(seconds=1))
 
-        broken = await h.create(executor, 'broken', origin=origin)
+        await h.create(executor, 'broken', origin=origin)
         claimed = (await h.claim(executor)).json()
         await h.report(
             claimed['attempt']['id'],
@@ -450,7 +450,7 @@ async def test_every_way_a_run_ends_tells_its_chat(database_url: str) -> None:
         quiet = await h.create(executor, 'quiet', origin=origin)
         claimed = (await h.claim(executor)).json()
         await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
-        loud = await h.create(executor, 'loud', origin=origin, notify='finish')
+        await h.create(executor, 'loud', origin=origin, notify='finish')
         claimed = (await h.claim(executor)).json()
         await h.report(
             claimed['attempt']['id'],
@@ -476,11 +476,11 @@ async def test_every_way_a_run_ends_tells_its_chat(database_url: str) -> None:
         )
         assert await h.state(quiet.id) == ('succeeded', None, True)
         assert [text for *_, text in h.notes.sent] == [
-            f'Run lost ({lost.id}) failed: lease expired with no attempts left',
-            f'Run slow ({slow.id}) failed: attempt 1 ran past its 1800s timeout',
-            f'Run broken ({broken.id}) failed: no PROMPT.md',
-            f'Run stale ({stale.id}) failed: no runner claimed it before it expired',
-            f'Run loud ({loud.id}) finished: wrote the digest',
+            'Run lost failed: lease expired with no attempts left',
+            'Run slow failed: attempt 1 ran past its 1800s timeout',
+            'Run broken failed: no PROMPT.md',
+            'Run stale failed: no runner claimed it before it expired',
+            'Run loud finished: wrote the digest',
         ]
 
 
