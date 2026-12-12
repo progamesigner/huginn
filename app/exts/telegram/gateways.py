@@ -1,5 +1,4 @@
 import asyncio
-from bisect import bisect_right
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import timedelta
 from typing import Literal, override
@@ -29,11 +28,10 @@ from .types import (
     MESSAGE,
     TYPING,
     MessageEntity,
-    clip_entities,
     render,
     select_upload,
+    split,
     upload_limit,
-    utf16_offsets,
 )
 
 _FAIL_NOTE = 'I could not finish processing this message. Please try again.'
@@ -43,35 +41,6 @@ _ENDING_NOTES = {
     'exhausted': '\n\nI used up every step I get for one reply. Ask me to continue.',
     'cancelled': '\n\nStopped as asked.',
 }
-
-
-def _split(
-    text: str,
-    entities: Sequence[MessageEntity],
-    limit: int,
-) -> list[tuple[str, tuple[MessageEntity, ...]]]:
-    offsets = utf16_offsets(text)
-    chunks = []
-    start = 0
-    while offsets[-1] - offsets[start] > limit:
-        # NOTE: the floor only matters when one character is wider than the whole budget,
-        # which cannot happen at the vendor's limit but would otherwise spin forever
-        edge = max(bisect_right(offsets, offsets[start] + limit) - 1, start + 1)
-        window = text[start:edge]
-        cut = window.rfind('\n')
-        if cut <= 0:
-            cut = window.rfind(' ')
-
-        head = start + cut if cut > 0 else edge
-        chunks.append(
-            (text[start:head], clip_entities(entities, offsets[start], offsets[head])),
-        )
-        # NOTE: the whitespace a soft cut lands on belongs to neither message; a hard cut
-        # has none to drop, so it carries every character over
-        start = len(text) - len(text[head:].lstrip()) if cut > 0 else edge
-
-    chunks.append((text[start:], clip_entities(entities, offsets[start], offsets[-1])))
-    return chunks
 
 
 type Sleep = Callable[[float], Awaitable[None]]
@@ -251,7 +220,7 @@ class TelegramReply(ChannelReplyContract):
             self.pending += note
 
     async def _flush(self, *, final: bool) -> None:
-        chunks = _split(*render(self.pending), self.limit)
+        chunks = split(*render(self.pending), self.limit)
         for index, chunk in enumerate(chunks[:-1]):
             if index < self.sealed:
                 continue

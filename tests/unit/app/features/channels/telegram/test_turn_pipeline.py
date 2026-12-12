@@ -195,7 +195,7 @@ async def pipeline(
     http: MockHTTP,
     turns: TurnServiceContract,
 ) -> AsyncGenerator[httpx2.AsyncClient]:
-    for method in ('setMyCommands', 'deleteMyCommands'):
+    for method in ('setMyCommands', 'deleteMyCommands', 'sendMessageDraft'):
         http.post(f'{_BASE_URL}/{method}').mock(
             return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
         )

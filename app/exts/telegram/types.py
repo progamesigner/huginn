@@ -1,3 +1,4 @@
+from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
@@ -223,6 +224,35 @@ def render(markdown: str) -> tuple[str, tuple[MessageEntity, ...]]:
         )
         for entity in entities
     )
+
+
+def split(
+    text: str,
+    entities: Sequence[MessageEntity],
+    limit: int,
+) -> list[tuple[str, tuple[MessageEntity, ...]]]:
+    offsets = utf16_offsets(text)
+    chunks = []
+    start = 0
+    while offsets[-1] - offsets[start] > limit:
+        # NOTE: the floor only matters when one character is wider than the whole budget,
+        # which cannot happen at the vendor's limit but would otherwise spin forever
+        edge = max(bisect_right(offsets, offsets[start] + limit) - 1, start + 1)
+        window = text[start:edge]
+        cut = window.rfind('\n')
+        if cut <= 0:
+            cut = window.rfind(' ')
+
+        head = start + cut if cut > 0 else edge
+        chunks.append(
+            (text[start:head], clip_entities(entities, offsets[start], offsets[head])),
+        )
+        # NOTE: the whitespace a soft cut lands on belongs to neither message; a hard cut
+        # has none to drop, so it carries every character over
+        start = len(text) - len(text[head:].lstrip()) if cut > 0 else edge
+
+    chunks.append((text[start:], clip_entities(entities, offsets[start], offsets[-1])))
+    return chunks
 
 
 def select_photo(

@@ -592,3 +592,53 @@ def test_retry_after_ignores_errors_that_are_not_rate_limits() -> None:
     error = httpx2.HTTPStatusError('bad', request=request, response=response)
 
     assert retry_after(error) is None
+
+
+async def test_send_long_message_renders_markdown_as_entities(http: MockHTTP) -> None:
+    route = http.post(f'{_BASE_URL}/sendMessage').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
+    )
+
+    await make_client(http).send_long_message(123, '**done** with `x`')
+
+    assert json.loads(route.calls.last.request.content) == {
+        'chat_id': 123,
+        'text': 'done with x',
+        'entities': [
+            {'type': 'bold', 'offset': 0, 'length': 4},
+            {'type': 'code', 'offset': 10, 'length': 1},
+        ],
+    }
+
+
+async def test_send_long_message_sends_plain_text_when_telegram_rejects_the_entities(
+    http: MockHTTP,
+) -> None:
+    route = http.post(f'{_BASE_URL}/sendMessage').mock(
+        responses=[
+            httpx2.Response(400, json={'ok': False, 'description': 'bad entities'}),
+            httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
+        ],
+    )
+
+    await make_client(http).send_long_message(123, '**done**')
+
+    assert json.loads(route.calls.last.request.content) == {
+        'chat_id': 123,
+        'text': 'done',
+    }
+
+
+async def test_send_long_message_splits_at_the_limit_keeping_each_part_formatted(
+    http: MockHTTP,
+) -> None:
+    route = http.post(f'{_BASE_URL}/sendMessage').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
+    )
+    filler = 'a' * 4095
+
+    await make_client(http).send_long_message(123, f'{filler}\n\n**tail**')
+
+    payloads = [json.loads(call.request.content) for call in route.calls]
+    assert [payload['text'] for payload in payloads] == [filler, 'tail']
+    assert payloads[1]['entities'] == [{'type': 'bold', 'offset': 0, 'length': 4}]

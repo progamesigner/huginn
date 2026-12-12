@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Mapping, Sequence
+from functools import partial
 
 import httpx2
 from pydantic import JsonValue, SecretStr, TypeAdapter
@@ -20,7 +21,9 @@ from .types import (
     TelegramResponse,
     Upload,
     WebhookInfo,
+    render,
     select_upload,
+    split,
     upload_limit,
 )
 
@@ -240,13 +243,14 @@ class TelegramClient:
                     protect_content=protect_content,
                     reply_to_message_id=reply_to,
                 )
-        chunks = [text[start : start + limit] for start in range(0, len(text), limit)]
-        if not chunks:
+        if not text:
             return None
+        chunks = split(*render(text), limit)
         last = None
-        for index, chunk in enumerate(chunks):
+        for index, (chunk, entities) in enumerate(chunks):
             is_last = index == len(chunks) - 1
-            last = await self.send_message(
+            send = partial(
+                self.send_message,
                 chat_id,
                 chunk,
                 reply_markup=reply_markup if is_last else None,
@@ -254,6 +258,13 @@ class TelegramClient:
                 protect_content=protect_content,
                 reply_to_message_id=reply_to if index == 0 else None,
             )
+            try:
+                last = await send(entities)
+            except httpx2.HTTPStatusError as error:
+                # NOTE: telegram validates entities itself
+                if not entities or error.response.status_code != 400:
+                    raise
+                last = await send()
         return last
 
     # NOTE: a draft is an ephemeral preview that only private chats show; the reply
