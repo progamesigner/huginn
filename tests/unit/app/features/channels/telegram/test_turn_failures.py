@@ -131,7 +131,7 @@ async def run_turn(
     assert await supervisor.drain(_GRACE)
 
 
-async def test_a_completed_turn_keeps_only_the_reaction_it_started_with(
+async def test_a_completed_turn_does_not_add_a_reaction(
     http: MockHTTP,
 ) -> None:
     route = mock_reactions(http)
@@ -141,10 +141,10 @@ async def test_a_completed_turn_keeps_only_the_reaction_it_started_with(
     await run_turn(make_handler(http, actor, supervisor), supervisor)
 
     assert actor.calls == ['7']
-    assert reactions(route) == ['\N{EYES}']
+    assert reactions(route) == []
 
 
-async def test_a_crashed_turn_replaces_the_ack_with_the_failure_reaction(
+async def test_a_crashed_turn_adds_only_the_failure_reaction(
     http: MockHTTP,
 ) -> None:
     # NOTE: the runner is not wired yet, so every user-facing failure the plan names --
@@ -156,7 +156,7 @@ async def test_a_crashed_turn_replaces_the_ack_with_the_failure_reaction(
 
     await run_turn(make_handler(http, actor, supervisor), supervisor)
 
-    assert reactions(route) == ['\N{EYES}', '\N{SHOCKED FACE WITH EXPLODING HEAD}']
+    assert reactions(route) == ['\N{SHOCKED FACE WITH EXPLODING HEAD}']
 
 
 async def test_a_crashed_turn_is_reported_in_the_log(
@@ -177,13 +177,14 @@ async def test_a_crashed_turn_is_reported_in_the_log(
 async def test_a_failed_acknowledgement_does_not_cost_the_user_their_turn(
     http: MockHTTP,
 ) -> None:
-    # NOTE: acknowledge runs before the turn, so before this an unreachable telegram at
-    # that moment took the whole answer down with it
-    route = mock_reactions(http, status=400)
+    route = http.post(f'{_BASE_URL}/answerCallbackQuery').mock(
+        return_value=httpx2.Response(400, json={'ok': False, 'description': 'expired'}),
+    )
     actor = FakeActor()
     supervisor = TaskSupervisor(logger=make_logger())
-
-    await run_turn(make_handler(http, actor, supervisor), supervisor)
+    handler = make_handler(http, actor, supervisor)
+    await handler.handle(inbound().model_copy(update={'callback_query_id': 'q1'}))
+    assert await supervisor.drain(_GRACE)
 
     assert route.called
     assert actor.calls == ['7']
@@ -201,9 +202,7 @@ async def test_a_failed_report_leaves_nothing_for_the_supervisor_to_catch(
     with caplog.at_level('ERROR'):
         await run_turn(handler, supervisor)
 
-    # NOTE: both the ack and the report were refused, so the turn had nothing left to
-    # tell the user; it still must not resurface as an unhandled task failure
-    assert route.call_count == 2
+    assert route.call_count == 1
     assert not [
         record
         for record in caplog.records

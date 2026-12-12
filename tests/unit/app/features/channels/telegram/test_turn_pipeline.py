@@ -37,7 +37,6 @@ _HEADER = 'X-Telegram-Bot-Api-Secret-Token'
 _PATH = '/webhooks/telegram'
 _MILESTONES = (
     'Received telegram webhook',
-    'Acknowledged',
     'Sent the first draft',
     'Finished the reply',
 )
@@ -223,12 +222,9 @@ async def pipeline(
 async def test_a_webhook_message_reaches_the_agent_turn_and_answers_in_chat(
     http: MockHTTP,
 ) -> None:
-    # NOTE: everything between the webhook and the vendor is real here -- dedupe, ack,
+    # NOTE: everything between the webhook and the vendor is real here -- dedupe,
     # claim, the owner loop, the turn processor, routing policy and the streaming reply.
     # Only the model turn itself and the principal lookup are doubles.
-    http.post(f'{_BASE_URL}/setMessageReaction').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
-    )
     draft = http.post(f'{_BASE_URL}/sendMessageDraft').mock(
         return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
     )
@@ -275,9 +271,6 @@ async def test_a_webhook_message_reaches_the_agent_turn_and_answers_in_chat(
 async def test_a_photo_with_no_caption_reaches_the_turn_with_its_bytes(
     http: MockHTTP,
 ) -> None:
-    http.post(f'{_BASE_URL}/setMessageReaction').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
-    )
     http.post(f'{_BASE_URL}/sendMessage').mock(return_value=message(7))
     http.post(f'{_BASE_URL}/editMessageText').mock(return_value=message(7))
     http.post(f'{_BASE_URL}/sendChatAction').mock(
@@ -336,9 +329,6 @@ async def test_a_voice_note_with_no_transcription_configured_is_answered_anyway(
         answered.set()
         return message(7)
 
-    http.post(f'{_BASE_URL}/setMessageReaction').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
-    )
     sent = http.post(f'{_BASE_URL}/sendMessage').mock(side_effect=send)
     http.post(f'{_BASE_URL}/getFile').mock(
         return_value=httpx2.Response(
@@ -376,13 +366,10 @@ async def test_a_voice_note_with_no_transcription_configured_is_answered_anyway(
     }
 
 
-async def test_one_round_logs_the_four_milestones_in_order(
+async def test_one_round_logs_the_milestones_in_order(
     http: MockHTTP,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    http.post(f'{_BASE_URL}/setMessageReaction').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
-    )
     http.post(f'{_BASE_URL}/sendMessageDraft').mock(
         return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
     )
@@ -405,8 +392,6 @@ async def test_one_round_logs_the_four_milestones_in_order(
                 async with asyncio.timeout(1):
                     await turns.done.wait()
 
-    # NOTE: these four are what the staging runbook measures a round by, so the order
-    # they appear in is part of the contract, not an accident of where the calls sit
     assert [
         milestone
         for record in caplog.records

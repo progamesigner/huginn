@@ -117,7 +117,8 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
     ) -> None:
         gateway = self.gateway(channel)
         with bound_contextvars(turn_id=uuid4().hex):
-            await self._acknowledge(gateway, message, timer)
+            if message.callback_query_id is not None:
+                await self._acknowledge(gateway, message, timer)
             try:
                 await self.actor.handle(channel, message)
             except Exception:

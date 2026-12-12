@@ -36,9 +36,6 @@ from .types import (
     utf16_offsets,
 )
 
-# NOTE: telegram only accepts reactions from its own allowed set, and a bot holds one
-# reaction per message, so the failure replaces the ack rather than joining it
-_ACK_EMOJI = '👀'
 _FAIL_EMOJI = '🤯'
 _FAIL_NOTE = (
     '\n\nSomething went wrong before I could finish this reply. Please ask again.'
@@ -470,8 +467,6 @@ class TelegramGateway(ChannelGatewayContract, ChannelMenuContract):
     async def acknowledge(self, message: InboundMessage) -> None:
         if message.callback_query_id is not None:
             await self.client.answer_callback_query(message.callback_query_id)
-            return
-        await self.client.set_message_reaction(message.chat, message.id, _ACK_EMOJI)
 
     @override
     async def fetch(self, attachment: InboundAttachment) -> bytes:

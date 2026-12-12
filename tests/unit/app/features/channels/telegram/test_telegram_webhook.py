@@ -127,10 +127,6 @@ async def webhook_client(
     redis: MagicMock,
     actor: TelegramChatActor,
 ) -> AsyncGenerator[httpx2.AsyncClient]:
-    # NOTE: the ack reaches the real client; the gateway suite owns its payload
-    http.post(f'{_BASE_URL}/setMessageReaction').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
-    )
     application = build()
     with (
         application.use(HuginnConfig, config),

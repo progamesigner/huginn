@@ -752,20 +752,14 @@ def make_gateway(http: MockHTTP, clock: FakeClock) -> TelegramGateway:
     return TelegramGateway(make_client(http), clock, logger=make_logger())
 
 
-async def test_acknowledge_reacts_to_the_incoming_message(http: MockHTTP) -> None:
+async def test_acknowledge_skips_ordinary_messages(http: MockHTTP) -> None:
     route = http.post(f'{_BASE_URL}/setMessageReaction').mock(
         return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
     )
 
-    # NOTE: the contract carries the message id, so there is no longer an unparseable
-    # payload for the gateway to guard against; the adapter discards those at its edge
     await make_gateway(http, FakeClock()).acknowledge(make_message())
 
-    assert json.loads(route.calls.last.request.content) == {
-        'chat_id': str(_CHAT_ID),
-        'message_id': '31',
-        'reaction': [{'type': 'emoji', 'emoji': '\N{EYES}'}],
-    }
+    assert not route.called
 
 
 async def test_acknowledge_answers_a_button_press_instead_of_reacting(
@@ -788,7 +782,7 @@ async def test_acknowledge_answers_a_button_press_instead_of_reacting(
     assert not reacted.called
 
 
-async def test_abandon_replaces_the_ack_with_the_failure_reaction(
+async def test_abandon_marks_the_failed_message(
     http: MockHTTP,
 ) -> None:
     route = http.post(f'{_BASE_URL}/setMessageReaction').mock(
