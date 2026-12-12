@@ -617,6 +617,7 @@ agents:
     # that needs the runner's workspace.
     fallback:
       kind: api
+      provider: bifrost
       model: claude-sonnet-5
 ```
 
