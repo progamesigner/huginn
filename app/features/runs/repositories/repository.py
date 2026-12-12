@@ -820,7 +820,7 @@ class RunRepository:
                 AgentRunRecord.finished_at.is_(None),
             ),
         )
-        return [(run, channel) for run, channel in rows.tuples()]
+        return [(run, channel) for run, channel in rows]
 
     async def _sweep_local(self, now: datetime) -> list[AgentRunRecord]:
         """End the API runs whose process stopped before it could end them."""
@@ -907,6 +907,8 @@ class RunRepository:
                 AgentRunRecord.workspace_key == run.workspace_key,
                 AgentRunRecord.id != run.id,
                 AgentRunAttemptRecord.executor == executor,
+                # NOTE: a run's output is its last attempt's, so only that executor may resume it
+                AgentRunAttemptRecord.number == AgentRunRecord.attempt_count,
                 # NOTE: a failed or cut-off turn still left its work in the session
                 func.jsonb_typeof(type_coerce(AgentRunRecord.output, JSONB)['session'])
                 == 'string',

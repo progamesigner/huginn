@@ -568,7 +568,7 @@ v0.11.0 renamed `/v1/jobs` to `/v1/runs`, the `job` fields of its answers to `ru
 - `Idempotency-Key` on `POST /v1/runs` makes a retry return the first run with `200`. The same key with a different kind, executors or payload answers `409`. Keys are scoped to the caller.
 - `conversation` ties an HTTP run to one of the key's chat conversations, so the agents answering there can see and cancel it.
 - A run another caller cannot see answers `404`, not `403`.
-- Every run carries a `workspace_key` for the runner to pick a worktree, directory or container by. `session` `shared` (the default) gives every run of one conversation the key `conv:<conversation id>`; `isolated`, or a run with no `conversation`, gets its own `run:<run id>`. A run keeps its key across attempts. Runners claim one run per key at a time: the next run of a conversation waits in the queue until the attempt holding its workspace ends, while other keys go on. Huginn never touches the runner's files.
+- Every run carries a `workspace_key` for the runner to pick a worktree, directory or container by. `session` `shared` (the default) gives every run of one conversation the key `conv:<conversation id>`; `isolated`, or a run with no `conversation`, gets its own `run:<run id>`. Runs that the `runs` tool or a schedule queues are always isolated, so a long background run never holds up its chat's next turn. A run keeps its key across attempts. Runners claim one run per key at a time: the next run of a conversation waits in the queue until the attempt holding its workspace ends, while other keys go on. Huginn never touches the runner's files.
 
 ### What a runner does
 

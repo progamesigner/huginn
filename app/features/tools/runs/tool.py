@@ -178,6 +178,8 @@ class RunsTool(TypedTool[RunsParams]):
                 origin=(self.scope.channel or '', self.scope.chat),
                 origin_scope=self.origin,
                 notify=params.notify or self.config.notify,
+                # NOTE: work beside the chat gets its own workspace, so the chat's turns go on
+                session_mode='isolated',
             ),
         )
         return f'Queued run {run.id} ({run.kind}) for {executor}.'

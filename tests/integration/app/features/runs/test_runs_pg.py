@@ -566,6 +566,98 @@ async def test_a_delegated_turn_resumes_the_session_its_previous_turn_left(
         assert (await asyncio.wait_for(later, 10)).text == 'two'
 
 
+@pytest.mark.usefixtures('_migrated')
+async def test_a_handed_on_turn_leaves_its_session_to_the_executor_that_finished_it(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    first, second = _EXECUTORS[58], _EXECUTORS[59]
+    origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='w4')
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+
+        def turn(resume: bool) -> asyncio.Task[DelegatedTurn]:
+            return asyncio.create_task(
+                h.turns.run(
+                    origin,
+                    (first, second),
+                    'hello',
+                    instructions=None,
+                    resume=resume,
+                    timeout_s=60,
+                    claim_timeout_s=45,
+                ),
+            )
+
+        pending = turn(resume=False)
+        claimed = (await h.claim(first, wait=5)).json()
+        await live.fail(claimed, reason='rate_limited', retry_after=1)
+        handed = (await h.claim(second, wait=5)).json()
+        await h.report(
+            handed['attempt']['id'],
+            handed['token'],
+            status='succeeded',
+            output={'text': 'hi', 'session': 's-second'},
+        )
+        await asyncio.wait_for(pending, 10)
+
+        # NOTE: the first executor is back; it never reported a session in this chat
+        live.clock.instant += timedelta(seconds=5)
+        later = turn(resume=True)
+        again = (await h.claim(first, wait=5)).json()
+        await h.report(
+            again['attempt']['id'],
+            again['token'],
+            status='succeeded',
+            output={'text': 'ok'},
+        )
+        await asyncio.wait_for(later, 10)
+        assert again['run']['payload']['sessions'] == {first: None, second: 's-second'}
+        assert again['run']['payload']['session'] is None
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_background_run_leaves_its_chat_free_for_the_next_turn(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    executor = _EXECUTORS[57]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        scope = TurnScope(actor='u', agent='scout', channel='doraemon', chat='w5')
+        tool = build_runs(
+            h.service,
+            RunsToolConfig(kind='runs', executors=(executor,)),
+            scope,
+        )
+        await tool.run(RunsParams(action='create', kind='dev', prompt='long work'))
+        live.clock.instant += timedelta(seconds=1)
+        background = (await h.claim(executor)).json()
+        assert background['run']['workspace_key'] == f'run:{background["run"]["id"]}'
+
+        # NOTE: the person writes again while the background run still works
+        origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='w5')
+        turn = asyncio.create_task(
+            h.turns.run(
+                origin,
+                (executor,),
+                'are you there?',
+                instructions=None,
+                resume=True,
+                timeout_s=60,
+                claim_timeout_s=45,
+            ),
+        )
+        claimed = (await h.claim(executor, wait=5)).json()
+        await h.report(
+            claimed['attempt']['id'],
+            claimed['token'],
+            status='succeeded',
+            output={'text': 'here'},
+        )
+        assert (await asyncio.wait_for(turn, 10)).text == 'here'
+
+
 async def _rest(h: Harness, executor: str) -> httpx2.Response:
     await h.create(executor)
     return await h.claim(executor)

@@ -205,6 +205,7 @@ class ScheduleService(ScheduleServiceContract):
                         origin=(channel, chat),
                         origin_scope=origin,
                         notify='finish',
+                        session_mode='isolated',
                         idempotency_key=f'schedule:{record.id}:{due_at.isoformat()}',
                     )
                     await runs.create(

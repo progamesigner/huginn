@@ -1108,6 +1108,7 @@ async def test_schedules_dispatch_runner_runs_native_turns_and_skip_missed(
         assert len(queued.runs) == 1
         assert queued.runs[0].origin_scope == created_run.origin_scope
         assert queued.runs[0].notify == 'finish'
+        assert queued.runs[0].workspace_key == f'run:{queued.runs[0].id}'
 
         # Missed run (2 hours late after next day's 09:00) is skipped, never re-run
         clock.current = datetime(2026, 12, 10, 3, 0, tzinfo=UTC)
