@@ -40,6 +40,15 @@ class IdentityAuditEvent(AppEntity):
     occurred_at: Annotated[datetime | None, Field()] = None
 
 
+class IdentityBinding(AppValue):
+    handle: Annotated[str, Field()]
+    service: Annotated[str, Field()]
+    scope_key: Annotated[str, Field()]
+    scope_value: Annotated[str, Field()]
+    is_exclusive: Annotated[bool, Field()]
+    approved_by: Annotated[str, Field()]
+
+
 class IdentityLinkInvite(AppEntity):
     id: Annotated[UUID, Field()]
     user_id: Annotated[UUID | None, Field()]

@@ -827,6 +827,17 @@ huginn identities list alice
 huginn identities unlink telegram primary 123456789
 ```
 
+Service bindings, such as the values that `binding.<service>.<key>` sources inject into tools, have their own commands. Each change is checked and written to the identity audit log:
+
+```sh
+huginn identities binding set alice gna identity 42 --approved-by operator
+huginn identities binding set alice gna team blue --shared --approved-by operator
+huginn identities binding list --user alice --service gna
+huginn identities binding remove alice gna identity --removed-by operator
+```
+
+Bindings are exclusive by default, which means no other user may hold the same value. `--shared` lets several users hold a value, but a shared binding cannot use a value that someone else holds exclusively. Service and key names use lowercase letters, digits, `_` and `-`. A value may use only the characters that turn-time binding accepts (letters, digits, `.`, `_`, `:` and `-`). A `muninn user` value must also be a valid memory scope and must not be another user's handle.
+
 ### Legacy registration cutover
 
 1. Apply all Huginn migrations and create the required canonical users.

@@ -5,7 +5,7 @@ from typing import Annotated
 
 from sqlalchemy.exc import IntegrityError
 
-from lib.command import Argument, Exit, Typer, echo, resolve
+from lib.command import Argument, Exit, Option, Typer, echo, resolve
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.temporal import ClockContract, parse_duration
@@ -13,10 +13,13 @@ from lib.temporal import ClockContract, parse_duration
 from .repositories import IdentityRepository
 from .services import IdentityLinkingService
 from .tokens import IdentityTokenCodec
+from .validation import validate_binding
 
 cli = Typer(no_args_is_help=True, help='Manage canonical users and identity links.')
 users = Typer(no_args_is_help=True, help='Manage canonical users.')
 cli.add_typer(users, name='user')
+bindings = Typer(no_args_is_help=True, help='Manage per-service identity bindings.')
+cli.add_typer(bindings, name='binding')
 
 
 def _ttl(value: str) -> timedelta:
@@ -227,4 +230,149 @@ def revoke_invite(
         _run(revoke)
     except ValueError as error:
         echo('Invalid invite UUID.', err=True)
+        raise Exit(1) from error
+
+
+@bindings.command('set')
+def set_binding(
+    user: Annotated[str, Argument(help='Canonical user handle.')],
+    service: Annotated[str, Argument(help='Service name, for example gna.')],
+    key: Annotated[str, Argument(help='Scope key within the service.')],
+    value: Annotated[str, Argument(help='Scope value the user is bound to.')],
+    approved_by: Annotated[str, Option('--approved-by', help='Approving operator.')],
+    exclusive: Annotated[
+        bool,
+        Option(
+            '--exclusive/--shared',
+            help='Exclusive values cannot be held by any other user.',
+        ),
+    ] = True,
+) -> None:
+    async def apply(repository: IdentityRepository) -> None:
+        validate_binding(service, key, value)
+        await repository.namespace_lock()
+        target = await repository.find_user(user)
+        if target is None:
+            raise LookupError('canonical user not found')
+        if service == 'muninn' and key == 'user':
+            # NOTE: an unbound user's memory scope falls back to their handle
+            owner = await repository.find_user(value)
+            if owner is not None and owner.id != target.id:
+                raise ValueError(f'{value!r} is the handle of another user')
+        for holder, held_exclusively in await repository.binding_holders(
+            service,
+            key,
+            value,
+        ):
+            if holder != target.id and (exclusive or held_exclusively):
+                raise ValueError(f'another user already holds {service}.{key}={value}')
+        previous = next(
+            (
+                binding.scope_value
+                for binding in await repository.bindings(target.id, service)
+                if binding.scope_key == key
+            ),
+            None,
+        )
+        await repository.set_binding(
+            target.id,
+            service,
+            key,
+            value,
+            is_exclusive=exclusive,
+            approved_by=approved_by,
+        )
+        await repository.record_audit(
+            'binding_set',
+            'operator',
+            service,
+            user_id=target.id,
+            metadata={
+                'scope_key': key,
+                'scope_value': value,
+                'previous_value': previous,
+                'is_exclusive': exclusive,
+                'approved_by': approved_by,
+            },
+        )
+        mode = 'exclusive' if exclusive else 'shared'
+        echo(f'Bound {target.handle} {service}.{key}={value} ({mode}).')
+
+    try:
+        _run(apply)
+    except LookupError as error:
+        echo(f'User {user!r} was not found.', err=True)
+        raise Exit(1) from error
+    except ValueError as error:
+        echo(str(error), err=True)
+        raise Exit(1) from error
+    except IntegrityError as error:
+        echo(f'{service}.{key}={value} conflicts with another binding.', err=True)
+        raise Exit(1) from error
+
+
+@bindings.command('list')
+def list_bindings(
+    user: Annotated[str | None, Option('--user', help='Only this user.')] = None,
+    service: Annotated[
+        str | None,
+        Option('--service', help='Only this service.'),
+    ] = None,
+) -> None:
+    async def show(repository: IdentityRepository) -> None:
+        account = None
+        if user is not None:
+            target = await repository.find_user(user)
+            if target is None:
+                raise LookupError('canonical user not found')
+            account = target.id
+        found = await repository.bindings(account, service)
+        if not found:
+            echo('No bindings.')
+            return
+        for binding in found:
+            mode = 'exclusive' if binding.is_exclusive else 'shared'
+            echo(
+                f'{binding.handle} {binding.service}.{binding.scope_key}='
+                f'{binding.scope_value} {mode} approved_by={binding.approved_by}',
+            )
+
+    try:
+        _run(show)
+    except LookupError as error:
+        echo(f'User {user!r} was not found.', err=True)
+        raise Exit(1) from error
+
+
+@bindings.command('remove')
+def remove_binding(
+    user: Annotated[str, Argument(help='Canonical user handle.')],
+    service: Annotated[str, Argument(help='Service name.')],
+    key: Annotated[str, Argument(help='Scope key within the service.')],
+    removed_by: Annotated[str, Option('--removed-by', help='Removing operator.')],
+) -> None:
+    async def remove(repository: IdentityRepository) -> None:
+        target = await repository.find_user(user)
+        if target is None:
+            raise LookupError('canonical user not found')
+        previous = await repository.remove_binding(target.id, service, key)
+        if previous is None:
+            raise LookupError('binding not found')
+        await repository.record_audit(
+            'binding_removed',
+            'operator',
+            service,
+            user_id=target.id,
+            metadata={
+                'scope_key': key,
+                'previous_value': previous,
+                'removed_by': removed_by,
+            },
+        )
+        echo(f'Removed {target.handle} {service}.{key} (was {previous}).')
+
+    try:
+        _run(remove)
+    except LookupError as error:
+        echo(f'No {service}.{key} binding found for {user!r}.', err=True)
         raise Exit(1) from error

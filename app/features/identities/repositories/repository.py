@@ -4,13 +4,14 @@ from typing import cast
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.features.identities.entities import (
     ExternalIdentity,
     IdentityAuditEvent,
+    IdentityBinding,
     IdentityLinkInvite,
     LinkedPrincipal,
     User,
@@ -195,6 +196,74 @@ class IdentityRepository:
         )
         await self.session.execute(stmt)
         await self.session.flush()
+
+    async def bindings(
+        self,
+        account_id: UUID | None = None,
+        service: str | None = None,
+    ) -> tuple[IdentityBinding, ...]:
+        query = select(UserRecord.handle, IdentityBindingRecord).join(
+            UserRecord,
+            UserRecord.id == IdentityBindingRecord.account_id,
+        )
+        if account_id is not None:
+            query = query.where(IdentityBindingRecord.account_id == account_id)
+        if service is not None:
+            query = query.where(IdentityBindingRecord.service == service)
+        rows = await self.session.execute(
+            query.order_by(
+                UserRecord.handle,
+                IdentityBindingRecord.service,
+                IdentityBindingRecord.scope_key,
+            ),
+        )
+        return tuple(
+            IdentityBinding(
+                handle=handle,
+                service=record.service,
+                scope_key=record.scope_key,
+                scope_value=record.scope_value,
+                is_exclusive=record.is_exclusive,
+                approved_by=record.approved_by,
+            )
+            for handle, record in rows.tuples()
+        )
+
+    async def binding_holders(
+        self,
+        service: str,
+        scope_key: str,
+        scope_value: str,
+    ) -> tuple[tuple[UUID, bool], ...]:
+        rows = await self.session.execute(
+            select(
+                IdentityBindingRecord.account_id,
+                IdentityBindingRecord.is_exclusive,
+            ).where(
+                IdentityBindingRecord.service == service,
+                IdentityBindingRecord.scope_key == scope_key,
+                IdentityBindingRecord.scope_value == scope_value,
+            ),
+        )
+        return tuple((account, exclusive) for account, exclusive in rows.tuples())
+
+    async def remove_binding(
+        self,
+        account_id: UUID,
+        service: str,
+        scope_key: str,
+    ) -> str | None:
+        removed = await self.session.scalar(
+            delete(IdentityBindingRecord)
+            .where(
+                IdentityBindingRecord.account_id == account_id,
+                IdentityBindingRecord.service == service,
+                IdentityBindingRecord.scope_key == scope_key,
+            )
+            .returning(IdentityBindingRecord.scope_value),
+        )
+        await self.session.flush()
+        return removed
 
     async def _invite_muninn_scope(self, invite_id: UUID) -> str | None:
         return (
