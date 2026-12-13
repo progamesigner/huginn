@@ -744,6 +744,14 @@ class TurnHandler(TurnServiceContract):
                         logger=self.logger,
                     )
                     extra = []
+                    if any(
+                        tool.name in {'reply_segment', 'present_options', 'ask_user'}
+                        for tool in tools.tools.values()
+                    ):
+                        extra.append(
+                            'Content sent by reply_segment, present_options, or ask_user is already visible. '
+                            'Do not repeat or summarize it in the final reply. An empty final reply is fine.',
+                        )
                     missing_hooks = []
                     for source in self.hooks.sources():
                         harvest = await source.collect(agent.config, scope)
@@ -976,6 +984,9 @@ def _turn_scope(
         memory_scope = None
         bindings = ()
     return TurnScope(
+        run_id=source.run
+        if isinstance((source := current_guidance()), RunGuidance)
+        else None,
         message_id=prompt.message_id,
         actor=prompt.actor,
         agent=agent,

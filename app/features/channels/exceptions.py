@@ -1,3 +1,4 @@
+from app.contracts.channels import ChannelError
 from app.core.config.exceptions import ConfigError
 
 
@@ -26,10 +27,6 @@ class DuplicateChannelSecretError(ConfigError):
 
 
 class IncompleteTranscriptionError(ConfigError):
-    pass
-
-
-class ChannelError(Exception):
     pass
 
 

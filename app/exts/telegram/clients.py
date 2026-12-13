@@ -7,6 +7,7 @@ from pydantic import JsonValue, SecretStr, TypeAdapter
 
 from app.contracts.channels import (
     ATTACHMENT_LIMITS,
+    DECISION_DONE,
     ActionButton,
     MessageOptions,
     ReplyArtifact,
@@ -17,7 +18,6 @@ from lib.http import HTTPClientContract
 from .exceptions import MediaTooLargeError, MediaUnavailableError, PartialMessageError
 from .rendering import render_message
 from .types import (
-    DECISION_DONE,
     MESSAGE,
     WEBHOOK,
     BotCommand,

@@ -129,9 +129,6 @@ class MessageEntity(TelegramValue):
     custom_emoji_id: Annotated[str | None, Field()] = None
 
 
-DECISION_DONE = 'huginn:chosen'
-
-
 class InlineKeyboardButton(TelegramValue):
     text: str
     callback_data: str | None = None

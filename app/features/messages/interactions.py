@@ -1,0 +1,144 @@
+import hashlib
+import json
+from typing import Annotated
+from uuid import UUID
+
+from pydantic import Field
+
+from app.contracts.auth import ApiClient
+from app.contracts.runs import RunOrigin
+from app.core.exceptions import InvalidRequestError
+from app.features.identities.contracts import IdentityResolutionServiceContract
+from app.features.identities.entities import LinkedPrincipal
+from app.features.interactions.contracts import InteractionServiceContract
+from app.features.interactions.entities import (
+    Interaction,
+    InteractionContent,
+    InteractionSpec,
+    ResponseInput,
+)
+from app.features.messages.identity import asserted
+from app.features.messages.push import _target
+from app.features.messages.push_store import PushStore
+from app.features.messages.schemas import PushedMessage, PushMessageRequest
+
+
+class CreateInteraction(InteractionContent):
+    channel: str | None = None
+    chat: str | None = None
+    account: Annotated[str | None, Field(min_length=1)] = None
+
+
+class InteractionHTTP:
+    def __init__(
+        self,
+        service: InteractionServiceContract,
+        identities: IdentityResolutionServiceContract,
+        store: PushStore,
+    ) -> None:
+        self.service = service
+        self.identities = identities
+        self.store = store
+
+    @staticmethod
+    def target(
+        client: ApiClient,
+        channel: str | None,
+        chat: str | None,
+        agent: str | None,
+    ) -> tuple[str, str]:
+        return _target(
+            PushMessageRequest(
+                text='interaction',
+                channel=channel,
+                chat=chat,
+                agent=agent,
+            ),
+            client,
+        )
+
+    async def create(
+        self,
+        body: CreateInteraction,
+        client: ApiClient,
+        key: str | None,
+    ) -> tuple[Interaction, bool]:
+        channel, chat = self.target(client, body.channel, body.chat, body.agent)
+        account = None
+        if body.account is not None:
+            user = await self.identities.find_by_handle(body.account)
+            if user is None:
+                raise InvalidRequestError('unknown account handle')
+            account = user.id
+        spec = InteractionSpec.model_validate(
+            {
+                **body.model_dump(exclude={'channel', 'chat', 'account'}),
+                'account': account,
+            },
+        )
+        namespace = f'interactions:{client.key}'
+        if key is not None:
+            fingerprint = hashlib.sha256(
+                json.dumps(
+                    body.model_dump(mode='json'),
+                    sort_keys=True,
+                    separators=(',', ':'),
+                ).encode(),
+            ).hexdigest()
+            receipt = await self.store.reserve(namespace, key, fingerprint)
+            if receipt is not None:
+                return await self.service.by_anchor(receipt.anchor_id), True
+        interaction, _sent = await self.service.create(channel, chat, spec)
+        if key is not None and interaction.anchor_id is not None:
+            await self.store.finish(
+                namespace,
+                key,
+                PushedMessage(
+                    anchor_id=interaction.anchor_id,
+                    channel=channel,
+                    chat=chat,
+                    external_message_id=interaction.external_message_id or '',
+                ),
+            )
+        return interaction, False
+
+    async def get(
+        self,
+        identifier: UUID,
+        client: ApiClient,
+        wait: float = 0,
+    ) -> Interaction:
+        interaction = await self.service.get(identifier)
+        self.target(client, interaction.channel, interaction.chat, interaction.agent)
+        return await self.service.get(identifier, wait) if wait else interaction
+
+    async def respond(
+        self,
+        identifier: UUID,
+        body: ResponseInput,
+        client: ApiClient,
+    ) -> Interaction:
+        interaction = await self.get(identifier, client)
+        principal = await self.identities.resolve('http', client.key, asserted(client))
+        account = principal.user_id if isinstance(principal, LinkedPrincipal) else None
+        resolved = await self.service.resolve(
+            identifier,
+            account,
+            body,
+            channel=interaction.channel,
+            chat=interaction.chat,
+        )
+        origin = None
+        if isinstance(principal, LinkedPrincipal) and interaction.agent is not None:
+            origin = RunOrigin(
+                agent=interaction.agent,
+                actor=principal.stable_key,
+                channel=interaction.channel,
+                chat=interaction.chat,
+                account=str(principal.user_id),
+                handle=principal.handle,
+                display_name=principal.display_name,
+                memory_scope=principal.memory_scope,
+                bindings=principal.bindings,
+            )
+        return await self.service.continue_turn(resolved, origin)

@@ -1,0 +1,68 @@
+from abc import ABC, abstractmethod
+from uuid import UUID
+
+from app.contracts.runs import RunOrigin
+
+from .entities import Interaction, InteractionSpec, ResponseInput
+
+
+class InteractionServiceContract(ABC):
+    @abstractmethod
+    async def create(
+        self,
+        channel: str,
+        chat: str,
+        spec: InteractionSpec,
+    ) -> tuple[Interaction, bool]: ...
+
+    @abstractmethod
+    async def get(self, identifier: UUID, wait: float = 0) -> Interaction: ...
+
+    @abstractmethod
+    async def by_anchor(self, anchor: UUID) -> Interaction: ...
+
+    @abstractmethod
+    async def pending(self, channel: str, chat: str) -> tuple[Interaction, ...]: ...
+
+    @abstractmethod
+    async def resolve(
+        self,
+        identifier: UUID,
+        account: UUID | None,
+        answer: ResponseInput,
+        *,
+        channel: str,
+        chat: str,
+        via: str = 'api',
+    ) -> Interaction: ...
+
+    @abstractmethod
+    async def consume(self, interaction: Interaction) -> Interaction: ...
+
+    @abstractmethod
+    async def continue_turn(
+        self,
+        interaction: Interaction,
+        origin: RunOrigin | None,
+    ) -> Interaction: ...
+
+    @abstractmethod
+    async def cancel(self, channel: str, chat: str) -> None: ...
+
+    @abstractmethod
+    async def sweep(self) -> None: ...
+
+    @abstractmethod
+    async def lock(self, interaction: Interaction, label: str) -> None: ...
+
+    @staticmethod
+    def numbered(interaction: Interaction) -> str:
+        return '\n'.join(
+            (
+                interaction.prompt,
+                *(
+                    f'{index + 1}. {choice.label}'
+                    for index, choice in enumerate(interaction.choices)
+                ),
+            ),
+        )

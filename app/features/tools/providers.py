@@ -7,6 +7,7 @@ from app.features.agents.providers import AgentProvider
 from app.features.blobs.config import BLOBS
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.blobs.providers import BlobProvider
+from app.features.interactions.providers import InteractionProvider
 from app.features.runs.providers import RunProvider
 from lib.container import ContainerContract, ProviderContract
 
@@ -37,6 +38,7 @@ class ToolRegistryProvider(ProviderContract):
 
 class ToolProvider(ProviderContract):
     dependencies = (
+        InteractionProvider,
         AgentProvider,
         BlobProvider,
         RunProvider,

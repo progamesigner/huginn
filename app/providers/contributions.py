@@ -51,6 +51,8 @@ from app.features.identities.contracts import (
     IdentityResolutionServiceContract,
 )
 from app.features.identities.providers import IdentityProvider
+from app.features.interactions.contracts import InteractionServiceContract
+from app.features.interactions.providers import InteractionProvider
 from app.features.mcp.config import MCP_SERVERS
 from app.features.mcp.providers import MCPProvider
 from app.features.mcp.sources import MCPToolSource
@@ -77,10 +79,16 @@ from app.features.tools.images.config import ImageToolConfig
 from app.features.tools.images.repositories import ImageRepository
 from app.features.tools.images.tool import ImageTool, build_images
 from app.features.tools.interactions.tool import (
+    AskUserTool,
+    AskUserToolConfig,
+    PresentOptionsTool,
+    PresentOptionsToolConfig,
     ReactTool,
     ReactToolConfig,
     ReplySegmentTool,
     ReplySegmentToolConfig,
+    build_ask_user,
+    build_present_options,
     build_react,
     build_reply_segment,
 )
@@ -217,6 +225,11 @@ class ChannelContributions(ProviderContract):
             lambda: container.resolve(ConversationServiceContract),
             lambda: container.resolve(CommandRegistry),
             lambda: container.resolve(IdentityManagementServiceContract),
+            interactions=lambda: (
+                container.resolve(InteractionServiceContract)
+                if container.bound(InteractionServiceContract)
+                else None
+            ),
         )
         for command in handlers.commands():
             container.contribute(Command, lambda _, command=command: command)
@@ -293,6 +306,7 @@ class ToolContributions(ProviderContract):
         BlobProvider,
         RunProvider,
         ToolProvider,
+        InteractionProvider,
         TriggerProvider,
     )
 
@@ -400,6 +414,30 @@ class ToolContributions(ProviderContract):
                 ReplySegmentToolConfig,
                 builder=lambda config, scope: build_reply_segment(
                     c.resolve(ChannelNotifierContract),
+                    config,
+                    scope,
+                ),
+            ),
+        )
+        container.contribute(
+            ToolKind,
+            lambda c: ToolKind(
+                PresentOptionsTool,
+                PresentOptionsToolConfig,
+                builder=lambda config, scope: build_present_options(
+                    c.resolve(InteractionServiceContract),
+                    config,
+                    scope,
+                ),
+            ),
+        )
+        container.contribute(
+            ToolKind,
+            lambda c: ToolKind(
+                AskUserTool,
+                AskUserToolConfig,
+                builder=lambda config, scope: build_ask_user(
+                    c.resolve(InteractionServiceContract),
                     config,
                     scope,
                 ),

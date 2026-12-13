@@ -190,7 +190,9 @@ async def test_reply_segment_and_react_tools_forward_to_notifier() -> None:
         ),
     )
     assert isinstance(raw, str)
-    assert json.loads(raw) == {'sent': True, 'external_message_id': '999'}
+    assert json.loads(raw)['sent']
+    assert json.loads(raw)['external_message_id'] == '999'
+    assert 'Do not repeat' in json.loads(raw)['instruction']
     assert len(notifier.sent) == 1
     assert notifier.sent[0][3] is not None
     assert notifier.sent[0][3].urgency == 'silent'
@@ -216,45 +218,22 @@ async def test_react_without_a_target_does_not_send_a_reaction() -> None:
     assert not notifier.reactions
 
 
-@pytest.mark.parametrize('value', ['', 'a' * 65, '好' * 22])
-async def test_reply_segment_rejects_invalid_decision_values(value: str) -> None:
+@pytest.mark.parametrize('value', ['', 'a' * 65, '好' * 22, 'yes'])
+async def test_reply_segment_rejects_decision_buttons(value: str) -> None:
+    from pydantic import ValidationError
+
     notifier = _StubNotifier()
     tool = ReplySegmentTool(
         notifier,
         TurnScope(actor='u', agent='assistant', channel='primary', chat='42'),
     )
-    result = await tool.invoke(
-        json.dumps(
-            {
-                'text': 'Choose',
-                'actions': [{'label': 'Yes', 'kind': 'decision', 'value': value}],
-            },
-        ),
-    )
-
-    assert isinstance(result, str)
-    assert '1-64 UTF-8 bytes' in result
+    with pytest.raises(ValidationError, match='present_options'):
+        await tool.invoke(
+            json.dumps(
+                {
+                    'text': 'Choose',
+                    'actions': [{'label': 'Yes', 'kind': 'decision', 'value': value}],
+                },
+            ),
+        )
     assert notifier.sent == []
-
-
-@pytest.mark.parametrize('value', ['a' * 64, '好' * 21, '好' * 21 + 'a'])
-async def test_reply_segment_accepts_decision_values_within_byte_limit(
-    value: str,
-) -> None:
-    notifier = _StubNotifier()
-    tool = ReplySegmentTool(
-        notifier,
-        TurnScope(actor='u', agent='assistant', channel='primary', chat='42'),
-    )
-    result = await tool.invoke(
-        json.dumps(
-            {
-                'text': 'Choose',
-                'actions': [{'label': 'Yes', 'kind': 'decision', 'value': value}],
-            },
-        ),
-    )
-
-    assert isinstance(result, str)
-    assert json.loads(result)['sent']
-    assert len(notifier.sent) == 1

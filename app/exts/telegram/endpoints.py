@@ -5,6 +5,7 @@ from typing import Annotated
 from pydantic import ValidationError
 
 from app.contracts.channels import (
+    DECISION_DONE,
     ChannelMessageHandlerContract,
     ChannelResolverContract,
     InboundAttachment,
@@ -16,7 +17,6 @@ from lib.observability import Logger
 from lib.router import Depends, Header, Request, Response, Router
 
 from .types import (
-    DECISION_DONE,
     MEDIA,
     WEBHOOK,
     CallbackQuery,

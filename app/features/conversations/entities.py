@@ -38,3 +38,13 @@ class ConversationAnchor(AppEntity):
     kind: Annotated[str, Field()]
     agent: Annotated[str | None, Field()] = None
     context: Annotated[Mapping[str, JsonValue], Field()] = Field(default_factory=dict)
+
+
+class InteractionAnchor(AppValue):
+    id: UUID
+    interaction_id: UUID
+    conversation_id: UUID
+    channel: str
+    chat: str
+    external_message_id: str
+    agent: str | None = None

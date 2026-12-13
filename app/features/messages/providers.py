@@ -21,6 +21,8 @@ from app.features.conversations.contracts import ConversationAnchorServiceContra
 from app.features.conversations.providers import ConversationProvider
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.providers import IdentityProvider
+from app.features.interactions.contracts import InteractionServiceContract
+from app.features.interactions.providers import InteractionProvider
 from lib.container import ContainerContract, ProviderContract
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
@@ -31,6 +33,7 @@ from lib.temporal import ClockContract
 
 from .attachments import AttachmentIntake
 from .handlers import ChatHandlers
+from .interactions import InteractionHTTP
 from .push import PushMessages
 from .push_store import PushStore
 from .replay import ReplayTurns
@@ -69,6 +72,7 @@ class MessageProvider(ProviderContract):
         DatabaseProvider,
         AuthProvider,
         IdentityProvider,
+        InteractionProvider,
         BlobProvider,
         ChannelProvider,
         ClockProvider,
@@ -100,6 +104,16 @@ class MessageProvider(ProviderContract):
                 c.resolve(ChannelNotifierContract),
                 c.resolve(ConversationAnchorServiceContract),
                 c.resolve(GUIDContract),
+                c.resolve(PushStore),
+                c.resolve(InteractionServiceContract),
+            ),
+            shared=True,
+        )
+        container.bind(
+            InteractionHTTP,
+            factory=lambda c: InteractionHTTP(
+                c.resolve(InteractionServiceContract),
+                c.resolve(IdentityResolutionServiceContract),
                 c.resolve(PushStore),
             ),
             shared=True,
@@ -139,6 +153,8 @@ class MessageEndpointProvider(ProviderContract):
     def __call__(self, container: ContainerContract) -> None:
         from .endpoints import router
         from .identity import router as identity_router
+        from .interaction_endpoints import router as interaction_router
 
         container.resolve(RouterContract).include(router)
         container.resolve(RouterContract).include(identity_router)
+        container.resolve(RouterContract).include(interaction_router)

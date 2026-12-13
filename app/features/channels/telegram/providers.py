@@ -24,6 +24,7 @@ from app.features.conversations.contracts import ConversationAnchorServiceContra
 from app.features.conversations.providers import ConversationProvider
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.providers import IdentityProvider
+from app.features.interactions.providers import InteractionProvider
 from lib.command import CommandContract
 from lib.concurrency import TaskSupervisor, TaskSupervisorContract
 from lib.container import ContainerContract, ProviderContract
@@ -94,6 +95,7 @@ def _handler(container: ContainerContract) -> TelegramMessageHandler:
 
 class TelegramProvider(ProviderContract):
     dependencies = (
+        InteractionProvider,
         ClockProvider,
         ConfigProvider,
         ConversationProvider,

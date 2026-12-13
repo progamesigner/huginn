@@ -3,8 +3,9 @@ from collections.abc import Mapping
 from uuid import UUID
 
 from pydantic import JsonValue
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from .entities import ConversationAnchor
+from .entities import ConversationAnchor, InteractionAnchor
 
 
 class ConversationServiceContract(ABC):
@@ -35,3 +36,38 @@ class ConversationAnchorServiceContract(ABC):
         chat: str,
         external_message_id: str,
     ) -> ConversationAnchor | None: ...
+
+
+class InteractionAnchorServiceContract(ABC):
+    @abstractmethod
+    async def prepare(self, session: AsyncSession, channel: str, chat: str) -> UUID: ...
+
+    @abstractmethod
+    async def attach(
+        self,
+        session: AsyncSession,
+        conversation: UUID,
+        identifier: UUID,
+        agent: str | None,
+        context: Mapping[str, JsonValue],
+    ) -> None: ...
+
+    @abstractmethod
+    async def find(
+        self,
+        session: AsyncSession,
+        *,
+        channel: str | None = None,
+        chat: str | None = None,
+        agent: str | None = None,
+        identifier: UUID | None = None,
+        anchor: UUID | None = None,
+    ) -> tuple[InteractionAnchor, ...]: ...
+
+    @abstractmethod
+    async def delivered(
+        self,
+        session: AsyncSession,
+        identifier: UUID,
+        external: str,
+    ) -> None: ...

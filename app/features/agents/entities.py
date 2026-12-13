@@ -2,6 +2,7 @@ import re
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import Field, JsonValue
 
@@ -124,6 +125,7 @@ class TurnRequest(AppValue):
 
 
 class TurnScope(AppValue):
+    run_id: Annotated[UUID | None, Field()] = None
     actor: Annotated[str, Field()]
     agent: Annotated[str, Field()]
     channel: Annotated[str, Field()]

@@ -1,7 +1,8 @@
 import json
 from typing import Annotated, Literal, override
+from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.contracts.channels import (
     ActionButton,
@@ -13,8 +14,20 @@ from app.contracts.channels import (
 from app.core.exceptions import AppError
 from app.features.agents.contracts import ToolParams, TypedTool
 from app.features.agents.entities import TurnScope
+from app.features.interactions.contracts import InteractionServiceContract
+from app.features.interactions.entities import Choice, InteractionSpec
 from app.features.tools.config import ToolConfig
 from app.features.tools.exceptions import ToolError
+
+SENT_INSTRUCTION = (
+    'The person sees this content. Do not repeat or summarize it in the final reply. '
+    'End the turn without more text unless you have something new. '
+    'An answer arrives as a new message.'
+)
+
+
+class ReplyAction(ActionButton):
+    kind: Literal['link', 'copy']
 
 
 class ReplySegmentToolConfig(ToolConfig):
@@ -30,8 +43,24 @@ class ReplySegmentParams(ToolParams):
     urgency: Annotated[MessageUrgency, Field()] = 'normal'
     sensitive: Annotated[bool, Field()] = False
     blocks: Annotated[tuple[ContentBlock, ...], Field()] = ()
-    actions: Annotated[tuple[ActionButton, ...], Field()] = ()
+    actions: Annotated[
+        tuple[ReplyAction, ...],
+        Field(
+            description='Link or copy buttons only; use present_options for decisions.',
+        ),
+    ] = ()
     reply_to: Annotated[str | None, Field()] = None
+
+    @field_validator('actions', mode='before')
+    @classmethod
+    def no_decisions(cls, value: object) -> object:
+        if isinstance(value, (list, tuple)) and any(
+            (isinstance(action, dict) and action.get('kind') == 'decision')
+            or (isinstance(action, ActionButton) and action.kind == 'decision')
+            for action in value
+        ):
+            raise ValueError('use present_options for decision buttons')
+        return value
 
 
 class ReactParams(ToolParams):
@@ -45,7 +74,7 @@ class ReplySegmentTool(TypedTool[ReplySegmentParams]):
     description = (
         'Send an immediate message segment to the current chat with optional '
         'semantic blocks (collapsible, callout, code, diff, kv_list, table, spoiler) '
-        'and action buttons (decision, link, copy).'
+        'and action buttons (link, copy). Use present_options for decisions.'
     )
 
     def __init__(
@@ -58,15 +87,6 @@ class ReplySegmentTool(TypedTool[ReplySegmentParams]):
 
     @override
     async def run(self, params: ReplySegmentParams) -> str:
-        for button in params.actions:
-            if (
-                button.kind == 'decision'
-                and not 1 <= len(button.value.encode('utf-8')) <= 64
-            ):
-                return (
-                    f'Decision button {button.label!r} value must be 1-64 UTF-8 bytes; '
-                    'use a short, non-empty value.'
-                )
         options = MessageOptions(
             urgency=params.urgency,
             sensitive=params.sensitive,
@@ -84,6 +104,7 @@ class ReplySegmentTool(TypedTool[ReplySegmentParams]):
             return json.dumps(
                 {
                     'sent': True,
+                    'instruction': SENT_INSTRUCTION,
                     'external_message_id': None if sent is None else sent.external_id,
                 },
             )
@@ -147,3 +168,131 @@ def build_react(
             f'react requires ReactToolConfig, got {type(config).__name__}',
         )
     return ReactTool(notifier, scope)
+
+
+class PresentOptionsToolConfig(ToolConfig):
+    kind: Annotated[Literal['present_options'], Field()]
+
+
+class AskUserToolConfig(ToolConfig):
+    kind: Annotated[Literal['ask_user'], Field()]
+
+
+class PresentOptionsParams(ToolParams):
+    prompt: Annotated[str, Field(min_length=1, max_length=8000)]
+    choices: Annotated[tuple[Choice, ...], Field(min_length=1, max_length=10)]
+    links: Annotated[tuple[ActionButton, ...], Field()] = ()
+    expires_in_s: Annotated[int, Field(ge=1, le=604800)] = 86400
+
+
+class AskUserParams(ToolParams):
+    question: Annotated[str, Field(min_length=1, max_length=8000)]
+    choices: Annotated[tuple[Choice, ...], Field(max_length=10)] = ()
+    free_text: Annotated[bool, Field()] = True
+    expires_in_s: Annotated[int, Field(ge=1, le=604800)] = 86400
+
+
+async def _present(
+    service: InteractionServiceContract,
+    turn: TurnScope,
+    spec: InteractionSpec,
+) -> str:
+    interaction, sent = await service.create(turn.channel, turn.chat, spec)
+    return json.dumps(
+        {
+            'id': str(interaction.id),
+            'status': interaction.status,
+            'sent': sent,
+            'instruction': SENT_INSTRUCTION
+            if sent
+            else (
+                'The chat cannot receive inline messages. Put this numbered question in your reply: '
+                + service.numbered(interaction)
+            ),
+        },
+    )
+
+
+class PresentOptionsTool(TypedTool[PresentOptionsParams]):
+    name = 'present_options'
+    params = PresentOptionsParams
+    description = (
+        'Send a prompt with optional quick replies and links; return immediately.'
+    )
+
+    def __init__(
+        self,
+        service: InteractionServiceContract,
+        turn: TurnScope,
+    ) -> None:
+        self.service = service
+        self.turn = turn
+
+    @override
+    async def run(self, params: PresentOptionsParams) -> str:
+        return await _present(
+            self.service,
+            self.turn,
+            InteractionSpec(
+                kind='options',
+                prompt=params.prompt,
+                choices=params.choices,
+                free_text=False,
+                links=params.links,
+                expires_in_s=params.expires_in_s,
+                agent=self.turn.agent,
+                account=UUID(self.turn.account) if self.turn.account else None,
+                agent_run_id=self.turn.run_id,
+            ),
+        )
+
+
+class AskUserTool(TypedTool[AskUserParams]):
+    name = 'ask_user'
+    params = AskUserParams
+    description = 'Ask the person a question with choices or free text; return immediately and end the turn.'
+
+    def __init__(
+        self,
+        service: InteractionServiceContract,
+        turn: TurnScope,
+    ) -> None:
+        self.service = service
+        self.turn = turn
+
+    @override
+    async def run(self, params: AskUserParams) -> str:
+        return await _present(
+            self.service,
+            self.turn,
+            InteractionSpec(
+                kind='ask_user',
+                prompt=params.question,
+                choices=params.choices,
+                free_text=params.free_text,
+                expires_in_s=params.expires_in_s,
+                agent=self.turn.agent,
+                account=UUID(self.turn.account) if self.turn.account else None,
+                agent_run_id=self.turn.run_id,
+            ),
+        )
+
+
+def build_present_options(
+    service: InteractionServiceContract,
+    config: BaseModel,
+    scope: TurnScope,
+) -> PresentOptionsTool:
+    if not isinstance(config, PresentOptionsToolConfig):
+        raise ToolError('present_options requires PresentOptionsToolConfig')
+    return PresentOptionsTool(service, scope)
+
+
+def build_ask_user(
+    service: InteractionServiceContract,
+    config: BaseModel,
+    scope: TurnScope,
+) -> AskUserTool:
+    if not isinstance(config, AskUserToolConfig):
+        raise ToolError('ask_user requires AskUserToolConfig')
+    return AskUserTool(service, scope)

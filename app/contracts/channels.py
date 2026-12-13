@@ -5,6 +5,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, SecretStr
 
+DECISION_DONE = 'huginn:chosen'
+
 type AttachmentKind = Literal['audio', 'document', 'image']
 type ArtifactKind = Literal['audio', 'document', 'image', 'video']
 ATTACHMENT_LIMITS = MappingProxyType(
@@ -270,4 +272,8 @@ class MessageNotSentError(Exception):
 
 
 class MessageDeliveryUncertainError(Exception):
+    pass
+
+
+class ChannelError(Exception):
     pass

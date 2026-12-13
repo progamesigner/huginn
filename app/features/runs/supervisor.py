@@ -6,6 +6,7 @@ from app.contracts.messages import PushRetentionContract
 from app.contracts.runs import RUN_CHANNEL
 from app.core.config.exceptions import ConfigError
 from app.core.config.registry import HuginnConfig
+from app.features.interactions.contracts import InteractionServiceContract
 from lib.database import DatabaseContract
 from lib.observability import Logger
 from lib.redis import RedisContract, RedisLock
@@ -42,7 +43,9 @@ class RunSupervisor:
         *,
         has_schedules: Callable[[], bool] = lambda: False,
         pushes: Callable[[], PushRetentionContract | None] = lambda: None,
+        interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
     ) -> None:
+        self.interactions = interactions
         self.pushes = pushes
         self.service = service
         self.schedules = schedules
@@ -99,6 +102,8 @@ class RunSupervisor:
         while True:
             try:
                 await self.service().sweep()
+                if (interactions := self.interactions()) is not None:
+                    await interactions.sweep()
                 if (pushes := self.pushes()) is not None:
                     await pushes.sweep()
             except Exception:

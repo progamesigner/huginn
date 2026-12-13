@@ -27,6 +27,8 @@ from app.features.blobs.providers import BlobProvider
 from app.features.conversations.contracts import ConversationAnchorServiceContract
 from app.features.conversations.providers import ConversationProvider
 from app.features.identities.providers import IdentityProvider
+from app.features.interactions.contracts import InteractionServiceContract
+from app.features.interactions.providers import InteractionProvider
 from lib.command import CommandContract
 from lib.container import ContainerContract, ProviderContract
 from lib.database import DatabaseContract
@@ -116,12 +118,18 @@ def _supervisor(container: ContainerContract) -> RunSupervisor:
             if container.bound(PushRetentionContract)
             else None
         ),
+        interactions=lambda: (
+            container.resolve(InteractionServiceContract)
+            if container.bound(InteractionServiceContract)
+            else None
+        ),
         has_schedules=lambda: _has_schedules(container),
     )
 
 
 class RunProvider(ProviderContract):
     dependencies = (
+        InteractionProvider,
         BlobProvider,
         ConversationProvider,
         IdentityProvider,

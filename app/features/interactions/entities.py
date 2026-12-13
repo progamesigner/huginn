@@ -1,0 +1,96 @@
+from datetime import datetime
+from typing import Annotated, Literal, Self
+from uuid import UUID
+
+from pydantic import ConfigDict, Field, JsonValue, model_validator
+
+from app.contracts.channels import ActionButton, MessageUrgency
+from app.core.schema import AppValue
+
+
+class Choice(AppValue):
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=False)
+
+    label: Annotated[str, Field(min_length=1, max_length=200)]
+    value: Annotated[str, Field(min_length=1, max_length=2000)]
+
+
+class InteractionContent(AppValue):
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=False)
+
+    kind: Literal['options', 'ask_user']
+    prompt: Annotated[str, Field(min_length=1, max_length=8000)]
+    choices: Annotated[tuple[Choice, ...], Field(max_length=10)] = ()
+    free_text: bool = True
+    links: tuple[ActionButton, ...] = ()
+    expires_in_s: Annotated[int, Field(ge=1, le=7 * 86400)] = 86400
+    agent: str | None = None
+    context: dict[str, JsonValue] = Field(default_factory=dict)
+    urgency: MessageUrgency = 'normal'
+
+    @model_validator(mode='after')
+    def valid_options(self) -> Self:
+        if not self.choices and (self.kind == 'options' or not self.free_text):
+            raise ValueError('provide at least one choice, or ask_user with free_text')
+        if any(link.kind != 'link' for link in self.links):
+            raise ValueError('links must contain only link actions')
+        return self
+
+
+class InteractionSpec(InteractionContent):
+    account: UUID | None = None
+    agent_run_id: UUID | None = None
+
+
+class InteractionResponse(AppValue):
+    model_config = ConfigDict(strict=False)
+    index: int | None = None
+    value: str | None = None
+    text: str | None = None
+    via: Literal['button', 'number', 'text', 'api']
+
+
+class ResponseInput(AppValue):
+    model_config = ConfigDict(extra='forbid', strict=False)
+
+    index: Annotated[int | None, Field(ge=0, le=9)] = None
+    text: Annotated[str | None, Field(min_length=1, max_length=8000)] = None
+
+    @model_validator(mode='after')
+    def one_answer(self) -> Self:
+        if (self.index is None) == (self.text is None):
+            raise ValueError('provide exactly one of index or text')
+        return self
+
+
+class Interaction(AppValue):
+    model_config = ConfigDict(strict=False)
+    id: UUID
+    status: Literal['pending', 'resolved', 'consumed', 'expired', 'cancelled']
+    kind: Literal['options', 'ask_user']
+    channel: str
+    chat: str
+    prompt: str
+    choices: tuple[Choice, ...]
+    free_text: bool
+    links: tuple[ActionButton, ...]
+    account_id: UUID | None
+    agent: str | None
+    agent_run_id: UUID | None
+    anchor_id: UUID | None = None
+    external_message_id: str | None = None
+    response: InteractionResponse | None = None
+    resolved_by_account_id: UUID | None = None
+    expires_at: datetime
+    resolved_at: datetime | None = None
+    consumed_at: datetime | None = None
+
+    def answer_text(self) -> str:
+        if self.response is None:
+            return ''
+        label = (
+            self.choices[self.response.index].label
+            if self.response.index is not None
+            else self.response.text or ''
+        )
+        return f'[Answer to "{self.prompt}": {label}]'

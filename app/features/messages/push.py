@@ -9,6 +9,8 @@ from app.contracts.channels import (
 )
 from app.features.channels.exceptions import ChannelError
 from app.features.conversations.contracts import ConversationAnchorServiceContract
+from app.features.interactions.contracts import InteractionServiceContract
+from app.features.interactions.entities import Choice, InteractionSpec
 from lib.guid import GUIDContract
 from lib.router import RequestValidationError
 
@@ -52,7 +54,9 @@ class PushMessages:
         anchors: ConversationAnchorServiceContract,
         guid: GUIDContract,
         store: PushStore,
+        interactions: InteractionServiceContract | None = None,
     ) -> None:
+        self.interactions = interactions
         self.notifier = notifier
         self.anchors = anchors
         self.guid = guid
@@ -85,6 +89,40 @@ class PushMessages:
             receipt = await self.store.reserve(client.key, key, fingerprint)
             if receipt is not None:
                 return receipt, True
+        decisions = tuple(
+            action for action in body.actions if action.kind == 'decision'
+        )
+        if decisions and self.interactions is not None:
+            interaction, _sent = await self.interactions.create(
+                channel,
+                chat,
+                InteractionSpec(
+                    kind='options',
+                    prompt=body.text,
+                    free_text=False,
+                    choices=tuple(
+                        Choice(label=action.label, value=action.value)
+                        for action in decisions
+                    ),
+                    links=tuple(
+                        action for action in body.actions if action.kind == 'link'
+                    ),
+                    agent=body.agent,
+                    context=body.context,
+                    urgency=body.urgency,
+                ),
+            )
+            if interaction.anchor_id is None:
+                raise RuntimeError('interaction was created without an anchor')
+            receipt = PushedMessage(
+                anchor_id=interaction.anchor_id,
+                channel=channel,
+                chat=chat,
+                external_message_id=interaction.external_message_id or '',
+            )
+            if key is not None:
+                await self.store.finish(client.key, key, receipt)
+            return receipt, False
         try:
             sent = await self.notifier.notify(channel, chat, body.text, options=options)
         except MessageNotSentError, ChannelError:

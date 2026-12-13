@@ -1219,3 +1219,11 @@ async def test_typing_starts_before_routing_and_keeps_one_refresh_task(
     await observed(refreshed)
     await reply.finish()
     assert await settled(action) == action.call_count
+
+
+async def test_empty_final_reply_sends_no_telegram_message(http: MockHTTP) -> None:
+    sent = http.post(f'{_BASE_URL}/sendMessage')
+    reply = make_reply(http, FakeClock())
+    await reply.on_text('')
+    await reply.finish()
+    assert not sent.called

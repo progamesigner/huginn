@@ -1,0 +1,226 @@
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.dml import Update
+
+from app.features.conversations.contracts import InteractionAnchorServiceContract
+from lib.guid import GUIDContract
+
+from .entities import Interaction, InteractionResponse, InteractionSpec
+from .exceptions import InteractionNotFoundError, InteractionRefusedError
+from .sources.sqlalchemy import InteractionRecord
+
+CHANNEL = 'huginn_interactions'
+
+
+class InteractionRepository:
+    def __init__(
+        self,
+        session: AsyncSession,
+        guid: GUIDContract,
+        anchors: InteractionAnchorServiceContract,
+    ) -> None:
+        self.anchors = anchors
+        self.session = session
+        self.guid = guid
+
+    async def create(
+        self,
+        channel: str,
+        chat: str,
+        spec: InteractionSpec,
+        now: datetime,
+        expires_at: datetime,
+    ) -> tuple[Interaction, tuple[Interaction, ...]]:
+        conversation = await self.anchors.prepare(self.session, channel, chat)
+        cancelled = tuple[Interaction, ...]()
+        if spec.kind == 'ask_user' and spec.agent is not None:
+            anchors = await self.anchors.find(
+                self.session,
+                channel=channel,
+                chat=chat,
+                agent=spec.agent,
+            )
+            cancelled = await self._change(
+                update(InteractionRecord)
+                .where(
+                    InteractionRecord.conversation_id == conversation,
+                    InteractionRecord.kind == 'ask_user',
+                    InteractionRecord.id.in_(
+                        [anchor.interaction_id for anchor in anchors],
+                    ),
+                    InteractionRecord.status == 'pending',
+                )
+                .values(status='cancelled', updated_at=now)
+                .returning(InteractionRecord.id),
+            )
+        record = InteractionRecord(
+            id=self.guid.generate(),
+            conversation_id=conversation,
+            account_id=spec.account,
+            agent_run_id=spec.agent_run_id,
+            kind=spec.kind,
+            status='pending',
+            prompt=spec.prompt,
+            options={
+                'choices': [choice.model_dump() for choice in spec.choices],
+                'free_text': spec.free_text,
+                'links': [link.model_dump() for link in spec.links],
+            },
+            expires_at=expires_at,
+            created_at=now,
+            updated_at=now,
+        )
+        self.session.add(record)
+        await self.session.flush()
+        await self.anchors.attach(
+            self.session,
+            conversation,
+            record.id,
+            spec.agent,
+            spec.context,
+        )
+        return await self.get(record.id), cancelled
+
+    async def get(self, identifier: UUID) -> Interaction:
+        record = await self.session.get(
+            InteractionRecord,
+            identifier,
+            populate_existing=True,
+        )
+        if record is None:
+            raise InteractionNotFoundError('interaction not found')
+        anchors = await self.anchors.find(self.session, identifier=identifier)
+        if not anchors:
+            raise InteractionNotFoundError('interaction anchor not found')
+        anchor = anchors[0]
+        options = record.options if isinstance(record.options, dict) else {}
+        return Interaction.model_validate(
+            {
+                'id': record.id,
+                'status': record.status,
+                'kind': record.kind,
+                'channel': anchor.channel,
+                'chat': anchor.chat,
+                'prompt': record.prompt,
+                'choices': options.get('choices', []),
+                'free_text': options.get('free_text', False),
+                'links': options.get('links', []),
+                'account_id': record.account_id,
+                'agent_run_id': record.agent_run_id,
+                'agent': anchor.agent if anchor else None,
+                'anchor_id': anchor.id if anchor else None,
+                'external_message_id': anchor.external_message_id if anchor else None,
+                'response': record.response,
+                'resolved_by_account_id': record.resolved_by_account_id,
+                'expires_at': record.expires_at,
+                'resolved_at': record.resolved_at,
+                'consumed_at': record.consumed_at,
+            },
+        )
+
+    async def delivered(self, identifier: UUID, external_id: str) -> Interaction:
+        await self.anchors.delivered(self.session, identifier, external_id)
+        return await self.get(identifier)
+
+    async def resolve(
+        self,
+        identifier: UUID,
+        account: UUID,
+        response: InteractionResponse,
+        now: datetime,
+    ) -> Interaction:
+        resolved = await self.session.scalar(
+            update(InteractionRecord)
+            .where(
+                InteractionRecord.id == identifier,
+                InteractionRecord.status == 'pending',
+                InteractionRecord.expires_at > now,
+                or_(
+                    InteractionRecord.account_id.is_(None),
+                    InteractionRecord.account_id == account,
+                ),
+            )
+            .values(
+                status='resolved',
+                response=response.model_dump(mode='json'),
+                resolved_by_account_id=account,
+                resolved_at=now,
+                updated_at=now,
+            )
+            .returning(InteractionRecord.id),
+        )
+        if resolved is None:
+            interaction = await self.get(identifier)
+            if interaction.account_id is not None and interaction.account_id != account:
+                raise InteractionRefusedError('not yours')
+            reason = 'expired' if interaction.expires_at <= now else interaction.status
+            if reason in {'resolved', 'consumed'}:
+                reason = 'already answered'
+            raise InteractionRefusedError(reason)
+        await self.changed()
+        return await self.get(identifier)
+
+    async def consume(self, identifier: UUID, now: datetime) -> Interaction:
+        await self.session.execute(
+            update(InteractionRecord)
+            .where(
+                InteractionRecord.id == identifier,
+                InteractionRecord.status == 'resolved',
+            )
+            .values(status='consumed', consumed_at=now, updated_at=now),
+        )
+        await self.changed()
+        return await self.get(identifier)
+
+    async def pending(self, channel: str, chat: str) -> tuple[Interaction, ...]:
+        anchors = await self.anchors.find(self.session, channel=channel, chat=chat)
+        ids = await self.session.scalars(
+            select(InteractionRecord.id)
+            .where(
+                InteractionRecord.id.in_([anchor.interaction_id for anchor in anchors]),
+                InteractionRecord.status == 'pending',
+            )
+            .order_by(InteractionRecord.created_at.desc()),
+        )
+        return tuple([await self.get(identifier) for identifier in ids])
+
+    async def cancel(
+        self,
+        channel: str,
+        chat: str,
+        now: datetime,
+    ) -> tuple[Interaction, ...]:
+        anchors = await self.anchors.find(self.session, channel=channel, chat=chat)
+        ids = [anchor.interaction_id for anchor in anchors]
+        return await self._change(
+            update(InteractionRecord)
+            .where(
+                InteractionRecord.id.in_(ids),
+                InteractionRecord.status == 'pending',
+            )
+            .values(status='cancelled', updated_at=now)
+            .returning(InteractionRecord.id),
+        )
+
+    async def expire(self, now: datetime) -> tuple[Interaction, ...]:
+        return await self._change(
+            update(InteractionRecord)
+            .where(
+                InteractionRecord.status == 'pending',
+                InteractionRecord.expires_at <= now,
+            )
+            .values(status='expired', updated_at=now)
+            .returning(InteractionRecord.id),
+        )
+
+    async def _change(self, statement: Update) -> tuple[Interaction, ...]:
+        identifiers = list(await self.session.scalars(statement))
+        if identifiers:
+            await self.changed()
+        return tuple([await self.get(identifier) for identifier in identifiers])
+
+    async def changed(self) -> None:
+        await self.session.execute(select(func.pg_notify(CHANNEL, 'changed')))

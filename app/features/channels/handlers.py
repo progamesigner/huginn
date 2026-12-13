@@ -8,6 +8,7 @@ from app.features.identities.contracts import (
     IdentityResolutionServiceContract,
 )
 from app.features.identities.entities import AnonymousPrincipal, LinkedPrincipal
+from app.features.interactions.contracts import InteractionServiceContract
 from lib.result import Err
 
 from .registry import Command, CommandRegistry
@@ -56,7 +57,10 @@ class CommandHandlers:
         conversations: ControlFactory,
         registry: RegistryFactory,
         management: Callable[[], IdentityManagementServiceContract] | None = None,
+        *,
+        interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
     ) -> None:
+        self.interactions = interactions
         self.conversations = conversations
         self.identities = identities
         self.linking = linking
@@ -110,6 +114,8 @@ class CommandHandlers:
                 return _ANONYMOUS
 
     async def new(self, command: InboundCommand, message: InboundMessage) -> str:
+        if (interactions := self.interactions()) is not None:
+            await interactions.cancel(message.channel, message.chat)
         reset = await self.conversations().reset(message.channel, message.chat)
 
         return _FRESH if reset else _NOTHING_HELD

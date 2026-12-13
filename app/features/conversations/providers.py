@@ -22,7 +22,9 @@ from lib.temporal import ClockContract
 from .contracts import (
     ConversationAnchorServiceContract,
     ConversationServiceContract,
+    InteractionAnchorServiceContract,
 )
+from .interaction_anchors import InteractionAnchorService
 from .services import (
     ConversationAnchorService,
     ConversationControl,
@@ -66,6 +68,14 @@ class ConversationProvider(ProviderContract):
 
     @override
     def __call__(self, container: ContainerContract) -> None:
+        container.bind(
+            InteractionAnchorServiceContract,
+            factory=lambda c: InteractionAnchorService(
+                c.resolve(GUIDContract),
+                c.resolve(ClockContract),
+            ),
+            shared=True,
+        )
         container.bind(
             ConversationServiceContract,
             factory=_control,
