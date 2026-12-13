@@ -9,7 +9,12 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import delete
 
-from app.contracts.channels import DECISION_DONE, ChannelNotifierContract, SentMessage
+from app.contracts.channels import (
+    DECISION_DONE,
+    ChannelNotifierContract,
+    MessageNotSentError,
+    SentMessage,
+)
 from app.contracts.runs import ScheduledTurnContract
 from app.core.config.registry import HuginnConfig
 from app.features.conversations.interaction_anchors import InteractionAnchorService
@@ -17,8 +22,10 @@ from app.features.conversations.sources.sqlalchemy import ConversationRecord
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import AnonymousPrincipal, LinkedPrincipal, User
 from app.features.identities.sources.sqlalchemy import UserRecord
+from app.features.interactions.approvals import ApprovalService
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.entities import (
+    ActionProposal,
     Choice,
     Interaction,
     InteractionSpec,
@@ -26,6 +33,7 @@ from app.features.interactions.entities import (
 )
 from app.features.interactions.exceptions import InteractionRefusedError
 from app.features.interactions.services import InteractionService
+from app.features.interactions.sources.sqlalchemy import InteractionApprovalRecord
 from bin.server import build
 from lib.database import DatabaseContract, DatabaseManager
 from lib.guid import GUIDManager
@@ -80,6 +88,11 @@ async def setup(
     finally:
         await service.dispose()
         async with database.transaction() as session:
+            await session.execute(
+                delete(InteractionApprovalRecord).where(
+                    InteractionApprovalRecord.approver_account_id == account,
+                ),
+            )
             await session.execute(
                 delete(ConversationRecord).where(
                     ConversationRecord.chat_id == str(account),
@@ -577,3 +590,67 @@ async def test_two_sweepers_claim_once_and_retry_an_unrun_turn(
     finally:
         release.set()
         await replica.dispose()
+
+
+async def test_only_an_explicit_button_can_authorize_a_proposal(
+    setup: tuple[InteractionService, DatabaseManager, UUID, AsyncMock, FakeClock],
+) -> None:
+    service, database, account, _notifier, clock = setup
+    proposal = ActionProposal(
+        account=account,
+        prompt='Publish report 42?',
+        payload={'report': 42},
+    )
+    interaction, sent = await service.create('assistant', str(account), proposal)
+    assert sent
+    assert interaction.kind == 'propose_action'
+    assert 'payload' not in interaction.model_dump()
+    assert [choice.value for choice in interaction.choices] == ['approve', 'reject']
+    for text in ('1', 'Approve'):
+        assert (
+            await service.match(
+                'assistant',
+                str(account),
+                account,
+                text,
+                None,
+                None,
+            )
+            is None
+        )
+    for actor, via in ((uuid4(), 'button'), (account, 'api'), (account, 'number')):
+        with pytest.raises(InteractionRefusedError):
+            await service.resolve(
+                interaction.id,
+                actor,
+                ResponseInput(index=0),
+                channel='assistant',
+                chat=str(account),
+                via=via,
+            )
+    resolved = await service.resolve(
+        interaction.id,
+        account,
+        ResponseInput(index=0),
+        channel='assistant',
+        chat=str(account),
+        via='button',
+    )
+    assert resolved.status == 'resolved'
+    approvals = ApprovalService(database, clock, GUIDManager())
+    token = await approvals.issue(interaction.id, account, proposal.payload)
+    assert token is not None
+    assert await approvals.consume(interaction.id, account, proposal.payload, token)
+    assert (await service.get(interaction.id)).status == 'consumed'
+
+
+async def test_proposals_require_a_channel_with_buttons(
+    setup: tuple[InteractionService, DatabaseManager, UUID, AsyncMock, FakeClock],
+) -> None:
+    service, _, account, notifier, _ = setup
+    service.inline = lambda _: False
+    proposal = ActionProposal(account=account, prompt='Send?', payload={'report': 42})
+    with pytest.raises(MessageNotSentError):
+        await service.create('assistant', str(account), proposal)
+    notifier.notify.assert_not_awaited()
+    assert not await service.pending('assistant', str(account))

@@ -25,7 +25,13 @@ from lib.temporal import ClockContract
 
 from .answers import matching_response
 from .contracts import InteractionServiceContract
-from .entities import Interaction, InteractionResponse, InteractionSpec, ResponseInput
+from .entities import (
+    ActionProposal,
+    Interaction,
+    InteractionResponse,
+    InteractionSpec,
+    ResponseInput,
+)
 from .exceptions import InteractionNotFoundError, InteractionRefusedError
 from .repositories import CHANNEL, InteractionRepository
 
@@ -70,10 +76,14 @@ class InteractionService(InteractionServiceContract):
         self,
         channel: str,
         chat: str,
-        spec: InteractionSpec,
+        spec: InteractionSpec | ActionProposal,
         *,
         delivery: MessageOptions | None = None,
     ) -> tuple[Interaction, bool]:
+        notifier = self.notifier()
+        inline = notifier is not None and self.inline(channel)
+        if isinstance(spec, ActionProposal) and not inline:
+            raise MessageNotSentError('approval requires inline buttons')
         now = self.clock.now()
         async with self.database().transaction() as session:
             interaction, cancelled = await InteractionRepository(
@@ -89,8 +99,7 @@ class InteractionService(InteractionServiceContract):
             )
         for previous in cancelled:
             await self.lock(previous, 'Cancelled')
-        notifier = self.notifier()
-        if notifier is None or not self.inline(channel):
+        if notifier is None or not inline:
             return interaction, False
         actions = (
             tuple(
@@ -205,6 +214,12 @@ class InteractionService(InteractionServiceContract):
             raise InteractionRefusedError('link your account first')
         if interaction.account_id is not None and interaction.account_id != account:
             raise InteractionRefusedError('not yours')
+        if interaction.kind == 'propose_action' and (
+            via != 'button' or interaction.account_id is None
+        ):
+            raise InteractionRefusedError(
+                'use the assigned account and approval buttons',
+            )
         if via == 'api' and interaction.agent is not None:
             turns = self.turns()
             if turns is None or not turns.accepts(interaction.agent):
@@ -264,7 +279,8 @@ class InteractionService(InteractionServiceContract):
         pending = tuple(
             interaction
             for interaction in await self.pending(channel, chat)
-            if interaction.expires_at > self.clock.now()
+            if interaction.kind != 'propose_action'
+            and interaction.expires_at > self.clock.now()
             and interaction.account_id in (None, account)
         )
         replied = tuple(

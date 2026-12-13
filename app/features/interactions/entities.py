@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Annotated, Literal, Self
+from typing import Annotated, ClassVar, Literal, Self
 from uuid import UUID
 
 from pydantic import ConfigDict, Field, JsonValue, model_validator
@@ -44,6 +44,26 @@ class InteractionSpec(InteractionContent):
     chat_turn: bool = False
 
 
+class ActionProposal(AppValue):
+    account: UUID
+    prompt: Annotated[str, Field(min_length=1, max_length=8000)]
+    payload: Annotated[dict[str, JsonValue], Field(min_length=1, repr=False)]
+    expires_in_s: Annotated[int, Field(ge=1, le=7 * 86400)] = 86400
+    agent_run_id: UUID | None = None
+    context: dict[str, JsonValue] = Field(default_factory=dict)
+    urgency: MessageUrgency = 'normal'
+
+    kind: ClassVar[Literal['propose_action']] = 'propose_action'
+    choices: ClassVar = (
+        Choice(label='Approve', value='approve'),
+        Choice(label='Reject', value='reject'),
+    )
+    free_text: ClassVar = False
+    links: ClassVar[tuple[ActionButton, ...]] = ()
+    agent: ClassVar[None] = None
+    chat_turn: ClassVar = False
+
+
 class InteractionResponse(AppValue):
     model_config = ConfigDict(strict=False)
     index: int | None = None
@@ -69,7 +89,7 @@ class Interaction(AppValue):
     model_config = ConfigDict(strict=False)
     id: UUID
     status: Literal['pending', 'resolved', 'consumed', 'expired', 'cancelled']
-    kind: Literal['options', 'ask_user']
+    kind: Literal['options', 'ask_user', 'propose_action']
     channel: str
     chat: str
     prompt: str

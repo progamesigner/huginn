@@ -9,7 +9,8 @@ from app.features.conversations.contracts import InteractionAnchorServiceContrac
 from lib.database import GUID
 from lib.guid import GUIDContract
 
-from .entities import Interaction, InteractionResponse, InteractionSpec
+from .approvals import payload_digest
+from .entities import ActionProposal, Interaction, InteractionResponse, InteractionSpec
 from .exceptions import InteractionNotFoundError, InteractionRefusedError
 from .sources.sqlalchemy import InteractionRecord
 
@@ -38,7 +39,7 @@ class InteractionRepository:
         self,
         channel: str,
         chat: str,
-        spec: InteractionSpec,
+        spec: InteractionSpec | ActionProposal,
         now: datetime,
         expires_at: datetime,
     ) -> tuple[Interaction, tuple[Interaction, ...]]:
@@ -61,7 +62,10 @@ class InteractionRepository:
                     .values(status='cancelled', updated_at=now)
                     .returning(InteractionRecord.id),
                 )
+        payload = spec.payload if isinstance(spec, ActionProposal) else None
         record = InteractionRecord(
+            action_payload=payload,
+            payload_digest=payload_digest(payload) if payload is not None else None,
             id=self.guid.generate(),
             conversation_id=conversation,
             account_id=spec.account,
@@ -146,7 +150,8 @@ class InteractionRepository:
                 InteractionRecord.status == 'pending',
                 InteractionRecord.expires_at > now,
                 or_(
-                    InteractionRecord.account_id.is_(None),
+                    (InteractionRecord.kind != 'propose_action')
+                    & InteractionRecord.account_id.is_(None),
                     InteractionRecord.account_id == account,
                 ),
             )
@@ -178,6 +183,7 @@ class InteractionRepository:
             .where(
                 InteractionRecord.id == identifier,
                 InteractionRecord.status == 'resolved',
+                InteractionRecord.kind != 'propose_action',
             )
             .values(status='consumed', consumed_at=now, updated_at=now)
             .returning(InteractionRecord.id),
@@ -210,6 +216,7 @@ class InteractionRepository:
             select(InteractionRecord.id)
             .where(
                 InteractionRecord.status == 'resolved',
+                InteractionRecord.kind != 'propose_action',
                 InteractionRecord.resolved_at >= after,
                 InteractionRecord.resolved_at < before,
                 exists(

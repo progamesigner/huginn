@@ -5,7 +5,7 @@ from app.contracts.channels import MessageOptions
 from app.contracts.runs import RunOrigin
 from app.features.agents.entities import SelectionPolicy
 
-from .entities import Interaction, InteractionSpec, ResponseInput
+from .entities import ActionProposal, Interaction, InteractionSpec, ResponseInput
 
 
 class InteractionServiceContract(ABC):
@@ -14,7 +14,7 @@ class InteractionServiceContract(ABC):
         self,
         channel: str,
         chat: str,
-        spec: InteractionSpec,
+        spec: InteractionSpec | ActionProposal,
         *,
         delivery: MessageOptions | None = None,
     ) -> tuple[Interaction, bool]: ...
