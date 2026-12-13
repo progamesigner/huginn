@@ -33,7 +33,10 @@ from tests.unit.app.features.channels.telegram.test_turn_processor import (
 from tests.unit.app.features.interactions.test_tools import interaction
 
 
-@pytest.mark.parametrize('agent', ['scout', None])
+@pytest.mark.parametrize(
+    ('agent', 'chat_turn', 'enters'),
+    [('scout', False, True), (None, True, True), (None, False, False)],
+)
 @pytest.mark.parametrize(
     'refusal',
     [
@@ -48,6 +51,8 @@ from tests.unit.app.features.interactions.test_tools import interaction
 async def test_presses_acknowledge_and_only_success_enters_pipeline(
     refusal: str | None,
     agent: str | None,
+    chat_turn: bool,
+    enters: bool,
 ) -> None:
     configured = channel()
     gateway = AsyncMock(spec=ChannelGatewayContract)
@@ -65,6 +70,7 @@ async def test_presses_acknowledge_and_only_success_enters_pipeline(
     answered = interaction().model_copy(
         update={
             'agent': agent,
+            'chat_turn': chat_turn,
             'response': InteractionResponse(index=0, value='yes', via='button'),
             'status': 'resolved',
         },
@@ -101,7 +107,7 @@ async def test_presses_acknowledge_and_only_success_enters_pipeline(
     gateway.acknowledge.assert_not_awaited()
     gateway.answer_callback.assert_awaited_once()
     if refusal is None:
-        actor.handle.assert_awaited_once()
+        assert actor.handle.await_count == int(enters)
         assert gateway.answer_callback.call_args.kwargs['show_alert'] is False
     else:
         actor.handle.assert_not_awaited()
@@ -209,14 +215,17 @@ async def test_mailbox_does_not_repeat_a_claimed_continuation() -> None:
     assert request.policy.agent == 'scout'
 
 
+@pytest.mark.parametrize('chat_turn', [True, False])
 @pytest.mark.parametrize('press', [True, False])
-async def test_answer_without_agent_stays_resolved_and_takes_default_routing(
+async def test_answer_without_agent_reaches_the_chat_only_for_pushed_messages(
     press: bool,
+    chat_turn: bool,
 ) -> None:
     service = AsyncMock(spec=InteractionServiceContract)
     answered = interaction().model_copy(
         update={
             'agent': None,
+            'chat_turn': chat_turn,
             'response': InteractionResponse(index=0, value='yes', via='button'),
             'status': 'resolved',
         },
@@ -239,9 +248,12 @@ async def test_answer_without_agent_stays_resolved_and_takes_default_routing(
             update={'interaction_id': answered.id, 'interaction_choice_index': 0},
         )
     request = await processor._request(channel(), gateway, (message,))
-    # NOTE: a script reads the answer with GET; the chat still gets its turn as before
+    service.consume.assert_not_awaited()
+    if not chat_turn:
+        # NOTE: a script reads the answer with GET; the chat gets no turn for it
+        assert not request.prompts
+        return
     assert request.policy.agent == 'scout'
     assert request.prompts[0].text == (
         '[Answer to "Continue?": Yes]' if press else 'Yes please'
     )
-    service.consume.assert_not_awaited()

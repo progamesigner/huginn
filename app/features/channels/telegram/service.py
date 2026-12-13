@@ -158,7 +158,7 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             account = (
                 principal.user_id if isinstance(principal, LinkedPrincipal) else None
             )
-            await service.resolve(
+            interaction = await service.resolve(
                 message.interaction_id,
                 account,
                 ResponseInput(index=message.interaction_choice_index),
@@ -174,7 +174,7 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             await self._answer_press(gateway, message, 'Could not record answer', True)
             return False
         await self._answer_press(gateway, message, 'Answered', False)
-        return True
+        return interaction.agent is not None or interaction.chat_turn
 
     async def _abandon(
         self,

@@ -40,6 +40,8 @@ class InteractionContent(AppValue):
 class InteractionSpec(InteractionContent):
     account: UUID | None = None
     agent_run_id: UUID | None = None
+    # NOTE: agent-less answers become a default-routed chat turn, as /v1/messages decisions did
+    chat_turn: bool = False
 
 
 class InteractionResponse(AppValue):
@@ -77,6 +79,7 @@ class Interaction(AppValue):
     account_id: UUID | None
     agent: str | None
     agent_run_id: UUID | None
+    chat_turn: bool = False
     anchor_id: UUID | None = None
     external_message_id: str | None = None
     response: InteractionResponse | None = None

@@ -123,6 +123,7 @@ class PushMessages:
                     agent=body.agent,
                     context=body.context,
                     urgency=body.urgency,
+                    chat_turn=True,
                 )
             except ValidationError as error:
                 raise RequestValidationError(

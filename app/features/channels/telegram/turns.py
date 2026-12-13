@@ -532,7 +532,9 @@ class TelegramTurnProcessor:
                             exc_info=True,
                         )
                 if interaction is not None and interaction.agent is None:
-                    # NOTE: GET readers already see the answer; the chat keeps default routing
+                    # NOTE: GET readers already see the answer; only pushed ones reach the chat
+                    if not interaction.chat_turn:
+                        continue
                     if message.interaction_id is not None:
                         body = interaction.answer_text()
                     interaction = None

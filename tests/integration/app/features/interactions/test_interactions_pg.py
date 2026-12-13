@@ -374,6 +374,10 @@ async def test_http_creation_authorization_continuation_and_push(
                 .actions[0]
                 .value.startswith('i:')
             )
+            # NOTE: only /v1/messages answers reach the chat's default agent
+            assert not (await service.get(UUID(identifier))).chat_turn
+            pressed = notifier.notify.call_args.kwargs['options'].actions[0].value
+            assert (await service.get(UUID(hex=pressed.split(':')[1]))).chat_turn
 
 
 @pytest.mark.parametrize(
