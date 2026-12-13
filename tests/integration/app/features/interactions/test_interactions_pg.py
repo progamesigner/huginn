@@ -53,11 +53,15 @@ async def setup(
         return SentMessage(external_id=uuid4().hex)
 
     notifier.notify.side_effect = sent
+    # NOTE: API answers require an agent the runner accepts; tests that run turns swap it
+    idle = AsyncMock(spec=ScheduledTurnContract)
+    idle.accepts = lambda _: True
     service = InteractionService(
         lambda: database,
         GUIDManager(),
         clock,
         lambda: notifier,
+        turns=lambda: idle,
         logger=make_logger(),
         anchors=InteractionAnchorService(GUIDManager(), clock),
     )
@@ -545,7 +549,7 @@ async def test_two_sweepers_claim_once_and_retry_an_unrun_turn(
         turns=lambda: runner,
         logger=make_logger(),
     )
-    clock.advance(timedelta(seconds=61))
+    clock.advance(timedelta(minutes=6))
     try:
         await asyncio.gather(service.sweep(), replica.sweep())
         async with asyncio.timeout(1):
