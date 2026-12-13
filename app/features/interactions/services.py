@@ -29,6 +29,10 @@ from .entities import Interaction, InteractionResponse, InteractionSpec, Respons
 from .exceptions import InteractionNotFoundError, InteractionRefusedError
 from .repositories import CHANNEL, InteractionRepository
 
+_RETRY_AFTER = timedelta(seconds=60)
+# NOTE: past this an answer whose turn keeps failing stays resolved instead of looping
+_RETRY_WINDOW = timedelta(minutes=10)
+
 
 class InteractionService(InteractionServiceContract):
     def __init__(
@@ -445,7 +449,8 @@ class InteractionService(InteractionServiceContract):
                 self.guid,
                 self.anchors,
             ).retryable(
-                self.clock.now() - timedelta(seconds=60),
+                self.clock.now() - _RETRY_WINDOW,
+                self.clock.now() - _RETRY_AFTER,
             )
         for interaction in retryable:
             try:

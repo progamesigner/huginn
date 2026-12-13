@@ -61,7 +61,11 @@ async def test_sweep_retries_old_answer_with_answerer_identity(
     resumed = AsyncMock()
     monkeypatch.setattr(instance, 'continue_turn', resumed)
     await instance.sweep()
-    ready.assert_awaited_once_with(instance.clock.now() - timedelta(seconds=60))
+    # NOTE: a turn that keeps failing is retried for ten minutes, not forever
+    ready.assert_awaited_once_with(
+        instance.clock.now() - timedelta(minutes=10),
+        instance.clock.now() - timedelta(seconds=60),
+    )
     resumed.assert_awaited_once()
     assert resumed.call_args.args[0] == asked
     origin = resumed.call_args.args[1]

@@ -199,11 +199,16 @@ class InteractionRepository:
         if restored is not None:
             await self.changed()
 
-    async def retryable(self, before: datetime) -> tuple[Interaction, ...]:
+    async def retryable(
+        self,
+        after: datetime,
+        before: datetime,
+    ) -> tuple[Interaction, ...]:
         ids = await self.session.scalars(
             select(InteractionRecord.id)
             .where(
                 InteractionRecord.status == 'resolved',
+                InteractionRecord.resolved_at >= after,
                 InteractionRecord.resolved_at < before,
                 exists(
                     select(_ANCHORS.c.interaction_id).where(
