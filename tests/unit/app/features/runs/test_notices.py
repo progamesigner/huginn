@@ -10,7 +10,7 @@ from app.features.runs.services import RunService, _summary
 
 
 @pytest.mark.parametrize('status', ['succeeded', 'failed'])
-async def test_end_notice_keeps_the_full_output_without_a_uuid(
+async def test_end_notice_starts_the_full_output_on_its_own_line(
     status: RunStatus,
 ) -> None:
     output = '答案' * 1200
@@ -42,7 +42,7 @@ async def test_end_notice_keeps_the_full_output_without_a_uuid(
     service.notifier.notify.assert_awaited_once_with(
         'telegram',
         '42',
-        f'Run digest {ending}: {output}',
+        f'Run digest {ending}:\n\n{output}',
     )
 
 

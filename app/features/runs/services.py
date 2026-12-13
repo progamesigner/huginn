@@ -772,9 +772,9 @@ class RunService(RunServiceContract):
             return
         if run.status == 'succeeded':
             summary = _summary(run.output)
-            text = f'Run {run.kind} finished' + (f': {summary}' if summary else '.')
+            text = f'Run {run.kind} finished' + (f':\n\n{summary}' if summary else '.')
         else:
-            text = f'Run {run.kind} failed: {run.error or "no reason given"}'
+            text = f'Run {run.kind} failed:\n\n{run.error or "no reason given"}'
         # NOTE: the run's end is already recorded; a lost message must not undo it
         try:
             await self.notifier.notify(run.origin_channel, run.origin_chat, text)
