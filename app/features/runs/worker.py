@@ -144,7 +144,12 @@ class WorkerMCP:
         tools = self.tools()
         if run is None or run.origin_scope is None or tools is None:
             return None
-        return tools, run.origin_scope.model_copy(update={'run_id': run.id})
+        return tools, run.origin_scope.model_copy(
+            update={
+                'run_id': run.id,
+                'worker_attempt': run.attempt if run.kind != 'turn' else None,
+            },
+        )
 
     async def _list_tools(
         self,

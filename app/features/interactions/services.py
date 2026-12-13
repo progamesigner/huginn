@@ -1,8 +1,10 @@
 import asyncio
 from collections.abc import Callable
 from datetime import timedelta
-from typing import override
+from typing import Literal, override
 from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import (
     DECISION_DONE,
@@ -82,8 +84,10 @@ class InteractionService(InteractionServiceContract):
     ) -> tuple[Interaction, bool]:
         notifier = self.notifier()
         inline = notifier is not None and self.inline(channel)
-        if isinstance(spec, ActionProposal) and not inline:
-            raise MessageNotSentError('approval requires inline buttons')
+        if not inline and (
+            isinstance(spec, ActionProposal) or spec.worker_attempt is not None
+        ):
+            raise MessageNotSentError('worker input requires inline buttons')
         now = self.clock.now()
         async with self.database().transaction() as session:
             interaction, cancelled = await InteractionRepository(
@@ -130,7 +134,11 @@ class InteractionService(InteractionServiceContract):
                     session,
                     self.guid,
                     self.anchors,
-                ).cancel_one(interaction.id, self.clock.now())
+                ).cancel_one(
+                    interaction.id,
+                    self.clock.now(),
+                    delivery_failed=spec.worker_attempt is not None,
+                )
             raise
         async with self.database().transaction() as session:
             interaction = await InteractionRepository(
@@ -155,6 +163,28 @@ class InteractionService(InteractionServiceContract):
                 '⌛ Expired' if interaction.status == 'expired' else 'Cancelled',
             )
         return interaction, True
+
+    @override
+    async def worker_input(
+        self,
+        session: AsyncSession,
+        run: UUID,
+        attempt: int,
+        *,
+        action: Literal['read', 'cancel', 'consume'] = 'read',
+    ) -> Interaction | None:
+        repository = InteractionRepository(session, self.guid, self.anchors)
+        item = await repository.worker_input(run, attempt)
+        if item is not None:
+            if action == 'cancel':
+                await repository.cancel_one(item.id, self.clock.now())
+            elif (
+                action == 'consume'
+                and item.kind == 'ask_user'
+                and item.status == 'resolved'
+            ):
+                await repository.consume(item.id, self.clock.now())
+        return item
 
     @override
     async def get(self, identifier: UUID, wait: float = 0) -> Interaction:

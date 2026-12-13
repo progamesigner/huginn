@@ -80,6 +80,7 @@ def _service(container: ContainerContract) -> RunService:
             if container.bound(ConversationAnchorServiceContract)
             else None
         ),
+        interactions=lambda: container.resolve(InteractionServiceContract),
         turns=lambda: (
             container.resolve(ScheduledTurnContract)
             if container.bound(ScheduledTurnContract)

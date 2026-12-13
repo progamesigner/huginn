@@ -1,7 +1,19 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import Text, column, exists, func, or_, select, table, update
+from pydantic import JsonValue
+from sqlalchemy import (
+    Text,
+    column,
+    exists,
+    func,
+    or_,
+    select,
+    table,
+    type_coerce,
+    update,
+)
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.dml import Update
 
@@ -44,6 +56,25 @@ class InteractionRepository:
         expires_at: datetime,
     ) -> tuple[Interaction, tuple[Interaction, ...]]:
         conversation = await self.anchors.prepare(self.session, channel, chat)
+        options = dict[str, JsonValue](
+            choices=[choice.model_dump() for choice in spec.choices],
+            free_text=spec.free_text,
+            links=[link.model_dump() for link in spec.links],
+            chat_turn=spec.chat_turn,
+        )
+        if (
+            spec.account is not None
+            and spec.agent_run_id is not None
+            and spec.worker_attempt is not None
+        ):
+            if (
+                await self.worker_input(spec.agent_run_id, spec.worker_attempt)
+                is not None
+            ):
+                raise InteractionRefusedError(
+                    'This run attempt already has a blocking interaction.',
+                )
+            options['worker_attempt'] = spec.worker_attempt
         cancelled = tuple[Interaction, ...]()
         if spec.kind == 'ask_user' and spec.agent is not None:
             previous = tuple(
@@ -73,12 +104,7 @@ class InteractionRepository:
             kind=spec.kind,
             status='pending',
             prompt=spec.prompt,
-            options={
-                'choices': [choice.model_dump() for choice in spec.choices],
-                'free_text': spec.free_text,
-                'links': [link.model_dump() for link in spec.links],
-                'chat_turn': spec.chat_turn,
-            },
+            options=options,
             expires_at=expires_at,
             created_at=now,
             updated_at=now,
@@ -93,6 +119,18 @@ class InteractionRepository:
             spec.context,
         )
         return await self.get(record.id), cancelled
+
+    async def worker_input(self, run: UUID, attempt: int) -> Interaction | None:
+        options = type_coerce(InteractionRecord.options, JSONB)
+        identifier = await self.session.scalar(
+            select(InteractionRecord.id)
+            .where(
+                InteractionRecord.agent_run_id == run,
+                options['worker_attempt'].as_integer() == attempt,
+            )
+            .with_for_update(),
+        )
+        return None if identifier is None else await self.get(identifier)
 
     async def get(self, identifier: UUID) -> Interaction:
         record = await self.session.get(
@@ -264,16 +302,29 @@ class InteractionRepository:
             .returning(InteractionRecord.id),
         )
 
-    async def cancel_one(self, identifier: UUID, now: datetime) -> None:
-        changed = await self.session.scalar(
+    async def cancel_one(
+        self,
+        identifier: UUID,
+        now: datetime,
+        *,
+        delivery_failed: bool = False,
+    ) -> None:
+        statement = (
             update(InteractionRecord)
             .where(
                 InteractionRecord.id == identifier,
                 InteractionRecord.status == 'pending',
             )
             .values(status='cancelled', updated_at=now)
-            .returning(InteractionRecord.id),
+            .returning(InteractionRecord.id)
         )
+        if delivery_failed:
+            statement = statement.values(
+                options=type_coerce(InteractionRecord.options, JSONB).delete_path(
+                    ['worker_attempt'],
+                ),
+            )
+        changed = await self.session.scalar(statement)
         if changed is not None:
             await self.changed()
 

@@ -40,6 +40,7 @@ class InteractionContent(AppValue):
 class InteractionSpec(InteractionContent):
     account: UUID | None = None
     agent_run_id: UUID | None = None
+    worker_attempt: int | None = None
     # NOTE: agent-less answers become a default-routed chat turn, as /v1/messages decisions did
     chat_turn: bool = False
 
@@ -50,6 +51,7 @@ class ActionProposal(AppValue):
     payload: Annotated[dict[str, JsonValue], Field(min_length=1, repr=False)]
     expires_in_s: Annotated[int, Field(ge=1, le=7 * 86400)] = 86400
     agent_run_id: UUID | None = None
+    worker_attempt: int | None = None
     context: dict[str, JsonValue] = Field(default_factory=dict)
     urgency: MessageUrgency = 'normal'
 

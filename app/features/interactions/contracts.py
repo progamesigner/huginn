@@ -1,5 +1,8 @@
 from abc import ABC, abstractmethod
+from typing import Literal
 from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import MessageOptions
 from app.contracts.runs import RunOrigin
@@ -18,6 +21,16 @@ class InteractionServiceContract(ABC):
         *,
         delivery: MessageOptions | None = None,
     ) -> tuple[Interaction, bool]: ...
+
+    @abstractmethod
+    async def worker_input(
+        self,
+        session: AsyncSession,
+        run: UUID,
+        attempt: int,
+        *,
+        action: Literal['read', 'cancel', 'consume'] = 'read',
+    ) -> Interaction | None: ...
 
     @abstractmethod
     async def get(self, identifier: UUID, wait: float = 0) -> Interaction: ...

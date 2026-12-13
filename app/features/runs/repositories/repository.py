@@ -1,4 +1,5 @@
 import hashlib
+import re
 import secrets
 from collections import defaultdict
 from collections.abc import Collection, Sequence
@@ -30,6 +31,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.contracts.runs import RUN_CHANNEL, LocalOutcome, RunOrigin, RunSteer
+from app.features.interactions.contracts import InteractionServiceContract
+from app.features.interactions.entities import Interaction
 from app.features.runs.entities import (
     TURN,
     Attempt,
@@ -215,7 +218,13 @@ class RunRepository:
     session: AsyncSession
     guid: GUIDContract
 
-    def __init__(self, session: AsyncSession, guid: GUIDContract) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        guid: GUIDContract,
+        interactions: InteractionServiceContract | None = None,
+    ) -> None:
+        self.interactions = interactions
         self.session = session
         self.guid = guid
 
@@ -487,7 +496,9 @@ class RunRepository:
             return None
         if record.status in {'succeeded', 'failed'}:
             raise RunConflictError(f'run {id} already {record.status}')
-        if record.status == 'queued':
+        if record.status in {'running', 'waiting_for_input'}:
+            await self._input(record, 'cancel')
+        if record.status in {'queued', 'waiting_for_input'}:
             record.status = 'cancelled'
             record.finished_at = now
             await self.wake('finished')
@@ -529,6 +540,18 @@ class RunRepository:
                 waiting_ahead * AgentRunRecord.claim_timeout_s <= waited,
             ),
         )
+        # A harness session belongs to one executor on one runner, even after a retry.
+        paused = select(AgentRunAttemptRecord).where(
+            AgentRunAttemptRecord.agent_run_id == AgentRunRecord.id,
+            AgentRunAttemptRecord.status == 'waiting_for_input',
+        )
+        eligible = or_(
+            and_(~paused.exists(), has_executor),
+            paused.where(
+                AgentRunAttemptRecord.runner == runner,
+                AgentRunAttemptRecord.executor.in_(list(executors)),
+            ).exists(),
+        )
         busy = aliased(AgentRunRecord)
         # NOTE: one attempt per workspace at a time, so a chat's runs share its session in turn
         workspace_busy = exists(
@@ -545,7 +568,7 @@ class RunRepository:
             .where(
                 AgentRunRecord.runtime_kind == 'runner',
                 AgentRunRecord.status == 'queued',
-                has_executor,
+                eligible,
                 ~workspace_busy,
                 AgentRunRecord.not_before_at <= now,
                 AgentRunRecord.attempt_count < AgentRunRecord.max_attempts,
@@ -577,14 +600,26 @@ class RunRepository:
 
         run_executors = (await self._executors_for([run.id])).get(run.id, [])
         # NOTE: the run's own order wins over the runner's
-        executor = _first_due(
+        pinned = (
+            await self.session.scalar(
+                select(AgentRunAttemptRecord.executor)
+                .where(
+                    AgentRunAttemptRecord.agent_run_id == run.id,
+                    AgentRunAttemptRecord.status == 'waiting_for_input',
+                )
+                .limit(1),
+            )
+            if run.attempt_count
+            else None
+        )
+        executor = pinned or _first_due(
             run_executors,
             executors,
             cooled,
             now - run.not_before_at,
             timedelta(seconds=run.claim_timeout_s),
         )
-        if run.resumes:
+        if run.resumes and pinned is None:
             run.payload = await self._resumed(run, run_executors)
         token = secrets.token_urlsafe(32)
         deadline = now + timedelta(seconds=run.timeout_s)
@@ -701,13 +736,36 @@ class RunRepository:
         attempt, record = held
         if attempt.status != 'running':
             # NOTE: a runner that lost the answer may send the same result again
-            if attempt.status == status:
-                outcome = Outcome(attempt=status, run=cast(RunStatus, record.status))
+            if attempt.status == status or (
+                attempt.status == 'waiting_for_input' and status == 'succeeded'
+            ):
+                outcome = Outcome(
+                    attempt=cast(AttemptStatus, attempt.status),
+                    run=cast(RunStatus, record.status),
+                )
                 return outcome, None, None
             raise AttemptConflictError(
                 f'attempt {id} already ended as {attempt.status}',
             )
 
+        item = await self._input(
+            record,
+            'read'
+            if status == 'succeeded' and record.status == 'running'
+            else 'cancel',
+        )
+        if item is not None and record.status == 'running' and status == 'succeeded':
+            session_id = output.get('session') if isinstance(output, dict) else None
+            if isinstance(session_id, str) and re.fullmatch(
+                r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}',
+                session_id,
+            ):
+                status = 'waiting_for_input'
+            else:
+                await self._input(record, 'cancel')
+                status = 'failed'
+                error = 'cannot resume worker input without a valid session'
+                retry_after = None
         attempt.status = status
         attempt.error = error
         attempt.finished_at = now
@@ -715,6 +773,11 @@ class RunRepository:
         if record.status == 'cancelled':
             record.output = output
             record.finished_at = now
+        elif status == 'waiting_for_input':
+            record.status = status
+            record.output = output
+            record.error = None
+            ended = False
         elif status == 'succeeded':
             record.status = 'succeeded'
             record.output = output
@@ -737,11 +800,84 @@ class RunRepository:
         run = await self._hydrate_one(record)
         return outcome, run if ended else None, run
 
+    async def _input(
+        self,
+        run: AgentRunRecord,
+        action: Literal['read', 'consume', 'cancel'],
+    ) -> Interaction | None:
+        if self.interactions is None or run.kind == TURN or run.origin_scope is None:
+            return None
+        return await self.interactions.worker_input(
+            self.session,
+            run.id,
+            run.attempt_count,
+            action=action,
+        )
+
+    async def _resume_waiting(
+        self,
+        now: datetime,
+        ended: list[AgentRunRecord],
+        requeued: list[AgentRunRecord],
+    ) -> None:
+        waiting = await self.session.execute(
+            select(AgentRunRecord, AgentRunAttemptRecord.executor)
+            .join(
+                AgentRunAttemptRecord,
+                and_(
+                    AgentRunAttemptRecord.agent_run_id == AgentRunRecord.id,
+                    AgentRunAttemptRecord.number == AgentRunRecord.attempt_count,
+                ),
+            )
+            .where(AgentRunRecord.status == 'waiting_for_input')
+            .with_for_update(of=AgentRunRecord, skip_locked=True),
+        )
+        for run, executor in waiting:
+            item = await self._input(run, 'consume')
+            if item is not None and item.status == 'pending' and item.expires_at > now:
+                continue
+            if (
+                item is None
+                or item.status != 'resolved'
+                or item.response is None
+                or item.account_id is None
+                or item.resolved_by_account_id != item.account_id
+                or not isinstance(run.origin_scope, dict)
+                or run.origin_scope.get('account') != str(item.account_id)
+                or (item.kind == 'propose_action' and item.expires_at <= now)
+            ):
+                cancelled = item is not None and item.status == 'cancelled'
+                run.status = 'cancelled' if cancelled else 'failed'
+                run.error = None if cancelled else 'worker input expired or unavailable'
+                run.finished_at = now
+                ended.append(run)
+                continue
+            session_id = run.output['session'] if isinstance(run.output, dict) else None
+            payload = dict(run.payload) if isinstance(run.payload, dict) else {}
+            prompt = item.answer_text()
+            if item.kind == 'propose_action':
+                prompt += ' Do not execute the action based on this message.'
+            payload.update(
+                prompt=prompt,
+                session=session_id,
+                sessions={executor: session_id},
+                interaction_id=str(item.id),
+                response=item.response.model_dump(mode='json'),
+            )
+            run.payload = payload
+            run.output = None
+            # Waiting for input does not spend a retry.
+            run.max_attempts += 1
+            _requeue(run, now, 1)
+            requeued.append(run)
+            await self.wake('queued')
+
     async def sweep(self, now: datetime) -> tuple[list[Run], list[Run]]:
         """The runs the sweep ended, and those it queued again for another attempt."""
         ended = list[AgentRunRecord]()
         requeued = list[AgentRunRecord]()
 
+        await self._resume_waiting(now, ended, requeued)
         overdue = await self.session.scalars(
             select(AgentRunAttemptRecord)
             .where(
@@ -752,6 +888,7 @@ class RunRepository:
         )
         for attempt in overdue:
             run = await self._claimed_run(attempt.agent_run_id)
+            await self._input(run, 'cancel')
             error = f'attempt {attempt.number} ran past its {run.timeout_s}s timeout'
             self._end(attempt, 'timed_out', error, now)
             if run.status != 'cancelled':
@@ -770,6 +907,7 @@ class RunRepository:
         )
         for attempt in lapsed:
             run = await self._claimed_run(attempt.agent_run_id)
+            await self._input(run, 'cancel')
             error = f'attempt {attempt.number} lost its lease'
             self._end(attempt, 'lost', error, now)
             if run.status == 'cancelled':
@@ -908,6 +1046,7 @@ class RunRepository:
                 AgentRunRecord.workspace_key == run.workspace_key,
                 AgentRunRecord.id != run.id,
                 AgentRunAttemptRecord.executor == executor,
+                AgentRunAttemptRecord.status != 'waiting_for_input',
                 # NOTE: a run's output is its last attempt's, so only that executor may resume it
                 AgentRunAttemptRecord.number == AgentRunRecord.attempt_count,
                 # NOTE: a failed or cut-off turn still left its work in the session

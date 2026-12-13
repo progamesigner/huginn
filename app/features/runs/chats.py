@@ -24,6 +24,7 @@ class ChatRuns(RunControlContract):
                 live = (await service.get(scope, run)).run.status in {
                     'queued',
                     'running',
+                    'waiting_for_input',
                 }
             except RunNotFoundError:
                 return 0
@@ -32,7 +33,7 @@ class ChatRuns(RunControlContract):
         while True:
             page = await service.list(
                 scope,
-                statuses=('queued', 'running'),
+                statuses=('queued', 'running', 'waiting_for_input'),
                 limit=100,
                 cursor=cursor,
             )

@@ -71,6 +71,7 @@ class WorkerTools(WorkerToolsContract):
         scope = TurnScope(
             run_id=origin.run_id,
             worker=True,
+            worker_attempt=origin.worker_attempt,
             run_depth=origin.depth,
             actor=origin.actor,
             agent=origin.agent,

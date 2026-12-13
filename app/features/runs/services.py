@@ -29,6 +29,7 @@ from app.features.blobs.config import BLOBS
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.blobs.entities import Blob, BlobKind
 from app.features.conversations.contracts import ConversationAnchorServiceContract
+from app.features.interactions.contracts import InteractionServiceContract
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.observability import Logger
@@ -193,7 +194,9 @@ class RunService(RunServiceContract):
         anchors: Callable[[], ConversationAnchorServiceContract | None] = lambda: None,
         turns: Callable[[], ScheduledTurnContract | None] = lambda: None,
         announce_after: float = PROGRESS_DELAY,
+        interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
     ) -> None:
+        self.interactions = interactions
         self.announce_after = announce_after
         self.turns = turns
         self._tasks = set[asyncio.Task[None]]()
@@ -365,7 +368,11 @@ class RunService(RunServiceContract):
     @override
     async def cancel(self, scope: RunScope, id: UUID) -> Run:
         async with self.database.transaction() as transaction:
-            run = await RunRepository(transaction, self.guid).cancel(
+            run = await RunRepository(
+                transaction,
+                self.guid,
+                self.interactions(),
+            ).cancel(
                 scope,
                 id,
                 self.clock.now(),
@@ -642,7 +649,11 @@ class RunService(RunServiceContract):
         if status == 'failed' and reason == 'rate_limited':
             retry_after, error = await self._rest(attempt, token, retry_after, error)
         async with self.database.transaction() as transaction:
-            reported = await RunRepository(transaction, self.guid).report(
+            reported = await RunRepository(
+                transaction,
+                self.guid,
+                self.interactions(),
+            ).report(
                 attempt,
                 token,
                 status,
@@ -663,7 +674,7 @@ class RunService(RunServiceContract):
     @override
     async def sweep(self) -> None:
         async with self.database.transaction() as transaction:
-            repository = RunRepository(transaction, self.guid)
+            repository = RunRepository(transaction, self.guid, self.interactions())
             ended, requeued = await repository.sweep(self.clock.now())
             unended = await repository.unended_streams()
         # NOTE: the database says which runs go on, so their streams live as long as they do
@@ -796,6 +807,8 @@ class RunService(RunServiceContract):
         if status in {'succeeded', 'failed', 'cancelled'}:
             await self._clear_actions(run)
         match status:
+            case 'waiting_for_input':
+                await self._clear_actions(run)
             case 'succeeded':
                 await self._show(run, [RunFrame(event='done', data={})], 'done')
             case 'cancelled':

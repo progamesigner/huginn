@@ -46,6 +46,8 @@ from app.features.blobs.contracts import BlobServiceContract
 from app.features.channels.telegram.notifier import TelegramCapabilities
 from app.features.conversations.contracts import ConversationAnchorServiceContract
 from app.features.identities.sources.sqlalchemy import UserRecord
+from app.features.interactions.contracts import InteractionServiceContract
+from app.features.interactions.entities import ResponseInput
 from app.features.interactions.sources.sqlalchemy import InteractionRecord
 from app.features.mcp.config import MCP_SERVERS, MCPServerConfig, MCPServerConfigList
 from app.features.runs import turns
@@ -63,6 +65,7 @@ from app.features.runs.sources.sqlalchemy import AgentRunAttemptRecord
 from app.features.tools.config import TOOLS, ToolConfigList
 from app.features.tools.fetch.tool import FetchToolConfig
 from app.features.tools.interactions.tool import (
+    AskUserToolConfig,
     ProposeActionToolConfig,
     ReactToolConfig,
     ReplySegmentToolConfig,
@@ -204,6 +207,7 @@ class Harness:
     configured: ToolSource
     chats: RunControlContract
     anchors: ConversationAnchorServiceContract
+    interactions: InteractionServiceContract
 
     async def create(self, executor: str, kind: str = 'test', **changes: object) -> Run:
         spec = RunSpec(kind=kind, executors=(executor,), payload={})
@@ -257,7 +261,10 @@ def _key(token: str, runs: ApiKeyRunsConfig | None) -> ApiKeyConfig:
 def _config() -> HuginnConfig:
     config = make_config(api_key(agent='scout'))
     runner = RunnerConfig(token=SecretStr('runner-key'), executors=_EXECUTORS)
-    laptop = RunnerConfig(token=SecretStr('laptop-key'), executors=('dev-codex',))
+    laptop = RunnerConfig(
+        token=SecretStr('laptop-key'),
+        executors=('dev-codex', _EXECUTORS[47]),
+    )
     shared = runner.model_copy(update={'executors': (*_EXECUTORS, 'dev-codex')})
     keys = {
         'web': _key(
@@ -279,6 +286,7 @@ def _config() -> HuginnConfig:
         update={
             'tools': (
                 ToolRef(name='propose'),
+                ToolRef(name='ask'),
                 ToolRef(name='say'),
                 ToolRef(name='react'),
                 ToolRef(name='runs'),
@@ -297,6 +305,7 @@ def _config() -> HuginnConfig:
             TOOLS.key: ToolConfigList(
                 {
                     'propose': ProposeActionToolConfig(kind='propose_action'),
+                    'ask': AskUserToolConfig(kind='ask_user'),
                     'say': ReplySegmentToolConfig(kind='reply_segment'),
                     'react': ReactToolConfig(kind='react'),
                     'runs': RunsToolConfig(kind='runs', executors=_EXECUTORS[34:36]),
@@ -362,6 +371,7 @@ async def _harness(
                 ),
                 application.resolve(RunControlContract),
                 application.resolve(ConversationAnchorServiceContract),
+                application.resolve(InteractionServiceContract),
             )
 
 
@@ -1198,6 +1208,7 @@ async def test_a_run_borrows_the_agents_own_chat_tools(database_url: str) -> Non
         assert set(names) == {
             'notify_user',
             'schedules',
+            'ask',
             'say',
             'react',
             'runs',
@@ -1222,17 +1233,19 @@ async def test_a_run_borrows_the_agents_own_chat_tools(database_url: str) -> Non
         assert h.notes.sent[-1] == ('doraemon', '44', 'halfway there')
 
 
-@pytest.mark.usefixtures('_migrated')
-async def test_worker_proposal_uses_the_claimed_run_and_its_linked_account(
-    database_url: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        TelegramCapabilities,
-        'capabilities',
-        lambda _self, _channel: ChannelCapabilities(inline_buttons=True),
-    )
+async def _crew_origin(h: Harness) -> tuple[RunOrigin, UUID]:
     account = uuid4()
+    now = datetime.now(UTC)
+    async with h.database.transaction() as session:
+        session.add(
+            UserRecord(
+                id=account,
+                handle=account.hex,
+                display_name='Alice',
+                created_at=now,
+                updated_at=now,
+            ),
+        )
     origin = RunOrigin(
         actor=f'user:{account}',
         account=str(account),
@@ -1240,24 +1253,40 @@ async def test_worker_proposal_uses_the_claimed_run_and_its_linked_account(
         channel='doraemon',
         chat=account.hex,
     )
-    executor = _EXECUTORS[37]
-    async with _harness(database_url, Memory()) as h:
-        async with h.database.transaction() as session:
-            session.add(
-                UserRecord(
-                    id=account,
-                    handle=account.hex,
-                    display_name='Alice',
-                    created_at=datetime.now(UTC),
-                    updated_at=datetime.now(UTC),
-                ),
-            )
+    return origin, account
+
+
+@pytest.fixture
+def _inline_buttons(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        TelegramCapabilities,
+        'capabilities',
+        lambda _self, _channel: ChannelCapabilities(inline_buttons=True),
+    )
+
+
+@pytest.mark.usefixtures('_migrated', '_inline_buttons')
+@pytest.mark.parametrize(('decision', 'label'), [(0, 'Approve'), (1, 'Reject')])
+async def test_a_worker_proposal_waits_and_resumes_on_its_original_executor(
+    database_url: str,
+    decision: int,
+    label: str,
+) -> None:
+    executor, alternate = _EXECUTORS[37 + decision], _EXECUTORS[39 + decision]
+    clock = FakeClock()
+    async with _harness(database_url, Memory(), clock=clock) as h:
+        origin, account = await _crew_origin(h)
         run = await h.create(
             executor,
+            executors=(executor, alternate),
             origin=(origin.channel, origin.chat),
             origin_scope=origin,
+            payload={'prompt': 'Prepare the report'},
+            claim_timeout_s=1,
+            max_attempts=1,
         )
-        token = (await h.claim(executor)).json()['token']
+        claimed = (await h.claim(executor)).json()
+        attempt, token = claimed['attempt']['id'], claimed['token']
         listed = await _rpc(h.client, token, 'tools/list', {})
         schema = next(
             t['inputSchema'] for t in listed['tools'] if t['name'] == 'propose'
@@ -1282,9 +1311,260 @@ async def test_worker_proposal_uses_the_claimed_run_and_its_linked_account(
         assert options is not None
         assert [action.label for action in options.actions] == ['Approve', 'Reject']
         assert json.loads(options.blocks[0].body)['payload'] == payload
+        interaction = UUID(receipt['id'])
         async with h.database.session() as session:
-            proposal = await session.get(InteractionRecord, UUID(receipt['id']))
+            proposal = await session.get(InteractionRecord, interaction)
             assert proposal is not None
             assert proposal.agent_run_id == run.id
             assert proposal.account_id == account
             assert proposal.action_payload == payload
+
+        output = {'session': 'resume-42', 'text': 'waiting'}
+        waiting = await h.report(attempt, token, status='succeeded', output=output)
+        duplicate = await h.report(attempt, token, status='succeeded', output=output)
+        assert waiting.json() == {
+            'attempt': 'waiting_for_input',
+            'run': 'waiting_for_input',
+        }
+        assert duplicate.json() == waiting.json()
+        assert await h.state(run.id) == ('waiting_for_input', None, False)
+        assert (await h.renew(attempt, token)).status_code == 409
+        assert (await h.claim(executor)).status_code == 204
+
+        resolved = await h.interactions.resolve(
+            interaction,
+            account,
+            ResponseInput(index=decision),
+            channel=origin.channel,
+            chat=origin.chat,
+            via='button',
+        )
+        assert resolved.status == 'resolved'
+        await h.service.sweep()
+        clock.advance(timedelta(seconds=2))
+        assert (await h.claim(alternate)).status_code == 204
+        response = await h.claim(executor)
+        assert response.status_code == 201
+        resumed = response.json()
+        assert resumed['run']['id'] == str(run.id)
+        assert resumed['attempt']['executor'] == executor
+        assert resumed['attempt']['number'] == 2
+        continuation = resumed['run']['payload']
+        assert continuation['session'] == 'resume-42'
+        assert continuation['sessions'][executor] == 'resume-42'
+        assert continuation['interaction_id'] == str(interaction)
+        assert label in continuation['prompt']
+        if decision == 1:
+            assert 'do not execute' in continuation['prompt'].lower()
+            assert 'approval_token' not in continuation
+        done = await h.report(
+            resumed['attempt']['id'],
+            resumed['token'],
+            status='succeeded',
+            output={'text': 'Done'},
+        )
+        assert done.json() == {'attempt': 'succeeded', 'run': 'succeeded'}
+
+
+async def _ask_background_run(
+    h: Harness,
+    executor: str,
+    origin: RunOrigin,
+) -> tuple[Run, dict[str, Any], UUID]:
+    run = await h.create(
+        executor,
+        origin=(origin.channel, origin.chat),
+        origin_scope=origin,
+        payload={'prompt': 'Prepare the report'},
+        max_attempts=1,
+    )
+    claimed = (await h.claim(executor)).json()
+    result = await _rpc(
+        h.client,
+        claimed['token'],
+        'tools/call',
+        {
+            'name': 'ask',
+            'arguments': {'question': 'What title should I use?', 'expires_in_s': 60},
+        },
+    )
+    assert result.get('isError') is not True
+    receipt = json.loads(result['content'][0]['text'])
+    assert (receipt['status'], receipt['sent']) == ('pending', True)
+    return run, claimed, UUID(receipt['id'])
+
+
+@pytest.mark.usefixtures('_migrated', '_inline_buttons')
+@pytest.mark.parametrize('answer_early', [False, True])
+async def test_a_background_question_resumes_after_a_text_answer(
+    database_url: str,
+    answer_early: bool,
+) -> None:
+    executor = _EXECUTORS[42 if answer_early else 41]
+    async with _harness(database_url, Memory()) as h:
+        origin, account = await _crew_origin(h)
+        run, claimed, interaction = await _ask_background_run(h, executor, origin)
+
+        async def answer() -> None:
+            sent = await h.interactions.get(interaction)
+            assert sent.external_message_id is not None
+            resolved = await h.interactions.match(
+                origin.channel,
+                origin.chat,
+                account,
+                'December inventory',
+                reply_to=sent.external_message_id,
+                selection=None,
+            )
+            assert resolved is not None
+            assert (resolved.id, resolved.status, resolved.agent) == (
+                interaction,
+                'resolved',
+                None,
+            )
+
+        if answer_early:
+            await answer()
+            await h.service.sweep()
+            assert await h.state(run.id) == ('running', None, False)
+        waiting = await h.report(
+            claimed['attempt']['id'],
+            claimed['token'],
+            status='succeeded',
+            output={'session': 'draft-42', 'text': 'waiting'},
+        )
+        assert waiting.status_code == 200
+        if not answer_early:
+            assert await h.state(run.id) == ('waiting_for_input', None, False)
+            await answer()
+
+        await h.service.sweep()
+        await h.service.sweep()
+        response = await h.claim(executor)
+        assert response.status_code == 201
+        resumed = response.json()
+        assert resumed['run']['id'] == str(run.id)
+        assert resumed['attempt']['number'] == 2
+        continuation = resumed['run']['payload']
+        assert continuation['session'] == 'draft-42'
+        assert continuation['interaction_id'] == str(interaction)
+        assert 'December inventory' in continuation['prompt']
+        done = await h.report(
+            resumed['attempt']['id'],
+            resumed['token'],
+            status='succeeded',
+            output={'text': 'Report ready'},
+        )
+        assert done.json() == {'attempt': 'succeeded', 'run': 'succeeded'}
+        assert (await h.claim(executor)).status_code == 204
+
+
+@pytest.mark.usefixtures('_migrated', '_inline_buttons')
+@pytest.mark.parametrize(
+    ('executor_index', 'end', 'status'),
+    [
+        (43, 'cancel_run', 'cancelled'),
+        (44, 'cancel_interaction', 'cancelled'),
+        (45, 'expire', 'failed'),
+    ],
+)
+async def test_a_waiting_run_stops_when_cancelled_or_the_question_expires(
+    database_url: str,
+    executor_index: int,
+    end: str,
+    status: str,
+) -> None:
+    executor = _EXECUTORS[executor_index]
+    clock = FakeClock()
+    async with _harness(database_url, Memory(), clock=clock) as h:
+        origin, _ = await _crew_origin(h)
+        run, claimed, interaction = await _ask_background_run(h, executor, origin)
+        await h.report(
+            claimed['attempt']['id'],
+            claimed['token'],
+            status='succeeded',
+            output={'session': 'draft-42', 'text': 'waiting'},
+        )
+        assert await h.state(run.id) == ('waiting_for_input', None, False)
+
+        if end == 'cancel_run':
+            assert await h.chats.cancel(origin.channel, origin.chat, run.id) == 1
+            assert (await h.interactions.get(interaction)).status == 'cancelled'
+        elif end == 'cancel_interaction':
+            await h.interactions.cancel_one(interaction)
+        else:
+            clock.advance(timedelta(seconds=61))
+        await h.service.sweep()
+        state, _, finished = await h.state(run.id)
+        assert (state, finished) == (status, True)
+        assert (await h.claim(executor)).status_code == 204
+
+
+@pytest.mark.usefixtures('_migrated', '_inline_buttons')
+async def test_a_worker_cannot_wait_without_reporting_a_session(
+    database_url: str,
+) -> None:
+    executor = _EXECUTORS[46]
+    async with _harness(database_url, Memory()) as h:
+        origin, _ = await _crew_origin(h)
+        run, claimed, interaction = await _ask_background_run(h, executor, origin)
+        await h.report(
+            claimed['attempt']['id'],
+            claimed['token'],
+            status='succeeded',
+            output={'text': 'waiting'},
+        )
+        state, error, finished = await h.state(run.id)
+        assert (state, finished) == ('failed', True)
+        assert error is not None
+        assert 'session' in error.lower()
+        assert (await h.interactions.get(interaction)).status == 'cancelled'
+        assert (await h.claim(executor)).status_code == 204
+
+
+@pytest.mark.usefixtures('_migrated', '_inline_buttons')
+async def test_a_wait_releases_the_workspace_but_keeps_its_session_private(
+    database_url: str,
+) -> None:
+    executor = _EXECUTORS[47]
+    async with _harness(database_url, Memory()) as h:
+        origin, account = await _crew_origin(h)
+        run, claimed, question = await _ask_background_run(h, executor, origin)
+        await h.report(
+            claimed['attempt']['id'],
+            claimed['token'],
+            status='succeeded',
+            output={'session': 'private-session'},
+        )
+        other = await h.create(
+            executor,
+            origin=(origin.channel, origin.chat),
+            origin_scope=origin,
+            resumes=True,
+        )
+        following = (await h.claim(executor)).json()
+        assert following['run']['id'] == str(other.id)
+        assert following['run']['payload']['session'] is None
+        await h.report(
+            following['attempt']['id'],
+            following['token'],
+            status='succeeded',
+            output={'session': 'unrelated-session'},
+        )
+        await h.interactions.resolve(
+            question,
+            account,
+            ResponseInput(text='Inventory'),
+            channel=origin.channel,
+            chat=origin.chat,
+        )
+        await asyncio.gather(h.service.sweep(), h.service.sweep())
+        other_runner = await h.client.post(
+            '/v1/attempts',
+            headers={'Authorization': 'Bearer laptop-key'},
+            json={'executors': [executor]},
+        )
+        assert other_runner.status_code == 204
+        resumed = (await h.claim(executor)).json()
+        assert resumed['run']['id'] == str(run.id)
+        assert resumed['run']['payload']['session'] == 'private-session'

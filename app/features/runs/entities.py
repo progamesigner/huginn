@@ -11,9 +11,23 @@ from app.features.blobs.entities import BlobKind
 
 from .exceptions import InvalidRunError
 
-type RunStatus = Literal['queued', 'running', 'succeeded', 'failed', 'cancelled']
+type RunStatus = Literal[
+    'queued',
+    'running',
+    'waiting_for_input',
+    'succeeded',
+    'failed',
+    'cancelled',
+]
 
-type AttemptStatus = Literal['running', 'succeeded', 'failed', 'lost', 'timed_out']
+type AttemptStatus = Literal[
+    'running',
+    'waiting_for_input',
+    'succeeded',
+    'failed',
+    'lost',
+    'timed_out',
+]
 
 # NOTE: the kind of a run that answers one chat turn, whoever or whatever asked
 TURN = 'turn'

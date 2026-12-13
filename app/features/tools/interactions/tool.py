@@ -216,17 +216,24 @@ async def _present(
         return 'Could not send question: delivery is uncertain. Do not retry automatically.'
     except ChannelError, MessageNotSentError:
         return 'Could not send question.'
+    if not sent:
+        instruction = (
+            'The chat cannot receive inline messages. Put this numbered question in your reply: '
+            + service.numbered(interaction)
+        )
+    elif spec.worker_attempt is not None:
+        instruction = (
+            'End the turn immediately. Huginn will resume this session '
+            'when the answer is ready.'
+        )
+    else:
+        instruction = SENT_INSTRUCTION
     return json.dumps(
         {
             'id': str(interaction.id),
             'status': interaction.status,
             'sent': sent,
-            'instruction': SENT_INSTRUCTION
-            if sent
-            else (
-                'The chat cannot receive inline messages. Put this numbered question in your reply: '
-                + service.numbered(interaction)
-            ),
+            'instruction': instruction,
         },
     )
 
@@ -280,6 +287,12 @@ class AskUserTool(TypedTool[AskUserParams]):
 
     @override
     async def run(self, params: AskUserParams) -> str:
+        account = UUID(self.turn.account) if self.turn.account else None
+        worker_attempt = (
+            self.turn.worker_attempt
+            if self.turn.worker and self.turn.run_id is not None and account is not None
+            else None
+        )
         return await _present(
             self.service,
             self.turn,
@@ -289,9 +302,10 @@ class AskUserTool(TypedTool[AskUserParams]):
                 choices=params.choices,
                 free_text=params.free_text,
                 expires_in_s=params.expires_in_s,
-                agent=self.turn.agent,
-                account=UUID(self.turn.account) if self.turn.account else None,
+                agent=self.turn.agent if worker_attempt is None else None,
+                account=account,
                 agent_run_id=self.turn.run_id,
+                worker_attempt=worker_attempt,
             ),
         )
 
@@ -311,7 +325,7 @@ class ProposeActionTool(TypedTool[ProposeActionParams]):
 
     @staticmethod
     def approver(scope: TurnScope) -> UUID | None:
-        if not scope.worker or scope.run_id is None:
+        if not scope.worker or scope.run_id is None or scope.worker_attempt is None:
             return None
         account = parse_guid(scope.account)
         return (
@@ -322,7 +336,7 @@ class ProposeActionTool(TypedTool[ProposeActionParams]):
     async def run(self, params: ProposeActionParams) -> str:
         account = self.approver(self.turn)
         if account is None:
-            return 'Action proposals require a worker run with a linked account.'
+            return 'Action proposals require a background worker run with a linked account.'
         try:
             summary = json.dumps(
                 {'prompt': params.prompt, 'payload': params.payload},
@@ -339,6 +353,7 @@ class ProposeActionTool(TypedTool[ProposeActionParams]):
         proposal = ActionProposal(
             account=account,
             agent_run_id=self.turn.run_id,
+            worker_attempt=self.turn.worker_attempt,
             prompt='Action approval requested',
             payload=params.payload,
         )
@@ -361,7 +376,10 @@ class ProposeActionTool(TypedTool[ProposeActionParams]):
             {
                 'id': str(interaction.id),
                 'status': interaction.status,
-                'instruction': 'Do not execute the proposed action.',
+                'instruction': (
+                    'End the turn immediately and wait for Huginn to resume this session. '
+                    'Do not execute the proposed action.'
+                ),
             },
         )
 

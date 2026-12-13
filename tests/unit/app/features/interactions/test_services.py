@@ -118,8 +118,10 @@ async def test_dispose_cancels_detached_continuation(
     'error_type',
     [ChannelError, MessageNotSentError, MessageDeliveryUncertainError],
 )
+@pytest.mark.parametrize('worker', [False, True])
 async def test_send_failure_propagates_and_only_definite_failure_cancels(
     error_type: type[Exception],
+    worker: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     notifier = AsyncMock(spec=ChannelNotifierContract)
@@ -139,12 +141,22 @@ async def test_send_failure_propagates_and_only_definite_failure_cancels(
         await instance.create(
             'primary',
             '42',
-            InteractionSpec(kind='ask_user', prompt='Why?'),
+            InteractionSpec(
+                kind='ask_user',
+                prompt='Why?',
+                account=uuid4() if worker else None,
+                agent_run_id=uuid4() if worker else None,
+                worker_attempt=1 if worker else None,
+            ),
         )
     if error_type is MessageDeliveryUncertainError:
         cancelled.assert_not_awaited()
     else:
-        cancelled.assert_awaited_once_with(asked.id, FakeClock().now())
+        cancelled.assert_awaited_once_with(
+            asked.id,
+            FakeClock().now(),
+            delivery_failed=worker,
+        )
 
 
 @pytest.mark.parametrize(

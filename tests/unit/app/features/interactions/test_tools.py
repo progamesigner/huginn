@@ -1,9 +1,11 @@
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
 from pydantic import JsonValue, ValidationError
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import MessageDeliveryUncertainError, MessageOptions
 from app.contracts.runs import RunOrigin
@@ -11,9 +13,19 @@ from app.core.config.registry import HuginnConfig
 from app.exts.telegram.rendering import render_message
 from app.features.agents.config import AgentConfig, AgentConfigList, ToolRef
 from app.features.agents.entities import TurnScope
+from app.features.conversations.contracts import InteractionAnchorServiceContract
 from app.features.interactions.contracts import InteractionServiceContract
-from app.features.interactions.entities import ActionProposal, Choice, Interaction
+from app.features.interactions.entities import (
+    ActionProposal,
+    Choice,
+    Interaction,
+    InteractionSpec,
+)
+from app.features.interactions.exceptions import InteractionRefusedError
+from app.features.interactions.repositories import InteractionRepository
 from app.features.mcp.worker import LENT, WorkerTools
+from app.features.runs.entities import Run
+from app.features.runs.worker import WorkerMCP
 from app.features.tools.config import ToolConfigList
 from app.features.tools.interactions.tool import (
     AskUserTool,
@@ -24,6 +36,7 @@ from app.features.tools.interactions.tool import (
 from app.features.tools.registry import ToolRegistry
 from app.features.tools.sources import ConfiguredToolSource
 from bin.server import build
+from lib.guid import GUIDManager
 from tests.helpers.clock import FakeClock
 from tests.helpers.logging import make_logger
 
@@ -64,7 +77,107 @@ async def test_tools_record_the_asking_scope_and_do_not_repeat() -> None:
     spec = service.create.call_args.args[2]
     assert spec.account == account
     assert spec.agent_run_id == run
+    assert spec.agent == 'scout'
+    assert spec.worker_attempt is None
     assert {'present_options', 'ask_user'} <= LENT
+
+
+@pytest.mark.parametrize('linked', [True, False])
+async def test_background_ask_only_pauses_a_linked_run(linked: bool) -> None:
+    service = AsyncMock(spec=InteractionServiceContract)
+    service.create.return_value = (interaction(), True)
+    turn = TurnScope(
+        actor='person',
+        agent='scout',
+        channel='primary',
+        chat='42',
+        worker=True,
+        worker_attempt=2,
+        account=str(uuid4()) if linked else None,
+        run_id=uuid4(),
+    )
+    output = await AskUserTool(service, turn).invoke('{"question":"Continue?"}')
+    assert isinstance(output, str)
+    spec = service.create.call_args.args[2]
+    instruction = json.loads(output)['instruction']
+    if linked:
+        assert spec.worker_attempt == 2
+        assert spec.agent is None
+        assert 'End the turn immediately' in instruction
+        assert 'Huginn will resume this session' in instruction
+    else:
+        assert spec.worker_attempt is None
+        assert spec.agent == 'scout'
+        assert 'An answer arrives as a new message.' in instruction
+
+
+@pytest.mark.parametrize('linked', [True, False])
+async def test_repository_records_attempt_only_for_linked_runs(linked: bool) -> None:
+    anchors = AsyncMock(spec=InteractionAnchorServiceContract)
+    anchors.prepare.return_value = uuid4()
+    session = AsyncMock(spec=AsyncSession)
+    session.add = MagicMock()
+    session.scalar.return_value = None
+    repository = InteractionRepository(session, GUIDManager(), anchors)
+    repository.get = AsyncMock(return_value=interaction())
+    run = uuid4()
+    now = FakeClock().now()
+    await repository.create(
+        'primary',
+        '42',
+        InteractionSpec(
+            kind='ask_user',
+            prompt='Continue?',
+            account=uuid4() if linked else None,
+            agent_run_id=run,
+            worker_attempt=2,
+        ),
+        now,
+        now,
+    )
+    options = session.add.call_args.args[0].options
+    assert options == {
+        'choices': [],
+        'free_text': True,
+        'links': [],
+        'chat_turn': False,
+        **({'worker_attempt': 2} if linked else {}),
+    }
+    if not linked:
+        session.scalar.assert_not_awaited()
+        return
+    statement = session.scalar.call_args.args[0].compile(dialect=postgresql.dialect())
+    assert 'FOR UPDATE' in str(statement)
+    assert 'interaction.status' not in str(statement)
+    assert {'worker_attempt', run, 2} <= set(statement.params.values())
+
+
+async def test_attempt_already_has_a_blocking_interaction() -> None:
+    anchors = AsyncMock(spec=InteractionAnchorServiceContract)
+    session = AsyncMock(spec=AsyncSession)
+    existing = interaction().model_copy(update={'status': 'resolved'})
+    session.scalar.return_value = existing.id
+    repository = InteractionRepository(session, GUIDManager(), anchors)
+    repository.get = AsyncMock(return_value=existing)
+    now = FakeClock().now()
+    with pytest.raises(
+        InteractionRefusedError,
+        match='already has a blocking interaction',
+    ):
+        await repository.create(
+            'primary',
+            '42',
+            ActionProposal(
+                account=uuid4(),
+                prompt='Publish?',
+                payload={'kind': 'publish'},
+                agent_run_id=uuid4(),
+                worker_attempt=2,
+            ),
+            now,
+            now,
+        )
+    anchors.attach.assert_not_awaited()
 
 
 async def test_undelivered_question_returns_numbered_fallback() -> None:
@@ -111,8 +224,7 @@ async def test_action_proposal_is_opt_in_for_linked_worker_runs() -> None:
     pending = interaction()
     service.create.return_value = (pending, True)
     account, run = uuid4(), uuid4()
-    origin = RunOrigin(
-        run_id=run,
+    origin_scope = RunOrigin(
         actor='person',
         agent='scout',
         channel='primary',
@@ -121,11 +233,11 @@ async def test_action_proposal_is_opt_in_for_linked_worker_runs() -> None:
     )
     foreground = TurnScope(
         run_id=run,
-        actor=origin.actor,
-        agent=origin.agent,
-        channel=origin.channel,
-        chat=origin.chat,
-        account=origin.account,
+        actor=origin_scope.actor,
+        agent=origin_scope.agent,
+        channel=origin_scope.channel,
+        chat=origin_scope.chat,
+        account=origin_scope.account,
     )
     opt_in = AgentConfig(description='Scout', tools=(ToolRef(name='review'),))
     config = HuginnConfig(
@@ -146,6 +258,21 @@ async def test_action_proposal_is_opt_in_for_linked_worker_runs() -> None:
             logger=make_logger(),
         )
         worker = WorkerTools(lambda: (source,), lambda: config)
+        mcp = WorkerMCP(MagicMock(), lambda: worker)
+        claimed = Run.model_construct(
+            id=run,
+            kind='task',
+            attempt=2,
+            origin_scope=origin_scope,
+        )
+        lent = mcp._lent(claimed)
+        assert lent is not None
+        _, origin = lent
+        assert origin.worker_attempt == 2
+        assert 'worker_attempt' not in origin.model_dump()
+        turn_lent = mcp._lent(claimed.model_copy(update={'kind': 'turn'}))
+        assert turn_lent is not None
+        assert await worker.list(turn_lent[1]) == ()
         assert (await source.collect(opt_in, foreground)).tools == ()
         assert await worker.list(origin.model_copy(update={'agent': 'default'})) == ()
         assert await worker.list(origin.model_copy(update={'account': None})) == ()
@@ -171,7 +298,10 @@ async def test_action_proposal_is_opt_in_for_linked_worker_runs() -> None:
         assert json.loads(output) == {
             'id': str(pending.id),
             'status': 'pending',
-            'instruction': 'Do not execute the proposed action.',
+            'instruction': (
+                'End the turn immediately and wait for Huginn to resume this session. '
+                'Do not execute the proposed action.'
+            ),
         }
 
     channel, chat, spec = service.create.call_args.args
@@ -180,6 +310,7 @@ async def test_action_proposal_is_opt_in_for_linked_worker_runs() -> None:
     assert spec == ActionProposal(
         account=account,
         agent_run_id=run,
+        worker_attempt=2,
         payload=payload,
         prompt='Action approval requested',
     )
@@ -198,6 +329,7 @@ async def test_action_proposal_rejects_overrides_and_unreviewable_payloads() -> 
     service = AsyncMock(spec=InteractionServiceContract)
     scope = TurnScope(
         worker=True,
+        worker_attempt=2,
         run_id=uuid4(),
         actor='person',
         agent='scout',
@@ -217,7 +349,10 @@ async def test_action_proposal_rejects_overrides_and_unreviewable_payloads() -> 
         service,
         scope.model_copy(update={'worker': False}),
     ).invoke(json.dumps(params))
-    assert result == 'Action proposals require a worker run with a linked account.'
+    assert (
+        result
+        == 'Action proposals require a background worker run with a linked account.'
+    )
     assert (
         await tool.invoke(
             json.dumps({**params, 'payload': {'description': 'x' * 3500}}),
@@ -239,8 +374,6 @@ async def test_action_proposal_rejects_overrides_and_unreviewable_payloads() -> 
 
 
 async def test_new_cancels_questions_even_without_existing_turns() -> None:
-    from unittest.mock import MagicMock
-
     from app.contracts.channels import InboundCommand, InboundMessage
     from app.features.channels.handlers import CommandHandlers
     from app.features.conversations.contracts import ConversationServiceContract

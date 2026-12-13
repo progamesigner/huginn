@@ -19,6 +19,7 @@ class RunOrigin(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
 
     run_id: UUID | None = None
+    worker_attempt: int | None = Field(default=None, exclude=True)
     depth: Annotated[int, Field(ge=0, le=5)] = 0
 
     agent: str
