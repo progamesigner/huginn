@@ -329,6 +329,7 @@ class RunRepository:
             'origin_scope': None
             if spec.origin_scope is None
             else spec.origin_scope.model_dump(mode='json'),
+            'depth': 0 if spec.origin_scope is None else spec.origin_scope.depth,
             'notify_policy': spec.notify,
             'timeout_s': spec.timeout_s,
             'claim_timeout_s': spec.claim_timeout_s,
@@ -1024,6 +1025,7 @@ class RunRepository:
                 prompt=prompt,
                 payload={},
                 origin_scope=origin.model_dump(mode='json'),
+                depth=origin.depth,
                 notify_policy='none',
                 timeout_s=timeout_s,
                 attempt_count=1,

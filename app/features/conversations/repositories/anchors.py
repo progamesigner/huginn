@@ -112,3 +112,25 @@ class AnchorRepository:
             agent=record.agent,
             context=context,
         )
+
+    async def messages(
+        self,
+        channel: str,
+        chat: str,
+        kind: str,
+        context: Mapping[str, JsonValue],
+    ) -> tuple[str, ...]:
+        rows = await self.session.scalars(
+            select(ConversationAnchorRecord.external_message_id)
+            .join(
+                ConversationRecord,
+                ConversationRecord.id == ConversationAnchorRecord.conversation_id,
+            )
+            .where(
+                ConversationRecord.channel == channel,
+                ConversationRecord.chat_id == chat,
+                ConversationAnchorRecord.kind == kind,
+                ConversationAnchorRecord.context.contains(dict(context)),
+            ),
+        )
+        return tuple(rows)

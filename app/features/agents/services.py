@@ -994,6 +994,7 @@ def _turn_scope(
         run_id=source.run
         if isinstance((source := current_guidance()), RunGuidance)
         else None,
+        run_depth=request.run_depth,
         message_id=prompt.message_id,
         actor=prompt.actor,
         agent=agent,

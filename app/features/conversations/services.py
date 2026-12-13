@@ -495,3 +495,19 @@ class ConversationAnchorService(ConversationAnchorServiceContract):
                 external_message_id,
                 self.clock.now(),
             )
+
+    @override
+    async def messages(
+        self,
+        channel: str,
+        chat: str,
+        kind: str,
+        context: Mapping[str, JsonValue],
+    ) -> tuple[str, ...]:
+        async with self.database.session() as session:
+            return await AnchorRepository(session, self.guid).messages(
+                channel,
+                chat,
+                kind,
+                context,
+            )

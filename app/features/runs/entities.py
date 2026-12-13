@@ -206,6 +206,7 @@ class RunSpec(AppValue):
 
 
 class ScheduleSpec(AppValue):
+    start: Annotated[datetime | None, Field()] = None
     rrule: Annotated[str, Field()]
     timezone: Annotated[str, Field()]
     prompt: Annotated[str, Field()]

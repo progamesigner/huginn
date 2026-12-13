@@ -69,6 +69,7 @@ class WorkerTools(WorkerToolsContract):
             return {}
         scope = TurnScope(
             run_id=origin.run_id,
+            run_depth=origin.depth,
             actor=origin.actor,
             agent=origin.agent,
             channel=origin.channel,

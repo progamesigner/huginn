@@ -37,6 +37,15 @@ class ConversationAnchorServiceContract(ABC):
         external_message_id: str,
     ) -> ConversationAnchor | None: ...
 
+    @abstractmethod
+    async def messages(
+        self,
+        channel: str,
+        chat: str,
+        kind: str,
+        context: Mapping[str, JsonValue],
+    ) -> tuple[str, ...]: ...
+
 
 class InteractionAnchorServiceContract(ABC):
     @abstractmethod

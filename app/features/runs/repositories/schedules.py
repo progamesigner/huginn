@@ -101,6 +101,7 @@ class ScheduleRepository:
         values = {
             'agent': agent,
             'rrule': spec.rrule,
+            'dtstart_at': spec.start or now.replace(second=0, microsecond=0),
             'time_zone': spec.timezone,
             'executor': spec.executor,
             'kind': spec.kind,
@@ -114,12 +115,13 @@ class ScheduleRepository:
             'max_attempts': spec.max_attempts,
             'next_run_at': due,
             'updated_at': now,
+            'status': 'active',
+            'run_count': 0,
         }
         if id is None:
             statement = insert(TriggerScheduleRecord).values(
                 id=self.guid.generate(),
                 conversation_id=conversation_id,
-                dtstart_at=now,
                 created_at=now,
                 **values,
             )

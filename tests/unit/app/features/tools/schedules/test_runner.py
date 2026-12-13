@@ -1,5 +1,5 @@
 from typing import override
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 from app.contracts.channels import (
     ActionButton,
@@ -83,3 +83,17 @@ async def test_a_scheduled_turn_the_chat_stopped_posts_nothing() -> None:
         await runner.run('scout', 'support_bot', '4242', 'digest', None)
 
         assert notes.sent == posted
+
+
+async def test_background_depth_reaches_the_tools_of_the_woken_turn() -> None:
+    from app.contracts.runs import RunOrigin
+    from app.features.agents.services import _turn_scope
+
+    turns = MagicMock(spec=TurnServiceContract)
+    turns.handle = AsyncMock()
+    runner = ScheduledTurnRunner(MagicMock(), lambda: turns, lambda: None)
+    origin = RunOrigin(agent='scout', actor='u', channel='tg', chat='42', depth=4)
+    await runner.run('scout', 'tg', '42', 'background result', origin)
+    request = turns.handle.call_args.args[0]
+    scope = _turn_scope(request, 'scout', logger=MagicMock())
+    assert scope.run_origin().depth == 4

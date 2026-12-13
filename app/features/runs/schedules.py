@@ -1,9 +1,10 @@
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import override
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.contracts.runs import RunOrigin, ScheduledTurnContract
 from app.core.config.registry import HuginnConfig
@@ -137,8 +138,29 @@ class ScheduleService(ScheduleServiceContract):
         except ValueError as error:
             raise InvalidRunError(str(error)) from error
         now = self.clock.now()
-        due = next_run(normalized, spec.timezone, now)
-        canonical = spec.model_copy(update={'rrule': normalized})
+        try:
+            timezone = ZoneInfo(spec.timezone)
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            raise InvalidRunError(f'Invalid timezone: {spec.timezone!r}') from error
+        start = spec.start or now
+        if start.tzinfo is None:
+            local = start.replace(tzinfo=timezone)
+            if local.astimezone(UTC).astimezone(timezone).replace(tzinfo=None) != start:
+                raise InvalidRunError(
+                    f'Local time {start} does not exist in {spec.timezone}.',
+                )
+            start = local
+        start = start.astimezone(UTC).replace(second=0, microsecond=0)
+        if spec.start is not None:
+            if start <= now:
+                raise InvalidRunError(
+                    'A one-time schedule must be in the future at minute precision.',
+                )
+            normalized = 'FREQ=DAILY;COUNT=1'
+            due = start
+        else:
+            due = next_run(normalized, spec.timezone, now, dtstart=start)
+        canonical = spec.model_copy(update={'rrule': normalized, 'start': start})
         async with self.database.transaction() as session:
             return await ScheduleRepository(session, self.guid).save(
                 scope,

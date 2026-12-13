@@ -110,6 +110,7 @@ class ScheduledTurnRunner(ScheduledTurnContract):
             return
         reply = _ScheduleReply()
         request = TurnRequest(
+            run_depth=origin.depth if origin is not None else 0,
             channel=channel,
             chat=chat,
             policy=RoutingPolicy(agent=agent),
