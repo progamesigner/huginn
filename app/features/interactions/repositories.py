@@ -37,25 +37,22 @@ class InteractionRepository:
         conversation = await self.anchors.prepare(self.session, channel, chat)
         cancelled = tuple[Interaction, ...]()
         if spec.kind == 'ask_user' and spec.agent is not None:
-            anchors = await self.anchors.find(
-                self.session,
-                channel=channel,
-                chat=chat,
-                agent=spec.agent,
+            previous = tuple(
+                item.id
+                for item in await self._pending(conversation)
+                if item.kind == 'ask_user' and item.agent == spec.agent
             )
-            cancelled = await self._change(
-                update(InteractionRecord)
-                .where(
-                    InteractionRecord.conversation_id == conversation,
-                    InteractionRecord.kind == 'ask_user',
-                    InteractionRecord.id.in_(
-                        [anchor.interaction_id for anchor in anchors],
-                    ),
-                    InteractionRecord.status == 'pending',
+            if previous:
+                cancelled = await self._change(
+                    update(InteractionRecord)
+                    .where(
+                        InteractionRecord.conversation_id == conversation,
+                        InteractionRecord.id.in_(previous),
+                        InteractionRecord.status == 'pending',
+                    )
+                    .values(status='cancelled', updated_at=now)
+                    .returning(InteractionRecord.id),
                 )
-                .values(status='cancelled', updated_at=now)
-                .returning(InteractionRecord.id),
-            )
         record = InteractionRecord(
             id=self.guid.generate(),
             conversation_id=conversation,
@@ -156,7 +153,9 @@ class InteractionRepository:
             interaction = await self.get(identifier)
             if interaction.account_id is not None and interaction.account_id != account:
                 raise InteractionRefusedError('not yours')
-            reason = 'expired' if interaction.expires_at <= now else interaction.status
+            reason = interaction.status
+            if reason == 'pending' and interaction.expires_at <= now:
+                reason = 'expired'
             if reason in {'resolved', 'consumed'}:
                 reason = 'already answered'
             raise InteractionRefusedError(reason)
@@ -176,14 +175,17 @@ class InteractionRepository:
         return await self.get(identifier)
 
     async def pending(self, channel: str, chat: str) -> tuple[Interaction, ...]:
-        anchors = await self.anchors.find(self.session, channel=channel, chat=chat)
+        conversation = await self.anchors.conversation_id(self.session, channel, chat)
+        return () if conversation is None else await self._pending(conversation)
+
+    async def _pending(self, conversation: UUID) -> tuple[Interaction, ...]:
         ids = await self.session.scalars(
             select(InteractionRecord.id)
             .where(
-                InteractionRecord.id.in_([anchor.interaction_id for anchor in anchors]),
+                InteractionRecord.conversation_id == conversation,
                 InteractionRecord.status == 'pending',
             )
-            .order_by(InteractionRecord.created_at.desc()),
+            .order_by(InteractionRecord.created_at.desc(), InteractionRecord.id.desc()),
         )
         return tuple([await self.get(identifier) for identifier in ids])
 
@@ -193,17 +195,31 @@ class InteractionRepository:
         chat: str,
         now: datetime,
     ) -> tuple[Interaction, ...]:
-        anchors = await self.anchors.find(self.session, channel=channel, chat=chat)
-        ids = [anchor.interaction_id for anchor in anchors]
+        conversation = await self.anchors.conversation_id(self.session, channel, chat)
+        if conversation is None:
+            return ()
         return await self._change(
             update(InteractionRecord)
             .where(
-                InteractionRecord.id.in_(ids),
+                InteractionRecord.conversation_id == conversation,
                 InteractionRecord.status == 'pending',
             )
             .values(status='cancelled', updated_at=now)
             .returning(InteractionRecord.id),
         )
+
+    async def cancel_one(self, identifier: UUID, now: datetime) -> None:
+        changed = await self.session.scalar(
+            update(InteractionRecord)
+            .where(
+                InteractionRecord.id == identifier,
+                InteractionRecord.status == 'pending',
+            )
+            .values(status='cancelled', updated_at=now)
+            .returning(InteractionRecord.id),
+        )
+        if changed is not None:
+            await self.changed()
 
     async def expire(self, now: datetime) -> tuple[Interaction, ...]:
         return await self._change(

@@ -88,6 +88,11 @@ _PDF = 'application/pdf'
 
 _GUIDANCE_NOTE = 'New guidance while you work on this: {note}'
 
+_SENT_CONTENT_NOTE = (
+    'Content sent by reply_segment, present_options, or ask_user is already visible. '
+    'Do not repeat or summarize it in the final reply. An empty final reply is fine.'
+)
+
 _UNREACHABLE_NOTE = (
     '\n\nUnavailable for this turn, and not because the agent lacks them: {missing}.'
     ' Any tool they would have offered is absent. Say what you could not reach rather'
@@ -748,10 +753,7 @@ class TurnHandler(TurnServiceContract):
                         tool.name in {'reply_segment', 'present_options', 'ask_user'}
                         for tool in tools.tools.values()
                     ):
-                        extra.append(
-                            'Content sent by reply_segment, present_options, or ask_user is already visible. '
-                            'Do not repeat or summarize it in the final reply. An empty final reply is fine.',
-                        )
+                        extra.append(_SENT_CONTENT_NOTE)
                     missing_hooks = []
                     for source in self.hooks.sources():
                         harvest = await source.collect(agent.config, scope)
@@ -836,7 +838,12 @@ class TurnHandler(TurnServiceContract):
                 scope.run_origin(),
                 runtime.executors,
                 '\n\n'.join(filter(None, map(_delegated_text, request.prompts))),
-                instructions=load_instructions(agent.config),
+                instructions=_instructions(
+                    agent.config,
+                    (),
+                    logger=self.logger,
+                    extra=(_SENT_CONTENT_NOTE,) if agent.config.tools else (),
+                ),
                 resume=bool(history),
                 timeout_s=math.ceil(
                     resolve_budget(agent.config, self.defaults).turn_timeout,

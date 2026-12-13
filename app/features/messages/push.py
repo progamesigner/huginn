@@ -93,25 +93,31 @@ class PushMessages:
             action for action in body.actions if action.kind == 'decision'
         )
         if decisions and self.interactions is not None:
-            interaction, _sent = await self.interactions.create(
-                channel,
-                chat,
-                InteractionSpec(
-                    kind='options',
-                    prompt=body.text,
-                    free_text=False,
-                    choices=tuple(
-                        Choice(label=action.label, value=action.value)
-                        for action in decisions
+            try:
+                interaction, _sent = await self.interactions.create(
+                    channel,
+                    chat,
+                    InteractionSpec(
+                        kind='options',
+                        prompt=body.text,
+                        free_text=False,
+                        choices=tuple(
+                            Choice(label=action.label, value=action.value)
+                            for action in decisions
+                        ),
+                        links=tuple(
+                            action for action in body.actions if action.kind == 'link'
+                        ),
+                        agent=body.agent,
+                        context=body.context,
+                        urgency=body.urgency,
                     ),
-                    links=tuple(
-                        action for action in body.actions if action.kind == 'link'
-                    ),
-                    agent=body.agent,
-                    context=body.context,
-                    urgency=body.urgency,
-                ),
-            )
+                    delivery=options,
+                )
+            except ChannelError, MessageNotSentError:
+                if key is not None:
+                    await self.store.forget(client.key, key)
+                raise
             if interaction.anchor_id is None:
                 raise RuntimeError('interaction was created without an anchor')
             receipt = PushedMessage(

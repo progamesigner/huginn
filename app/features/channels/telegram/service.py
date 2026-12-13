@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import override
 from uuid import uuid4
 
@@ -10,7 +11,13 @@ from app.contracts.channels import (
     InboundMessage,
 )
 from app.core.config.registry import HuginnConfig
+from app.core.exceptions import AppError
 from app.features.channels.config import CHANNELS
+from app.features.identities.contracts import IdentityResolutionServiceContract
+from app.features.identities.entities import LinkedPrincipal
+from app.features.interactions.contracts import InteractionServiceContract
+from app.features.interactions.entities import ResponseInput
+from app.features.interactions.exceptions import InteractionRefusedError
 from lib.concurrency import TaskSupervisorContract
 from lib.observability import Logger
 from lib.redis import RedisContract
@@ -41,7 +48,13 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
         supervisor: TaskSupervisorContract,
         *,
         logger: Logger,
+        identities: Callable[[], IdentityResolutionServiceContract | None] = lambda: (
+            None
+        ),
+        interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
     ) -> None:
+        self.identities = identities
+        self.interactions = interactions
         self.logger = logger.bind(component='telegram')
         self.actor = actor
         self.clock = clock
@@ -76,10 +89,20 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             self.logger.error('No telegram channel named %s', message.channel)
             return
 
-        if message.callback_query_id is not None:
+        if message.callback_query_id is not None and message.interaction_id is None:
             await self._acknowledge(self.gateway(channel), message, timer)
 
         if not await self._reserve(message):
+            if (
+                message.interaction_id is not None
+                and message.callback_query_id is not None
+            ):
+                await self._answer_press(
+                    self.gateway(channel),
+                    message,
+                    'Already received',
+                    False,
+                )
             self.logger.info(
                 'Skipping duplicate update %s for %s',
                 message.event,
@@ -87,7 +110,71 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             )
             return
 
+        if message.interaction_id is not None and not await self._interaction_press(
+            self.gateway(channel),
+            message,
+        ):
+            return
+
         self.supervisor.spawn(self._process(message, channel))
+
+    async def _answer_press(
+        self,
+        gateway: ChannelGatewayContract,
+        message: InboundMessage,
+        text: str,
+        refused: bool,
+    ) -> None:
+        if message.callback_query_id is None:
+            return
+        try:
+            await gateway.answer_callback(
+                message.callback_query_id,
+                text=text,
+                show_alert=refused,
+            )
+        except Exception:
+            self.logger.warning('Could not answer interaction callback', exc_info=True)
+
+    async def _interaction_press(
+        self,
+        gateway: ChannelGatewayContract,
+        message: InboundMessage,
+    ) -> bool:
+        try:
+            service, identities = self.interactions(), self.identities()
+            if service is None or identities is None:
+                raise InteractionRefusedError('interactions unavailable')
+            if (
+                message.interaction_id is None
+                or message.interaction_choice_index is None
+            ):
+                raise InteractionRefusedError('invalid choice')
+            principal = (
+                await identities.resolve(message.kind, message.channel, message.user)
+                if message.user is not None
+                else None
+            )
+            account = (
+                principal.user_id if isinstance(principal, LinkedPrincipal) else None
+            )
+            interaction = await service.resolve(
+                message.interaction_id,
+                account,
+                ResponseInput(index=message.interaction_choice_index),
+                channel=message.channel,
+                chat=message.chat,
+                via='button',
+            )
+        except AppError as error:
+            await self._answer_press(gateway, message, error.message, True)
+            return False
+        except Exception:
+            self.logger.exception('Could not resolve interaction press')
+            await self._answer_press(gateway, message, 'Could not record answer', True)
+            return False
+        await self._answer_press(gateway, message, 'Answered', False)
+        return interaction.agent is not None
 
     async def _abandon(
         self,

@@ -15,7 +15,7 @@ from app.core.config.registry import HuginnConfig
 from app.features.conversations.interaction_anchors import InteractionAnchorService
 from app.features.conversations.sources.sqlalchemy import ConversationRecord
 from app.features.identities.contracts import IdentityResolutionServiceContract
-from app.features.identities.entities import AnonymousPrincipal, LinkedPrincipal
+from app.features.identities.entities import AnonymousPrincipal, LinkedPrincipal, User
 from app.features.identities.sources.sqlalchemy import UserRecord
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.entities import (
@@ -74,6 +74,7 @@ async def setup(
     try:
         yield service, database, account, notifier, clock
     finally:
+        await service.dispose()
         async with database.transaction() as session:
             await session.execute(
                 delete(ConversationRecord).where(
@@ -231,6 +232,12 @@ async def test_http_creation_authorization_continuation_and_push(
     turns = AsyncMock(spec=ScheduledTurnContract)
     turns.enabled = lambda: True
     turns.accepts = lambda _: True
+    started = asyncio.Event()
+
+    async def run(*_args: object) -> None:
+        started.set()
+
+    turns.run.side_effect = run
     service.turns = lambda: turns
     application = build()
     configured_key = bound_key()
@@ -257,7 +264,17 @@ async def test_http_creation_authorization_continuation_and_push(
             base_url='http://huginn',
             headers={'Authorization': 'Bearer web-key', 'X-Huginn-User': 'person'},
         ) as client:
-            body = {'kind': 'ask_user', 'prompt': 'Why?', 'agent': 'scout'}
+            identities.find_by_handle.return_value = User(
+                id=account,
+                handle=account.hex,
+                display_name='Person',
+            )
+            body = {
+                'kind': 'ask_user',
+                'prompt': 'Why?',
+                'agent': 'scout',
+                'account': account.hex,
+            }
             created = await client.post(
                 '/v1/interactions',
                 json=body,
@@ -301,12 +318,42 @@ async def test_http_creation_authorization_continuation_and_push(
                 external_identity_id=uuid4(),
                 handle=account.hex,
             )
+            identities.resolve.return_value = LinkedPrincipal(
+                user_id=uuid4(),
+                external_identity_id=uuid4(),
+                handle='other',
+            )
+            refused = await client.post(
+                f'/v1/interactions/{identifier}/respond',
+                json={'text': 'yes'},
+            )
+            assert refused.status_code == 409
+            turns.run.assert_not_awaited()
+            identities.resolve.return_value = LinkedPrincipal(
+                user_id=account,
+                external_identity_id=uuid4(),
+                handle=account.hex,
+            )
+            assert (
+                await client.get(f'/v1/interactions/{identifier}?wait=31')
+            ).status_code == 422
+            waiting = asyncio.create_task(
+                client.get(f'/v1/interactions/{identifier}?wait=30'),
+            )
+            await asyncio.sleep(0.05)
             answered = await client.post(
                 f'/v1/interactions/{identifier}/respond',
                 json={'text': 'yes'},
             )
             assert answered.status_code == 200, answered.text
             assert answered.json()['status'] == 'consumed'
+            async with asyncio.timeout(1):
+                polled = await waiting
+            assert polled.status_code == 200
+            assert polled.json()['status'] != 'pending'
+
+            async with asyncio.timeout(1):
+                await started.wait()
             turns.run.assert_awaited_once()
             assert turns.run.call_args.args[3] == '[Answer to "Why?": yes]'
             pushed = await client.post(
@@ -322,3 +369,144 @@ async def test_http_creation_authorization_continuation_and_push(
                 .actions[0]
                 .value.startswith('i:')
             )
+
+
+@pytest.mark.parametrize(
+    ('text', 'reply', 'index', 'via'),
+    [
+        ('1', False, 0, 'number'),
+        ('no', False, 1, 'text'),
+        ('my own answer', True, None, 'text'),
+    ],
+)
+async def test_text_answers_resolve_and_lock(
+    setup: tuple[InteractionService, DatabaseManager, UUID, AsyncMock, FakeClock],
+    text: str,
+    reply: bool,
+    index: int | None,
+    via: str,
+) -> None:
+    service, _database, account, notifier, _clock = setup
+    asked = await question(service, account)
+    assert (
+        await service.match(
+            'assistant',
+            str(account),
+            account,
+            'unrelated topic',
+            None,
+            None,
+        )
+        is None
+    )
+    assert (await service.get(asked.id)).status == 'pending'
+    answered = await service.match(
+        'assistant',
+        str(account),
+        account,
+        text,
+        asked.external_message_id if reply else None,
+        None,
+    )
+    assert answered is not None
+    assert answered.response is not None
+    assert answered.response.index == index
+    assert answered.response.via == via
+    notifier.set_actions.assert_awaited_once()
+
+
+async def test_supersession_during_delivery_locks_the_late_message(
+    setup: tuple[InteractionService, DatabaseManager, UUID, AsyncMock, FakeClock],
+) -> None:
+    service, _database, account, notifier, _clock = setup
+    started, release = asyncio.Event(), asyncio.Event()
+    first = True
+
+    async def send(*_args: object, **_kwargs: object) -> SentMessage:
+        nonlocal first
+        if first:
+            first = False
+            started.set()
+            await release.wait()
+        return SentMessage(external_id=uuid4().hex)
+
+    notifier.notify.side_effect = send
+    async with asyncio.TaskGroup() as tasks:
+        delayed = tasks.create_task(question(service, account))
+        async with asyncio.timeout(1):
+            await started.wait()
+        current = await question(service, account)
+        release.set()
+    assert delayed.result().status == 'cancelled'
+    assert (await service.get(current.id)).status == 'pending'
+    assert notifier.set_actions.call_args.args[3][0].label == 'Cancelled'
+
+
+async def test_channel_without_inline_buttons_keeps_question_for_reply(
+    setup: tuple[InteractionService, DatabaseManager, UUID, AsyncMock, FakeClock],
+) -> None:
+    service, _database, account, notifier, _clock = setup
+    service.inline = lambda _: False
+    asked, sent = await service.create(
+        'assistant',
+        str(account),
+        InteractionSpec(kind='ask_user', prompt='Why?'),
+    )
+    assert asked.status == 'pending'
+    assert not sent
+    notifier.notify.assert_not_awaited()
+
+
+@pytest.mark.parametrize('uncertain', [False, True])
+async def test_failed_delivery_cancels_only_unsent_question(
+    setup: tuple[InteractionService, DatabaseManager, UUID, AsyncMock, FakeClock],
+    uncertain: bool,
+) -> None:
+    from sqlalchemy import select
+
+    from app.contracts.channels import (
+        MessageDeliveryUncertainError,
+        MessageNotSentError,
+    )
+    from app.features.interactions.sources.sqlalchemy import InteractionRecord
+
+    service, database, account, notifier, _clock = setup
+    existing = await question(service, account)
+    error = MessageDeliveryUncertainError if uncertain else MessageNotSentError
+    notifier.notify.side_effect = error('failed')
+    with pytest.raises(error):
+        await service.create(
+            'assistant',
+            str(account),
+            InteractionSpec(
+                kind='options',
+                prompt='Failed delivery',
+                choices=(Choice(label='Yes', value='yes'),),
+            ),
+        )
+    async with database.session() as session:
+        record = await session.scalar(
+            select(InteractionRecord)
+            .join(
+                ConversationRecord,
+                ConversationRecord.id == InteractionRecord.conversation_id,
+            )
+            .where(
+                ConversationRecord.chat_id == str(account),
+                InteractionRecord.prompt == 'Failed delivery',
+            ),
+        )
+        assert record is not None
+        assert record.status == ('pending' if uncertain else 'cancelled')
+    assert (await service.get(existing.id)).status == 'pending'
+
+
+async def test_pending_reads_and_cancel_do_not_create_a_conversation(
+    setup: tuple[InteractionService, DatabaseManager, UUID, AsyncMock, FakeClock],
+) -> None:
+    service, database, _account, _notifier, _clock = setup
+    chat = uuid4().hex
+    assert await service.pending('assistant', chat) == ()
+    await service.cancel('assistant', chat)
+    async with database.session() as session:
+        assert await service.anchors.conversation_id(session, 'assistant', chat) is None

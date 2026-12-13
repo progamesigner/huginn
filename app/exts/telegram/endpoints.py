@@ -1,6 +1,8 @@
 import hashlib
+import re
 from collections.abc import Iterator
 from typing import Annotated
+from uuid import UUID
 
 from pydantic import ValidationError
 
@@ -166,7 +168,12 @@ def _pressed(
         if data.startswith(_COMMAND_PREFIX) and name in _PRESSABLE
         else None
     )
+    interaction = re.fullmatch(r'i:([0-9a-fA-F]{32}):([0-9])', data)
     return InboundMessage(
+        interaction_id=UUID(hex=interaction[1]) if interaction is not None else None,
+        interaction_choice_index=int(interaction[2])
+        if interaction is not None
+        else None,
         channel=channel,
         chat=str(message.chat.id),
         event=str(update.update_id),

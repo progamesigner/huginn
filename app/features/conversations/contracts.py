@@ -43,6 +43,14 @@ class InteractionAnchorServiceContract(ABC):
     async def prepare(self, session: AsyncSession, channel: str, chat: str) -> UUID: ...
 
     @abstractmethod
+    async def conversation_id(
+        self,
+        session: AsyncSession,
+        channel: str,
+        chat: str,
+    ) -> UUID | None: ...
+
+    @abstractmethod
     async def attach(
         self,
         session: AsyncSession,
@@ -57,9 +65,6 @@ class InteractionAnchorServiceContract(ABC):
         self,
         session: AsyncSession,
         *,
-        channel: str | None = None,
-        chat: str | None = None,
-        agent: str | None = None,
         identifier: UUID | None = None,
         anchor: UUID | None = None,
     ) -> tuple[InteractionAnchor, ...]: ...

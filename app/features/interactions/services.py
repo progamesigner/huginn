@@ -14,15 +14,18 @@ from app.contracts.channels import (
 )
 from app.contracts.runs import RunOrigin, ScheduledTurnContract
 from app.core.exceptions import InvalidRequestError
+from app.features.agents.entities import SelectionPolicy
 from app.features.conversations.contracts import InteractionAnchorServiceContract
 from lib.database import DatabaseContract
+from lib.decision import DecisionContract
 from lib.guid import GUIDContract
 from lib.observability import Logger
 from lib.temporal import ClockContract
 
+from .answers import matching_response
 from .contracts import InteractionServiceContract
 from .entities import Interaction, InteractionResponse, InteractionSpec, ResponseInput
-from .exceptions import InteractionRefusedError
+from .exceptions import InteractionNotFoundError, InteractionRefusedError
 from .repositories import CHANNEL, InteractionRepository
 
 
@@ -36,9 +39,11 @@ class InteractionService(InteractionServiceContract):
         *,
         logger: Logger,
         anchors: InteractionAnchorServiceContract,
+        decisions: Callable[[], DecisionContract | None] = lambda: None,
         turns: Callable[[], ScheduledTurnContract | None] = lambda: None,
         inline: Callable[[str], bool] = lambda _: True,
     ) -> None:
+        self.decisions = decisions
         self.anchors = anchors
         self.database = database
         self.guid = guid
@@ -47,6 +52,7 @@ class InteractionService(InteractionServiceContract):
         self.turns = turns
         self.inline = inline
         self.logger = logger
+        self._tasks = set[asyncio.Task[None]]()
 
     @override
     async def create(
@@ -54,6 +60,8 @@ class InteractionService(InteractionServiceContract):
         channel: str,
         chat: str,
         spec: InteractionSpec,
+        *,
+        delivery: MessageOptions | None = None,
     ) -> tuple[Interaction, bool]:
         now = self.clock.now()
         async with self.database().transaction() as session:
@@ -71,7 +79,7 @@ class InteractionService(InteractionServiceContract):
         for previous in cancelled:
             await self.lock(previous, 'Cancelled')
         notifier = self.notifier()
-        if notifier is None:
+        if notifier is None or not self.inline(channel):
             return interaction, False
         actions = (
             tuple(
@@ -84,22 +92,26 @@ class InteractionService(InteractionServiceContract):
             )
             + interaction.links
         )
-        inline = self.inline(channel)
-        text = spec.prompt if inline else self.numbered(interaction)
+        options = delivery or MessageOptions(urgency=spec.urgency)
+        actions += tuple(action for action in options.actions if action.kind == 'copy')
+        options = options.model_copy(update={'actions': actions})
         try:
             sent = await notifier.notify(
                 channel,
                 chat,
-                text,
-                options=MessageOptions(
-                    actions=actions if inline else (),
-                    urgency=spec.urgency,
-                ),
+                spec.prompt,
+                options=options,
             )
+            if sent is None:
+                raise MessageNotSentError('channel returned no message receipt')
         except ChannelError, MessageNotSentError:
-            return interaction, False
-        if sent is None:
-            return interaction, False
+            async with self.database().transaction() as session:
+                await InteractionRepository(
+                    session,
+                    self.guid,
+                    self.anchors,
+                ).cancel_one(interaction.id, self.clock.now())
+            raise
         async with self.database().transaction() as session:
             interaction = await InteractionRepository(
                 session,
@@ -108,6 +120,19 @@ class InteractionService(InteractionServiceContract):
             ).delivered(
                 interaction.id,
                 sent.external_id,
+            )
+        if interaction.response is not None:
+            response = interaction.response
+            label = (
+                interaction.choices[response.index].label
+                if response.index is not None
+                else response.text or ''
+            )
+            await self.lock(interaction, f'✓ {label}')
+        elif interaction.status in {'cancelled', 'expired'}:
+            await self.lock(
+                interaction,
+                '⌛ Expired' if interaction.status == 'expired' else 'Cancelled',
             )
         return interaction, True
 
@@ -137,8 +162,6 @@ class InteractionService(InteractionServiceContract):
         async with self.database().session() as session:
             anchors = await self.anchors.find(session, anchor=anchor)
         if not anchors:
-            from .exceptions import InteractionNotFoundError
-
             raise InteractionNotFoundError('interaction not found')
         return await self.get(anchors[0].interaction_id)
 
@@ -212,6 +235,67 @@ class InteractionService(InteractionServiceContract):
             raise InteractionRefusedError('not yours')
 
     @override
+    async def match(
+        self,
+        channel: str,
+        chat: str,
+        account: UUID | None,
+        text: str,
+        reply_to: str | None,
+        selection: SelectionPolicy | None,
+    ) -> Interaction | None:
+        if account is None:
+            return None
+        pending = tuple(
+            interaction
+            for interaction in await self.pending(channel, chat)
+            if interaction.expires_at > self.clock.now()
+            and interaction.account_id in (None, account)
+        )
+        replied = tuple(
+            interaction
+            for interaction in pending
+            if reply_to is not None and interaction.external_message_id == reply_to
+        )
+        candidates = replied or pending
+        matched = None
+        for interaction in candidates:
+            response = await matching_response(interaction, text, reply_to, None, None)
+            if response is not None:
+                matched = interaction, response
+                break
+        if (
+            matched is None
+            and candidates
+            and selection is not None
+            and selection.engine == 'decision'
+        ):
+            response = await matching_response(
+                candidates[0],
+                text,
+                reply_to,
+                selection,
+                self.decisions(),
+                logger=self.logger,
+            )
+            if response is not None:
+                matched = candidates[0], response
+        if matched is None:
+            return None
+        interaction, (answer, via) = matched
+        try:
+            return await self.resolve(
+                interaction.id,
+                account,
+                answer,
+                channel=channel,
+                chat=chat,
+                via=via,
+            )
+        except InteractionRefusedError:
+            return None
+
+    @override
     async def consume(self, interaction: Interaction) -> Interaction:
         if interaction.agent is None:
             return interaction
@@ -234,18 +318,45 @@ class InteractionService(InteractionServiceContract):
         if interaction.agent is None:
             return interaction
         turns = self.turns()
-        if turns is None or not turns.enabled() or not turns.accepts(interaction.agent):
+        if turns is None or not turns.accepts(interaction.agent):
             raise InvalidRequestError('continuation agent is unavailable')
         agent = interaction.agent
         interaction = await self.consume(interaction)
-        await turns.run(
-            agent,
-            interaction.channel,
-            interaction.chat,
-            interaction.answer_text(),
-            origin,
+        task = asyncio.create_task(
+            self._continue_turn(turns, agent, interaction, origin),
         )
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
         return interaction
+
+    async def _continue_turn(
+        self,
+        turns: ScheduledTurnContract,
+        agent: str,
+        interaction: Interaction,
+        origin: RunOrigin | None,
+    ) -> None:
+        try:
+            await turns.run(
+                agent,
+                interaction.channel,
+                interaction.chat,
+                interaction.answer_text(),
+                origin,
+            )
+        except Exception:
+            self.logger.exception(
+                'Interaction continuation failed for %s',
+                interaction.id,
+            )
+
+    async def dispose(self) -> None:
+        tasks = tuple(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
 
     @override
     async def cancel(self, channel: str, chat: str) -> None:

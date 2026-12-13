@@ -6,6 +6,7 @@ from uuid import UUID
 from pydantic import Field
 
 from app.contracts.auth import ApiClient
+from app.contracts.channels import ChannelError, MessageNotSentError
 from app.contracts.runs import RunOrigin
 from app.core.exceptions import InvalidRequestError
 from app.features.identities.contracts import IdentityResolutionServiceContract
@@ -88,7 +89,12 @@ class InteractionHTTP:
             receipt = await self.store.reserve(namespace, key, fingerprint)
             if receipt is not None:
                 return await self.service.by_anchor(receipt.anchor_id), True
-        interaction, _sent = await self.service.create(channel, chat, spec)
+        try:
+            interaction, _sent = await self.service.create(channel, chat, spec)
+        except ChannelError, MessageNotSentError:
+            if key is not None:
+                await self.store.forget(namespace, key)
+            raise
         if key is not None and interaction.anchor_id is not None:
             await self.store.finish(
                 namespace,

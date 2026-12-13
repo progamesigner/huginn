@@ -386,10 +386,20 @@ class TelegramClient:
             attempts=1,
         )
 
-    async def answer_callback_query(self, callback_query_id: str) -> bool:
+    async def answer_callback_query(
+        self,
+        callback_query_id: str,
+        text: str | None = None,
+        show_alert: bool = False,
+    ) -> bool:
         return await self._post(
             'answerCallbackQuery',
-            {'callback_query_id': callback_query_id},
+            {
+                'callback_query_id': callback_query_id,
+                **(
+                    {'text': text, 'show_alert': show_alert} if text is not None else {}
+                ),
+            },
             bool,
         )
 

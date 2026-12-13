@@ -6,8 +6,11 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.contracts.channels import (
     ActionButton,
+    ChannelError,
     ChannelNotifierContract,
     ContentBlock,
+    MessageDeliveryUncertainError,
+    MessageNotSentError,
     MessageOptions,
     MessageUrgency,
 )
@@ -197,7 +200,12 @@ async def _present(
     turn: TurnScope,
     spec: InteractionSpec,
 ) -> str:
-    interaction, sent = await service.create(turn.channel, turn.chat, spec)
+    try:
+        interaction, sent = await service.create(turn.channel, turn.chat, spec)
+    except MessageDeliveryUncertainError:
+        return 'Could not send question: delivery is uncertain. Do not retry automatically.'
+    except ChannelError, MessageNotSentError:
+        return 'Could not send question.'
     return json.dumps(
         {
             'id': str(interaction.id),

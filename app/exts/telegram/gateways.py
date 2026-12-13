@@ -435,8 +435,16 @@ class TelegramGateway(ChannelGatewayContract, ChannelMenuContract):
         )
 
     @override
-    async def answer_callback(self, callback_query_id: str) -> None:
-        await self.client.answer_callback_query(callback_query_id)
+    async def answer_callback(
+        self,
+        callback_query_id: str,
+        text: str | None = None,
+        show_alert: bool = False,
+    ) -> None:
+        if text is None and not show_alert:
+            await self.client.answer_callback_query(callback_query_id)
+        else:
+            await self.client.answer_callback_query(callback_query_id, text, show_alert)
 
     @override
     async def acknowledge(self, message: InboundMessage) -> None:

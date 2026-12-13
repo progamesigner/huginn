@@ -2,17 +2,38 @@ from typing import override
 
 from app.contracts.channels import (
     ActionButton,
+    ChannelCapabilities,
+    ChannelCapabilitiesContract,
     ChannelNotifierContract,
     MessageOptions,
     ReplyArtifact,
     SentMessage,
 )
+from app.core.config.exceptions import ConfigError
 from app.core.config.registry import HuginnConfig
+from app.core.rendering import TELEGRAM_CAPABILITIES
 from app.features.channels.config import CHANNELS
 from app.features.channels.exceptions import ChannelError
 
 from .config import TelegramChannelConfig
 from .repositories import TelegramNotifyRepository
+
+
+class TelegramCapabilities(ChannelCapabilitiesContract):
+    def __init__(self, config: HuginnConfig) -> None:
+        self.config = config
+
+    @override
+    def capabilities(self, channel: str) -> ChannelCapabilities:
+        try:
+            configured = self.config.section(CHANNELS).root.get(channel)
+        except ConfigError:
+            return ChannelCapabilities()
+        return (
+            TELEGRAM_CAPABILITIES
+            if isinstance(configured, TelegramChannelConfig)
+            else ChannelCapabilities()
+        )
 
 
 class TelegramNotifier(ChannelNotifierContract):

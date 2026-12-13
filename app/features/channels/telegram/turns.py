@@ -30,6 +30,7 @@ from app.features.conversations.contracts import ConversationAnchorServiceContra
 from app.features.conversations.entities import ConversationAnchor
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import LinkedPrincipal, Principal
+from app.features.interactions.contracts import InteractionServiceContract
 from lib.documents import SUPPORTED_MIMES
 from lib.guid import parse_guid
 from lib.observability import Logger
@@ -109,7 +110,9 @@ class TelegramTurnProcessor:
         menus: TelegramMenuService | None = None,
         anchors: Callable[[], ConversationAnchorServiceContract | None] = lambda: None,
         runs: Callable[[], RunControlContract | None] = lambda: None,
+        interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
     ) -> None:
+        self.interactions = interactions
         self.runs = runs
         self.scoped_commands = scoped_commands
         self.menus = menus
@@ -128,6 +131,26 @@ class TelegramTurnProcessor:
     ) -> None:
         if not messages:
             return
+
+        if len(messages) > 1:
+            separate = any(message.interaction_id is not None for message in messages)
+            if not separate and (interactions := self.interactions()) is not None:
+                try:
+                    separate = bool(
+                        await interactions.pending(
+                            messages[-1].channel,
+                            messages[-1].chat,
+                        ),
+                    )
+                except Exception:
+                    self.logger.warning(
+                        'Could not check pending interactions',
+                        exc_info=True,
+                    )
+            if separate:
+                for message in messages:
+                    await self.process(channel, (message,))
+                return
 
         gateway = self.gateway(channel)
         # One identity lookup per sender serves command checks and the turn.
@@ -155,6 +178,9 @@ class TelegramTurnProcessor:
             await reply.start()
             request = await self._request(channel, gateway, said, actors)
             if not request.prompts:
+                if any(message.text for message in said):
+                    await reply.finish()
+                    return
                 await self._decline(reply, said)
                 return
 
@@ -462,6 +488,7 @@ class TelegramTurnProcessor:
         actors = {} if actors is None else actors
         prompts = []
         routed_agent = None
+        answered_interaction = False
         for message in messages:
             attachments = await self._attachments(gateway, message)
             if not message.text and not attachments:
@@ -477,14 +504,47 @@ class TelegramTurnProcessor:
                     + message.command.name
                     + (' ' + message.command.args if message.command.args else '')
                 )
-            if message.reply_to is not None:
+            interaction = None
+            interactions = self.interactions()
+            if interactions is not None and message.command is None:
+                if message.interaction_id is not None:
+                    interaction = await interactions.get(message.interaction_id)
+                else:
+                    principal = actors[key]
+                    account = (
+                        principal.user_id
+                        if isinstance(principal, LinkedPrincipal)
+                        else None
+                    )
+                    try:
+                        interaction = await interactions.match(
+                            message.channel,
+                            message.chat,
+                            account,
+                            body,
+                            message.reply_to,
+                            routing_policy(channel).selection,
+                        )
+                    except Exception:
+                        self.logger.warning(
+                            'Could not match an interaction answer',
+                            exc_info=True,
+                        )
+                if interaction is not None:
+                    if interaction.agent is None:
+                        continue
+                    body = interaction.answer_text()
+                    routed_agent = interaction.agent
+                    answered_interaction = True
+                    await interactions.consume(interaction)
+            if interaction is None and message.reply_to is not None:
                 anchor = await self._anchor(
                     message.channel,
                     message.chat,
                     message.reply_to,
                 )
                 if anchor is not None:
-                    if anchor.agent is not None:
+                    if anchor.agent is not None and not answered_interaction:
                         routed_agent = anchor.agent
                     if anchor.context:
                         serialized = json.dumps(anchor.context, ensure_ascii=False)
@@ -504,7 +564,8 @@ class TelegramTurnProcessor:
             RoutingPolicy(agent=routed_agent)
             if routed_agent is not None
             and (
-                not base_policy.allowed
+                answered_interaction
+                or not base_policy.allowed
                 or routed_agent in base_policy.allowed
                 or routed_agent == base_policy.agent
             )

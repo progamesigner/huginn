@@ -1,6 +1,6 @@
 from typing import override
 
-from app.contracts.channels import ChannelNotifierContract
+from app.contracts.channels import ChannelCapabilitiesContract, ChannelNotifierContract
 from app.contracts.runs import ScheduledTurnContract
 from app.core.providers.database import DatabaseProvider
 from app.core.providers.guid import GUIDProvider
@@ -10,6 +10,7 @@ from app.features.conversations.contracts import InteractionAnchorServiceContrac
 from app.features.conversations.providers import ConversationProvider
 from lib.container import ContainerContract, ProviderContract
 from lib.database import DatabaseContract
+from lib.decision import DecisionContract
 from lib.guid import GUIDContract
 from lib.observability import Logger
 from lib.temporal import ClockContract
@@ -49,6 +50,13 @@ class InteractionProvider(ProviderContract):
                     else None
                 ),
                 anchors=c.resolve(InteractionAnchorServiceContract),
+                decisions=lambda: c.resolve(DecisionContract),
+                inline=lambda channel: (
+                    c.bound(ChannelCapabilitiesContract)
+                    and c.resolve(ChannelCapabilitiesContract)
+                    .capabilities(channel)
+                    .inline_buttons
+                ),
                 logger=c.resolve(Logger),
             ),
             shared=True,

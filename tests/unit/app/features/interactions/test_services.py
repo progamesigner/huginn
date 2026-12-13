@@ -1,0 +1,302 @@
+import ast
+import asyncio
+import inspect
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import pytest
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.contracts.auth import ApiClient, ApiMessageTarget
+from app.contracts.channels import (
+    ChannelError,
+    ChannelNotifierContract,
+    MessageDeliveryUncertainError,
+    MessageNotSentError,
+)
+from app.contracts.runs import RunOrigin, ScheduledTurnContract
+from app.features.agents.entities import TurnScope
+from app.features.conversations.contracts import (
+    ConversationAnchorServiceContract,
+    InteractionAnchorServiceContract,
+)
+from app.features.identities.contracts import IdentityResolutionServiceContract
+from app.features.interactions import services
+from app.features.interactions.contracts import InteractionServiceContract
+from app.features.interactions.entities import InteractionSpec
+from app.features.interactions.exceptions import InteractionNotFoundError
+from app.features.interactions.repositories import InteractionRepository
+from app.features.interactions.services import InteractionService
+from app.features.messages.interactions import CreateInteraction, InteractionHTTP
+from app.features.messages.push import PushMessages
+from app.features.messages.push_store import PushStore
+from app.features.messages.schemas import PushMessageRequest
+from app.features.tools.interactions.tool import AskUserTool
+from lib.database import DatabaseContract
+from lib.guid import GUIDManager
+from tests.helpers.clock import FakeClock
+from tests.helpers.logging import make_logger
+from tests.unit.app.features.interactions.test_tools import interaction
+
+
+def service(
+    notifier: AsyncMock | None = None,
+    turns: AsyncMock | None = None,
+) -> InteractionService:
+    return InteractionService(
+        lambda: MagicMock(spec=DatabaseContract),
+        GUIDManager(),
+        FakeClock(),
+        lambda: notifier,
+        turns=lambda: turns,
+        anchors=AsyncMock(spec=InteractionAnchorServiceContract),
+        logger=make_logger(),
+    )
+
+
+async def test_continuation_returns_before_agent_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    turns = AsyncMock(spec=ScheduledTurnContract)
+    turns.accepts = lambda _: True
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def run(*_args: object) -> None:
+        started.set()
+        await release.wait()
+
+    turns.run.side_effect = run
+    instance = service(turns=turns)
+    consumed = interaction().model_copy(update={'status': 'consumed'})
+    monkeypatch.setattr(instance, 'consume', AsyncMock(return_value=consumed))
+    request = asyncio.create_task(instance.continue_turn(consumed, None))
+    try:
+        async with asyncio.timeout(1):
+            await started.wait()
+        assert request.done(), 'respond must return while the agent is still running'
+        assert request.result() == consumed
+    finally:
+        release.set()
+        await request
+        await instance.dispose()
+
+
+async def test_dispose_cancels_detached_continuation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    turns = AsyncMock(spec=ScheduledTurnContract)
+    turns.accepts = lambda _: True
+    started, stopped, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def run(*_args: object) -> None:
+        started.set()
+        try:
+            await release.wait()
+        finally:
+            stopped.set()
+
+    turns.run.side_effect = run
+    instance = service(turns=turns)
+    consumed = interaction().model_copy(update={'status': 'consumed'})
+    monkeypatch.setattr(instance, 'consume', AsyncMock(return_value=consumed))
+    request = asyncio.create_task(instance.continue_turn(consumed, None))
+    try:
+        async with asyncio.timeout(1):
+            await started.wait()
+        await instance.dispose()
+        assert stopped.is_set()
+    finally:
+        release.set()
+        await request
+        await instance.dispose()
+
+
+@pytest.mark.parametrize(
+    'error_type',
+    [ChannelError, MessageNotSentError, MessageDeliveryUncertainError],
+)
+async def test_send_failure_propagates_and_only_definite_failure_cancels(
+    error_type: type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    notifier = AsyncMock(spec=ChannelNotifierContract)
+    notifier.notify.side_effect = error_type('delivery failed')
+    instance = service(notifier=notifier)
+    database = MagicMock(spec=DatabaseContract)
+    monkeypatch.setattr(instance, 'database', lambda: database)
+    asked = interaction()
+    monkeypatch.setattr(
+        InteractionRepository,
+        'create',
+        AsyncMock(return_value=(asked, ())),
+    )
+    cancelled = AsyncMock()
+    monkeypatch.setattr(InteractionRepository, 'cancel_one', cancelled, raising=False)
+    with pytest.raises(error_type, match='delivery failed'):
+        await instance.create(
+            'primary',
+            '42',
+            InteractionSpec(kind='ask_user', prompt='Why?'),
+        )
+    if error_type is MessageDeliveryUncertainError:
+        cancelled.assert_not_awaited()
+    else:
+        cancelled.assert_awaited_once_with(asked.id, FakeClock().now())
+
+
+@pytest.mark.parametrize(
+    'error_type',
+    [ChannelError, MessageNotSentError, MessageDeliveryUncertainError],
+)
+@pytest.mark.parametrize('push', [False, True])
+async def test_http_failure_releases_only_definite_reservation(
+    error_type: type[Exception],
+    push: bool,
+) -> None:
+    interactions = AsyncMock(spec=InteractionServiceContract)
+    interactions.create.side_effect = error_type('delivery failed')
+    store = AsyncMock(spec=PushStore)
+    store.reserve.return_value = None
+    client = ApiClient(
+        key='web',
+        agents=frozenset({'scout'}),
+        messages=ApiMessageTarget(channel='primary', chat='42'),
+    )
+    if push:
+        sender = PushMessages(
+            AsyncMock(spec=ChannelNotifierContract),
+            AsyncMock(spec=ConversationAnchorServiceContract),
+            GUIDManager(),
+            store,
+            interactions,
+        )
+        with pytest.raises(error_type):
+            await sender.send(
+                PushMessageRequest.model_validate(
+                    {
+                        'text': 'Choose',
+                        'actions': [
+                            {'label': 'Yes', 'kind': 'decision', 'value': 'yes'},
+                        ],
+                    },
+                ),
+                client,
+                'job',
+            )
+    else:
+        endpoint = InteractionHTTP(
+            interactions,
+            AsyncMock(spec=IdentityResolutionServiceContract),
+            store,
+        )
+        with pytest.raises(error_type):
+            await endpoint.create(
+                CreateInteraction(kind='ask_user', prompt='Why?'),
+                client,
+                'job',
+            )
+    store.finish.assert_not_awaited()
+    if error_type is MessageDeliveryUncertainError:
+        store.forget.assert_not_awaited()
+    else:
+        store.forget.assert_awaited_once_with(
+            'web' if push else 'interactions:web',
+            'job',
+        )
+
+
+@pytest.mark.parametrize(
+    'error_type',
+    [ChannelError, MessageNotSentError, MessageDeliveryUncertainError],
+)
+async def test_tools_report_delivery_failure_without_numbered_fallback(
+    error_type: type[Exception],
+) -> None:
+    interactions = AsyncMock(spec=InteractionServiceContract)
+    interactions.create.side_effect = error_type('delivery failed')
+    result = await AskUserTool(
+        interactions,
+        TurnScope(actor='person', agent='scout', channel='primary', chat='42'),
+    ).invoke('{"question":"Why?"}')
+    assert isinstance(result, str)
+    assert 'Could not send' in result
+    assert 'numbered' not in result
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_pending_operations_query_by_conversation_without_loading_history(
+    cancel: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    anchors = AsyncMock(spec=InteractionAnchorServiceContract)
+    conversation = uuid4()
+    lookup = AsyncMock(return_value=conversation)
+    monkeypatch.setattr(anchors, 'conversation_id', lookup, raising=False)
+    session = AsyncMock(spec=AsyncSession)
+    session.scalars.return_value = []
+    repository = InteractionRepository(session, GUIDManager(), anchors)
+    if cancel:
+        assert await repository.cancel('primary', '42', FakeClock().now()) == ()
+    else:
+        assert await repository.pending('primary', '42') == ()
+    anchors.prepare.assert_not_awaited()
+    anchors.find.assert_not_awaited()
+    lookup.assert_awaited_once_with(session, 'primary', '42')
+    statement = session.scalars.call_args.args[0].compile(dialect=postgresql.dialect())
+    assert 'interaction.conversation_id =' in str(statement)
+    assert 'interaction.status =' in str(statement)
+    assert conversation in statement.params.values()
+    assert 'pending' in statement.params.values()
+
+
+async def test_supersede_checks_only_pending_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    anchors = AsyncMock(spec=InteractionAnchorServiceContract)
+    anchors.prepare.return_value = uuid4()
+    session = AsyncMock(spec=AsyncSession)
+    session.scalars.return_value = []
+    session.add = MagicMock()
+    repository = InteractionRepository(session, GUIDManager(), anchors)
+    monkeypatch.setattr(repository, 'get', AsyncMock(return_value=interaction()))
+    await repository.create(
+        'primary',
+        '42',
+        InteractionSpec(kind='ask_user', prompt='Why?', agent='scout'),
+        FakeClock().now(),
+        FakeClock().now(),
+    )
+    anchors.find.assert_not_awaited()
+    statement = (
+        session.scalars.call_args_list[0].args[0].compile(dialect=postgresql.dialect())
+    )
+    assert str(statement).startswith('SELECT')
+    assert 'interaction.conversation_id =' in str(statement)
+    assert 'pending' in statement.params.values()
+
+
+def test_not_found_error_is_imported_at_module_scope() -> None:
+    assert services.InteractionNotFoundError is InteractionNotFoundError
+
+
+def test_run_origin_config_precedes_fields() -> None:
+    node = ast.parse(inspect.getsource(RunOrigin)).body[0]
+    assert isinstance(node, ast.ClassDef)
+    first = node.body[0]
+    assert isinstance(first, ast.Assign)
+    assert isinstance(first.targets[0], ast.Name)
+    assert first.targets[0].id == 'model_config'
+
+
+def test_only_configured_telegram_chats_support_inline_delivery() -> None:
+    from app.core.config.registry import HuginnConfig
+    from app.features.channels.config import ChannelConfigList
+    from app.features.channels.telegram import notifier
+    from tests.unit.app.features.channels.telegram.test_turn_processor import channel
+
+    capabilities = notifier.TelegramCapabilities(
+        HuginnConfig(sections={'channels': ChannelConfigList({'primary': channel()})}),
+    )
+    assert capabilities.capabilities('primary').inline_buttons
+    assert not capabilities.capabilities('http:web').inline_buttons

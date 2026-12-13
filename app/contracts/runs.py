@@ -18,6 +18,8 @@ type Executor = Annotated[str, Field(pattern=EXECUTOR_PATTERN)]
 class RunOrigin(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
 
+    run_id: UUID | None = None
+
     agent: str
     actor: str
     channel: str

@@ -43,6 +43,20 @@ class InteractionAnchorService(InteractionAnchorServiceContract):
         return identifier
 
     @override
+    async def conversation_id(
+        self,
+        session: AsyncSession,
+        channel: str,
+        chat: str,
+    ) -> UUID | None:
+        return await session.scalar(
+            select(ConversationRecord.id).where(
+                ConversationRecord.channel == channel,
+                ConversationRecord.chat_id == chat,
+            ),
+        )
+
+    @override
     async def attach(
         self,
         session: AsyncSession,
@@ -70,9 +84,6 @@ class InteractionAnchorService(InteractionAnchorServiceContract):
         self,
         session: AsyncSession,
         *,
-        channel: str | None = None,
-        chat: str | None = None,
-        agent: str | None = None,
         identifier: UUID | None = None,
         anchor: UUID | None = None,
     ) -> tuple[InteractionAnchor, ...]:
@@ -84,12 +95,6 @@ class InteractionAnchorService(InteractionAnchorServiceContract):
             )
             .where(ConversationAnchorRecord.interaction_id.is_not(None))
         )
-        if channel is not None:
-            query = query.where(ConversationRecord.channel == channel)
-        if chat is not None:
-            query = query.where(ConversationRecord.chat_id == chat)
-        if agent is not None:
-            query = query.where(ConversationAnchorRecord.agent == agent)
         if identifier is not None:
             query = query.where(ConversationAnchorRecord.interaction_id == identifier)
         if anchor is not None:

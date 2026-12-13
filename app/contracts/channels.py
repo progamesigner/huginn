@@ -55,6 +55,11 @@ class ChannelCapabilities(BaseModel):
     max_message_length: int = 4096
 
 
+class ChannelCapabilitiesContract(ABC):
+    @abstractmethod
+    def capabilities(self, channel: str) -> ChannelCapabilities: ...
+
+
 class ContentBlock(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
 
@@ -139,6 +144,8 @@ class InboundMessage(BaseModel):
     reply_text: str | None = None
     callback_query_id: str | None = None
     decision_label: str | None = None
+    interaction_id: UUID | None = None
+    interaction_choice_index: int | None = None
 
 
 class ChannelMessageHandlerContract(ABC):
@@ -188,7 +195,12 @@ class ChannelResolverContract(ABC):
 
 class ChannelGatewayContract(ABC):
     @abstractmethod
-    async def answer_callback(self, callback_query_id: str) -> None: ...
+    async def answer_callback(
+        self,
+        callback_query_id: str,
+        text: str | None = None,
+        show_alert: bool = False,
+    ) -> None: ...
 
     @abstractmethod
     async def abandon(self, message: InboundMessage) -> None: ...

@@ -404,3 +404,14 @@ def test_decision_press_keeps_the_pressed_label() -> None:
 
 def test_selected_decision_button_starts_no_turn() -> None:
     assert _inbound('support', press('huginn:chosen'), logger=make_logger()) is None
+
+
+def test_interaction_press_is_parsed_without_treating_it_as_legacy_text() -> None:
+    from uuid import UUID
+
+    identifier = UUID('00000000-0000-7000-8000-0000000000aa')
+    message = _inbound('support', press(f'i:{identifier.hex}:2'), logger=make_logger())
+    assert message is not None
+    assert message.interaction_id == identifier
+    assert message.interaction_choice_index == 2
+    assert message.command is None

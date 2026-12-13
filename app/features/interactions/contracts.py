@@ -1,7 +1,9 @@
 from abc import ABC, abstractmethod
 from uuid import UUID
 
+from app.contracts.channels import MessageOptions
 from app.contracts.runs import RunOrigin
+from app.features.agents.entities import SelectionPolicy
 
 from .entities import Interaction, InteractionSpec, ResponseInput
 
@@ -13,6 +15,8 @@ class InteractionServiceContract(ABC):
         channel: str,
         chat: str,
         spec: InteractionSpec,
+        *,
+        delivery: MessageOptions | None = None,
     ) -> tuple[Interaction, bool]: ...
 
     @abstractmethod
@@ -35,6 +39,17 @@ class InteractionServiceContract(ABC):
         chat: str,
         via: str = 'api',
     ) -> Interaction: ...
+
+    @abstractmethod
+    async def match(
+        self,
+        channel: str,
+        chat: str,
+        account: UUID | None,
+        text: str,
+        reply_to: str | None,
+        selection: SelectionPolicy | None,
+    ) -> Interaction | None: ...
 
     @abstractmethod
     async def consume(self, interaction: Interaction) -> Interaction: ...
@@ -64,5 +79,6 @@ class InteractionServiceContract(ABC):
                     f'{index + 1}. {choice.label}'
                     for index, choice in enumerate(interaction.choices)
                 ),
+                *(f'[{link.label}]({link.value})' for link in interaction.links),
             ),
         )

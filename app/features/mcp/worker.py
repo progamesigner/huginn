@@ -68,6 +68,7 @@ class WorkerTools(WorkerToolsContract):
         if agent is None:
             return {}
         scope = TurnScope(
+            run_id=origin.run_id,
             actor=origin.actor,
             agent=origin.agent,
             channel=origin.channel,

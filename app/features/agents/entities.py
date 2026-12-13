@@ -141,6 +141,7 @@ class TurnScope(AppValue):
     def run_origin(self) -> RunOrigin:
         """Who a run this turn queues acts for, so it borrows the same tools and scope."""
         return RunOrigin(
+            run_id=self.run_id,
             message_id=self.message_id,
             agent=self.agent,
             actor=self.actor,

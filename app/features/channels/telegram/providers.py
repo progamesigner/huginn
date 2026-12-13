@@ -2,6 +2,7 @@ from datetime import timedelta
 from typing import override
 
 from app.contracts.channels import (
+    ChannelCapabilitiesContract,
     ChannelGatewayFactoryContract,
     ChannelMessageHandlerContract,
     ChannelNotifierContract,
@@ -24,6 +25,7 @@ from app.features.conversations.contracts import ConversationAnchorServiceContra
 from app.features.conversations.providers import ConversationProvider
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.providers import IdentityProvider
+from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.providers import InteractionProvider
 from lib.command import CommandContract
 from lib.concurrency import TaskSupervisor, TaskSupervisorContract
@@ -35,7 +37,7 @@ from lib.temporal import ClockContract
 
 from .actor import TelegramChatActor
 from .menus import TelegramMenuService
-from .notifier import TelegramNotifier
+from .notifier import TelegramCapabilities, TelegramNotifier
 from .repositories import TelegramNotifyRepository
 from .service import TelegramMessageHandler
 from .turns import TelegramTurnProcessor
@@ -73,6 +75,11 @@ def _turns(container: ContainerContract) -> TelegramTurnProcessor:
             if container.bound(ConversationAnchorServiceContract)
             else None
         ),
+        interactions=lambda: (
+            container.resolve(InteractionServiceContract)
+            if container.bound(InteractionServiceContract)
+            else None
+        ),
         runs=lambda: (
             container.resolve(RunControlContract)
             if container.bound(RunControlContract)
@@ -90,6 +97,12 @@ def _handler(container: ContainerContract) -> TelegramMessageHandler:
         actor=container.resolve(TelegramChatActor),
         supervisor=container.resolve(TaskSupervisorContract),
         logger=container.resolve(Logger),
+        identities=lambda: container.resolve(IdentityResolutionServiceContract),
+        interactions=lambda: (
+            container.resolve(InteractionServiceContract)
+            if container.bound(InteractionServiceContract)
+            else None
+        ),
     )
 
 
@@ -130,6 +143,11 @@ class TelegramProvider(ProviderContract):
         container.bind(TelegramChatActor, factory=_actor)
         container.bind(TelegramMessageHandler, factory=_handler)
         container.bind(ChannelMessageHandlerContract, factory=_handler)
+        container.bind(
+            ChannelCapabilitiesContract,
+            factory=lambda c: TelegramCapabilities(c.resolve(HuginnConfig)),
+            shared=True,
+        )
         container.bind(
             ChannelNotifierContract,
             factory=lambda c: TelegramNotifier(
