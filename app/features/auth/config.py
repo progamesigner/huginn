@@ -14,6 +14,7 @@ from app.features.agents.config import (
 from app.features.agents.exceptions import (
     UnknownAgentReferenceError,
 )
+from app.features.channels.config import CHANNELS
 
 from .exceptions import (
     ConflictingApiKeyAgentError,
@@ -22,6 +23,7 @@ from .exceptions import (
     EmptyApiKeyTokenError,
     IncompleteApiKeyRoutingError,
     MissingApiKeyAgentsError,
+    UnknownApiKeyChannelError,
 )
 
 
@@ -33,7 +35,13 @@ class ApiKeyRunsConfig(ConfigValue):
     executors: Annotated[tuple[Executor, ...], Field()] = ()
 
 
+class ApiKeyMessagesConfig(ConfigValue):
+    channel: Annotated[str, Field(min_length=1)]
+    chat: Annotated[str, Field(min_length=1)]
+
+
 class ApiKeyConfig(ConfigValue):
+    messages: Annotated[ApiKeyMessagesConfig | None, Field()] = None
     token: Annotated[SecretStr, Field()]
     agents: Annotated[tuple[str, ...], Field()] = ()
     agent: Annotated[str | None, Field()] = None
@@ -87,6 +95,13 @@ def _validate_api_keys(config: HuginnConfig) -> None:
 
     for name, key in config.section(API_KEYS).root.items():
         base = f'api_keys.{name}'
+        if (
+            key.messages is not None
+            and key.messages.channel not in config.section(CHANNELS).root
+        ):
+            raise UnknownApiKeyChannelError(
+                f'{base}.messages.channel: unknown channel {key.messages.channel!r}',
+            )
         if not key.token.get_secret_value():
             raise EmptyApiKeyTokenError(f'{base}.token: must not be empty')
 

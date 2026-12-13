@@ -3,6 +3,7 @@ import re
 import pytest
 from pydantic import SecretStr, ValidationError
 
+from app.core.config.exceptions import ConfigError
 from app.core.config.llm import ProviderConfig
 from app.core.config.providers import PROVIDERS, ProviderConfigList
 from app.core.config.registry import HuginnConfig
@@ -34,6 +35,7 @@ from app.features.auth.exceptions import (
     IncompleteApiKeyRoutingError,
     MissingApiKeyAgentsError,
 )
+from app.features.channels.config import CHANNELS, ChannelConfigList
 
 
 def key(
@@ -62,6 +64,7 @@ def make_config(
 ) -> HuginnConfig:
     return HuginnConfig(
         sections={
+            CHANNELS.key: ChannelConfigList({}),
             AGENTS.key: AgentConfigList(
                 {name: AgentConfig(description=name) for name in agents},
             ),
@@ -331,3 +334,14 @@ def test_the_description_names_the_key_and_its_agents_but_no_token() -> None:
 
 def test_the_description_of_an_empty_section_is_silent() -> None:
     assert describe(make_config({})) == []
+
+
+def test_unknown_bound_message_channel_is_a_startup_error() -> None:
+    configured = ApiKeyConfig.model_validate(
+        {
+            **key().model_dump(),
+            'messages': {'channel': 'missing', 'chat': '123'},
+        }
+    )
+    with pytest.raises(ConfigError, match=r'api_keys.web.messages.channel.*missing'):
+        validate(make_config({'web': configured}))

@@ -1,7 +1,7 @@
 from hmac import compare_digest
 from typing import override
 
-from app.contracts.auth import ApiClient, ApiRouting, AuthContract
+from app.contracts.auth import ApiClient, ApiMessageTarget, ApiRouting, AuthContract
 from app.core.config.registry import HuginnConfig
 from lib.observability import Logger
 
@@ -13,6 +13,12 @@ type Registered = tuple[tuple[bytes, ApiClient], ...]
 def _client(name: str, key: ApiKeyConfig) -> ApiClient:
     return ApiClient(
         key=name,
+        messages=None
+        if key.messages is None
+        else ApiMessageTarget(
+            channel=key.messages.channel,
+            chat=key.messages.chat,
+        ),
         agents=frozenset(key.agents),
         agent=key.agent,
         routing=(

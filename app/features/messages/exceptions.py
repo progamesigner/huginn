@@ -55,3 +55,8 @@ class ReplayCapacityError(AppError):
 class IdempotencyConflictError(AppError):
     status = 409
     code = Code.IDEMPOTENCY_CONFLICT
+
+
+class ForbiddenTargetError(AppError):
+    status = 403
+    code = Code.FORBIDDEN_TARGET

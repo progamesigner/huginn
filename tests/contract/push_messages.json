@@ -1,0 +1,17 @@
+[
+  {"text": "Journal is ready."},
+  {
+    "text": "Journal is ready.",
+    "actions": [
+      {"kind": "link", "label": "Report", "value": "https://example.com/report"},
+      {"kind": "link", "label": "Source", "value": "https://example.com/source"},
+      {"kind": "link", "label": "Job", "value": "https://example.com/job"}
+    ],
+    "urgency": "silent",
+    "context": {"source": "sleipnir/urd", "job": "journal", "report": "Agents/workspaces/reports/x.md"}
+  },
+  {
+    "text": "Journal needs attention.",
+    "blocks": [{"kind": "callout", "title": "Journal", "body": "Check the report.", "tone": "warning"}]
+  }
+]

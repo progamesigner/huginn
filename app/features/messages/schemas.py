@@ -211,8 +211,8 @@ class UploadedBlob(AppResponse):
 
 
 class PushMessageRequest(AppRequest):
-    channel: Annotated[str, Field(min_length=1)]
-    chat: Annotated[str, Field(min_length=1)]
+    channel: Annotated[str | None, Field(min_length=1)] = None
+    chat: Annotated[str | None, Field(min_length=1)] = None
     text: Annotated[str, Field(min_length=1, max_length=8000)]
     agent: Annotated[str | None, Field(min_length=1)] = None
     context: Annotated[dict[str, JsonValue], Field()] = Field(default_factory=dict)

@@ -20,9 +20,16 @@ class ApiRouting:
 
 
 @dataclass(frozen=True)
+class ApiMessageTarget:
+    channel: str
+    chat: str
+
+
+@dataclass(frozen=True)
 class ApiClient:
     key: str
     agents: frozenset[str]
+    messages: ApiMessageTarget | None = None
     agent: str | None = None
     routing: ApiRouting | None = None
     denied_tools: frozenset[str] = field(default_factory=frozenset)

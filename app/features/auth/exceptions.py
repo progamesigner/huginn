@@ -23,3 +23,7 @@ class DuplicateApiKeyAgentError(ConfigError):
 
 class MissingApiKeyAgentsError(ConfigError):
     pass
+
+
+class UnknownApiKeyChannelError(ConfigError):
+    pass
