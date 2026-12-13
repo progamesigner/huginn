@@ -254,6 +254,16 @@ class ChannelNotifierContract(ABC):
     ) -> bool:
         """Send a file; False when the channel takes no file that large."""
 
+    @abstractmethod
+    async def set_actions(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        actions: tuple[ActionButton, ...],
+    ) -> None:
+        """Replace the buttons under a sent message; no actions removes them all."""
+
 
 class MessageNotSentError(Exception):
     pass

@@ -32,6 +32,7 @@ class _StubNotifier(ChannelNotifierContract):
         self.sent = list[tuple[str, str, str, MessageOptions | None]]()
         self.reactions = list[tuple[str, str, str, str]]()
         self.files = list[tuple[str, str, ReplyArtifact]]()
+        self.edits = list[tuple[str, str, str, tuple[ActionButton, ...]]]()
 
     @override
     async def notify(
@@ -63,6 +64,16 @@ class _StubNotifier(ChannelNotifierContract):
     ) -> bool:
         self.files.append((channel, chat, artifact))
         return True
+
+    @override
+    async def set_actions(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        actions: tuple[ActionButton, ...],
+    ) -> None:
+        self.edits.append((channel, chat, message_id, actions))
 
 
 def test_pack_buttons_puts_decisions_first_and_wraps_long_labels() -> None:

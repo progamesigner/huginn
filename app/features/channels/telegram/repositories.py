@@ -4,6 +4,7 @@ import httpx2
 from pydantic import SecretStr
 
 from app.contracts.channels import (
+    ActionButton,
     MessageDeliveryUncertainError,
     MessageNotSentError,
     MessageOptions,
@@ -139,3 +140,13 @@ class TelegramNotifyRepository:
     ) -> bool:
         client = TelegramClient(http=self.http, bot_token=token)
         return await client.send_artifact(chat, artifact)
+
+    async def set_actions(
+        self,
+        token: SecretStr,
+        chat: str,
+        message_id: str,
+        actions: tuple[ActionButton, ...],
+    ) -> None:
+        client = TelegramClient(http=self.http, bot_token=token)
+        await client.edit_reply_markup(chat, message_id, actions)

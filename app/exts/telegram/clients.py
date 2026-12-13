@@ -5,7 +5,12 @@ from functools import partial
 import httpx2
 from pydantic import JsonValue, SecretStr, TypeAdapter
 
-from app.contracts.channels import ATTACHMENT_LIMITS, MessageOptions, ReplyArtifact
+from app.contracts.channels import (
+    ATTACHMENT_LIMITS,
+    ActionButton,
+    MessageOptions,
+    ReplyArtifact,
+)
 from app.core.rendering import build_telegram_reply_markup
 from lib.http import HTTPClientContract
 
@@ -358,6 +363,25 @@ class TelegramClient:
                         [{'text': f'✓ {label}', 'callback_data': DECISION_DONE}],
                     ],
                 },
+            },
+            attempts=1,
+        )
+
+    async def edit_reply_markup(
+        self,
+        chat_id: int | str,
+        message_id: int | str,
+        actions: Sequence[ActionButton],
+    ) -> None:
+        # NOTE: without reply_markup telegram removes the whole keyboard
+        markup = build_telegram_reply_markup(actions)
+        await self._request(
+            self.base_url,
+            'editMessageReplyMarkup',
+            {
+                'chat_id': chat_id,
+                'message_id': message_id,
+                **({'reply_markup': markup} if markup is not None else {}),
             },
             attempts=1,
         )

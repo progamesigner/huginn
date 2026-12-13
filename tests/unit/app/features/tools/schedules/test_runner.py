@@ -2,6 +2,7 @@ from typing import override
 from unittest.mock import MagicMock
 
 from app.contracts.channels import (
+    ActionButton,
     ChannelNotifierContract,
     ChannelReplyContract,
     MessageOptions,
@@ -29,6 +30,7 @@ class Turns(TurnServiceContract):
 class Notes(ChannelNotifierContract):
     def __init__(self) -> None:
         self.sent = list[str]()
+        self.edits = list[tuple[str, str, str, tuple[ActionButton, ...]]]()
 
     @override
     async def notify(
@@ -53,6 +55,16 @@ class Notes(ChannelNotifierContract):
         artifact: ReplyArtifact,
     ) -> bool:
         return True
+
+    @override
+    async def set_actions(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        actions: tuple[ActionButton, ...],
+    ) -> None:
+        self.edits.append((channel, chat, message_id, actions))
 
 
 async def test_a_scheduled_turn_the_chat_stopped_posts_nothing() -> None:

@@ -15,6 +15,7 @@ from pydantic import HttpUrl, JsonValue, SecretStr
 from sqlalchemy import func, update
 
 from app.contracts.channels import (
+    ActionButton,
     ChannelNotifierContract,
     ChannelReplyContract,
     MessageOptions,
@@ -99,6 +100,7 @@ class Notes(ChannelNotifierContract):
         self.options = list[MessageOptions | None]()
         self.reactions = list[tuple[str, str, str, str]]()
         self.files = list[tuple[str, str, ReplyArtifact]]()
+        self.edits = list[tuple[str, str, str, tuple[ActionButton, ...]]]()
         self.posted = asyncio.Event()
 
     @override
@@ -133,6 +135,16 @@ class Notes(ChannelNotifierContract):
     ) -> bool:
         self.files.append((channel, chat, artifact))
         return True
+
+    @override
+    async def set_actions(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        actions: tuple[ActionButton, ...],
+    ) -> None:
+        self.edits.append((channel, chat, message_id, actions))
 
 
 def _schema() -> dict[str, JsonValue]:

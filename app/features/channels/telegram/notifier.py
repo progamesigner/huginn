@@ -1,6 +1,7 @@
 from typing import override
 
 from app.contracts.channels import (
+    ActionButton,
     ChannelNotifierContract,
     MessageOptions,
     ReplyArtifact,
@@ -69,3 +70,18 @@ class TelegramNotifier(ChannelNotifierContract):
                 f'channel {channel!r} is not a configured telegram channel',
             )
         return await self.repository.send_file(configured.token, chat, artifact)
+
+    @override
+    async def set_actions(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        actions: tuple[ActionButton, ...],
+    ) -> None:
+        configured = self.config.section(CHANNELS).root.get(channel)
+        if not isinstance(configured, TelegramChannelConfig):
+            raise ChannelError(
+                f'channel {channel!r} is not a configured telegram channel',
+            )
+        await self.repository.set_actions(configured.token, chat, message_id, actions)

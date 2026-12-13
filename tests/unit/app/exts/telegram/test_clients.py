@@ -133,6 +133,29 @@ async def test_set_message_reaction(http: MockHTTP) -> None:
     assert result is True
 
 
+async def test_edit_reply_markup_replaces_or_removes_the_buttons(
+    http: MockHTTP,
+) -> None:
+    route = http.post(f'{_BASE_URL}/editMessageReplyMarkup').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
+    )
+    client = make_client(http)
+    link = ActionButton(label='PR', kind='link', value='https://example.com/pr/1')
+
+    await client.edit_reply_markup(123, 7, (link,))
+    await client.edit_reply_markup(123, 7, ())
+
+    first, second = (json.loads(call.request.content) for call in route.calls)
+    assert first == {
+        'chat_id': 123,
+        'message_id': 7,
+        'reply_markup': {
+            'inline_keyboard': [[{'text': 'PR', 'url': 'https://example.com/pr/1'}]],
+        },
+    }
+    assert second == {'chat_id': 123, 'message_id': 7}
+
+
 async def test_get_file(http: MockHTTP) -> None:
     route = http.post(f'{_BASE_URL}/getFile').mock(
         return_value=httpx2.Response(
