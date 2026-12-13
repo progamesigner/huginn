@@ -58,6 +58,7 @@ class WorkerTools(WorkerToolsContract):
         if agent is None:
             return {}
         scope = TurnScope(
+            run_depth=origin.depth,
             actor=origin.actor,
             agent=origin.agent,
             channel=origin.channel,

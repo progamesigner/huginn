@@ -115,6 +115,7 @@ class RoutingContext(AppValue):
 
 
 class TurnRequest(AppValue):
+    run_depth: Annotated[int, Field(ge=0, le=5)] = 0
     channel: Annotated[str, Field()]
     chat: Annotated[str, Field()]
     policy: Annotated[RoutingPolicy, Field()]
@@ -124,6 +125,7 @@ class TurnRequest(AppValue):
 
 
 class TurnScope(AppValue):
+    run_depth: Annotated[int, Field(ge=0, le=5)] = 0
     actor: Annotated[str, Field()]
     agent: Annotated[str, Field()]
     channel: Annotated[str, Field()]
@@ -139,6 +141,7 @@ class TurnScope(AppValue):
     def run_origin(self) -> RunOrigin:
         """Who a run this turn queues acts for, so it borrows the same tools and scope."""
         return RunOrigin(
+            depth=self.run_depth,
             message_id=self.message_id,
             agent=self.agent,
             actor=self.actor,

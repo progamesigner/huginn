@@ -18,6 +18,7 @@ type Executor = Annotated[str, Field(pattern=EXECUTOR_PATTERN)]
 class RunOrigin(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
 
+    depth: Annotated[int, Field(ge=0, le=5)] = 0
     agent: str
     actor: str
     channel: str

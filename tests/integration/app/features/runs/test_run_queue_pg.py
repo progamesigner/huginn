@@ -488,10 +488,10 @@ async def test_every_way_a_run_ends_tells_its_chat(database_url: str) -> None:
         )
         assert await h.state(quiet.id) == ('succeeded', None, True)
         assert [text for *_, text in h.notes.sent] == [
-            'Run lost failed:\n\nlease expired with no attempts left',
-            'Run slow failed:\n\nattempt 1 ran past its 1800s timeout',
-            'Run broken failed:\n\nno PROMPT.md',
-            'Run stale failed:\n\nno runner claimed it before it expired',
+            'Run lost failed: lease expired with no attempts left',
+            'Run slow failed: attempt 1 ran past its 1800s timeout',
+            'Run broken failed: no PROMPT.md',
+            'Run stale failed: no runner claimed it before it expired',
             'Run loud finished:\n\nwrote the digest',
         ]
 

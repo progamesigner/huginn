@@ -17,7 +17,13 @@ from app.contracts.channels import (
     MessageOptions,
     ReplyArtifact,
 )
-from app.contracts.runs import ANCHOR, RunEnding, RunFrame, RunStreamContract
+from app.contracts.runs import (
+    ANCHOR,
+    RunEnding,
+    RunFrame,
+    RunStreamContract,
+    ScheduledTurnContract,
+)
 from app.core.config.registry import HuginnConfig
 from app.features.blobs.config import BLOBS
 from app.features.blobs.contracts import BlobServiceContract
@@ -184,7 +190,10 @@ class RunService(RunServiceContract):
         stream: Callable[[], RunStreamContract | None] = lambda: None,
         blobs: Callable[[], BlobServiceContract | None] = lambda: None,
         anchors: Callable[[], ConversationAnchorServiceContract | None] = lambda: None,
+        turns: Callable[[], ScheduledTurnContract | None] = lambda: None,
     ) -> None:
+        self.turns = turns
+        self._tasks = set[asyncio.Task[None]]()
         self.anchors = anchors
         self.database = database
         self.guid = guid
@@ -197,6 +206,37 @@ class RunService(RunServiceContract):
         self.sequence = sequence
         self.stream = stream
         self.blobs = blobs
+
+    async def dispose(self) -> None:
+        tasks = tuple(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
+
+    async def _wake(self, runner: ScheduledTurnContract, run: Run) -> None:
+        origin = run.origin_scope
+        if origin is None or run.origin_channel is None or run.origin_chat is None:
+            return
+        output = _summary(run.output)
+        if len(output) > 12000:
+            output = output[:12000] + '\n[Truncated; runs get has the rest.]'
+        prompt = (
+            f'Background result, not a user message. Run {run.id} ({run.kind}) succeeded. '
+            'Tell the chat what matters in your own words; do not paste the output verbatim.\n\n'
+            f'{output}'
+        )
+        try:
+            await runner.run(
+                origin.agent,
+                run.origin_channel,
+                run.origin_chat,
+                prompt,
+                origin.model_copy(update={'depth': origin.depth + 1}),
+            )
+        except Exception:
+            self.logger.exception('Could not wake agent for run %s', run.id)
 
     @override
     async def create(self, scope: RunScope, spec: RunSpec) -> tuple[Run, bool]:
@@ -774,13 +814,25 @@ class RunService(RunServiceContract):
             summary = _summary(run.output)
             text = f'Run {run.kind} finished' + (f':\n\n{summary}' if summary else '.')
         else:
-            text = f'Run {run.kind} failed:\n\n{run.error or "no reason given"}'
+            reason = ' '.join((run.error or 'no reason given').splitlines())
+            text = f'Run {run.kind} failed: {reason}'
         # NOTE: the run's end is already recorded; a lost message must not undo it
         try:
-            await self.notifier.notify(run.origin_channel, run.origin_chat, text)
             if run.status == 'succeeded':
                 for artifact in await self.artifacts(run.id):
                     await self._hand(run, artifact)
+                if run.origin_scope is not None and run.kind != TURN:
+                    runner = self.turns()
+                    if (
+                        runner is not None
+                        and run.origin_scope.depth < 5
+                        and runner.accepts(run.origin_scope.agent)
+                    ):
+                        task = asyncio.create_task(self._wake(runner, run))
+                        self._tasks.add(task)
+                        task.add_done_callback(self._tasks.discard)
+                        return
+            await self.notifier.notify(run.origin_channel, run.origin_chat, text)
         except Exception:
             self.logger.exception('Could not report the end of run %s', run.id)
 
