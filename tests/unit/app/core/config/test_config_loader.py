@@ -191,7 +191,7 @@ def build_app_config(
     )
 
 
-# _interpolate()
+# Tests for _interpolate()
 
 
 def test_interpolate_substitutes_known_env_var() -> None:
@@ -213,7 +213,7 @@ def test_interpolate_raises_for_missing_env_var() -> None:
         _interpolate('${MISSING_VAR}', 'defaults.model', {})
 
 
-# _resolve_value_from()
+# Tests for _resolve_value_from()
 
 
 def test_resolve_value_from_env_succeeds() -> None:
@@ -264,7 +264,7 @@ def test_resolve_value_from_rejects_unknown_shape() -> None:
         _resolve_value_from({'bogus': 'A'}, 'mcp_servers.memory.auth', {})
 
 
-# _resolve_references()
+# Tests for _resolve_references()
 
 
 def test_resolve_references_walks_nested_structure() -> None:
@@ -321,7 +321,7 @@ def test_resolve_references_reports_field_path_for_missing_env() -> None:
         _resolve_references(raw, environment={})
 
 
-# load_config()
+# Tests for load_config()
 
 
 def test_load_config_raises_for_missing_file(tmp_path: Path) -> None:
@@ -556,7 +556,7 @@ def test_section_spec_resolves_thunk_lazily_and_once() -> None:
     assert calls == [1]
 
 
-# _validate_tools() / _validate_agents() / _validate_channels()
+# Tests for _validate_tools() / _validate_agents() / _validate_channels()
 
 
 def test_validators_accept_a_fully_consistent_config() -> None:

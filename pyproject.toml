@@ -133,6 +133,7 @@ extend-select = [
     "B",      # flake8-bugbear
     "COM",    # flake8-commas
     "DTZ",    # flake8-datetimez
+    "ERA",    # eradicate (commented-out code)
     "G",      # flake8-logging-format
     "I",      # isort
     "LOG",    # flake8-logging
