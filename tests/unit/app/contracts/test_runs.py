@@ -1,3 +1,4 @@
+from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 
@@ -8,7 +9,7 @@ from app.contracts.runs import RunnerUnavailableError
 
 def test_runner_unavailable_passes_through_a_context_manager() -> None:
     @contextmanager
-    def guarded():
+    def guarded() -> Generator[None]:
         yield
 
     back = datetime(2026, 12, 10, tzinfo=UTC)

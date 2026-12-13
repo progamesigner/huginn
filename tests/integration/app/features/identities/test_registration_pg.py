@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.features.identities.contracts import IdentityTargetServiceContract
-from app.features.identities.entities import LinkedPrincipal
+from app.features.identities.entities import IssuedIdentityLinkInvite, LinkedPrincipal
 from app.features.identities.management import IdentityManagementService
 from app.features.identities.registration import RegistrationService
 from app.features.identities.repositories import IdentityRepository
@@ -37,7 +37,11 @@ def name() -> str:
     return 'person-' + uuid4().hex
 
 
-async def issued(session: AsyncSession, *, existing: bool = False):
+async def issued(
+    session: AsyncSession,
+    *,
+    existing: bool = False,
+) -> tuple[str, IssuedIdentityLinkInvite]:
     scope = name()
     issued = await RegistrationService(repo(session), _TOKENS).issue(
         'http',

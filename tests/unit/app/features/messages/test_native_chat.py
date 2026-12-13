@@ -41,7 +41,8 @@ from app.features.identities.entities import AnonymousPrincipal
 from app.features.messages.entities import TextEvent, TurnEvent
 from app.features.messages.handlers import ChatHandlers
 from app.features.messages.replay import ReplayTurns
-from app.features.messages.services import _policy
+from app.features.messages.schemas import ChatRequest
+from app.features.messages.services import PreparedTurn, _policy
 from app.features.messages.store import RedisReplayStore, ReplayStore, record_name
 from app.features.runs.supervisor import RunSupervisor
 from bin.server import build
@@ -1140,18 +1141,15 @@ async def test_expired_preparation_cannot_replace_a_retried_turn(
         process(redis_url, turns, lease=_LEASE, retention=_RETENTION) as second,
         asyncio.timeout(10),
     ):
-        original = first.app.state.container.resolve(ChatHandlers)._begin
+        handlers = cast(ChatHandlers, first.app.state.container.resolve(ChatHandlers))
+        original = handlers._begin
 
-        async def slow(*args):
+        async def slow(ask: ChatRequest, client: ApiClient) -> PreparedTurn:
             waiting.set()
             await release.wait()
-            return await original(*args)
+            return await original(ask, client)
 
-        monkeypatch.setattr(
-            first.app.state.container.resolve(ChatHandlers),
-            '_begin',
-            slow,
-        )
+        monkeypatch.setattr(handlers, '_begin', slow)
         pending = asyncio.create_task(
             first.client.post(_PATH, headers=headers, json=body),
         )

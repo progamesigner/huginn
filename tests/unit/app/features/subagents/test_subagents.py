@@ -1,9 +1,10 @@
 import asyncio
+from collections.abc import Mapping
 from pathlib import Path
 from typing import override
 
 import pytest
-from pydantic import SecretStr
+from pydantic import JsonValue, SecretStr
 
 from app.features.agents.config import (
     AgentConfig,
@@ -22,6 +23,7 @@ from app.features.agents.entities import TurnBudget, TurnOutput, TurnScope
 from app.features.agents.execution import execution
 from app.features.agents.services import SubagentRunner
 from app.features.assets.config import AssetsConfig, FilesystemAssetSourceConfig
+from app.features.assets.entities import Asset, AssetKind
 from app.features.assets.services import AssetsService
 from app.features.subagents.tools import SubagentToolSource
 from lib.llm import (
@@ -379,9 +381,14 @@ async def test_queue_and_slow_prompt_load_spend_the_parent_deadline(
         ).tools[0][1]
         original = src.assets.load
 
-        async def slow_load(*args, **kwargs):
+        async def slow_load(
+            source: str,
+            kind: AssetKind,
+            name: str,
+            scope: Mapping[str, JsonValue],
+        ) -> Asset | None:
             await asyncio.sleep(0.05)
-            return await original(*args, **kwargs)
+            return await original(source, kind, name, scope)
 
         monkeypatch.setattr(src.assets, 'load', slow_load)
         result = await tool.invoke('{"name":"review","task":"task"}')

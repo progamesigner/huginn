@@ -12,7 +12,12 @@ from app.features.agents.entities import (
     SelectionPolicy,
     TurnPrompt,
 )
-from app.features.agents.eval_dataset import make_sample, read_samples, write_private
+from app.features.agents.eval_dataset import (
+    DatasetSample,
+    make_sample,
+    read_samples,
+    write_private,
+)
 from app.features.agents.eval_report import (
     label_item,
     labels_from_review,
@@ -26,7 +31,7 @@ from tests.helpers.logging import make_logger
 from .test_agent_router import FakeLLM
 
 
-def _sample(identifier: str = '1'):
+def _sample(identifier: str = '1') -> DatasetSample:
     now = datetime(2026, 9, 25, tzinfo=UTC)
     return make_sample(
         RoutingHistory(
@@ -151,7 +156,7 @@ def test_review_checkpoint_is_atomic(
     target = tmp_path / 'labels.json'
     write_private(target, 'original')
 
-    def interrupted(*args) -> None:
+    def interrupted(*args: object) -> None:
         raise OSError('interrupted replacement')
 
     monkeypatch.setattr(os, 'replace', interrupted)

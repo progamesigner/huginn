@@ -1,4 +1,6 @@
 import json
+from collections.abc import AsyncIterator
+from datetime import datetime
 from pathlib import Path
 from typing import override
 from unittest.mock import AsyncMock
@@ -30,7 +32,12 @@ from .test_turn_handler import FakeStore
 
 class DatasetStore(FakeStore):
     @override
-    async def routing_samples(self, channel, since, history_turns):
+    async def routing_samples(
+        self,
+        channel: str,
+        since: datetime,
+        history_turns: int,
+    ) -> AsyncIterator[RoutingHistory]:
         sample = _sample()
         yield RoutingHistory(
             id=sample.id,

@@ -128,20 +128,20 @@ markers = [
 
 [tool.ruff.lint]
 extend-select = [
-    "ANN401", # disallow Any in function annotations
-    "ASYNC",  # flake8-async
-    "B",      # flake8-bugbear
-    "COM",    # flake8-commas
-    "DTZ",    # flake8-datetimez
-    "ERA",    # eradicate (commented-out code)
-    "G",      # flake8-logging-format
-    "I",      # isort
-    "LOG",    # flake8-logging
-    "PT",     # flake8-pytest-style
-    "RUF",    # Ruff-specific rules
-    "S",      # flake8-bandit
-    "TID",    # flake8-tidy-imports
-    "UP",     # pyupgrade
+    "ANN",   # flake8-annotations
+    "ASYNC", # flake8-async
+    "B",     # flake8-bugbear
+    "COM",   # flake8-commas
+    "DTZ",   # flake8-datetimez
+    "ERA",   # eradicate (commented-out code)
+    "G",     # flake8-logging-format
+    "I",     # isort
+    "LOG",   # flake8-logging
+    "PT",    # flake8-pytest-style
+    "RUF",   # Ruff-specific rules
+    "S",     # flake8-bandit
+    "TID",   # flake8-tidy-imports
+    "UP",    # pyupgrade
 ]
 # Traditional Chinese text uses full-width punctuation
 allowed-confusables = ["，", "：", "？"]
@@ -156,6 +156,8 @@ banned-api."__future__".msg = "__future__ has no valid use since Python 3.14 (PE
 "app/core/config/registry.py" = ["UP046"]
 # the encoder probe runs the ffmpeg that shutil.which found, with fixed arguments
 "lib/media/encoding.py" = ["S603"]
+# the container must reject a constructor parameter that has no annotation
+"tests/unit/lib/container/test_container.py" = ["ANN001"]
 
 [tool.ruff.format]
 quote-style = "single"
