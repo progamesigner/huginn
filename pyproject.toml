@@ -28,24 +28,21 @@ dependencies = [
 
 [project.optional-dependencies]
 anthropic = ["anthropic==2.18.0"]
+documents = ["openpyxl==3.1.5", "pypdf==7.3.1", "python-docx==1.2.0"]
+gemini = ["google-genai==3.8.0"]
 openai = ["openai==3.66.0"]
-documents = [
-    "openpyxl==3.1.5",
-    "pypdf==7.3.1",
-    "python-docx==1.2.0",
-]
-gemini = [
-    "google-genai==3.8.0",
-]
 
 [project.scripts]
 huginn = "bin.cli:main"
 server = "bin.server:main"
 
+[build-system]
+build-backend = "hatchling.build"
+requires = ["hatchling==1.33.0"]
+
 [dependency-groups]
 dev = [
-    "huginn[anthropic,gemini,openai]",
-    "huginn[documents]",
+    "huginn[anthropic,documents,gemini,openai]",
     "import-linter==2.17",
     "pre-commit==4.7.0",
     "pytest==9.2.0",
@@ -57,19 +54,12 @@ dev = [
     "watchfiles==1.3.0",
 ]
 
-[build-system]
-build-backend = "hatchling.build"
-requires = ["hatchling==1.33.0"]
-
-[tool.uv]
-constraint-dependencies = ["mako>=1.4.2"]
-
 [tool.alembic]
-script_location = "migrations"
-prepend_sys_path = ["."]
-version_locations = ["migrations/default/revisions"]
 file_template = "%%(year)d%%(month).2d%%(day).2d%%(hour).2d%%(minute).2d_%%(rev)s"
+prepend_sys_path = ["."]
+script_location = "migrations"
 timezone = "UTC"
+version_locations = ["migrations/default/revisions"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["app", "bin", "lib"]
@@ -91,40 +81,18 @@ layers = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "lib must not import app"
-type = "forbidden"
-source_modules = ["lib"]
-forbidden_modules = ["app", "bin"]
-
-[[tool.importlinter.contracts]]
 name = "lib packages stay independent"
 type = "independence"
-modules = [
-    "lib.command",
-    "lib.concurrency",
-    "lib.container",
-    "lib.database",
-    "lib.decision",
-    "lib.documents",
-    "lib.guid",
-    "lib.http",
-    "lib.llm",
-    "lib.media",
-    "lib.mcp",
-    "lib.observability",
-    "lib.redis",
-    "lib.result",
-    "lib.router",
-    "lib.temporal",
-]
+modules = ["lib.*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
 addopts = ["--import-mode=importlib"]
 asyncio_mode = "auto"
-markers = [
-    "integration: requires real external resources (PG/Redis/network)",
-]
+markers = ["integration: requires real external resources (PG/Redis/network)"]
+testpaths = ["tests"]
+
+[tool.ruff.format]
+quote-style = "single"
 
 [tool.ruff.lint]
 extend-select = [
@@ -159,9 +127,9 @@ banned-api."__future__".msg = "__future__ has no valid use since Python 3.14 (PE
 # the container must reject a constructor parameter that has no annotation
 "tests/unit/lib/container/test_container.py" = ["ANN001"]
 
-[tool.ruff.format]
-quote-style = "single"
-
 [tool.ty.rules]
 all = "error"
 truthiness-test-of-none-union = "ignore"
+
+[tool.uv]
+constraint-dependencies = ["mako>=1.4.2"]
