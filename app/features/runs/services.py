@@ -38,6 +38,7 @@ from .config import EXECUTOR, RUNNERS
 from .contracts import RunServiceContract
 from .cooldowns import ExecutorCooldowns
 from .entities import (
+    ADMIN,
     TURN,
     Artifact,
     Attempt,
@@ -70,10 +71,10 @@ LEASE = timedelta(seconds=90)
 COOLDOWN = timedelta(minutes=5)
 # NOTE: a missed NOTIFY or a run whose not_before just passed waits at most this long
 POLL = 5.0
-# NOTE: the claiming runner waits on this message, so a slow channel must not hold it
+# NOTE: channel operations must not hold a run API call indefinitely
 ANNOUNCE = 5.0
 CANCEL = 'Cancel'
-CONTROLS = 'Reply to this message to add guidance, or press Cancel to stop.'
+PROGRESS_DELAY = 30.0
 
 
 class Wakeup:
@@ -191,7 +192,9 @@ class RunService(RunServiceContract):
         blobs: Callable[[], BlobServiceContract | None] = lambda: None,
         anchors: Callable[[], ConversationAnchorServiceContract | None] = lambda: None,
         turns: Callable[[], ScheduledTurnContract | None] = lambda: None,
+        announce_after: float = PROGRESS_DELAY,
     ) -> None:
+        self.announce_after = announce_after
         self.turns = turns
         self._tasks = set[asyncio.Task[None]]()
         self.anchors = anchors
@@ -421,7 +424,7 @@ class RunService(RunServiceContract):
                         ),
                     ],
                 )
-                await self._announce(claimed.run, attempt)
+                self._announce_later(claimed.run, attempt)
                 return claimed
             if remaining <= 0:
                 return None
@@ -692,6 +695,41 @@ class RunService(RunServiceContract):
             self.logger.exception('Could not stream events of run %s', run.id)
             return 0
 
+    def _announce_later(self, run: Run, attempt: Attempt) -> None:
+        if run.kind != TURN:
+            return
+        task = asyncio.create_task(self._delayed_announce(run, attempt))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _delayed_announce(self, run: Run, attempt: Attempt) -> None:
+        try:
+            await asyncio.sleep(self.announce_after)
+            current = (await self.get(ADMIN, run.id)).run
+            if current.status != 'running' or current.attempt != attempt.number:
+                return
+            await self._announce(run, attempt)
+        except Exception:
+            self.logger.info('Run %s has no progress message', run.id, exc_info=True)
+
+    async def _clear_actions(self, run: Run) -> None:
+        notifier, anchors = self.notifier, self.anchors()
+        channel, chat = run.origin_channel, run.origin_chat
+        if notifier is None or anchors is None or channel is None or chat is None:
+            return
+        try:
+            async with asyncio.timeout(ANNOUNCE):
+                messages = await anchors.messages(
+                    channel,
+                    chat,
+                    ANCHOR,
+                    {'run': str(run.id)},
+                )
+                for message in messages:
+                    await notifier.set_actions(channel, chat, message, ())
+        except Exception:
+            self.logger.exception('Could not remove controls of run %s', run.id)
+
     async def _announce(self, run: Run, attempt: Attempt) -> None:
         """Post the message a person replies to in order to steer an agent's run."""
         notifier, anchors = self.notifier, self.anchors()
@@ -701,14 +739,13 @@ class RunService(RunServiceContract):
             return
         if notifier is None or anchors is None:
             return
-        work = 'it' if run.kind == TURN else run.kind
         again = f' (attempt {attempt.number})' if attempt.number > 1 else ''
         try:
             async with asyncio.timeout(ANNOUNCE):
                 sent = await notifier.notify(
                     channel,
                     chat,
-                    f'Working on {work} on {attempt.executor}{again}. {CONTROLS}',
+                    f'⏳ Still working on {attempt.executor}{again}. Reply to steer.',
                     MessageOptions(
                         urgency='silent',
                         # NOTE: a press arrives as this command, so it cancels this run only
@@ -731,6 +768,9 @@ class RunService(RunServiceContract):
                         agent=run.origin_scope.agent,
                         context={'run': str(run.id)},
                     )
+                    current = (await self.get(ADMIN, run.id)).run
+                    if current.status != 'running' or current.attempt != attempt.number:
+                        await notifier.set_actions(channel, chat, sent.external_id, ())
         except Exception:
             # NOTE: an HTTP chat has no message to reply to; its readers follow the stream
             self.logger.info('Run %s has no progress message', run.id, exc_info=True)
@@ -740,6 +780,8 @@ class RunService(RunServiceContract):
         # NOTE: a run Huginn answers itself streams as its chat turn, not as a run
         if run.runtime != 'runner':
             return
+        if status in {'succeeded', 'failed', 'cancelled'}:
+            await self._clear_actions(run)
         match status:
             case 'succeeded':
                 await self._show(run, [RunFrame(event='done', data={})], 'done')

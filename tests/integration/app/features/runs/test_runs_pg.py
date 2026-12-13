@@ -31,7 +31,7 @@ from app.features.runs import services
 from app.features.runs.entities import ADMIN, Run, RunDetail, RunScope, RunSpec
 from app.features.runs.exceptions import RunConflictError, RunNotFoundError
 from app.features.runs.locals import LocalRuns
-from app.features.runs.services import CANCEL, CONTROLS, RunService
+from app.features.runs.services import CANCEL, RunService
 from app.features.runs.sources.sqlalchemy import AgentRunSteerRecord
 from app.features.runs.turns import TurnDelegate
 from app.features.tools.runs.config import RunsToolConfig
@@ -1177,12 +1177,15 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
                 claim_timeout_s=45,
             ),
         )
+        assert isinstance(h.service, RunService)
+        h.service.announce_after = 0
         claimed = (await h.claim(executor, wait=5)).json()
         run = UUID(claimed['run']['id'])
+        await asyncio.gather(*h.service._tasks)
 
         # NOTE: the progress message is what a person replies to in order to steer
         channel, chat, text = h.notes.sent[-1]
-        progress = f'Working on it on {executor}. {CONTROLS}'
+        progress = f'⏳ Still working on {executor}. Reply to steer.'
         assert (channel, chat, text) == ('doraemon', '88', progress)
         anchor = await h.anchors.lookup('doraemon', '88', f'msg:{len(h.notes.sent)}')
         assert anchor is not None
@@ -1266,19 +1269,7 @@ async def test_a_chat_follows_steers_and_cancels_a_run_its_agent_queued(
         assert h.notes.sent == []
 
         claimed = (await h.claim(executor)).json()
-        assert h.notes.sent[-1] == (
-            'doraemon',
-            'b1',
-            f'Working on dev on {executor}. {CONTROLS}',
-        )
-        options = h.notes.options[-1]
-        assert options is not None
-        assert options.urgency == 'silent'
-        [button] = options.actions
-        assert (button.label, button.value) == (CANCEL, f'/cancel {run}')
-        anchor = await h.anchors.lookup('doraemon', 'b1', f'msg:{len(h.notes.sent)}')
-        assert anchor is not None
-        assert (anchor.kind, anchor.context) == (ANCHOR, {'run': str(run)})
+        assert h.notes.sent == []
 
         # NOTE: asked how it goes, the agent reads the run's latest events
         await h.client.post(
@@ -1297,12 +1288,9 @@ async def test_a_chat_follows_steers_and_cancels_a_run_its_agent_queued(
         lease = (await h.renew(claimed['attempt']['id'], claimed['token'])).json()
         assert [item['text'] for item in lease['steers']] == ['also lint']
 
-        # NOTE: a retry may land elsewhere, so the chat hears where it runs now
         await live.fail(claimed, error='flaky', retry_after=0)
         again = (await h.claim(executor)).json()
-        assert h.notes.sent[-1][2] == (
-            f'Working on dev on {executor} (attempt 2). {CONTROLS}'
-        )
+        assert h.notes.sent == []
 
         assert await h.chats.cancel('doraemon', 'b1', run) == 1
         assert (await h.renew(again['attempt']['id'], again['token'])).json()[

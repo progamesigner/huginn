@@ -7,7 +7,7 @@ import pytest
 
 from app.contracts.channels import ChannelNotifierContract
 from app.contracts.runs import RunOrigin, ScheduledTurnContract
-from app.features.runs.entities import Run, RunStatus
+from app.features.runs.entities import ADMIN, Run, RunStatus
 from app.features.runs.services import RunService, _summary
 
 
@@ -110,7 +110,11 @@ async def test_background_result_wakes_agent_detached_or_falls_back(
 
 async def test_background_wake_stops_at_depth_limit() -> None:
     origin = RunOrigin(
-        agent='scout', actor='user', channel='telegram', chat='42', depth=5
+        agent='scout',
+        actor='user',
+        channel='telegram',
+        chat='42',
+        depth=5,
     )
     run = Run(
         id=UUID(int=1),
@@ -136,3 +140,101 @@ async def test_background_wake_stops_at_depth_limit() -> None:
     await service._tell(run)
     runner.run.assert_not_called()
     notes.notify.assert_awaited_once()
+
+
+@pytest.mark.parametrize('kind', ['turn', 'digest'])
+async def test_progress_only_announces_a_still_current_slow_turn(kind: str) -> None:
+    from app.features.runs.entities import Attempt, RunDetail
+
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    run = Run(
+        id=UUID(int=1),
+        kind=kind,
+        executors=('local',),
+        payload=None,
+        timeout_s=60,
+        status='running',
+        attempt=1,
+        max_attempts=2,
+        not_before=now,
+        created_by='agent:scout',
+        origin_channel='telegram',
+        origin_chat='42',
+        origin_scope=RunOrigin(
+            agent='scout',
+            actor='user',
+            channel='telegram',
+            chat='42',
+        ),
+    )
+    attempt = Attempt(
+        id=UUID(int=2),
+        run_id=run.id,
+        number=1,
+        runner='runner',
+        executor='local',
+        status='running',
+        lease_until=now,
+        deadline=now,
+        started_at=now,
+    )
+    notes = MagicMock(spec=ChannelNotifierContract)
+    notes.notify = AsyncMock(return_value=None)
+    service = RunService(
+        *(MagicMock() for _ in range(9)),
+        announce_after=0,
+        anchors=lambda: MagicMock(),
+    )
+    service.notifier = notes
+    service.get = AsyncMock(return_value=RunDetail(run=run, attempts=(), unapplied=()))
+    service._announce_later(run, attempt)
+    assert not notes.notify.called
+    await asyncio.gather(*service._tasks)
+    if kind == 'turn':
+        assert (
+            notes.notify.call_args.args[2]
+            == '⏳ Still working on local. Reply to steer.'
+        )
+        service.get.assert_awaited_once_with(
+            ADMIN,
+            run.id,
+        )
+    else:
+        notes.notify.assert_not_awaited()
+    for changed in ({'status': 'succeeded'}, {'attempt': 2}):
+        notes.notify.reset_mock()
+        service.get.return_value = RunDetail(
+            run=run.model_copy(update=changed),
+            attempts=(),
+            unapplied=(),
+        )
+        service._announce_later(run, attempt)
+        await asyncio.gather(*service._tasks)
+        notes.notify.assert_not_awaited()
+
+
+async def test_ending_removes_progress_buttons_through_persisted_anchors() -> None:
+    from app.features.conversations.contracts import ConversationAnchorServiceContract
+
+    run = Run(
+        id=UUID(int=1),
+        kind='turn',
+        executors=('local',),
+        payload=None,
+        timeout_s=60,
+        status='succeeded',
+        max_attempts=1,
+        not_before=datetime(2026, 1, 1, tzinfo=UTC),
+        created_by='test',
+        origin_channel='telegram',
+        origin_chat='42',
+    )
+    anchors = MagicMock(spec=ConversationAnchorServiceContract)
+    anchors.messages = AsyncMock(return_value=('message1', 'message2'))
+    notes = MagicMock(spec=ChannelNotifierContract)
+    notes.set_actions = AsyncMock()
+    service = RunService(*(MagicMock() for _ in range(9)), anchors=lambda: anchors)
+    service.notifier = notes
+    await service._close(run, 'succeeded')
+    assert notes.set_actions.await_count == 2
+    notes.set_actions.assert_any_await('telegram', '42', 'message1', ())

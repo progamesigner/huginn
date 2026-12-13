@@ -69,6 +69,16 @@ class Anchors(ConversationAnchorServiceContract):
         raise NotImplementedError
 
     @override
+    async def messages(
+        self,
+        channel: str,
+        chat: str,
+        kind: str,
+        context: Mapping[str, JsonValue],
+    ) -> tuple[str, ...]:
+        return tuple(key for key, anchor in self.anchors.items() if anchor.kind == kind)
+
+    @override
     async def lookup(
         self,
         channel: str,
