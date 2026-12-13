@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from types import MappingProxyType
 from typing import Literal
 from uuid import UUID
@@ -58,6 +59,20 @@ class ChannelCapabilities(BaseModel):
 class ChannelCapabilitiesContract(ABC):
     @abstractmethod
     def capabilities(self, channel: str) -> ChannelCapabilities: ...
+
+
+class ChatExclusiveContract(ABC):
+    @abstractmethod
+    def accepts(self, channel: str) -> bool: ...
+
+    @abstractmethod
+    async def run(
+        self,
+        channel: str,
+        chat: str,
+        work: Callable[[], Awaitable[None]],
+    ) -> bool:
+        """Run work exclusively and drain the mailbox; False if the chat stays busy."""
 
 
 class ContentBlock(BaseModel):

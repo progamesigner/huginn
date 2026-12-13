@@ -2,7 +2,7 @@ from typing import override
 
 from pydantic import BaseModel
 
-from app.contracts.channels import ChannelNotifierContract
+from app.contracts.channels import ChannelNotifierContract, ChatExclusiveContract
 from app.contracts.runs import ScheduledTurnContract, WorkerToolsContract
 from app.core.config.limits import LIMITS
 from app.core.config.providers import PROVIDERS
@@ -390,6 +390,11 @@ class ToolContributions(ProviderContract):
                 ),
                 redis=lambda: (
                     c.resolve(RedisContract) if c.bound(RedisContract) else None
+                ),
+                exclusive=lambda: (
+                    c.resolve(ChatExclusiveContract)
+                    if c.bound(ChatExclusiveContract)
+                    else None
                 ),
                 logger=c.resolve(Logger).bind(component='schedules'),
             ),

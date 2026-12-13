@@ -7,6 +7,7 @@ from uuid import UUID
 from app.contracts.channels import (
     ChannelNotifierContract,
     ChannelReplyContract,
+    ChatExclusiveContract,
     ReplyArtifact,
     ToolPhase,
     TurnEnding,
@@ -77,8 +78,10 @@ class ScheduledTurnRunner(ScheduledTurnContract):
         notifier: Callable[[], ChannelNotifierContract | None],
         *,
         redis: Callable[[], RedisContract | None] = lambda: None,
+        exclusive: Callable[[], ChatExclusiveContract | None] = lambda: None,
         logger: Logger | None = None,
     ) -> None:
+        self.exclusive = exclusive
         self.config = config
         self.turns = turns
         self.notifier = notifier
@@ -126,37 +129,64 @@ class ScheduledTurnRunner(ScheduledTurnContract):
                 ),
             ),
         )
-        redis = self.redis()
-        if redis is not None and self.logger is not None:
-            lock = RedisLock(
-                redis,
-                conversation_lock_key(channel, chat),
-                ttl=_LOCK_TTL,
-                logger=self.logger,
-            )
-            acquired = False
-            for _ in range(_LOCK_WAIT_ATTEMPTS):
-                if await lock.acquire():
-                    acquired = True
-                    break
-                await asyncio.sleep(_LOCK_WAIT_INTERVAL)
-            if not acquired:
-                self.logger.warning(
-                    'Scheduled turn skipped; conversation %s:%s stayed busy',
+        ran = False
+
+        async def work() -> None:
+            nonlocal ran
+            await turns.handle(request, reply)
+            ran = True
+            try:
+                answer = ''.join(reply.fragments).strip()
+                notifier = self.notifier()
+                if answer and notifier is not None and not reply.stopped:
+                    await notifier.notify(channel, chat, answer)
+            except Exception, asyncio.CancelledError:
+                if self.logger is not None:
+                    self.logger.exception(
+                        'Could not deliver completed turn for %s:%s',
+                        channel,
+                        chat,
+                    )
+
+        try:
+            exclusive = self.exclusive()
+            if exclusive is not None and exclusive.accepts(channel):
+                await exclusive.run(channel, chat, work)
+            elif (redis := self.redis()) is not None and self.logger is not None:
+                lock = RedisLock(
+                    redis,
+                    conversation_lock_key(channel, chat),
+                    ttl=_LOCK_TTL,
+                    logger=self.logger,
+                )
+                acquired = False
+                for _ in range(_LOCK_WAIT_ATTEMPTS):
+                    if await lock.acquire():
+                        acquired = True
+                        break
+                    await asyncio.sleep(_LOCK_WAIT_INTERVAL)
+                if not acquired:
+                    self.logger.warning(
+                        'Scheduled turn skipped; conversation %s:%s stayed busy',
+                        channel,
+                        chat,
+                    )
+                    return False
+                try:
+                    async with lock.renew():
+                        await work()
+                finally:
+                    await lock.release()
+            else:
+                await work()
+
+        except Exception, asyncio.CancelledError:
+            if not ran:
+                raise
+            if self.logger is not None:
+                self.logger.exception(
+                    'Could not finish chat cleanup for %s:%s',
                     channel,
                     chat,
                 )
-                return False
-            try:
-                async with lock.renew():
-                    await turns.handle(request, reply)
-            finally:
-                await lock.release()
-        else:
-            await turns.handle(request, reply)
-
-        answer = ''.join(reply.fragments).strip()
-        notifier = self.notifier()
-        if answer and notifier is not None and not reply.stopped:
-            await notifier.notify(channel, chat, answer)
-        return True
+        return ran

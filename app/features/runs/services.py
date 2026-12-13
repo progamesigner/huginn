@@ -871,22 +871,38 @@ class RunService(RunServiceContract):
         else:
             reason = ' '.join((run.error or 'no reason given').splitlines())
             text = f'Run {run.kind} failed: {reason}'
+        if run.status == 'succeeded':
+            artifacts = tuple[ReplyArtifact, ...]()
+            try:
+                artifacts = await self.artifacts(run.id)
+            except Exception:
+                self.logger.exception('Could not load artifacts for run %s', run.id)
+            for artifact in artifacts:
+                try:
+                    await self._hand(run, artifact)
+                except Exception:
+                    self.logger.exception(
+                        'Could not send artifact %s for run %s',
+                        artifact.blob,
+                        run.id,
+                    )
         # NOTE: the run's end is already recorded; a lost message must not undo it
         try:
-            if run.status == 'succeeded':
-                for artifact in await self.artifacts(run.id):
-                    await self._hand(run, artifact)
-                if run.origin_scope is not None and run.kind != TURN:
-                    runner = self.turns()
-                    if (
-                        runner is not None
-                        and run.origin_scope.depth < 5
-                        and runner.accepts(run.origin_scope.agent)
-                    ):
-                        task = asyncio.create_task(self._wake(runner, run))
-                        self._tasks.add(task)
-                        task.add_done_callback(self._tasks.discard)
-                        return
+            if (
+                run.status == 'succeeded'
+                and run.origin_scope is not None
+                and run.kind != TURN
+            ):
+                runner = self.turns()
+                if (
+                    runner is not None
+                    and run.origin_scope.depth < 5
+                    and runner.accepts(run.origin_scope.agent)
+                ):
+                    task = asyncio.create_task(self._wake(runner, run))
+                    self._tasks.add(task)
+                    task.add_done_callback(self._tasks.discard)
+                    return
             await self.notifier.notify(run.origin_channel, run.origin_chat, text)
         except Exception:
             self.logger.exception('Could not report the end of run %s', run.id)

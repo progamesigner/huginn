@@ -6,6 +6,7 @@ from app.contracts.channels import (
     ChannelGatewayFactoryContract,
     ChannelMessageHandlerContract,
     ChannelNotifierContract,
+    ChatExclusiveContract,
 )
 from app.contracts.runs import RunControlContract
 from app.core.config.registry import HuginnConfig
@@ -51,6 +52,7 @@ def _actor(container: ContainerContract) -> TelegramChatActor:
         container.resolve(RedisContract),
         container.resolve(TelegramTurnProcessor).process,
         control=container.resolve(TelegramTurnProcessor).control,
+        config=lambda: container.resolve(HuginnConfig),
         logger=container.resolve(Logger),
     )
 
@@ -140,7 +142,12 @@ class TelegramProvider(ProviderContract):
             shared=True,
         )
         container.bind(TelegramTurnProcessor, factory=_turns)
-        container.bind(TelegramChatActor, factory=_actor)
+        container.bind(TelegramChatActor, factory=_actor, shared=True)
+        container.bind(
+            ChatExclusiveContract,
+            factory=lambda c: c.resolve(TelegramChatActor),
+            shared=True,
+        )
         container.bind(TelegramMessageHandler, factory=_handler)
         container.bind(ChannelMessageHandlerContract, factory=_handler)
         container.bind(

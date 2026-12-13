@@ -1,3 +1,5 @@
+import asyncio
+from collections.abc import Awaitable, Callable
 from typing import override
 from unittest.mock import AsyncMock, MagicMock
 
@@ -118,4 +120,78 @@ async def test_runner_reports_whether_it_ran(monkeypatch: pytest.MonkeyPatch) ->
     runner.logger = make_logger()
     turns.handle.reset_mock()
     assert await runner.run('scout', 'tg', '42', 'answer', None) is False
+    turns.handle.assert_not_awaited()
+
+
+@pytest.mark.parametrize('failure', [RuntimeError('failed'), asyncio.CancelledError()])
+async def test_completed_turn_stays_completed_when_final_delivery_fails(
+    failure: BaseException,
+) -> None:
+    turns = AsyncMock(spec=TurnServiceContract)
+
+    async def answer(request: TurnRequest, reply: ChannelReplyContract) -> None:
+        await reply.on_text('completed')
+
+    turns.handle.side_effect = answer
+    notes = AsyncMock(spec=ChannelNotifierContract)
+    notes.notify.side_effect = failure
+    logger = MagicMock()
+    runner = ScheduledTurnRunner(
+        MagicMock(),
+        lambda: turns,
+        lambda: notes,
+        logger=logger,
+    )
+    assert await runner.run('scout', 'support_bot', '42', 'answer', None) is True
+    turns.handle.assert_awaited_once()
+    logger.exception.assert_called_once()
+
+
+@pytest.mark.parametrize('accepted', [False, True])
+async def test_runner_uses_chat_exclusive_only_for_supported_channel(
+    accepted: bool,
+) -> None:
+    from app.contracts.channels import ChatExclusiveContract
+
+    exclusive = MagicMock(spec=ChatExclusiveContract)
+    exclusive.accepts.return_value = accepted
+
+    async def work(
+        channel: str,
+        chat: str,
+        callback: Callable[[], Awaitable[None]],
+    ) -> bool:
+        await callback()
+        return True
+
+    exclusive.run = AsyncMock(side_effect=work)
+    turns = AsyncMock(spec=TurnServiceContract)
+    runner = ScheduledTurnRunner(
+        MagicMock(),
+        lambda: turns,
+        lambda: None,
+        exclusive=lambda: exclusive,
+    )
+    assert await runner.run('scout', 'support_bot', '42', 'answer', None) is True
+    turns.handle.assert_awaited_once()
+    if accepted:
+        exclusive.run.assert_awaited_once()
+    else:
+        exclusive.run.assert_not_called()
+
+
+async def test_busy_mailbox_owner_does_not_fall_back_to_bare_lock() -> None:
+    from app.contracts.channels import ChatExclusiveContract
+
+    exclusive = MagicMock(spec=ChatExclusiveContract)
+    exclusive.accepts.return_value = True
+    exclusive.run = AsyncMock(return_value=False)
+    turns = AsyncMock(spec=TurnServiceContract)
+    runner = ScheduledTurnRunner(
+        MagicMock(),
+        lambda: turns,
+        lambda: None,
+        exclusive=lambda: exclusive,
+    )
+    assert await runner.run('scout', 'support_bot', '42', 'answer', None) is False
     turns.handle.assert_not_awaited()

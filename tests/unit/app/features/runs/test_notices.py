@@ -272,3 +272,64 @@ async def test_unsuccessful_wake_posts_raw_notice(raises: bool) -> None:
         '42',
         'Run digest finished:\n\nresult',
     )
+
+
+@pytest.mark.parametrize('artifact_error', ['listing', 'sending'])
+@pytest.mark.parametrize('wake', [False, True])
+async def test_artifact_failure_cannot_skip_finish_notice(
+    artifact_error: str,
+    wake: bool,
+) -> None:
+    from app.contracts.channels import ReplyArtifact
+
+    origin = (
+        RunOrigin(agent='scout', actor='user', channel='telegram', chat='42')
+        if wake
+        else None
+    )
+    run = Run(
+        id=UUID(int=1),
+        kind='digest',
+        executors=('local',),
+        payload=None,
+        timeout_s=60,
+        status='succeeded',
+        max_attempts=1,
+        not_before=datetime(2026, 1, 1, tzinfo=UTC),
+        created_by='agent:scout',
+        origin_channel='telegram',
+        origin_chat='42',
+        origin_scope=origin,
+        notify='finish',
+        output='result',
+    )
+    runner = MagicMock(spec=ScheduledTurnContract)
+    runner.run = AsyncMock(return_value=True)
+    runner.accepts.return_value = True
+    service = RunService(*(MagicMock() for _ in range(9)), turns=lambda: runner)
+    notes = AsyncMock(spec=ChannelNotifierContract)
+    service.notifier = notes
+    artifact = ReplyArtifact(
+        blob=str(UUID(int=2)),
+        kind='document',
+        mime='text/plain',
+        size=1,
+        data=b'x',
+    )
+    service.artifacts = AsyncMock(return_value=(artifact, artifact))
+    service._hand = AsyncMock(side_effect=[RuntimeError('failed'), None])
+    if artifact_error == 'listing':
+        service.artifacts.side_effect = RuntimeError('failed')
+    await service._tell(run)
+    if service._tasks:
+        await asyncio.gather(*service._tasks)
+    if wake:
+        runner.run.assert_awaited_once()
+    else:
+        notes.notify.assert_awaited_once_with(
+            'telegram',
+            '42',
+            'Run digest finished:\n\nresult',
+        )
+    if artifact_error == 'sending':
+        assert service._hand.await_count == 2

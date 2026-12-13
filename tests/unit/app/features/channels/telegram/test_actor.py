@@ -1,6 +1,7 @@
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
 
+import pytest
 from pydantic import SecretStr
 
 from app.contracts.channels import InboundMessage
@@ -161,3 +162,66 @@ async def test_a_controlled_message_never_waits_for_the_busy_chat() -> None:
     await actor.handle(channel(), inbound(2))
     assert seen == ['1', '2']
     assert client.evaluated
+
+
+async def test_exclusive_work_drains_the_same_mailbox_before_releasing() -> None:
+    from app.core.config.registry import HuginnConfig
+    from app.features.channels.config import ChannelConfigList
+
+    rounds, process = collector()
+    client = FakeClient(outcomes=[[queued(2), queued(3)], []])
+    config = HuginnConfig(
+        sections={'channels': ChannelConfigList({'support_bot': channel()})},
+    )
+    actor = TelegramChatActor(
+        make_redis(client),
+        process,
+        logger=make_logger(),
+        config=lambda: config,
+    )
+    seen = list[str]()
+
+    async def work() -> None:
+        seen.append('work')
+        assert not rounds
+
+    assert actor.accepts('support_bot')
+    assert not actor.accepts('http:web')
+    assert await actor.run('support_bot', '555', work) is True
+    assert seen == ['work']
+    assert rounds == [('2', '3')]
+    assert client.evaluated[0][1] == (
+        'huginn:conv:support_bot:555:lock',
+        'telegram:support_bot:mailbox:555',
+    )
+
+
+async def test_exclusive_work_timeout_never_runs_or_drains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import app.features.channels.telegram.actor as module
+    from app.core.config.registry import HuginnConfig
+    from app.features.channels.config import ChannelConfigList
+    from lib.redis import RedisLock
+
+    monkeypatch.setattr(module, '_LOCK_WAIT_ATTEMPTS', 1, raising=False)
+    monkeypatch.setattr(module, '_LOCK_WAIT_INTERVAL', 0, raising=False)
+    monkeypatch.setattr(RedisLock, 'acquire', AsyncMock(return_value=False))
+    rounds, process = collector()
+    client = FakeClient()
+    config = HuginnConfig(
+        sections={'channels': ChannelConfigList({'support_bot': channel()})},
+    )
+    actor = TelegramChatActor(
+        make_redis(client),
+        process,
+        logger=make_logger(),
+        config=lambda: config,
+    )
+    work = AsyncMock()
+    assert await actor.run('support_bot', '555', work) is False
+    work.assert_not_awaited()
+    assert not rounds
+    assert not client.evaluated

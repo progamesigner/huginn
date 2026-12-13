@@ -98,3 +98,54 @@ async def test_two_chats_process_concurrently_without_blocking_each_other(
     assert elapsed < 0.35
     assert a.rounds == [('1',)]
     assert b.rounds == [('2',)]
+
+
+async def test_exclusive_work_processes_messages_queued_while_it_runs(
+    redis: RedisManager,
+) -> None:
+    from app.core.config.registry import HuginnConfig
+    from app.features.channels.config import ChannelConfigList
+
+    rounds = list[tuple[str, ...]]()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def process(
+        channel: TelegramChannelConfig,
+        messages: tuple[InboundMessage, ...],
+    ) -> None:
+        rounds.append(tuple(item.event for item in messages))
+
+    async def work() -> None:
+        started.set()
+        await release.wait()
+
+    config = HuginnConfig(
+        sections={'channels': ChannelConfigList({'support_bot': _CHANNEL})},
+    )
+    actor = TelegramChatActor(
+        redis,
+        process,
+        ttl=_TTL,
+        logger=make_logger(),
+        config=lambda: config,
+    )
+    running = asyncio.create_task(actor.run('support_bot', '333', work))
+    try:
+        async with asyncio.timeout(2):
+            await started.wait()
+        await asyncio.gather(
+            *(actor.handle(_CHANNEL, message(event, 333)) for event in (1, 2, 3)),
+        )
+        assert not rounds
+        release.set()
+        async with asyncio.timeout(2):
+            assert await running is True
+        assert sorted(event for round_ in rounds for event in round_) == ['1', '2', '3']
+        async with redis.connect() as client:
+            assert await client.get('huginn:conv:support_bot:333:lock') is None
+            assert await client.llen('telegram:support_bot:mailbox:333') == 0
+    finally:
+        release.set()
+        if not running.done():
+            running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
