@@ -22,6 +22,8 @@ from .test_native_chat import api_key, make_config
 async def push_client(
     key: ApiKeyConfig,
     store: AsyncMock | None = None,
+    *,
+    raise_app_exceptions: bool = True,
 ) -> AsyncGenerator[tuple[httpx2.AsyncClient, AsyncMock]]:
     application = build()
     notifier = AsyncMock(spec=ChannelNotifierContract)
@@ -38,7 +40,10 @@ async def push_client(
         assert isinstance(app, FastAPI)
         app.state.container = application
         async with httpx2.AsyncClient(
-            transport=httpx2.ASGITransport(app=app),
+            transport=httpx2.ASGITransport(
+                app=app,
+                raise_app_exceptions=raise_app_exceptions,
+            ),
             base_url='http://huginn',
             headers={'Authorization': 'Bearer web-key'},
         ) as client:
@@ -224,3 +229,39 @@ async def test_validation_happens_before_reserving() -> None:
     assert response.status_code == 403
     store.reserve.assert_not_awaited()
     notifier.notify.assert_not_awaited()
+
+
+@pytest.mark.parametrize('uncertain', [False, True])
+async def test_delivery_failures_keep_the_existing_500_contract(
+    uncertain: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.contracts.channels import (
+        MessageDeliveryUncertainError,
+        MessageNotSentError,
+    )
+
+    monkeypatch.setenv('HUGINN_ENVIRONMENT', 'prod')
+    store = AsyncMock(spec=PushStore)
+    store.reserve.return_value = None
+    async with push_client(bound_key(), store=store, raise_app_exceptions=False) as (
+        client,
+        notifier,
+    ):
+        notifier.notify.side_effect = (
+            MessageDeliveryUncertainError('uncertain')
+            if uncertain
+            else MessageNotSentError('refused')
+        )
+        response = await client.post(
+            '/v1/messages',
+            json={'text': 'hello'},
+            headers={'Idempotency-Key': 'job-1'},
+        )
+    assert response.status_code == 500
+    assert response.json()['error'] == 'UNKNOWN_ERROR'
+    assert response.json()['code'] == 0
+    if uncertain:
+        store.forget.assert_not_awaited()
+    else:
+        store.forget.assert_awaited_once_with('web', 'job-1')

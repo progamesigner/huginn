@@ -24,30 +24,33 @@ class PushRepository:
         fingerprint: str,
         now: datetime,
     ) -> PushedMessage | None:
-        inserted = await self.session.scalar(
-            insert(PushRecord)
-            .values(
-                id=identifier,
-                api_key=api_key,
-                idempotency_key=key,
-                request_hash=fingerprint,
-                status='pending',
-                receipt=None,
-                updated_at=now,
+        while True:
+            inserted = await self.session.scalar(
+                insert(PushRecord)
+                .values(
+                    id=identifier,
+                    api_key=api_key,
+                    idempotency_key=key,
+                    request_hash=fingerprint,
+                    status='pending',
+                    receipt=None,
+                    updated_at=now,
+                )
+                .on_conflict_do_nothing(index_elements=['api_key', 'idempotency_key'])
+                .returning(PushRecord.id),
             )
-            .on_conflict_do_nothing(index_elements=['api_key', 'idempotency_key'])
-            .returning(PushRecord.id),
-        )
-        if inserted is not None:
-            return None
-        record = (
-            await self.session.scalars(
-                select(PushRecord).where(
-                    PushRecord.api_key == api_key,
-                    PushRecord.idempotency_key == key,
-                ),
-            )
-        ).one()
+            if inserted is not None:
+                return None
+            record = (
+                await self.session.scalars(
+                    select(PushRecord).where(
+                        PushRecord.api_key == api_key,
+                        PushRecord.idempotency_key == key,
+                    ),
+                )
+            ).one_or_none()
+            if record is not None:
+                break
         if record.request_hash != fingerprint:
             raise IdempotencyMismatchError(
                 'This Idempotency-Key was used with a different request',
