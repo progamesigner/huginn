@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Annotated, Literal, override
 from uuid import UUID
 
@@ -36,6 +37,15 @@ class ScheduleParams(ToolParams):
             ),
         ),
     ] = None
+    at: Annotated[
+        datetime | None,
+        Field(
+            description=(
+                'One-time reminder in ISO 8601; naive means local time in timezone. '
+                'Seconds are rounded down to minute precision.'
+            ),
+        ),
+    ] = None
     cron: Annotated[
         str | None,
         Field(
@@ -68,7 +78,8 @@ class SchedulesTool(TypedTool[ScheduleParams]):
     name = 'schedules'
     params = ScheduleParams
     description = (
-        'Manage recurring schedules in this conversation. Create and update take '
+        'Manage schedules in this conversation. Prefer at (ISO 8601 datetime) for one-time reminders. '
+        'Create and update take exactly one of at, '
         'rrule (or a five-field cron shorthand converted to rrule), timezone and prompt. '
         'Omit executor to schedule a native agent turn, '
         'or pass an allowed executor and kind to schedule a runner run. '
@@ -113,13 +124,26 @@ class SchedulesTool(TypedTool[ScheduleParams]):
             if params.action == 'create' and params.id is not None:
                 return 'Omit the schedule id when creating a schedule.'
             if not (params.timezone and params.prompt):
-                return f'{params.action} needs rrule (or cron), timezone and prompt.'
-            resolved = resolve_rrule(rrule=params.rrule, cron=params.cron)
+                return f'{params.action} needs at, rrule or cron, plus timezone and prompt.'
+            if (
+                sum(
+                    value is not None
+                    for value in (params.at, params.rrule, params.cron)
+                )
+                != 1
+            ):
+                return 'Specify exactly one of at, rrule or cron.'
+            resolved = (
+                'FREQ=DAILY;COUNT=1'
+                if params.at is not None
+                else resolve_rrule(rrule=params.rrule, cron=params.cron)
+            )
             executor = params.executor or None
             kind = params.kind or ('prompt' if executor is not None else 'turn')
             schedule = await self.service.save(
                 self.scope,
                 ScheduleSpec(
+                    start=params.at,
                     rrule=resolved,
                     timezone=params.timezone,
                     kind=kind,
