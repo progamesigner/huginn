@@ -27,9 +27,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-anthropic = ["anthropic==2.18.0"]
+anthropic = ["anthropic==2.19.0"]
 documents = ["openpyxl==3.1.5", "pypdf==7.3.1", "python-docx==1.2.0"]
-gemini = ["google-genai==3.8.0"]
+gemini = ["google-genai==3.9.0"]
 openai = ["openai==3.66.0"]
 
 [project.scripts]
