@@ -106,6 +106,7 @@ class MessageProvider(ProviderContract):
                 c.resolve(GUIDContract),
                 c.resolve(PushStore),
                 c.resolve(InteractionServiceContract),
+                c.resolve(HuginnConfig),
             ),
             shared=True,
         )
@@ -115,6 +116,7 @@ class MessageProvider(ProviderContract):
                 c.resolve(InteractionServiceContract),
                 c.resolve(IdentityResolutionServiceContract),
                 c.resolve(PushStore),
+                c.resolve(HuginnConfig),
             ),
             shared=True,
         )

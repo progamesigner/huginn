@@ -1,13 +1,15 @@
+import asyncio
 import hashlib
 import json
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from app.contracts.auth import ApiClient
 from app.contracts.channels import ChannelError, MessageNotSentError
 from app.contracts.runs import RunOrigin
+from app.core.config.registry import HuginnConfig
 from app.core.exceptions import InvalidRequestError
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import LinkedPrincipal
@@ -19,9 +21,10 @@ from app.features.interactions.entities import (
     ResponseInput,
 )
 from app.features.messages.identity import asserted
-from app.features.messages.push import _target
+from app.features.messages.push import _require_delivery, _target
 from app.features.messages.push_store import PushStore
 from app.features.messages.schemas import PushedMessage, PushMessageRequest
+from lib.router import RequestValidationError
 
 
 class CreateInteraction(InteractionContent):
@@ -36,7 +39,9 @@ class InteractionHTTP:
         service: InteractionServiceContract,
         identities: IdentityResolutionServiceContract,
         store: PushStore,
+        config: HuginnConfig | None = None,
     ) -> None:
+        self.config = config
         self.service = service
         self.identities = identities
         self.store = store
@@ -90,23 +95,31 @@ class InteractionHTTP:
             if receipt is not None:
                 return await self.service.by_anchor(receipt.anchor_id), True
         try:
-            interaction, _sent = await self.service.create(channel, chat, spec)
-        except ChannelError, MessageNotSentError:
+            interaction, sent = await self.service.create(channel, chat, spec)
+            await _require_delivery(self.service, interaction, sent, self.config)
+            if interaction.anchor_id is None:
+                raise RuntimeError('interaction was created without an anchor')
             if key is not None:
-                await self.store.forget(namespace, key)
+                await self.store.finish(
+                    namespace,
+                    key,
+                    PushedMessage(
+                        anchor_id=interaction.anchor_id,
+                        channel=channel,
+                        chat=chat,
+                        external_message_id=interaction.external_message_id or '',
+                    ),
+                )
+            return interaction, False
+        except (
+            ChannelError,
+            MessageNotSentError,
+            ValidationError,
+            RequestValidationError,
+        ):
+            if key is not None:
+                await asyncio.shield(self.store.forget(namespace, key))
             raise
-        if key is not None and interaction.anchor_id is not None:
-            await self.store.finish(
-                namespace,
-                key,
-                PushedMessage(
-                    anchor_id=interaction.anchor_id,
-                    channel=channel,
-                    chat=chat,
-                    external_message_id=interaction.external_message_id or '',
-                ),
-            )
-        return interaction, False
 
     async def get(
         self,

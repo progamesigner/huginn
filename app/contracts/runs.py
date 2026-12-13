@@ -239,4 +239,5 @@ class ScheduledTurnContract(ABC):
         chat: str,
         prompt: str,
         origin: RunOrigin | None,
-    ) -> None: ...
+    ) -> bool:
+        """True when the turn ran; False when unavailable or the chat stayed busy."""

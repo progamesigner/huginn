@@ -230,8 +230,9 @@ class RunService(RunServiceContract):
             'Tell the chat what matters in your own words; do not paste the output verbatim.\n\n'
             f'{output}'
         )
+        ran = False
         try:
-            await runner.run(
+            ran = await runner.run(
                 origin.agent,
                 run.origin_channel,
                 run.origin_chat,
@@ -240,6 +241,18 @@ class RunService(RunServiceContract):
             )
         except Exception:
             self.logger.exception('Could not wake agent for run %s', run.id)
+        finally:
+            if not ran and self.notifier is not None:
+                summary = _summary(run.output)
+                text = f'Run {run.kind} finished' + (
+                    f':\n\n{summary}' if summary else '.'
+                )
+                try:
+                    await asyncio.shield(
+                        self.notifier.notify(run.origin_channel, run.origin_chat, text),
+                    )
+                except Exception:
+                    self.logger.exception('Could not report the end of run %s', run.id)
 
     @override
     async def create(self, scope: RunScope, spec: RunSpec) -> tuple[Run, bool]:

@@ -104,10 +104,10 @@ class ScheduledTurnRunner(ScheduledTurnContract):
         chat: str,
         prompt: str,
         origin: RunOrigin | None,
-    ) -> None:
+    ) -> bool:
         turns = self.turns()
         if turns is None:
-            return
+            return False
         reply = _ScheduleReply()
         request = TurnRequest(
             run_depth=origin.depth if origin is not None else 0,
@@ -146,7 +146,7 @@ class ScheduledTurnRunner(ScheduledTurnContract):
                     channel,
                     chat,
                 )
-                return
+                return False
             try:
                 async with lock.renew():
                     await turns.handle(request, reply)
@@ -159,3 +159,4 @@ class ScheduledTurnRunner(ScheduledTurnContract):
         notifier = self.notifier()
         if answer and notifier is not None and not reply.stopped:
             await notifier.notify(channel, chat, answer)
+        return True

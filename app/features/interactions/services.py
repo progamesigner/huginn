@@ -16,6 +16,7 @@ from app.contracts.runs import RunOrigin, ScheduledTurnContract
 from app.core.exceptions import InvalidRequestError
 from app.features.agents.entities import SelectionPolicy
 from app.features.conversations.contracts import InteractionAnchorServiceContract
+from app.features.identities.contracts import IdentityResolutionServiceContract
 from lib.database import DatabaseContract
 from lib.decision import DecisionContract
 from lib.guid import GUIDContract
@@ -42,7 +43,11 @@ class InteractionService(InteractionServiceContract):
         decisions: Callable[[], DecisionContract | None] = lambda: None,
         turns: Callable[[], ScheduledTurnContract | None] = lambda: None,
         inline: Callable[[str], bool] = lambda _: True,
+        identities: Callable[[], IdentityResolutionServiceContract | None] = lambda: (
+            None
+        ),
     ) -> None:
+        self.identities = identities
         self.decisions = decisions
         self.anchors = anchors
         self.database = database
@@ -53,6 +58,7 @@ class InteractionService(InteractionServiceContract):
         self.inline = inline
         self.logger = logger
         self._tasks = set[asyncio.Task[None]]()
+        self._unstarted = dict[UUID, Interaction]()
 
     @override
     async def create(
@@ -322,6 +328,7 @@ class InteractionService(InteractionServiceContract):
             raise InvalidRequestError('continuation agent is unavailable')
         agent = interaction.agent
         interaction = await self.consume(interaction)
+        self._unstarted[interaction.id] = interaction
         task = asyncio.create_task(
             self._continue_turn(turns, agent, interaction, origin),
         )
@@ -336,8 +343,10 @@ class InteractionService(InteractionServiceContract):
         interaction: Interaction,
         origin: RunOrigin | None,
     ) -> None:
+        self._unstarted.pop(interaction.id, None)
+        ran = False
         try:
-            await turns.run(
+            ran = await turns.run(
                 agent,
                 interaction.channel,
                 interaction.chat,
@@ -349,6 +358,40 @@ class InteractionService(InteractionServiceContract):
                 'Interaction continuation failed for %s',
                 interaction.id,
             )
+        finally:
+            if not ran:
+                await asyncio.shield(self._restore(interaction))
+
+    async def _restore(self, interaction: Interaction) -> None:
+        async with self.database().transaction() as session:
+            await InteractionRepository(session, self.guid, self.anchors).restore(
+                interaction,
+                self.clock.now(),
+            )
+
+    async def _origin(self, interaction: Interaction) -> RunOrigin | None:
+        account = interaction.resolved_by_account_id
+        if account is None or interaction.agent is None:
+            return None
+        origin = RunOrigin(
+            agent=interaction.agent,
+            actor=f'user:{account}',
+            channel=interaction.channel,
+            chat=interaction.chat,
+            account=str(account),
+        )
+        identities = self.identities()
+        user = await identities.find_by_id(account) if identities is not None else None
+        if user is None:
+            return origin
+        return origin.model_copy(
+            update={
+                'handle': user.handle,
+                'display_name': user.display_name,
+                'memory_scope': user.memory_scope,
+                'bindings': user.bindings,
+            },
+        )
 
     async def dispose(self) -> None:
         tasks = tuple(self._tasks)
@@ -357,6 +400,17 @@ class InteractionService(InteractionServiceContract):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
+        for interaction in tuple(self._unstarted.values()):
+            await self._restore(interaction)
+        self._unstarted.clear()
+
+    @override
+    async def cancel_one(self, identifier: UUID) -> None:
+        async with self.database().transaction() as session:
+            await InteractionRepository(session, self.guid, self.anchors).cancel_one(
+                identifier,
+                self.clock.now(),
+            )
 
     @override
     async def cancel(self, channel: str, chat: str) -> None:
@@ -385,6 +439,21 @@ class InteractionService(InteractionServiceContract):
             )
         for interaction in expired:
             await self.lock(interaction, '⌛ Expired')
+        async with self.database().session() as session:
+            retryable = await InteractionRepository(
+                session,
+                self.guid,
+                self.anchors,
+            ).retryable(
+                self.clock.now() - timedelta(seconds=60),
+            )
+        for interaction in retryable:
+            try:
+                await self.continue_turn(interaction, await self._origin(interaction))
+            except InteractionRefusedError:
+                continue
+            except Exception:
+                self.logger.exception('Could not retry interaction %s', interaction.id)
 
     @override
     async def lock(self, interaction: Interaction, label: str) -> None:

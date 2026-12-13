@@ -62,6 +62,9 @@ class InteractionServiceContract(ABC):
     ) -> Interaction: ...
 
     @abstractmethod
+    async def cancel_one(self, identifier: UUID) -> None: ...
+
+    @abstractmethod
     async def cancel(self, channel: str, chat: str) -> None: ...
 
     @abstractmethod

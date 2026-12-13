@@ -31,6 +31,7 @@ from app.features.conversations.entities import ConversationAnchor
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import LinkedPrincipal, Principal
 from app.features.interactions.contracts import InteractionServiceContract
+from app.features.interactions.exceptions import InteractionRefusedError
 from lib.documents import SUPPORTED_MIMES
 from lib.guid import parse_guid
 from lib.observability import Logger
@@ -533,10 +534,13 @@ class TelegramTurnProcessor:
                 if interaction is not None:
                     if interaction.agent is None:
                         continue
+                    try:
+                        await interactions.consume(interaction)
+                    except InteractionRefusedError:
+                        continue
                     body = interaction.answer_text()
                     routed_agent = interaction.agent
                     answered_interaction = True
-                    await interactions.consume(interaction)
             if interaction is None and message.reply_to is not None:
                 anchor = await self._anchor(
                     message.channel,

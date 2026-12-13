@@ -1,11 +1,12 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import Text, column, exists, func, or_, select, table, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.dml import Update
 
 from app.features.conversations.contracts import InteractionAnchorServiceContract
+from lib.database import GUID
 from lib.guid import GUIDContract
 
 from .entities import Interaction, InteractionResponse, InteractionSpec
@@ -13,6 +14,13 @@ from .exceptions import InteractionNotFoundError, InteractionRefusedError
 from .sources.sqlalchemy import InteractionRecord
 
 CHANNEL = 'huginn_interactions'
+
+_ANCHORS = table(
+    'conversation_anchor',
+    column('interaction_id', GUID()),
+    column('agent', Text()),
+    schema='public',
+)
 
 
 class InteractionRepository:
@@ -163,16 +171,50 @@ class InteractionRepository:
         return await self.get(identifier)
 
     async def consume(self, identifier: UUID, now: datetime) -> Interaction:
-        await self.session.execute(
+        claimed = await self.session.scalar(
             update(InteractionRecord)
             .where(
                 InteractionRecord.id == identifier,
                 InteractionRecord.status == 'resolved',
             )
-            .values(status='consumed', consumed_at=now, updated_at=now),
+            .values(status='consumed', consumed_at=now, updated_at=now)
+            .returning(InteractionRecord.id),
         )
+        if claimed is None:
+            raise InteractionRefusedError('already consumed')
         await self.changed()
         return await self.get(identifier)
+
+    async def restore(self, interaction: Interaction, now: datetime) -> None:
+        restored = await self.session.scalar(
+            update(InteractionRecord)
+            .where(
+                InteractionRecord.id == interaction.id,
+                InteractionRecord.status == 'consumed',
+                InteractionRecord.consumed_at == interaction.consumed_at,
+            )
+            .values(status='resolved', consumed_at=None, updated_at=now)
+            .returning(InteractionRecord.id),
+        )
+        if restored is not None:
+            await self.changed()
+
+    async def retryable(self, before: datetime) -> tuple[Interaction, ...]:
+        ids = await self.session.scalars(
+            select(InteractionRecord.id)
+            .where(
+                InteractionRecord.status == 'resolved',
+                InteractionRecord.resolved_at < before,
+                exists(
+                    select(_ANCHORS.c.interaction_id).where(
+                        _ANCHORS.c.interaction_id == InteractionRecord.id,
+                        _ANCHORS.c.agent.is_not(None),
+                    ),
+                ),
+            )
+            .order_by(InteractionRecord.resolved_at, InteractionRecord.id),
+        )
+        return tuple([await self.get(identifier) for identifier in ids])
 
     async def pending(self, channel: str, chat: str) -> tuple[Interaction, ...]:
         conversation = await self.anchors.conversation_id(self.session, channel, chat)

@@ -234,8 +234,9 @@ async def test_http_creation_authorization_continuation_and_push(
     turns.accepts = lambda _: True
     started = asyncio.Event()
 
-    async def run(*_args: object) -> None:
+    async def run(*_args: object) -> bool:
         started.set()
+        return True
 
     turns.run.side_effect = run
     service.turns = lambda: turns
@@ -510,3 +511,61 @@ async def test_pending_reads_and_cancel_do_not_create_a_conversation(
     await service.cancel('assistant', chat)
     async with database.session() as session:
         assert await service.anchors.conversation_id(session, 'assistant', chat) is None
+
+
+async def test_two_sweepers_claim_once_and_retry_an_unrun_turn(
+    setup: tuple[InteractionService, DatabaseManager, UUID, AsyncMock, FakeClock],
+) -> None:
+    service, database, account, notifier, clock = setup
+    asked = await question(service, account)
+    await service.resolve(
+        asked.id,
+        account,
+        ResponseInput(index=0),
+        channel='assistant',
+        chat=str(account),
+    )
+    runner = AsyncMock(spec=ScheduledTurnContract)
+    runner.accepts = lambda _: True
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked(*_args: object) -> bool:
+        started.set()
+        await release.wait()
+        return False
+
+    runner.run.side_effect = blocked
+    service.turns = lambda: runner
+    replica = InteractionService(
+        lambda: database,
+        GUIDManager(),
+        clock,
+        lambda: notifier,
+        anchors=service.anchors,
+        turns=lambda: runner,
+        logger=make_logger(),
+    )
+    clock.advance(timedelta(seconds=61))
+    try:
+        await asyncio.gather(service.sweep(), replica.sweep())
+        async with asyncio.timeout(1):
+            await started.wait()
+        assert runner.run.await_count == 1
+        assert (await service.get(asked.id)).status == 'consumed'
+        release.set()
+        await asyncio.gather(*service._tasks, *replica._tasks)
+        restored = await service.get(asked.id)
+        assert restored.status == 'resolved'
+        assert restored.consumed_at is None
+        runner.run.reset_mock()
+        runner.run.side_effect = None
+        runner.run.return_value = True
+        await asyncio.gather(service.sweep(), replica.sweep())
+        await asyncio.gather(*service._tasks, *replica._tasks)
+        assert runner.run.await_count == 1
+        assert (await service.get(asked.id)).status == 'consumed'
+        origin = runner.run.call_args.args[4]
+        assert origin.account == str(account)
+    finally:
+        release.set()
+        await replica.dispose()

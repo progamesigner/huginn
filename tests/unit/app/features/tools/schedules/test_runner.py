@@ -1,6 +1,8 @@
 from typing import override
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from app.contracts.channels import (
     ActionButton,
     ChannelNotifierContract,
@@ -97,3 +99,23 @@ async def test_background_depth_reaches_the_tools_of_the_woken_turn() -> None:
     request = turns.handle.call_args.args[0]
     scope = _turn_scope(request, 'scout', logger=MagicMock())
     assert scope.run_origin().depth == 4
+
+
+async def test_runner_reports_whether_it_ran(monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.features.tools.schedules.runner as module
+    from lib.redis import RedisContract, RedisLock
+    from tests.helpers.logging import make_logger
+
+    turns = AsyncMock(spec=TurnServiceContract)
+    runner = ScheduledTurnRunner(MagicMock(), lambda: turns, lambda: None)
+    assert await runner.run('scout', 'tg', '42', 'answer', None) is True
+    unavailable = ScheduledTurnRunner(MagicMock(), lambda: None, lambda: None)
+    assert await unavailable.run('scout', 'tg', '42', 'answer', None) is False
+    monkeypatch.setattr(module, '_LOCK_WAIT_ATTEMPTS', 1)
+    monkeypatch.setattr(module, '_LOCK_WAIT_INTERVAL', 0)
+    monkeypatch.setattr(RedisLock, 'acquire', AsyncMock(return_value=False))
+    runner.redis = lambda: MagicMock(spec=RedisContract)
+    runner.logger = make_logger()
+    turns.handle.reset_mock()
+    assert await runner.run('scout', 'tg', '42', 'answer', None) is False
+    turns.handle.assert_not_awaited()

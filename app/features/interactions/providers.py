@@ -8,6 +8,8 @@ from app.core.providers.logging import LoggingProvider
 from app.core.providers.temporal import ClockProvider
 from app.features.conversations.contracts import InteractionAnchorServiceContract
 from app.features.conversations.providers import ConversationProvider
+from app.features.identities.contracts import IdentityResolutionServiceContract
+from app.features.identities.providers import IdentityProvider
 from lib.container import ContainerContract, ProviderContract
 from lib.database import DatabaseContract
 from lib.decision import DecisionContract
@@ -29,6 +31,7 @@ class InteractionProvider(ProviderContract):
         ClockProvider,
         LoggingProvider,
         ConversationProvider,
+        IdentityProvider,
     )
 
     @override
@@ -51,6 +54,7 @@ class InteractionProvider(ProviderContract):
                 ),
                 anchors=c.resolve(InteractionAnchorServiceContract),
                 decisions=lambda: c.resolve(DecisionContract),
+                identities=lambda: c.resolve(IdentityResolutionServiceContract),
                 inline=lambda channel: (
                     c.bound(ChannelCapabilitiesContract)
                     and c.resolve(ChannelCapabilitiesContract)

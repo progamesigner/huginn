@@ -179,3 +179,28 @@ async def test_queued_answers_for_different_agents_are_separate_turns() -> None:
         'scout',
         'concierge',
     ]
+
+
+async def test_mailbox_does_not_repeat_a_claimed_continuation() -> None:
+    service = AsyncMock(spec=InteractionServiceContract)
+    asked = interaction().model_copy(
+        update={'status': 'consumed', 'agent': 'concierge'},
+    )
+    service.get.return_value = asked
+    service.consume.side_effect = InteractionRefusedError('already consumed')
+    gateway = FakeGateway()
+    processor = TelegramTurnProcessor(
+        FakeTurns(),
+        FakeIdentities(frozenset({'77'})),
+        lambda _: gateway,
+        FakeTranscription(),
+        MagicMock(),
+        logger=make_logger(),
+        interactions=lambda: service,
+    )
+    message = inbound(1, text='Yes').model_copy(
+        update={'interaction_id': asked.id, 'interaction_choice_index': 0},
+    )
+    request = await processor._request(channel(), gateway, (message,))
+    assert not request.prompts
+    assert request.policy.agent == 'scout'

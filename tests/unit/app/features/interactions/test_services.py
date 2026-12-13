@@ -62,9 +62,10 @@ async def test_continuation_returns_before_agent_finishes(
     turns.accepts = lambda _: True
     started, release = asyncio.Event(), asyncio.Event()
 
-    async def run(*_args: object) -> None:
+    async def run(*_args: object) -> bool:
         started.set()
         await release.wait()
+        return True
 
     turns.run.side_effect = run
     instance = service(turns=turns)
@@ -89,12 +90,13 @@ async def test_dispose_cancels_detached_continuation(
     turns.accepts = lambda _: True
     started, stopped, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def run(*_args: object) -> None:
+    async def run(*_args: object) -> bool:
         started.set()
         try:
             await release.wait()
         finally:
             stopped.set()
+        return True
 
     turns.run.side_effect = run
     instance = service(turns=turns)

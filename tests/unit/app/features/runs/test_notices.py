@@ -238,3 +238,37 @@ async def test_ending_removes_progress_buttons_through_persisted_anchors() -> No
     await service._close(run, 'succeeded')
     assert notes.set_actions.await_count == 2
     notes.set_actions.assert_any_await('telegram', '42', 'message1', ())
+
+
+@pytest.mark.parametrize('raises', [False, True])
+async def test_unsuccessful_wake_posts_raw_notice(raises: bool) -> None:
+    origin = RunOrigin(agent='scout', actor='user', channel='telegram', chat='42')
+    run = Run(
+        id=UUID(int=1),
+        kind='digest',
+        executors=('local',),
+        payload=None,
+        timeout_s=60,
+        status='succeeded',
+        max_attempts=1,
+        not_before=datetime(2026, 1, 1, tzinfo=UTC),
+        created_by='agent:scout',
+        origin_channel='telegram',
+        origin_chat='42',
+        origin_scope=origin,
+        notify='finish',
+        output='result',
+    )
+    runner = AsyncMock(spec=ScheduledTurnContract)
+    runner.run.return_value = False
+    if raises:
+        runner.run.side_effect = RuntimeError('failed')
+    service = RunService(*(MagicMock() for _ in range(9)))
+    notes = AsyncMock(spec=ChannelNotifierContract)
+    service.notifier = notes
+    await service._wake(runner, run)
+    notes.notify.assert_awaited_once_with(
+        'telegram',
+        '42',
+        'Run digest finished:\n\nresult',
+    )
