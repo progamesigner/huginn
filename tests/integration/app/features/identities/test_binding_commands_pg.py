@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Callable
 from typing import override
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
@@ -10,10 +11,12 @@ from typer.testing import CliRunner, Result
 from app.core.application import App
 from app.core.providers.command import CommandProvider
 from app.features.identities.commands import cli
+from app.features.identities.contracts import IdentityTargetServiceContract
 from app.features.identities.sources.sqlalchemy import (
     IdentityAuditEventRecord,
     IdentityBindingRecord,
 )
+from app.features.identities.tokens import IdentityTokenCodec
 from lib.command import CommandContract
 from lib.container import ContainerContract, ProviderContract
 from lib.database import DatabaseContract, DatabaseManager
@@ -37,6 +40,10 @@ class _Database(ProviderContract):
         )
         container.bind(GUIDContract, instance=GUIDManager())
         container.bind(ClockContract, instance=ClockManager())
+        targets = MagicMock(spec=IdentityTargetServiceContract)
+        targets.resolve.return_value = ('http', 'portal')
+        container.bind(IdentityTargetServiceContract, instance=targets)
+        container.bind(IdentityTokenCodec, instance=IdentityTokenCodec(b'r' * 32))
 
 
 @pytest.fixture
@@ -288,3 +295,19 @@ def test_unknown_user_is_refused(run: Invoke) -> None:
     )
     assert result.exit_code == 1
     assert 'was not found' in result.stderr
+
+
+def test_memory_scope_reserved_by_registration_cannot_be_bound(run: Invoke) -> None:
+    handle, scope = uuid4().hex, uuid4().hex
+    assert run('user', 'create', handle, 'Alice').exit_code == 0
+    invite = run('registration-invite', 'http:portal', 'op', '--existing-scope', scope)
+    assert invite.exit_code == 0
+    bind = ('binding', 'set', handle, 'muninn', 'user', scope, '--approved-by', 'op')
+    result = run(*bind)
+    assert result.exit_code == 1
+    assert 'reserved by an invitation' in result.stderr
+    assert f'muninn.user={handle}' in run('binding', 'list', '--user', handle).stdout
+
+    invite_id = invite.stdout.splitlines()[0].removeprefix('Invite ID: ')
+    assert run('revoke', invite_id).exit_code == 0
+    assert run(*bind).exit_code == 0

@@ -134,6 +134,33 @@ class IdentityRepository:
         ).first()
         return binding_hit is not None
 
+    async def namespace_reserved(
+        self,
+        values: set[str],
+        *,
+        registration_invite_id: UUID | None = None,
+    ) -> bool:
+        pending = (
+            select(IdentityLinkInviteRecord.id)
+            .join(
+                IdentityInviteBindingRecord,
+                IdentityInviteBindingRecord.invite_id == IdentityLinkInviteRecord.id,
+            )
+            .where(
+                IdentityInviteBindingRecord.service == _MUNINN_SERVICE,
+                IdentityInviteBindingRecord.scope_key == _MUNINN_KEY,
+                IdentityInviteBindingRecord.scope_value.in_(values),
+                IdentityLinkInviteRecord.consumed_at.is_(None),
+                IdentityLinkInviteRecord.revoked_at.is_(None),
+                IdentityLinkInviteRecord.expires_at > self.clock.now(),
+            )
+        )
+        if registration_invite_id is not None:
+            pending = pending.where(
+                IdentityLinkInviteRecord.id != registration_invite_id,
+            )
+        return (await self.session.execute(pending)).first() is not None
+
     async def list_bindings(
         self,
         account_id: UUID,
@@ -290,26 +317,10 @@ class IdentityRepository:
         await self.namespace_lock()
         if await self.namespace_taken(scope) or await self.namespace_taken(normalized):
             raise ValueError('handle or memory scope is already owned')
-        pending = (
-            select(IdentityLinkInviteRecord.id)
-            .join(
-                IdentityInviteBindingRecord,
-                IdentityInviteBindingRecord.invite_id == IdentityLinkInviteRecord.id,
-            )
-            .where(
-                IdentityInviteBindingRecord.service == _MUNINN_SERVICE,
-                IdentityInviteBindingRecord.scope_key == _MUNINN_KEY,
-                IdentityInviteBindingRecord.scope_value.in_({scope, normalized}),
-                IdentityLinkInviteRecord.consumed_at.is_(None),
-                IdentityLinkInviteRecord.revoked_at.is_(None),
-                IdentityLinkInviteRecord.expires_at > self.clock.now(),
-            )
-        )
-        if registration_invite_id is not None:
-            pending = pending.where(
-                IdentityLinkInviteRecord.id != registration_invite_id,
-            )
-        if (await self.session.execute(pending)).first() is not None:
+        if await self.namespace_reserved(
+            {scope, normalized},
+            registration_invite_id=registration_invite_id,
+        ):
             raise ValueError('handle or memory scope is reserved by an invitation')
         now = self.clock.now()
         record = UserRecord(

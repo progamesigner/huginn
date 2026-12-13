@@ -259,6 +259,8 @@ def set_binding(
             owner = await repository.find_user(value)
             if owner is not None and owner.id != target.id:
                 raise ValueError(f'{value!r} is the handle of another user')
+            if await repository.namespace_reserved({value}):
+                raise ValueError('memory scope is reserved by an invitation')
         for holder, held_exclusively in await repository.binding_holders(
             service,
             key,

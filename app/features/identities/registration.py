@@ -1,6 +1,5 @@
 from datetime import timedelta
 
-from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from lib.result import Err, Ok, Result
@@ -46,22 +45,7 @@ class RegistrationService:
         await self.repository.namespace_lock()
         if await self.repository.namespace_taken(scope):
             raise ValueError('memory is already owned; use an account link invite')
-        query = (
-            select(IdentityLinkInviteRecord.id)
-            .join(
-                IdentityInviteBindingRecord,
-                IdentityInviteBindingRecord.invite_id == IdentityLinkInviteRecord.id,
-            )
-            .where(
-                IdentityInviteBindingRecord.service == 'muninn',
-                IdentityInviteBindingRecord.scope_key == 'user',
-                IdentityInviteBindingRecord.scope_value == scope,
-                IdentityLinkInviteRecord.consumed_at.is_(None),
-                IdentityLinkInviteRecord.revoked_at.is_(None),
-                IdentityLinkInviteRecord.expires_at > self.repository.clock.now(),
-            )
-        )
-        if (await self.repository.session.execute(query)).first() is not None:
+        if await self.repository.namespace_reserved({scope}):
             raise ValueError('a live registration already reserves that scope')
         token, code, digest = self.tokens.issue()
         expires = self.repository.clock.now() + ttl
