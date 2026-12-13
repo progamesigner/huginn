@@ -1,7 +1,10 @@
 from typing import override
 
+from app.contracts.channels import ChannelNotifierContract
+from app.contracts.messages import PushRetentionContract
 from app.contracts.runs import RunStreamContract
 from app.core.config.registry import HuginnConfig
+from app.core.providers.database import DatabaseProvider
 from app.core.providers.guid import GUIDProvider
 from app.core.providers.redis import RedisProvider
 from app.core.providers.router import RouterProvider
@@ -14,10 +17,12 @@ from app.features.blobs.contracts import BlobServiceContract
 from app.features.blobs.providers import BlobProvider
 from app.features.channels.contracts import AttachmentReadingServiceContract
 from app.features.channels.providers import ChannelProvider
+from app.features.conversations.contracts import ConversationAnchorServiceContract
 from app.features.conversations.providers import ConversationProvider
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.providers import IdentityProvider
 from lib.container import ContainerContract, ProviderContract
+from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.observability import Logger
 from lib.redis import RedisContract
@@ -26,6 +31,8 @@ from lib.temporal import ClockContract
 
 from .attachments import AttachmentIntake
 from .handlers import ChatHandlers
+from .push import PushMessages
+from .push_store import PushStore
 from .replay import ReplayTurns
 from .runs import CAPACITY, INDEX, LEASE, RETENTION, RunStream
 from .services import ChatService
@@ -59,6 +66,7 @@ def _service(container: ContainerContract) -> ChatService:
 
 class MessageProvider(ProviderContract):
     dependencies = (
+        DatabaseProvider,
         AuthProvider,
         IdentityProvider,
         BlobProvider,
@@ -72,6 +80,30 @@ class MessageProvider(ProviderContract):
 
     @override
     def __call__(self, container: ContainerContract) -> None:
+        container.bind(
+            PushStore,
+            factory=lambda c: PushStore(
+                lambda: c.resolve(DatabaseContract),
+                c.resolve(GUIDContract),
+                c.resolve(ClockContract),
+            ),
+            shared=True,
+        )
+        container.bind(
+            PushRetentionContract,
+            factory=lambda c: c.resolve(PushStore),
+            shared=True,
+        )
+        container.bind(
+            PushMessages,
+            factory=lambda c: PushMessages(
+                c.resolve(ChannelNotifierContract),
+                c.resolve(ConversationAnchorServiceContract),
+                c.resolve(GUIDContract),
+                c.resolve(PushStore),
+            ),
+            shared=True,
+        )
         container.bind(ChatService, factory=_service, shared=True)
         container.bind(
             ReplayTurns,

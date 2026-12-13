@@ -642,3 +642,16 @@ async def test_send_long_message_splits_at_the_limit_keeping_each_part_formatted
     payloads = [json.loads(call.request.content) for call in route.calls]
     assert [payload['text'] for payload in payloads] == [filler, 'tail']
     assert payloads[1]['entities'] == [{'type': 'bold', 'offset': 0, 'length': 4}]
+
+
+async def test_partial_delivery_failure_is_distinguished(http: MockHTTP) -> None:
+    from app.exts.telegram.exceptions import PartialMessageError
+
+    http.post(f'{_BASE_URL}/sendMessage').mock(
+        responses=[
+            httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
+            httpx2.Response(403, json={'ok': False, 'description': 'forbidden'}),
+        ],
+    )
+    with pytest.raises(PartialMessageError):
+        await make_client(http).send_long_message(123, 'x' * 5000)

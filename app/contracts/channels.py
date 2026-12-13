@@ -253,3 +253,11 @@ class ChannelNotifierContract(ABC):
         artifact: ReplyArtifact,
     ) -> bool:
         """Send a file; False when the channel takes no file that large."""
+
+
+class MessageNotSentError(Exception):
+    pass
+
+
+class MessageDeliveryUncertainError(Exception):
+    pass

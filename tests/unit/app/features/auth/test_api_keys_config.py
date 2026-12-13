@@ -341,7 +341,7 @@ def test_unknown_bound_message_channel_is_a_startup_error() -> None:
         {
             **key().model_dump(),
             'messages': {'channel': 'missing', 'chat': '123'},
-        }
+        },
     )
     with pytest.raises(ConfigError, match=r'api_keys.web.messages.channel.*missing'):
         validate(make_config({'web': configured}))

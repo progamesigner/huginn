@@ -3,6 +3,7 @@ from typing import override
 from starlette.routing import Route
 
 from app.contracts.channels import ChannelNotifierContract
+from app.contracts.messages import PushRetentionContract
 from app.contracts.runs import (
     LocalRunsContract,
     RunControlContract,
@@ -110,6 +111,11 @@ def _supervisor(container: ContainerContract) -> RunSupervisor:
         container.resolve(Signals),
         lambda: container.resolve(HuginnConfig),
         container.resolve(Logger).bind(component='runs'),
+        pushes=lambda: (
+            container.resolve(PushRetentionContract)
+            if container.bound(PushRetentionContract)
+            else None
+        ),
         has_schedules=lambda: _has_schedules(container),
     )
 

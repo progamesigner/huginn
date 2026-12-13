@@ -399,6 +399,16 @@ Both endpoints accept `limit` (default 20, maximum 100). Pass the returned `next
 
 The read scope is the exact API key and asserted user pair used to write the chat. A missing conversation and one outside that scope both return 404. A reset hides preceding turns. Compaction retains original messages in the Web history and omits internal summaries. Attachment parts carry stored metadata; downloads use the same key and asserted user as the upload or generating turn.
 
+### Pushing a message
+
+`POST /v1/messages` sends `text` to a configured `channel` and `chat`, then returns `201` with a `PushedMessage` receipt (`anchor_id`, `channel`, `chat`, `external_message_id`). Optional `agent` must belong to the API key's `agents`. The payload also accepts `actions`, `blocks`, `urgency`, `sensitive`, and `context`; shared examples are in [`tests/contract/push_messages.json`](tests/contract/push_messages.json).
+
+An API key can bind its push target with `messages: {channel: assistant, chat: "123"}`. Requests using that key may omit `channel` and `chat`. An explicit value must match the binding or the request returns `403 FORBIDDEN_TARGET`. An unknown bound channel is a startup configuration error. Keys without a binding must supply both fields; omission returns `422 INVALID_REQUEST` in the validation error format.
+
+Send `Idempotency-Key` (1–128 printable ASCII characters, no spaces) to retry a push safely. PostgreSQL reserves the pair of API key name and idempotency key before sending, so concurrent requests and replicas cannot send the same reservation twice. The SHA-256 fingerprint covers the validated request body with defaults and sorted object keys. An identical request after success returns `200` with the first receipt and sends no new message. A different body returns `422 IDEMPOTENCY_MISMATCH`; a pending reservation returns `409 IDEMPOTENCY_IN_PROGRESS`, meaning delivery is uncertain. Without this header, each request sends a new message.
+
+A clear Telegram 4xx rejection, failure to establish a connection, or local failure before sending releases the reservation for retry. A timeout, connection reset, or failure after some message chunks were sent keeps it pending. Failure to save the receipt after sending also keeps it pending. Both pending and sent records are retained for at least 24 hours (from reservation or successful completion, respectively), then removed by the existing sweep. After removal, the same key can send again.
+
 ### Reconnecting a native chat stream
 
 Gungnir can send `"resumable": true` in `POST /v1/chat` with its bearer token and `X-Huginn-User`. Save the turn ID from the `X-Huginn-Turn` response header or the `turn` field of the `opened` event. Each event has a numeric SSE `id` starting at 1. Save the ID of the last event applied to the UI.

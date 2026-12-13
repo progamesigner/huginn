@@ -1,13 +1,29 @@
 from collections.abc import Sequence
 
+import httpx2
 from pydantic import SecretStr
 
-from app.contracts.channels import MessageOptions, ReplyArtifact, SentMessage
+from app.contracts.channels import (
+    MessageDeliveryUncertainError,
+    MessageNotSentError,
+    MessageOptions,
+    ReplyArtifact,
+    SentMessage,
+)
 from app.exts.telegram.clients import TelegramClient, webhook_url
 from lib.http import HTTPClientContract
 from lib.temporal import from_epoch
 
 from .entities import WebhookStatus
+
+
+def _definitely_unsent(error: Exception) -> bool:
+    if isinstance(error, httpx2.HTTPStatusError):
+        return 400 <= error.response.status_code < 500
+    return isinstance(
+        error,
+        httpx2.ConnectError | httpx2.ConnectTimeout | httpx2.PoolTimeout,
+    )
 
 
 class TelegramMenuRepository:
@@ -93,7 +109,16 @@ class TelegramNotifyRepository:
         options: MessageOptions | None = None,
     ) -> SentMessage | None:
         client = TelegramClient(http=self.http, bot_token=token)
-        sent = await client.send_long_message(chat, text, options=options)
+        try:
+            sent = await client.send_long_message(chat, text, options=options)
+        except Exception as error:
+            if _definitely_unsent(error):
+                raise MessageNotSentError(
+                    'Telegram did not accept the message',
+                ) from error
+            raise MessageDeliveryUncertainError(
+                'Telegram delivery is uncertain',
+            ) from error
         return None if sent is None else SentMessage(external_id=str(sent.message_id))
 
     async def react(

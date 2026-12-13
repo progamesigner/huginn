@@ -60,3 +60,13 @@ class IdempotencyConflictError(AppError):
 class ForbiddenTargetError(AppError):
     status = 403
     code = Code.FORBIDDEN_TARGET
+
+
+class IdempotencyMismatchError(AppError):
+    status = 422
+    code = Code.IDEMPOTENCY_MISMATCH
+
+
+class IdempotencyInProgressError(AppError):
+    status = 409
+    code = Code.IDEMPOTENCY_IN_PROGRESS

@@ -9,7 +9,7 @@ from app.contracts.channels import ATTACHMENT_LIMITS, MessageOptions, ReplyArtif
 from app.core.rendering import build_telegram_reply_markup, render_telegram_html
 from lib.http import HTTPClientContract
 
-from .exceptions import MediaTooLargeError, MediaUnavailableError
+from .exceptions import MediaTooLargeError, MediaUnavailableError, PartialMessageError
 from .types import (
     DECISION_DONE,
     MESSAGE,
@@ -260,12 +260,20 @@ class TelegramClient:
                 reply_to_message_id=reply_to if index == 0 else None,
             )
             try:
-                last = await send(entities)
-            except httpx2.HTTPStatusError as error:
-                # NOTE: telegram validates entities itself
-                if not entities or error.response.status_code != 400:
-                    raise
-                last = await send()
+                try:
+                    sent = await send(entities)
+                except httpx2.HTTPStatusError as error:
+                    # NOTE: telegram validates entities itself
+                    if not entities or error.response.status_code != 400:
+                        raise
+                    sent = await send()
+            except Exception as error:
+                if last is not None:
+                    raise PartialMessageError(
+                        'Telegram sent only part of the message',
+                    ) from error
+                raise
+            last = sent
         return last
 
     # NOTE: a draft is an ephemeral preview that only private chats show; the reply

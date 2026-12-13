@@ -29,13 +29,13 @@ class ApiMessageTarget:
 class ApiClient:
     key: str
     agents: frozenset[str]
-    messages: ApiMessageTarget | None = None
     agent: str | None = None
     routing: ApiRouting | None = None
     denied_tools: frozenset[str] = field(default_factory=frozenset)
     asserted_user: str | None = None
     # NOTE: None means the key may not touch runs; empty means it may only read them
     run_executors: frozenset[str] | None = None
+    messages: ApiMessageTarget | None = None
 
 
 class AuthContract(ABC):

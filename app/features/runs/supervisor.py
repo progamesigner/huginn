@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Callable
 from datetime import timedelta
 
+from app.contracts.messages import PushRetentionContract
 from app.contracts.runs import RUN_CHANNEL
 from app.core.config.exceptions import ConfigError
 from app.core.config.registry import HuginnConfig
@@ -25,6 +26,7 @@ class RunSupervisor:
     config: Callable[[], HuginnConfig]
     has_schedules: Callable[[], bool]
     logger: Logger
+    pushes: Callable[[], PushRetentionContract | None]
     tasks: list[asyncio.Task[None]]
 
     # NOTE: resolved lazily, so the app starts before the database answers
@@ -39,7 +41,9 @@ class RunSupervisor:
         logger: Logger,
         *,
         has_schedules: Callable[[], bool] = lambda: False,
+        pushes: Callable[[], PushRetentionContract | None] = lambda: None,
     ) -> None:
+        self.pushes = pushes
         self.service = service
         self.schedules = schedules
         self.redis = redis
@@ -95,6 +99,8 @@ class RunSupervisor:
         while True:
             try:
                 await self.service().sweep()
+                if (pushes := self.pushes()) is not None:
+                    await pushes.sweep()
             except Exception:
                 self.logger.exception('Run sweep failed')
             await asyncio.sleep(SWEEP)
