@@ -127,6 +127,7 @@ class TurnRequest(AppValue):
 
 class TurnScope(AppValue):
     run_id: Annotated[UUID | None, Field()] = None
+    worker: Annotated[bool, Field()] = False
     run_depth: Annotated[int, Field(ge=0, le=5)] = 0
     actor: Annotated[str, Field()]
     agent: Annotated[str, Field()]

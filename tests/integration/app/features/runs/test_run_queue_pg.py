@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, override
 from unittest.mock import MagicMock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx2
 import pytest
@@ -16,6 +16,7 @@ from sqlalchemy import func, update
 
 from app.contracts.channels import (
     ActionButton,
+    ChannelCapabilities,
     ChannelNotifierContract,
     ChannelReplyContract,
     MessageOptions,
@@ -42,7 +43,10 @@ from app.features.auth.config import (
     ApiKeyRunsConfig,
 )
 from app.features.blobs.contracts import BlobServiceContract
+from app.features.channels.telegram.notifier import TelegramCapabilities
 from app.features.conversations.contracts import ConversationAnchorServiceContract
+from app.features.identities.sources.sqlalchemy import UserRecord
+from app.features.interactions.sources.sqlalchemy import InteractionRecord
 from app.features.mcp.config import MCP_SERVERS, MCPServerConfig, MCPServerConfigList
 from app.features.runs import turns
 from app.features.runs.config import RUNNERS, RunnerConfig, RunnerConfigList
@@ -58,7 +62,11 @@ from app.features.runs.services import _summary
 from app.features.runs.sources.sqlalchemy import AgentRunAttemptRecord
 from app.features.tools.config import TOOLS, ToolConfigList
 from app.features.tools.fetch.tool import FetchToolConfig
-from app.features.tools.interactions.tool import ReactToolConfig, ReplySegmentToolConfig
+from app.features.tools.interactions.tool import (
+    ProposeActionToolConfig,
+    ReactToolConfig,
+    ReplySegmentToolConfig,
+)
 from app.features.tools.registry import ToolRegistry
 from app.features.tools.runs.config import RunsToolConfig
 from app.features.tools.runs.tool import RunsParams, RunsTool, build_runs
@@ -270,6 +278,7 @@ def _config() -> HuginnConfig:
     crew = scout.model_copy(
         update={
             'tools': (
+                ToolRef(name='propose'),
                 ToolRef(name='say'),
                 ToolRef(name='react'),
                 ToolRef(name='runs'),
@@ -287,6 +296,7 @@ def _config() -> HuginnConfig:
             ),
             TOOLS.key: ToolConfigList(
                 {
+                    'propose': ProposeActionToolConfig(kind='propose_action'),
                     'say': ReplySegmentToolConfig(kind='reply_segment'),
                     'react': ReactToolConfig(kind='react'),
                     'runs': RunsToolConfig(kind='runs', executors=_EXECUTORS[34:36]),
@@ -1210,3 +1220,71 @@ async def test_a_run_borrows_the_agents_own_chat_tools(database_url: str) -> Non
         said = await _rpc(h.client, token, 'tools/call', say)
         assert said.get('isError') is not True
         assert h.notes.sent[-1] == ('doraemon', '44', 'halfway there')
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_worker_proposal_uses_the_claimed_run_and_its_linked_account(
+    database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        TelegramCapabilities,
+        'capabilities',
+        lambda _self, _channel: ChannelCapabilities(inline_buttons=True),
+    )
+    account = uuid4()
+    origin = RunOrigin(
+        actor=f'user:{account}',
+        account=str(account),
+        agent='crew',
+        channel='doraemon',
+        chat=account.hex,
+    )
+    executor = _EXECUTORS[37]
+    async with _harness(database_url, Memory()) as h:
+        async with h.database.transaction() as session:
+            session.add(
+                UserRecord(
+                    id=account,
+                    handle=account.hex,
+                    display_name='Alice',
+                    created_at=datetime.now(UTC),
+                    updated_at=datetime.now(UTC),
+                ),
+            )
+        run = await h.create(
+            executor,
+            origin=(origin.channel, origin.chat),
+            origin_scope=origin,
+        )
+        token = (await h.claim(executor)).json()['token']
+        listed = await _rpc(h.client, token, 'tools/list', {})
+        schema = next(
+            t['inputSchema'] for t in listed['tools'] if t['name'] == 'propose'
+        )
+        assert {'account', 'agent_run_id', 'chat'}.isdisjoint(schema['properties'])
+        payload = {'report': 42, 'title': '[draft](url)'}
+        result = await _rpc(
+            h.client,
+            token,
+            'tools/call',
+            {
+                'name': 'propose',
+                'arguments': {'prompt': 'Publish?', 'payload': payload},
+            },
+        )
+        assert result.get('isError') is not True
+        receipt = json.loads(result['content'][0]['text'])
+        assert receipt['status'] == 'pending'
+        assert 'token' not in result['content'][0]['text']
+        assert h.notes.sent[-1][:2] == (origin.channel, origin.chat)
+        options = h.notes.options[-1]
+        assert options is not None
+        assert [action.label for action in options.actions] == ['Approve', 'Reject']
+        assert json.loads(options.blocks[0].body)['payload'] == payload
+        async with h.database.session() as session:
+            proposal = await session.get(InteractionRecord, UUID(receipt['id']))
+            assert proposal is not None
+            assert proposal.agent_run_id == run.id
+            assert proposal.account_id == account
+            assert proposal.action_payload == payload

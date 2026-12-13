@@ -22,6 +22,7 @@ LENT = frozenset(
         'reply_segment',
         'present_options',
         'ask_user',
+        'propose_action',
         'react',
         'schedules',
         'runs',
@@ -69,6 +70,7 @@ class WorkerTools(WorkerToolsContract):
             return {}
         scope = TurnScope(
             run_id=origin.run_id,
+            worker=True,
             run_depth=origin.depth,
             actor=origin.actor,
             agent=origin.agent,

@@ -83,12 +83,15 @@ from app.features.tools.interactions.tool import (
     AskUserToolConfig,
     PresentOptionsTool,
     PresentOptionsToolConfig,
+    ProposeActionTool,
+    ProposeActionToolConfig,
     ReactTool,
     ReactToolConfig,
     ReplySegmentTool,
     ReplySegmentToolConfig,
     build_ask_user,
     build_present_options,
+    build_propose_action,
     build_react,
     build_reply_segment,
 )
@@ -442,6 +445,18 @@ class ToolContributions(ProviderContract):
                 AskUserTool,
                 AskUserToolConfig,
                 builder=lambda config, scope: build_ask_user(
+                    c.resolve(InteractionServiceContract),
+                    config,
+                    scope,
+                ),
+            ),
+        )
+        container.contribute(
+            ToolKind,
+            lambda c: ToolKind(
+                ProposeActionTool,
+                ProposeActionToolConfig,
+                builder=lambda config, scope: build_propose_action(
                     c.resolve(InteractionServiceContract),
                     config,
                     scope,

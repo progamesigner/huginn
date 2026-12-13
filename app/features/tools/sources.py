@@ -8,6 +8,7 @@ from lib.observability import Logger
 
 from .binding import build_bound_tool
 from .config import TOOLS
+from .interactions.tool import ProposeActionTool
 from .registry import ToolRegistry
 
 
@@ -32,6 +33,12 @@ class ConfiguredToolSource(ToolSource):
         configured = self.config.section(TOOLS).root
         tools = []
         for ref in agent.tools:
+            config = configured[ref.name]
+            if (
+                config.kind == ProposeActionTool.name
+                and ProposeActionTool.approver(scope) is None
+            ):
+                continue
             inject = resolve_bindings(ref.inject, ref.bind, scope)
             if inject is None:
                 self.logger.info(
@@ -45,7 +52,7 @@ class ConfiguredToolSource(ToolSource):
                     ref.name,
                     build_bound_tool(
                         self.registry,
-                        configured[ref.name],
+                        config,
                         ref.params,
                         inject,
                         scope,

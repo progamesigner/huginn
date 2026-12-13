@@ -21,10 +21,10 @@ from tests.helpers.clock import FakeClock
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures('_migrated')]
 
-_PAYLOAD: dict[str, JsonValue] = {
-    'kind': 'publish',
-    'options': {'notify': True, 'copies': 1e20},
-}
+_PAYLOAD = dict[str, JsonValue](
+    kind='publish',
+    options={'notify': True, 'copies': 1e20},
+)
 
 
 @pytest.fixture
@@ -185,7 +185,7 @@ async def test_approval_is_bound_to_interaction_account_and_payload(
 ) -> None:
     database, clock, account, interaction = proposal
     service = ApprovalService(database, clock, GUIDManager())
-    wrong_payload: dict[str, JsonValue] = {'kind': 'unpublish'}
+    wrong_payload = dict[str, JsonValue](kind='unpublish')
     assert await service.issue(interaction, uuid4(), _PAYLOAD) is None
     assert await service.issue(interaction, account, wrong_payload) is None
     token = await service.issue(interaction, account, _PAYLOAD)

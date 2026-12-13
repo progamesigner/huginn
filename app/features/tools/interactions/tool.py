@@ -2,7 +2,7 @@ import json
 from typing import Annotated, Literal, override
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, JsonValue, field_validator
 
 from app.contracts.channels import (
     ActionButton,
@@ -18,9 +18,10 @@ from app.core.exceptions import AppError
 from app.features.agents.contracts import ToolParams, TypedTool
 from app.features.agents.entities import TurnScope
 from app.features.interactions.contracts import InteractionServiceContract
-from app.features.interactions.entities import Choice, InteractionSpec
+from app.features.interactions.entities import ActionProposal, Choice, InteractionSpec
 from app.features.tools.config import ToolConfig
 from app.features.tools.exceptions import ToolError
+from lib.guid import parse_guid
 
 SENT_INSTRUCTION = (
     'The person sees this content. Do not repeat or summarize it in the final reply. '
@@ -181,6 +182,10 @@ class AskUserToolConfig(ToolConfig):
     kind: Annotated[Literal['ask_user'], Field()]
 
 
+class ProposeActionToolConfig(ToolConfig):
+    kind: Annotated[Literal['propose_action'], Field()]
+
+
 class PresentOptionsParams(ToolParams):
     prompt: Annotated[str, Field(min_length=1, max_length=8000)]
     choices: Annotated[tuple[Choice, ...], Field(min_length=1, max_length=10)]
@@ -193,6 +198,11 @@ class AskUserParams(ToolParams):
     choices: Annotated[tuple[Choice, ...], Field(max_length=10)] = ()
     free_text: Annotated[bool, Field()] = True
     expires_in_s: Annotated[int, Field(ge=1, le=604800)] = 86400
+
+
+class ProposeActionParams(ToolParams):
+    prompt: Annotated[str, Field(min_length=1, max_length=1000)]
+    payload: Annotated[dict[str, JsonValue], Field(min_length=1)]
 
 
 async def _present(
@@ -286,6 +296,76 @@ class AskUserTool(TypedTool[AskUserParams]):
         )
 
 
+class ProposeActionTool(TypedTool[ProposeActionParams]):
+    name = 'propose_action'
+    params = ProposeActionParams
+    description = (
+        'Ask the person who started this worker run to approve a specific action. '
+        'They see the prompt and the full JSON payload. This tool returns an '
+        'interaction ID and does not authorize execution.'
+    )
+
+    def __init__(self, service: InteractionServiceContract, turn: TurnScope) -> None:
+        self.service = service
+        self.turn = turn
+
+    @staticmethod
+    def approver(scope: TurnScope) -> UUID | None:
+        if not scope.worker or scope.run_id is None:
+            return None
+        account = parse_guid(scope.account)
+        return (
+            account if account is not None and str(account) == scope.account else None
+        )
+
+    @override
+    async def run(self, params: ProposeActionParams) -> str:
+        account = self.approver(self.turn)
+        if account is None:
+            return 'Action proposals require a worker run with a linked account.'
+        try:
+            summary = json.dumps(
+                {'prompt': params.prompt, 'payload': params.payload},
+                sort_keys=True,
+                separators=(',', ':'),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            length = len(summary.encode())
+        except ValueError:
+            return 'The action proposal must contain valid JSON.'
+        if length > 3500:
+            return 'The action proposal must fit in 3500 bytes of JSON.'
+        proposal = ActionProposal(
+            account=account,
+            agent_run_id=self.turn.run_id,
+            prompt='Action approval requested',
+            payload=params.payload,
+        )
+        try:
+            interaction, sent = await self.service.create(
+                self.turn.channel,
+                self.turn.chat,
+                proposal,
+                delivery=MessageOptions(
+                    blocks=(ContentBlock(kind='code', language='json', body=summary),),
+                ),
+            )
+        except MessageDeliveryUncertainError:
+            return 'Approval request delivery is uncertain. Do not retry automatically.'
+        except ChannelError, MessageNotSentError:
+            return 'Could not send the approval request.'
+        if not sent:
+            return 'Could not send the approval request.'
+        return json.dumps(
+            {
+                'id': str(interaction.id),
+                'status': interaction.status,
+                'instruction': 'Do not execute the proposed action.',
+            },
+        )
+
+
 def build_present_options(
     service: InteractionServiceContract,
     config: BaseModel,
@@ -304,3 +384,13 @@ def build_ask_user(
     if not isinstance(config, AskUserToolConfig):
         raise ToolError('ask_user requires AskUserToolConfig')
     return AskUserTool(service, scope)
+
+
+def build_propose_action(
+    service: InteractionServiceContract,
+    config: BaseModel,
+    scope: TurnScope,
+) -> ProposeActionTool:
+    if not isinstance(config, ProposeActionToolConfig):
+        raise ToolError('propose_action requires ProposeActionToolConfig')
+    return ProposeActionTool(service, scope)
