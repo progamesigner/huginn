@@ -33,6 +33,7 @@ from tests.unit.app.features.channels.telegram.test_turn_processor import (
 from tests.unit.app.features.interactions.test_tools import interaction
 
 
+@pytest.mark.parametrize('agent', ['scout', None])
 @pytest.mark.parametrize(
     'refusal',
     [
@@ -46,6 +47,7 @@ from tests.unit.app.features.interactions.test_tools import interaction
 )
 async def test_presses_acknowledge_and_only_success_enters_pipeline(
     refusal: str | None,
+    agent: str | None,
 ) -> None:
     configured = channel()
     gateway = AsyncMock(spec=ChannelGatewayContract)
@@ -62,6 +64,7 @@ async def test_presses_acknowledge_and_only_success_enters_pipeline(
     service = AsyncMock(spec=InteractionServiceContract)
     answered = interaction().model_copy(
         update={
+            'agent': agent,
             'response': InteractionResponse(index=0, value='yes', via='button'),
             'status': 'resolved',
         },
@@ -204,3 +207,41 @@ async def test_mailbox_does_not_repeat_a_claimed_continuation() -> None:
     request = await processor._request(channel(), gateway, (message,))
     assert not request.prompts
     assert request.policy.agent == 'scout'
+
+
+@pytest.mark.parametrize('press', [True, False])
+async def test_answer_without_agent_stays_resolved_and_takes_default_routing(
+    press: bool,
+) -> None:
+    service = AsyncMock(spec=InteractionServiceContract)
+    answered = interaction().model_copy(
+        update={
+            'agent': None,
+            'response': InteractionResponse(index=0, value='yes', via='button'),
+            'status': 'resolved',
+        },
+    )
+    service.get.return_value = answered
+    service.match.return_value = answered
+    gateway = FakeGateway()
+    processor = TelegramTurnProcessor(
+        FakeTurns(),
+        FakeIdentities(frozenset({'77'})),
+        lambda _: gateway,
+        FakeTranscription(),
+        MagicMock(),
+        logger=make_logger(),
+        interactions=lambda: service,
+    )
+    message = inbound(1, text='Yes please')
+    if press:
+        message = message.model_copy(
+            update={'interaction_id': answered.id, 'interaction_choice_index': 0},
+        )
+    request = await processor._request(channel(), gateway, (message,))
+    # NOTE: a script reads the answer with GET; the chat still gets its turn as before
+    assert request.policy.agent == 'scout'
+    assert request.prompts[0].text == (
+        '[Answer to "Continue?": Yes]' if press else 'Yes please'
+    )
+    service.consume.assert_not_awaited()

@@ -531,12 +531,19 @@ class TelegramTurnProcessor:
                             'Could not match an interaction answer',
                             exc_info=True,
                         )
+                if interaction is not None and interaction.agent is None:
+                    # NOTE: GET readers already see the answer; the chat keeps default routing
+                    if message.interaction_id is not None:
+                        body = interaction.answer_text()
+                    interaction = None
                 if interaction is not None:
-                    if interaction.agent is None:
-                        continue
                     try:
                         await interactions.consume(interaction)
                     except InteractionRefusedError:
+                        self.logger.info(
+                            'Skipping answer %s; its continuation already ran',
+                            interaction.id,
+                        )
                         continue
                     body = interaction.answer_text()
                     routed_agent = interaction.agent

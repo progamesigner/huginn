@@ -225,3 +225,29 @@ async def test_exclusive_work_timeout_never_runs_or_drains(
     work.assert_not_awaited()
     assert not rounds
     assert not client.evaluated
+
+
+async def test_cancelled_exclusive_work_leaves_the_mailbox_for_the_next_turn() -> None:
+    import asyncio
+
+    from app.core.config.registry import HuginnConfig
+    from app.features.channels.config import ChannelConfigList
+
+    rounds, process = collector()
+    client = FakeClient(outcomes=[[queued(2)], []])
+    config = HuginnConfig(
+        sections={'channels': ChannelConfigList({'support_bot': channel()})},
+    )
+    actor = TelegramChatActor(
+        make_redis(client),
+        process,
+        logger=make_logger(),
+        config=lambda: config,
+    )
+
+    async def work() -> None:
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await actor.run('support_bot', '555', work)
+    assert not rounds

@@ -302,3 +302,26 @@ def test_only_configured_telegram_chats_support_inline_delivery() -> None:
     )
     assert capabilities.capabilities('primary').inline_buttons
     assert not capabilities.capabilities('http:web').inline_buttons
+
+
+async def test_api_answer_for_an_unavailable_agent_is_refused_before_recording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.exceptions import InvalidRequestError
+    from app.features.interactions.entities import ResponseInput
+
+    turns = AsyncMock(spec=ScheduledTurnContract)
+    turns.accepts = lambda _: False
+    instance = service(turns=turns)
+    monkeypatch.setattr(instance, '_get', AsyncMock(return_value=interaction()))
+    recorded = AsyncMock()
+    monkeypatch.setattr(InteractionRepository, 'resolve', recorded)
+    with pytest.raises(InvalidRequestError, match='unavailable'):
+        await instance.resolve(
+            interaction().id,
+            uuid4(),
+            ResponseInput(index=0),
+            channel='primary',
+            chat='42',
+        )
+    recorded.assert_not_awaited()

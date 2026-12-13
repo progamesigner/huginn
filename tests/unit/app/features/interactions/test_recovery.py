@@ -50,7 +50,7 @@ async def test_sweep_retries_old_answer_with_answerer_identity(
     asked = interaction().model_copy(
         update={
             'status': 'resolved',
-            'resolved_at': instance.clock.now() - timedelta(seconds=61),
+            'resolved_at': instance.clock.now() - timedelta(minutes=6),
             'resolved_by_account_id': account,
             'response': InteractionResponse(index=0, value='yes', via='api'),
         },
@@ -61,10 +61,10 @@ async def test_sweep_retries_old_answer_with_answerer_identity(
     resumed = AsyncMock()
     monkeypatch.setattr(instance, 'continue_turn', resumed)
     await instance.sweep()
-    # NOTE: a turn that keeps failing is retried for ten minutes, not forever
+    # NOTE: a turn that keeps failing is retried for a while, not forever
     ready.assert_awaited_once_with(
-        instance.clock.now() - timedelta(minutes=10),
-        instance.clock.now() - timedelta(seconds=60),
+        instance.clock.now() - timedelta(minutes=15),
+        instance.clock.now() - timedelta(minutes=5),
     )
     resumed.assert_awaited_once()
     assert resumed.call_args.args[0] == asked

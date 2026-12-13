@@ -140,7 +140,7 @@ class ScheduledTurnRunner(ScheduledTurnContract):
                 notifier = self.notifier()
                 if answer and notifier is not None and not reply.stopped:
                     await notifier.notify(channel, chat, answer)
-            except Exception, asyncio.CancelledError:
+            except Exception:
                 if self.logger is not None:
                     self.logger.exception(
                         'Could not deliver completed turn for %s:%s',

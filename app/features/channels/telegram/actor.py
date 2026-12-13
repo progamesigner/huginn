@@ -116,10 +116,13 @@ class TelegramChatActor(ChatExclusiveContract):
             return False
         try:
             async with lock.renew():
+                # NOTE: a cancelled run is shutting down; queued messages wait for the next one
                 try:
                     await work()
-                finally:
+                except Exception:
                     await self._drain(channel, configured, mailbox)
+                    raise
+                await self._drain(channel, configured, mailbox)
         finally:
             await lock.release()
         return True

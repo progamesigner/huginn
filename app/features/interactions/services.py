@@ -29,9 +29,10 @@ from .entities import Interaction, InteractionResponse, InteractionSpec, Respons
 from .exceptions import InteractionNotFoundError, InteractionRefusedError
 from .repositories import CHANNEL, InteractionRepository
 
-_RETRY_AFTER = timedelta(seconds=60)
+# NOTE: longer than the chat lock wait plus a turn, so queued presses keep their own turn
+_RETRY_AFTER = timedelta(minutes=5)
 # NOTE: past this an answer whose turn keeps failing stays resolved instead of looping
-_RETRY_WINDOW = timedelta(minutes=10)
+_RETRY_WINDOW = timedelta(minutes=15)
 
 
 class InteractionService(InteractionServiceContract):
@@ -204,6 +205,10 @@ class InteractionService(InteractionServiceContract):
             raise InteractionRefusedError('link your account first')
         if interaction.account_id is not None and interaction.account_id != account:
             raise InteractionRefusedError('not yours')
+        if via == 'api' and interaction.agent is not None:
+            turns = self.turns()
+            if turns is None or not turns.accepts(interaction.agent):
+                raise InvalidRequestError('continuation agent is unavailable')
         if answer.index is not None:
             if answer.index >= len(interaction.choices):
                 raise InvalidRequestError('choice index is out of range')
