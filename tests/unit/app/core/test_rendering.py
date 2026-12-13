@@ -16,7 +16,7 @@ from app.core.rendering import (
     build_telegram_reply_markup,
     pack_buttons,
     render_block_markdown,
-    render_telegram_html,
+    render_block_telegram_html,
 )
 from app.exts.telegram.endpoints import _inbound
 from app.features.agents.entities import TurnScope
@@ -92,7 +92,7 @@ def test_telegram_html_renders_blocks_and_markup() -> None:
         ContentBlock(kind='callout', tone='warning', title='Heads up', body='Check CI'),
         ContentBlock(kind='kv_list', items=(('Branch', 'main'), ('Status', 'green'))),
     )
-    html = render_telegram_html('Build summary', blocks)
+    html = '\n\n'.join(render_block_telegram_html(block) for block in blocks)
     assert (
         '<blockquote expandable><b>Logs</b>\nline &lt;1&gt;\nline 2</blockquote>'
         in html

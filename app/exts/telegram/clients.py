@@ -6,10 +6,11 @@ import httpx2
 from pydantic import JsonValue, SecretStr, TypeAdapter
 
 from app.contracts.channels import ATTACHMENT_LIMITS, MessageOptions, ReplyArtifact
-from app.core.rendering import build_telegram_reply_markup, render_telegram_html
+from app.core.rendering import build_telegram_reply_markup
 from lib.http import HTTPClientContract
 
 from .exceptions import MediaTooLargeError, MediaUnavailableError, PartialMessageError
+from .rendering import render_message
 from .types import (
     DECISION_DONE,
     MESSAGE,
@@ -22,7 +23,6 @@ from .types import (
     TelegramResponse,
     Upload,
     WebhookInfo,
-    render,
     select_upload,
     split,
     upload_limit,
@@ -232,21 +232,13 @@ class TelegramClient:
             if options is not None and options.actions
             else None
         )
-        if options is not None and options.blocks:
-            html = render_telegram_html(text, options.blocks)
-            if len(html) <= limit:
-                return await self.send_message(
-                    chat_id,
-                    html,
-                    parse_mode='HTML',
-                    reply_markup=reply_markup,
-                    disable_notification=disable_notification,
-                    protect_content=protect_content,
-                    reply_to_message_id=reply_to,
-                )
-        if not text:
+        rendered, entities = render_message(
+            text,
+            options.blocks if options is not None else (),
+        )
+        if not rendered:
             return None
-        chunks = split(*render(text), limit)
+        chunks = split(rendered, entities, limit)
         last = None
         for index, (chunk, entities) in enumerate(chunks):
             is_last = index == len(chunks) - 1

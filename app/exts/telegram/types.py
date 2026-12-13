@@ -245,6 +245,11 @@ def split(
     limit: int,
 ) -> list[tuple[str, tuple[MessageEntity, ...]]]:
     offsets = utf16_offsets(text)
+    quotes = tuple(
+        entity
+        for entity in entities
+        if entity.type == 'expandable_blockquote' and entity.length <= limit
+    )
     chunks = []
     start = 0
     while offsets[-1] - offsets[start] > limit:
@@ -257,12 +262,34 @@ def split(
             cut = window.rfind(' ')
 
         head = start + cut if cut > 0 else edge
+        next_start = len(text) - len(text[head:].lstrip()) if cut > 0 else head
+        for entity in quotes:
+            if entity.offset < offsets[head] < entity.offset + entity.length:
+                if entity.offset > offsets[start]:
+                    next_start = bisect_right(offsets, entity.offset) - 1
+                    previous_end = max(
+                        (
+                            quote.offset + quote.length
+                            for quote in quotes
+                            if quote.offset + quote.length <= entity.offset
+                        ),
+                        default=offsets[start],
+                    )
+                    head = max(
+                        start + 1,
+                        bisect_right(offsets, previous_end) - 1,
+                        len(text[:next_start].rstrip()),
+                    )
+                else:
+                    head = bisect_right(offsets, entity.offset + entity.length) - 1
+                    next_start = head
+            elif offsets[head] <= entity.offset < offsets[next_start]:
+                next_start = bisect_right(offsets, entity.offset) - 1
         chunks.append(
             (text[start:head], clip_entities(entities, offsets[start], offsets[head])),
         )
-        # NOTE: the whitespace a soft cut lands on belongs to neither message; a hard cut
-        # has none to drop, so it carries every character over
-        start = len(text) - len(text[head:].lstrip()) if cut > 0 else edge
+        # NOTE: a soft cut skips separators; quote boundaries retain their own whitespace.
+        start = next_start
 
     chunks.append((text[start:], clip_entities(entities, offsets[start], offsets[-1])))
     return chunks

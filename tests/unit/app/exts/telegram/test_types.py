@@ -19,6 +19,7 @@ from app.exts.telegram.types import (
     render,
     select_photo,
     select_upload,
+    split,
     upload_limit,
     utf16_offsets,
 )
@@ -258,3 +259,59 @@ def test_select_upload_reads_the_mime_not_only_the_kind(
     upload: str,
 ) -> None:
     assert select_upload(kind, mime) == upload
+
+
+@pytest.mark.parametrize('prefix', ['', 'x' * 8 + '\n\n', '🌍' * 4 + '\n\n'])
+def test_split_keeps_fitting_expandable_quotes_whole(prefix: str) -> None:
+    quote = 'Title\nbody\nlast'
+    text = prefix + quote + '\n\ntail'
+    offset = len(prefix.encode('utf-16-le')) // 2
+    chunks = split(
+        text,
+        (
+            MessageEntity(
+                type='expandable_blockquote',
+                offset=offset,
+                length=len(quote),
+            ),
+        ),
+        20,
+    )
+
+    quoted = [
+        (part, entity)
+        for part, entities in chunks
+        for entity in entities
+        if entity.type == 'expandable_blockquote'
+    ]
+    assert len(quoted) == 1
+    part, entity = quoted[0]
+    assert entity.length == len(quote)
+    assert quote in part
+    assert all(len(part.encode('utf-16-le')) // 2 <= 20 for part, _ in chunks)
+
+
+def test_split_may_cut_an_expandable_quote_only_when_it_exceeds_the_limit() -> None:
+    text = '🌍' * 30
+    chunks = split(
+        text,
+        (MessageEntity(type='expandable_blockquote', offset=0, length=60),),
+        20,
+    )
+
+    assert ''.join(part for part, _ in chunks) == text
+    assert len(chunks) == 3
+    assert all(
+        entities == (MessageEntity(type='expandable_blockquote', offset=0, length=20),)
+        for _, entities in chunks
+    )
+
+
+def test_split_preserves_whitespace_inside_a_previous_expandable_quote() -> None:
+    text = 'Title\n\n\nSecond\nbody\nlast\n\ntail'
+    first = MessageEntity(type='expandable_blockquote', offset=0, length=6)
+    second = MessageEntity(type='expandable_blockquote', offset=8, length=16)
+
+    chunks = split(text, (first, second), 20)
+
+    assert [entity.length for _, entities in chunks for entity in entities] == [6, 16]

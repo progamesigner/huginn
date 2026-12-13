@@ -4,7 +4,12 @@ import httpx2
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.channels import ReplyArtifact
+from app.contracts.channels import (
+    ActionButton,
+    ContentBlock,
+    MessageOptions,
+    ReplyArtifact,
+)
 from app.exts.telegram.clients import TelegramClient, retry_after, webhook_url
 from app.exts.telegram.exceptions import MediaTooLargeError, MediaUnavailableError
 from app.exts.telegram.types import MessageEntity, Upload
@@ -655,3 +660,156 @@ async def test_partial_delivery_failure_is_distinguished(http: MockHTTP) -> None
     )
     with pytest.raises(PartialMessageError):
         await make_client(http).send_long_message(123, 'x' * 5000)
+
+
+async def test_blocks_render_main_and_body_markdown_with_literal_titles(
+    http: MockHTTP,
+) -> None:
+    route = http.post(f'{_BASE_URL}/sendMessage').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
+    )
+    options = MessageOptions(
+        blocks=(
+            ContentBlock(
+                kind='collapsible',
+                title='🌍 *literal* _title_',
+                body='• **bold** and `code`\n• [link](https://example.com)',
+            ),
+            ContentBlock(kind='collapsible', title='Second', body='**tail**'),
+        ),
+    )
+
+    await make_client(http).send_long_message(
+        123,
+        '**Main** [source](https://example.com/main)',
+        options,
+    )
+
+    payload = json.loads(route.calls.last.request.content)
+    text = payload['text']
+    assert text.startswith('Main source\n\n🌍 *literal* _title_\n')
+    assert text.endswith('Second\ntail')
+    assert '**' not in text
+    assert '`' not in text
+    assert '• bold and code' in text
+    assert 'parse_mode' not in payload
+    entities = payload['entities']
+    assert {entity['type'] for entity in entities} == {
+        'bold',
+        'code',
+        'text_link',
+        'expandable_blockquote',
+    }
+    utf16 = text.encode('utf-16-le')
+    spans = [
+        (
+            entity['type'],
+            utf16[
+                entity['offset'] * 2 : (entity['offset'] + entity['length']) * 2
+            ].decode('utf-16-le'),
+        )
+        for entity in entities
+    ]
+    assert ('bold', '🌍 *literal* _title_') in spans
+    assert ('bold', 'bold') in spans
+    assert ('bold', 'Main') in spans
+    assert ('code', 'code') in spans
+    quotes = [span for kind, span in spans if kind == 'expandable_blockquote']
+    assert quotes == ['🌍 *literal* _title_\n• bold and code\n• link', 'Second\ntail']
+    assert [entity['url'] for entity in entities if entity['type'] == 'text_link'] == [
+        'https://example.com/main',
+        'https://example.com',
+    ]
+
+
+async def test_blocks_fall_back_to_plain_text_when_entities_are_rejected(
+    http: MockHTTP,
+) -> None:
+    route = http.post(f'{_BASE_URL}/sendMessage').mock(
+        responses=[
+            httpx2.Response(400, json={'ok': False, 'description': 'bad entities'}),
+            httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
+        ],
+    )
+
+    await make_client(http).send_long_message(
+        123,
+        '**Main**',
+        MessageOptions(
+            blocks=(
+                ContentBlock(
+                    kind='collapsible',
+                    title='*Title*',
+                    body='**body** `code`',
+                ),
+            ),
+        ),
+    )
+
+    assert route.call_count == 2
+    assert json.loads(route.calls.last.request.content) == {
+        'chat_id': 123,
+        'text': 'Main\n\n*Title*\nbody code',
+    }
+
+
+async def test_blocks_alone_are_sent(http: MockHTTP) -> None:
+    route = http.post(f'{_BASE_URL}/sendMessage').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
+    )
+
+    await make_client(http).send_long_message(
+        123,
+        '',
+        MessageOptions(blocks=(ContentBlock(kind='collapsible', body='**body**'),)),
+    )
+
+    payload = json.loads(route.calls.last.request.content)
+    assert payload['text'] == 'body'
+    assert {entity['type'] for entity in payload['entities']} == {
+        'bold',
+        'expandable_blockquote',
+    }
+
+
+async def test_long_blocks_keep_content_and_delivery_options(http: MockHTTP) -> None:
+    route = http.post(f'{_BASE_URL}/sendMessage').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
+    )
+    await make_client(http).send_long_message(
+        123,
+        'm' * 4000,
+        MessageOptions(
+            blocks=(
+                ContentBlock(
+                    kind='collapsible',
+                    title='Logs',
+                    body='**' + 'b' * 200 + '**',
+                ),
+            ),
+            actions=(
+                ActionButton(kind='link', label='Open', value='https://example.com'),
+            ),
+            urgency='silent',
+            sensitive=True,
+            reply_to='99',
+        ),
+    )
+
+    payloads = [json.loads(call.request.content) for call in route.calls]
+    assert [payload['text'] for payload in payloads] == [
+        'm' * 4000,
+        'Logs\n' + 'b' * 200,
+    ]
+    assert all(
+        payload['disable_notification'] and payload['protect_content']
+        for payload in payloads
+    )
+    assert payloads[0]['reply_parameters'] == {'message_id': 99}
+    assert 'reply_markup' not in payloads[0]
+    assert 'reply_parameters' not in payloads[1]
+    assert 'reply_markup' in payloads[1]
+    assert any(
+        entity['type'] == 'expandable_blockquote' and entity['length'] == 205
+        for entity in payloads[1]['entities']
+    )

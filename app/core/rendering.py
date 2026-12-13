@@ -158,12 +158,6 @@ def render_block_telegram_html(block: ContentBlock) -> str:
             return escape(render_block_markdown(block))
 
 
-def render_telegram_html(text: str, blocks: Sequence[ContentBlock] = ()) -> str:
-    parts = [escape(text)] if text else []
-    parts.extend(render_block_telegram_html(block) for block in blocks)
-    return '\n\n'.join(part for part in parts if part)
-
-
 def build_telegram_reply_markup(
     actions: Sequence[ActionButton],
     *,

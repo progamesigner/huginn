@@ -13,5 +13,12 @@
   {
     "text": "Journal needs attention.",
     "blocks": [{"kind": "callout", "title": "Journal", "body": "Check the report.", "tone": "warning"}]
+  },
+  {
+    "text": "**Journal is ready.** Read the [summary](https://example.com/summary).",
+    "blocks": [
+      {"kind": "collapsible", "title": "Build *status* _details_", "body": "• **Build** passed with `uv run pytest`\n• Read the [report](https://example.com/report)"},
+      {"kind": "collapsible", "title": "Next steps", "body": "• Review `main`\n• Open the [source](https://example.com/source)"}
+    ]
   }
 ]
