@@ -1,5 +1,4 @@
 import asyncio
-import time
 from base64 import b64decode, b64encode
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta
@@ -512,33 +511,51 @@ async def test_run_executes_multiple_tool_calls_in_one_turn() -> None:
 
 
 async def test_run_executes_tool_calls_concurrently() -> None:
+    barrier = asyncio.Barrier(2)
+
+    class BarrierTool(TypedTool[ProbeParams]):
+        name = 'barrier'
+        description = 'Wait for both tool calls to start'
+        params = ProbeParams
+
+        @override
+        async def run(self, params: ProbeParams) -> ToolOutput:
+            await barrier.wait()
+            return 'both started'
+
     llm = FakeLLM(
         [
             [
                 ToolCallChunk(
                     index=0,
                     id='call_1',
-                    name='sleep',
-                    arguments='{"seconds": 0.1}',
+                    name='barrier',
+                    arguments='{}',
                 ),
                 ToolCallChunk(
                     index=1,
                     id='call_2',
-                    name='sleep',
-                    arguments='{"seconds": 0.1}',
+                    name='barrier',
+                    arguments='{}',
                 ),
                 FinishChunk(reason='tool_calls'),
             ],
             [TextChunk(text='done'), FinishChunk(reason='stop')],
         ],
     )
-    runner = AgentRunner(llm, make_toolset(), ClockManager(), logger=make_logger())
+    tools = ToolSet({'barrier': BarrierTool()}, logger=make_logger())
+    runner = AgentRunner(llm, tools, ClockManager(), logger=make_logger())
 
-    started = time.monotonic()
-    await runner.run(make_turn(), discard())
-    elapsed = time.monotonic() - started
+    # NOTE: the timeout only guards against a deadlock if calls become sequential.
+    async with asyncio.timeout(30):
+        output = await runner.run(make_turn(), discard())
 
-    assert elapsed < 0.18
+    assert output.text == 'done'
+    results = [tool_result(message) for message in llm.requests[1].messages[-2:]]
+    assert [(result.content, result.error) for result in results] == [
+        ('both started', False),
+        ('both started', False),
+    ]
 
 
 async def test_run_iterates_across_multiple_turns_until_no_tool_calls() -> None:

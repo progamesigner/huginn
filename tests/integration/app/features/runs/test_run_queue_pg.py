@@ -53,7 +53,14 @@ from app.features.mcp.config import MCP_SERVERS, MCPServerConfig, MCPServerConfi
 from app.features.runs import turns
 from app.features.runs.config import RUNNERS, RunnerConfig, RunnerConfigList
 from app.features.runs.contracts import RunServiceContract
-from app.features.runs.entities import ADMIN, Run, RunScope, RunSpec, Schedule
+from app.features.runs.entities import (
+    ADMIN,
+    Run,
+    RunDetail,
+    RunScope,
+    RunSpec,
+    Schedule,
+)
 from app.features.runs.exceptions import (
     InvalidRunError,
     InvalidRunnerConfigError,
@@ -805,19 +812,21 @@ async def test_a_run_reaches_memory_as_the_agent_that_queued_it(
 @pytest.mark.usefixtures('_migrated')
 async def test_a_delegated_turn_runs_as_a_run_and_resumes_its_session(
     database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executor = _EXECUTORS[13]
     origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='77')
-    async with _harness(database_url) as h:
+    clock = FakeClock(datetime.now(UTC))
+    async with _harness(database_url, clock=clock) as h:
 
-        async def turn(*, resume: bool, timeout_s: int = 30) -> DelegatedTurn:
+        async def turn(*, resume: bool) -> DelegatedTurn:
             return await h.turns.run(
                 origin,
                 (executor,),
                 'hello',
                 instructions='be brief',
                 resume=resume,
-                timeout_s=timeout_s,
+                timeout_s=30,
                 claim_timeout_s=45,
             )
 
@@ -866,16 +875,34 @@ async def test_a_delegated_turn_runs_as_a_run_and_resumes_its_session(
         with pytest.raises(DelegatedTurnError, match='out of quota'):
             await failing
 
-        late = await turn(resume=True, timeout_s=1)
+        get = h.service.get
+        expired = asyncio.Event()
+        expired.set()
+
+        async def get_until_expired(
+            scope: RunScope,
+            id: UUID,
+            wait: float = 0,
+        ) -> RunDetail:
+            if wait:
+                await expired.wait()
+            return await get(scope, id)
+
+        # NOTE: expire the wait explicitly while the fake clock keeps queued runs claimable.
+        monkeypatch.setattr(h.service, 'get', get_until_expired)
+        late = await turn(resume=True)
         assert late == DelegatedTurn(text='', ending='timeout')
         page = await h.service.list(ADMIN, kind='turn', limit=1)
         assert page.runs[0].status == 'cancelled'
 
         # NOTE: a turn cut off mid-run still reports its session; the next turn resumes it
-        cut = asyncio.create_task(turn(resume=True, timeout_s=2))
+        expired.clear()
+        cut = asyncio.create_task(turn(resume=True))
         claimed = (await h.claim(executor, wait=5)).json()
         assert claimed['run']['payload']['session'] == 's4'
+        expired.set()
         assert await cut == DelegatedTurn(text='', ending='timeout', executor=executor)
+        monkeypatch.setattr(h.service, 'get', get)
         await h.report(
             claimed['attempt']['id'],
             claimed['token'],
