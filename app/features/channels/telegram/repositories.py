@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from http import HTTPStatus
 
 import httpx2
 from pydantic import SecretStr
@@ -6,6 +7,7 @@ from pydantic import SecretStr
 from app.contracts.channels import (
     ActionButton,
     MessageDeliveryUncertainError,
+    MessageMutationUnavailableError,
     MessageNotSentError,
     MessageOptions,
     ReplyArtifact,
@@ -149,4 +151,46 @@ class TelegramNotifyRepository:
         actions: tuple[ActionButton, ...],
     ) -> None:
         client = TelegramClient(http=self.http, bot_token=token)
-        await client.edit_reply_markup(chat, message_id, actions)
+        try:
+            await client.edit_reply_markup(chat, message_id, actions)
+        except httpx2.HTTPStatusError as error:
+            _mutation_error(error, deleting=False)
+
+    async def edit(
+        self,
+        token: SecretStr,
+        chat: str,
+        message_id: str,
+        text: str,
+        options: MessageOptions,
+    ) -> None:
+        client = TelegramClient(http=self.http, bot_token=token)
+        try:
+            await client.replace_message(chat, message_id, text, options)
+        except httpx2.HTTPStatusError as error:
+            _mutation_error(error, deleting=False)
+
+    async def delete(self, token: SecretStr, chat: str, message_id: str) -> None:
+        client = TelegramClient(http=self.http, bot_token=token)
+        try:
+            await client.delete_message(chat, message_id)
+        except httpx2.HTTPStatusError as error:
+            _mutation_error(error, deleting=True)
+
+
+def _mutation_error(error: httpx2.HTTPStatusError, *, deleting: bool) -> None:
+    if error.response.status_code not in {HTTPStatus.BAD_REQUEST, HTTPStatus.FORBIDDEN}:
+        raise error
+    try:
+        description = str(error.response.json().get('description', '')).lower()
+    except ValueError:
+        description = ''
+    if 'message is not modified' in description:
+        return
+    if deleting and 'message to delete not found' in description:
+        return
+    raise MessageMutationUnavailableError(
+        'Telegram cannot delete this message (48-hour limit, missing access, or unsupported message)'
+        if deleting
+        else 'Telegram cannot edit this message (too old, missing, invalid content, or missing access)',
+    ) from error

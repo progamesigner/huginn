@@ -1,0 +1,28 @@
+[
+  {
+    "operation": "cancel",
+    "method": "POST",
+    "path": "/v1/interactions/00000000-0000-0000-0000-000000000002/cancel",
+    "body": {"label": "已處理（自動）"},
+    "response": {"anchor_id": "00000000-0000-0000-0000-000000000001", "status": "cancelled", "detail": null, "interaction_id": "00000000-0000-0000-0000-000000000002"}
+  },
+  {
+    "operation": "edit",
+    "method": "PATCH",
+    "path": "/v1/messages/00000000-0000-0000-0000-000000000001",
+    "body": {"text": "PR merged.", "blocks": [], "actions": []},
+    "response": {"anchor_id": "00000000-0000-0000-0000-000000000001", "status": "updated", "detail": null, "interaction_id": null}
+  },
+  {
+    "operation": "delete",
+    "method": "DELETE",
+    "path": "/v1/messages/00000000-0000-0000-0000-000000000001",
+    "response": {"anchor_id": "00000000-0000-0000-0000-000000000001", "status": "deleted", "detail": null, "interaction_id": null}
+  },
+  {
+    "operation": "delete",
+    "method": "DELETE",
+    "path": "/v1/messages/00000000-0000-0000-0000-000000000001",
+    "response": {"anchor_id": "00000000-0000-0000-0000-000000000001", "status": "unavailable", "detail": "Telegram cannot delete this message (48-hour limit, missing access, or unsupported message)", "interaction_id": null}
+  }
+]

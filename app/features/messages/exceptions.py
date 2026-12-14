@@ -70,3 +70,8 @@ class IdempotencyMismatchError(AppError):
 class IdempotencyInProgressError(AppError):
     status = 409
     code = Code.IDEMPOTENCY_IN_PROGRESS
+
+
+class MessageNotFoundError(AppError):
+    status = 404
+    code = Code.MESSAGE_NOT_FOUND

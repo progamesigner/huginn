@@ -7,7 +7,7 @@ from uuid import UUID
 from pydantic import Field, ValidationError
 
 from app.contracts.auth import ApiClient
-from app.contracts.channels import ChannelError, MessageNotSentError
+from app.contracts.channels import ActionButton, ChannelError, MessageNotSentError
 from app.contracts.runs import RunOrigin
 from app.core.config.registry import HuginnConfig
 from app.core.exceptions import InvalidRequestError
@@ -99,6 +99,33 @@ class InteractionHTTP:
             await _require_delivery(self.service, interaction, sent, self.config)
             if interaction.anchor_id is None:
                 raise RuntimeError('interaction was created without an anchor')
+            receipt = PushedMessage(
+                anchor_id=interaction.anchor_id,
+                channel=channel,
+                chat=chat,
+                external_message_id=interaction.external_message_id or '',
+            )
+            await self.store.own(
+                client.key,
+                receipt,
+                PushMessageRequest(
+                    text=body.prompt,
+                    channel=channel,
+                    chat=chat,
+                    agent=body.agent,
+                    actions=tuple(
+                        ActionButton(
+                            label=choice.label,
+                            kind='decision',
+                            value=choice.value,
+                        )
+                        for choice in body.choices
+                    )
+                    + body.links,
+                    context=body.context,
+                ).model_dump(mode='json'),
+                interaction.id,
+            )
             if key is not None:
                 await self.store.finish(
                     namespace,

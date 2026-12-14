@@ -146,6 +146,7 @@ class PushMessages:
             receipt = await self.store.reserve(client.key, key, fingerprint)
             if receipt is not None:
                 return receipt, True
+        interaction_id = None
         try:
             if spec is not None and self.interactions is not None:
                 interaction, sent = await self.interactions.create(
@@ -162,6 +163,7 @@ class PushMessages:
                 )
                 if interaction.anchor_id is None:
                     raise RuntimeError('interaction was created without an anchor')
+                interaction_id = interaction.id
                 receipt = PushedMessage(
                     anchor_id=interaction.anchor_id,
                     channel=channel,
@@ -194,6 +196,12 @@ class PushMessages:
                     chat=chat,
                     external_message_id=external_id,
                 )
+            await self.store.own(
+                client.key,
+                receipt,
+                body.model_dump(mode='json'),
+                interaction_id,
+            )
             if key is not None:
                 await self.store.finish(client.key, key, receipt)
             return receipt, False

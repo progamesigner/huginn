@@ -6,7 +6,9 @@ from app.core.dependencies import Authenticated, Provide
 from app.features.interactions.entities import Interaction, ResponseInput
 from lib.router import Depends, Header, Query, Response, Router
 
+from .endpoints import Lifecycle, MutationKey
 from .interactions import CreateInteraction, InteractionHTTP
+from .schemas import CancelInteractionRequest, MutationResult
 
 router = Router()
 
@@ -50,3 +52,20 @@ async def respond(
     interactions: Interactions,
 ) -> Interaction:
     return await interactions.respond(identifier, body, client)
+
+
+@router.post('/v1/interactions/{identifier}/cancel')
+async def cancel(
+    identifier: UUID,
+    client: Caller,
+    lifecycle: Lifecycle,
+    body: CancelInteractionRequest | None = None,
+    idempotency_key: MutationKey = None,
+) -> MutationResult:
+    return await lifecycle.mutate(
+        identifier,
+        client,
+        'cancel',
+        body or CancelInteractionRequest(),
+        idempotency_key,
+    )

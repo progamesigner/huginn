@@ -412,6 +412,34 @@ Send `Idempotency-Key` (1–128 printable ASCII characters, no spaces) to retry 
 
 A clear Telegram 4xx rejection, failure to establish a connection, or local failure before sending releases the reservation for retry. A timeout, connection reset, or failure after some message chunks were sent keeps it pending. Failure to save the receipt after sending also keeps it pending. Delivery failures return `500 UNKNOWN_ERROR`. After any 5xx response, retry once with the same `Idempotency-Key`: `201` means the previous attempt did not send, `200` replays a successful delivery, and `409 IDEMPOTENCY_IN_PROGRESS` means delivery is uncertain. Both pending and sent records are retained for at least 24 hours (from reservation or successful completion, respectively), then removed by the existing sweep. After removal, the same key can send again.
 
+`PATCH /v1/messages/{anchor_id}` replaces any supplied `text`, `blocks`, or `actions`; omitted fields stay as they are. Send `"actions": []` to remove buttons, or `"blocks": []` to remove blocks. Empty requests and explicit `null` fields return `422`. `DELETE /v1/messages/{anchor_id}` deletes the message and cancels its pending interaction. Use the receipt's `anchor_id`: it is globally unique and remains stable when buttons change, whereas Telegram message IDs are only unique within a chat.
+
+`POST /v1/interactions/{id}/cancel` cancels a pending interaction without starting an agent turn. The optional body `{"label": "已處理（自動）"}` sets the closed button label (1–200 characters); the same label is used by default. The button stops accepting answers, including free-text replies. Agent-bound interactions use the same cancellation transition as `/new`. An answered, consumed, or expired interaction returns `409 INTERACTION_REFUSED`; a repeated cancellation succeeds without changing the first label. Replacing decision actions creates a fresh interaction and cancels the old one so stale buttons cannot answer the new choices. The mutation result includes the current `interaction_id`; the original `anchor_id` still addresses the card. Removing actions cancels the pending interaction without creating another.
+
+Only the creating API key name, with its current channel/chat binding and agent permissions, can cancel, edit, or delete a card. Other keys, changed bindings, unknown IDs, and cards created before ownership tracking return `404 MESSAGE_NOT_FOUND`. Ownership survives the 24-hour idempotency sweep. Mutations support the same `Idempotency-Key` validation, fingerprinting, retention, and `422 IDEMPOTENCY_MISMATCH` / `409 IDEMPOTENCY_IN_PROGRESS` behavior as pushes. Their keys are scoped to the API key name, operation, and resource ID. A successful replay returns the first mutation result without contacting Telegram; without a key, repeated edits to the current content and repeated deletes also succeed without another Telegram request. Concurrent mutations of one card return `409 IDEMPOTENCY_IN_PROGRESS` while another mutation holds its lock.
+
+All successful mutation requests return `200` with `anchor_id`, `status`, optional `detail`, and optional `interaction_id`. Status is `updated`, `deleted`, `cancelled`, `unchanged`, or `unavailable`. Telegram's "message is not modified" is treated as success, and deleting an already missing Telegram message also succeeds. Telegram can refuse old edits or deletes (including its 48-hour deletion limit), invalid content, or missing access; these return `status: "unavailable"` with an explanation instead of `500`. Cancellation and deletion close the pending interaction even if Telegram cannot update the chat; a later answer is still rejected. A refused edit leaves the previous content and interaction intact. An edited Telegram message must fit its 4,096 UTF-16-unit text limit after rendering. For a push split across Telegram messages, the receipt addresses the final message carrying its buttons.
+
+```sh
+curl -X POST "$HUGINN_URL/v1/interactions/$INTERACTION_ID/cancel" \
+  -H "Authorization: Bearer $HUGINN_TOKEN" \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: pr-42-merged' \
+  -d '{"label":"PR merged"}'
+# {"anchor_id":"...","status":"cancelled","detail":null,"interaction_id":"..."}
+
+curl -X PATCH "$HUGINN_URL/v1/messages/$ANCHOR_ID" \
+  -H "Authorization: Bearer $HUGINN_TOKEN" \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: pr-42-summary' \
+  -d '{"text":"PR merged.","actions":[],"blocks":[]}'
+# {"anchor_id":"...","status":"updated","detail":null,"interaction_id":null}
+
+curl -X DELETE "$HUGINN_URL/v1/messages/$ANCHOR_ID" \
+  -H "Authorization: Bearer $HUGINN_TOKEN" -H 'Idempotency-Key: pr-42-delete'
+# {"anchor_id":"...","status":"deleted","detail":null,"interaction_id":null}
+```
+
+Lifecycle contract examples are in [`tests/contract/message_lifecycle.json`](tests/contract/message_lifecycle.json).
+
 ### Reconnecting a native chat stream
 
 Gungnir can send `"resumable": true` in `POST /v1/chat` with its bearer token and `X-Huginn-User`. Save the turn ID from the `X-Huginn-Turn` response header or the `turn` field of the `opened` event. Each event has a numeric SSE `id` starting at 1. Save the ID of the last event applied to the UI.

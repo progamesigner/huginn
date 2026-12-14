@@ -34,6 +34,7 @@ from lib.temporal import ClockContract
 from .attachments import AttachmentIntake
 from .handlers import ChatHandlers
 from .interactions import InteractionHTTP
+from .lifecycle import MessageLifecycle
 from .push import PushMessages
 from .push_store import PushStore
 from .replay import ReplayTurns
@@ -117,6 +118,15 @@ class MessageProvider(ProviderContract):
                 c.resolve(IdentityResolutionServiceContract),
                 c.resolve(PushStore),
                 c.resolve(HuginnConfig),
+            ),
+            shared=True,
+        )
+        container.bind(
+            MessageLifecycle,
+            factory=lambda c: MessageLifecycle(
+                c.resolve(PushStore),
+                c.resolve(ChannelNotifierContract),
+                c.resolve(InteractionServiceContract),
             ),
             shared=True,
         )

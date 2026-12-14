@@ -1,4 +1,5 @@
 from typing import Annotated
+from uuid import UUID
 
 from app.contracts.auth import ApiClient
 from app.core.dependencies import Authenticated, Provide
@@ -12,6 +13,7 @@ from lib.router import (
 )
 
 from .handlers import ChatHandlers
+from .lifecycle import MessageLifecycle
 from .push import PushMessages
 from .replay import ReplayTurns
 from .schemas import (
@@ -19,6 +21,8 @@ from .schemas import (
     CompatibleMessage,
     CompatibleRequest,
     Completion,
+    EditMessageRequest,
+    MutationResult,
     PushedMessage,
     PushMessageRequest,
     UploadedBlob,
@@ -116,3 +120,32 @@ async def messages(
     handlers: Annotated[ChatHandlers, Depends(Provide(ChatHandlers))],
 ) -> EventSourceResponse | CompatibleMessage:
     return await handlers.anthropic(ask, client)
+
+
+type Lifecycle = Annotated[MessageLifecycle, Depends(Provide(MessageLifecycle))]
+type Caller = Annotated[ApiClient, Depends(Authenticated())]
+type MutationKey = Annotated[
+    str | None,
+    Header(min_length=1, max_length=128, pattern=r'^[\x21-\x7e]+$'),
+]
+
+
+@router.patch('/v1/messages/{anchor_id}')
+async def edit_message(
+    anchor_id: UUID,
+    body: EditMessageRequest,
+    client: Caller,
+    lifecycle: Lifecycle,
+    idempotency_key: MutationKey = None,
+) -> MutationResult:
+    return await lifecycle.mutate(anchor_id, client, 'edit', body, idempotency_key)
+
+
+@router.delete('/v1/messages/{anchor_id}')
+async def delete_message(
+    anchor_id: UUID,
+    client: Caller,
+    lifecycle: Lifecycle,
+    idempotency_key: MutationKey = None,
+) -> MutationResult:
+    return await lifecycle.mutate(anchor_id, client, 'delete', None, idempotency_key)

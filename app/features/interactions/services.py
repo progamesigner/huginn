@@ -165,6 +165,126 @@ class InteractionService(InteractionServiceContract):
         return interaction, True
 
     @override
+    async def edit_message(
+        self,
+        identifier: UUID,
+        text: str,
+        options: MessageOptions,
+        closed_label: str | None = None,
+    ) -> None:
+        notifier = self.notifier()
+        if notifier is None:
+            raise MessageNotSentError('channel is unavailable')
+        async with self.database().transaction() as session:
+            interaction = await InteractionRepository(
+                session,
+                self.guid,
+                self.anchors,
+            ).amend_prompt(identifier, text, self.clock.now())
+            if (
+                interaction.status == 'pending'
+                and interaction.expires_at > self.clock.now()
+            ):
+                actions = tuple(
+                    ActionButton(
+                        label=choice.label,
+                        kind='decision',
+                        value=f'i:{interaction.id.hex}:{index}',
+                    )
+                    for index, choice in enumerate(interaction.choices)
+                )
+            else:
+                label = closed_label or 'Cancelled'
+                if interaction.response is not None:
+                    response = interaction.response
+                    answer = (
+                        interaction.choices[response.index].label
+                        if response.index is not None
+                        else response.text or ''
+                    )
+                    label = f'✓ {answer}'
+                elif interaction.status == 'expired' or (
+                    interaction.status == 'pending'
+                    and interaction.expires_at <= self.clock.now()
+                ):
+                    label = '⌛ Expired'
+                actions = (
+                    ActionButton(label=label, kind='decision', value=DECISION_DONE),
+                )
+            options = options.model_copy(
+                update={
+                    'actions': actions
+                    + tuple(
+                        action
+                        for action in options.actions
+                        if action.kind != 'decision'
+                    ),
+                },
+            )
+            await notifier.edit(
+                interaction.channel,
+                interaction.chat,
+                interaction.external_message_id or '',
+                text,
+                options,
+            )
+
+    @override
+    async def replace_message(
+        self,
+        channel: str,
+        chat: str,
+        message: str,
+        previous: UUID | None,
+        spec: InteractionSpec | None,
+        text: str,
+        options: MessageOptions,
+    ) -> Interaction | None:
+        notifier = self.notifier()
+        if notifier is None:
+            raise MessageNotSentError('channel is unavailable')
+        cancelled = ()
+        async with self.database().transaction() as session:
+            repository = InteractionRepository(session, self.guid, self.anchors)
+            if previous is not None:
+                await repository.cancel_one(previous, self.clock.now())
+            interaction = None
+            if spec is not None:
+                now = self.clock.now()
+                interaction, cancelled = await repository.create(
+                    channel,
+                    chat,
+                    spec,
+                    now,
+                    now + timedelta(seconds=spec.expires_in_s),
+                )
+                actions = tuple(
+                    ActionButton(
+                        label=choice.label,
+                        kind='decision',
+                        value=f'i:{interaction.id.hex}:{index}',
+                    )
+                    for index, choice in enumerate(interaction.choices)
+                ) + tuple(
+                    action for action in options.actions if action.kind != 'decision'
+                )
+                options = options.model_copy(update={'actions': actions})
+            await notifier.edit(channel, chat, message, text, options)
+            if interaction is not None:
+                if previous is not None:
+                    # Each Telegram message has one live anchor; keep the old interaction addressable.
+                    await self.anchors.delivered(
+                        session,
+                        previous,
+                        f'interaction:{previous}',
+                    )
+                interaction = await repository.delivered(interaction.id, message)
+        for item in cancelled:
+            if item.id != previous:
+                await self.lock(item, 'Cancelled')
+        return interaction
+
+    @override
     async def worker_input(
         self,
         session: AsyncSession,

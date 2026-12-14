@@ -257,6 +257,19 @@ class ChannelMenuContract(ABC):
 
 class ChannelNotifierContract(ABC):
     @abstractmethod
+    async def edit(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        text: str,
+        options: MessageOptions,
+    ) -> None: ...
+
+    @abstractmethod
+    async def delete(self, channel: str, chat: str, message_id: str) -> None: ...
+
+    @abstractmethod
     async def notify(
         self,
         channel: str,
@@ -303,4 +316,8 @@ class MessageDeliveryUncertainError(Exception):
 
 
 class ChannelError(Exception):
+    pass
+
+
+class MessageMutationUnavailableError(Exception):
     pass

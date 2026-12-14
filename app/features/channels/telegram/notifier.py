@@ -106,3 +106,28 @@ class TelegramNotifier(ChannelNotifierContract):
                 f'channel {channel!r} is not a configured telegram channel',
             )
         await self.repository.set_actions(configured.token, chat, message_id, actions)
+
+    @override
+    async def edit(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        text: str,
+        options: MessageOptions,
+    ) -> None:
+        configured = self.config.section(CHANNELS).root.get(channel)
+        if not isinstance(configured, TelegramChannelConfig):
+            raise ChannelError(
+                f'channel {channel!r} is not a configured telegram channel',
+            )
+        await self.repository.edit(configured.token, chat, message_id, text, options)
+
+    @override
+    async def delete(self, channel: str, chat: str, message_id: str) -> None:
+        configured = self.config.section(CHANNELS).root.get(channel)
+        if not isinstance(configured, TelegramChannelConfig):
+            raise ChannelError(
+                f'channel {channel!r} is not a configured telegram channel',
+            )
+        await self.repository.delete(configured.token, chat, message_id)

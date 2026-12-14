@@ -227,3 +227,30 @@ class PushedMessage(AppResponse):
     channel: Annotated[str, Field()]
     chat: Annotated[str, Field()]
     external_message_id: Annotated[str, Field()]
+
+
+class EditMessageRequest(AppRequest):
+    text: Annotated[str | None, Field(min_length=1, max_length=8000)] = None
+    blocks: tuple[ContentBlock, ...] | None = None
+    actions: tuple[ActionButton, ...] | None = None
+
+    @model_validator(mode='after')
+    def changes(self) -> Self:
+        if not self.model_fields_set or any(
+            getattr(self, field) is None for field in self.model_fields_set
+        ):
+            raise ValueError('provide text, blocks, or actions; null is not a change')
+        return self
+
+
+class CancelInteractionRequest(AppRequest):
+    label: Annotated[str, Field(min_length=1, max_length=200)] = (
+        '已處理\uff08自動\uff09'
+    )
+
+
+class MutationResult(AppResponse):
+    anchor_id: UUID
+    status: Literal['updated', 'deleted', 'cancelled', 'unchanged', 'unavailable']
+    detail: str | None = None
+    interaction_id: UUID | None = None

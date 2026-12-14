@@ -155,6 +155,21 @@ class Notes(ChannelNotifierContract):
         return True
 
     @override
+    async def edit(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        text: str,
+        options: MessageOptions,
+    ) -> None:
+        raise NotImplementedError
+
+    @override
+    async def delete(self, channel: str, chat: str, message_id: str) -> None:
+        raise NotImplementedError
+
+    @override
     async def set_actions(
         self,
         channel: str,

@@ -1,9 +1,11 @@
 from datetime import datetime
 from typing import Annotated
+from uuid import UUID
 
 from pydantic import JsonValue
+from sqlalchemy import UUID as SQLUUID
 from sqlalchemy import CheckConstraint, Index
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.records import AppRecord
@@ -27,3 +29,22 @@ class PushRecord(AppRecord):
         Annotated[JsonValue | None, mapped_column(JSONB(none_as_null=True))]
     ]
     updated_at: Mapped[Annotated[datetime, mapped_column(Timestamp())]]
+
+
+class OwnedMessageRecord(AppRecord):
+    __tablename__ = 'message_owner'
+    __table_args__ = (
+        Index('ix_message_owner_interaction', 'interaction_id', unique=True),
+    )
+
+    api_key: Mapped[str]
+    channel: Mapped[str]
+    chat: Mapped[str]
+    external_message_id: Mapped[str]
+    interaction_id: Mapped[UUID | None]
+    interaction_ids: Mapped[
+        Annotated[list[UUID], mapped_column(ARRAY(SQLUUID(as_uuid=True)))]
+    ]
+    content: Mapped[Annotated[JsonValue, mapped_column(JSONB(), nullable=False)]]
+    deleted: Mapped[bool]
+    closed_label: Mapped[str | None]

@@ -170,6 +170,23 @@ class InteractionRepository:
             },
         )
 
+    async def amend_prompt(
+        self,
+        identifier: UUID,
+        text: str,
+        now: datetime,
+    ) -> Interaction:
+        await self.session.execute(
+            update(InteractionRecord)
+            .where(
+                InteractionRecord.id == identifier,
+                InteractionRecord.status == 'pending',
+                InteractionRecord.expires_at > now,
+            )
+            .values(prompt=text, updated_at=now),
+        )
+        return await self.get(identifier)
+
     async def delivered(self, identifier: UUID, external_id: str) -> Interaction:
         await self.anchors.delivered(self.session, identifier, external_id)
         return await self.get(identifier)

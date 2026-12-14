@@ -23,6 +23,27 @@ class InteractionServiceContract(ABC):
     ) -> tuple[Interaction, bool]: ...
 
     @abstractmethod
+    async def edit_message(
+        self,
+        identifier: UUID,
+        text: str,
+        options: MessageOptions,
+        closed_label: str | None = None,
+    ) -> None: ...
+
+    @abstractmethod
+    async def replace_message(
+        self,
+        channel: str,
+        chat: str,
+        message: str,
+        previous: UUID | None,
+        spec: InteractionSpec | None,
+        text: str,
+        options: MessageOptions,
+    ) -> Interaction | None: ...
+
+    @abstractmethod
     async def worker_input(
         self,
         session: AsyncSession,

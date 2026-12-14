@@ -6,7 +6,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .exceptions import IdempotencyInProgressError, IdempotencyMismatchError
-from .schemas import PushedMessage
+from .schemas import MutationResult, PushedMessage
 from .sources.sqlalchemy import PushRecord
 
 
@@ -23,7 +23,7 @@ class PushRepository:
         key: str,
         fingerprint: str,
         now: datetime,
-    ) -> PushedMessage | None:
+    ) -> PushedMessage | MutationResult | None:
         while True:
             inserted = await self.session.scalar(
                 insert(PushRecord)
@@ -59,13 +59,17 @@ class PushRepository:
             raise IdempotencyInProgressError(
                 'Delivery of this Idempotency-Key is still pending',
             )
-        return PushedMessage.model_validate(record.receipt)
+        return (
+            MutationResult.model_validate(record.receipt)
+            if isinstance(record.receipt, dict) and 'status' in record.receipt
+            else PushedMessage.model_validate(record.receipt)
+        )
 
     async def finish(
         self,
         api_key: str,
         key: str,
-        receipt: PushedMessage,
+        receipt: PushedMessage | MutationResult,
         now: datetime,
     ) -> None:
         await self.session.execute(

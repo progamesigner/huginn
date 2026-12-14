@@ -9,6 +9,7 @@ from app.contracts.channels import (
     ATTACHMENT_LIMITS,
     DECISION_DONE,
     ActionButton,
+    MessageMutationUnavailableError,
     MessageOptions,
     ReplyArtifact,
 )
@@ -97,6 +98,40 @@ class TelegramClient:
             'deleteWebhook',
             {'drop_pending_updates': drop_pending_updates},
             bool,
+        )
+
+    async def replace_message(
+        self,
+        chat: str,
+        message_id: str,
+        text: str,
+        options: MessageOptions,
+    ) -> None:
+        rendered, entities = render_message(text, options.blocks)
+        if len(rendered.encode('utf-16-le')) // 2 > 4096:
+            raise MessageMutationUnavailableError(
+                'edited message exceeds Telegram 4096-character limit',
+            )
+        markup = build_telegram_reply_markup(options.actions)
+        await self._request(
+            self.base_url,
+            'editMessageText',
+            {
+                'chat_id': chat,
+                'message_id': message_id,
+                'text': rendered,
+                **_formatting(entities),
+                'reply_markup': markup or {'inline_keyboard': []},
+            },
+            attempts=1,
+        )
+
+    async def delete_message(self, chat: str, message_id: str) -> None:
+        await self._request(
+            self.base_url,
+            'deleteMessage',
+            {'chat_id': chat, 'message_id': message_id},
+            attempts=1,
         )
 
     async def download_file(self, file_path: str) -> bytes:
