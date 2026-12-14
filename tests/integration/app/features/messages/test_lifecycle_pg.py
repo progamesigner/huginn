@@ -16,7 +16,12 @@ from app.features.conversations.sources.sqlalchemy import (
     ConversationAnchorRecord,
     ConversationRecord,
 )
-from app.features.interactions.entities import Choice, Interaction, ResponseInput
+from app.features.interactions.entities import (
+    Choice,
+    Interaction,
+    InteractionSpec,
+    ResponseInput,
+)
 from app.features.interactions.exceptions import InteractionRefusedError
 from app.features.interactions.services import InteractionService
 from app.features.messages.exceptions import (
@@ -617,38 +622,77 @@ async def test_answer_keyboard_lock_releases_row_after_timeout(
     assert current.external_message_id.startswith('interaction:')
 
 
-@pytest.mark.parametrize('initial_decisions', [True, False], ids=['decision', 'plain'])
+@pytest.mark.parametrize(
+    'scenario',
+    [
+        'decision',
+        'plain',
+        'refused_swap',
+        'refused_remove',
+        'refused_delete',
+        'new_chat',
+        'expire',
+        'links_only',
+        'http_created',
+        'superseded',
+    ],
+)
 async def test_card_anchor_invariants_across_operation_sequences(
     lifecycle_setup: LifecycleSetup,
     setup: Setup,
-    initial_decisions: bool,
+    scenario: str,
 ) -> None:
     sender, lifecycle, store, client = lifecycle_setup
     interactions, database, account, notifier, clock = setup
     anchors = ConversationAnchorService(database, GUIDManager(), clock)
     decisions = (ActionButton(kind='decision', label='Yes', value='yes'),)
-    receipt, _ = await sender.send(
-        PushMessageRequest(
-            text='PR 42',
-            agent='scout',
-            context={'pr': 42},
-            actions=decisions if initial_decisions else (),
-        ),
-        client,
-        None,
-    )
+    links = (ActionButton(kind='link', label='PR', value='https://example.com/42'),)
+    context = {'pr': 7 if scenario in {'http_created', 'superseded'} else 42}
+    if scenario in {'http_created', 'superseded'}:
+        http = InteractionHTTP(interactions, AsyncMock(), store)
+        interaction, _ = await http.create(
+            CreateInteraction(
+                kind='ask_user',
+                prompt='Continue?',
+                agent='scout',
+                context=context,
+                choices=({'label': 'Go', 'value': 'go'},)
+                if scenario == 'http_created'
+                else (),
+            ),
+            client,
+            None,
+        )
+        assert interaction.anchor_id is not None
+        anchor_id = interaction.anchor_id
+    else:
+        receipt, _ = await sender.send(
+            PushMessageRequest(
+                text='PR 42',
+                agent='scout',
+                context=context,
+                actions=()
+                if scenario == 'plain'
+                else decisions + links
+                if scenario == 'links_only'
+                else decisions,
+            ),
+            client,
+            None,
+        )
+        anchor_id = receipt.anchor_id
     retired = list[Interaction]()
     interaction_anchors = dict[UUID, UUID | None]()
     assert client.messages is not None
     channel, chat = client.messages.channel, client.messages.chat
-    async with store.owned(client.key, receipt.anchor_id) as owned:
+    async with store.owned(client.key, anchor_id) as owned:
         assert owned is not None
         message = owned.external_message_id
 
     async def check() -> UUID | None:
-        async with store.owned(client.key, receipt.anchor_id) as owned:
+        async with store.owned(client.key, anchor_id) as owned:
             assert owned is not None
-            assert owned.id == receipt.anchor_id
+            assert owned.id == anchor_id
             assert owned.external_message_id == message
             current = owned.interaction_id
             deleted = owned.deleted
@@ -669,7 +713,7 @@ async def test_card_anchor_invariants_across_operation_sequences(
         routed = await anchors.lookup(channel, chat, message)
         assert routed is not None
         assert routed.agent == 'scout'
-        assert routed.context == {'pr': 42}
+        assert routed.context == context
         assert live[0].interaction_id == current
         for identifier in identifiers:
             item = await interactions.get(identifier)
@@ -684,16 +728,18 @@ async def test_card_anchor_invariants_across_operation_sequences(
                     assert item.status != 'pending'
         for stale in retired:
             item = await interactions.get(stale.id)
-            assert item.status in {'cancelled', 'resolved', 'consumed'}
+            assert item.status in {'cancelled', 'resolved', 'consumed', 'expired'}
             assert item.external_message_id == f'interaction:{item.id}'
             with pytest.raises(InteractionRefusedError):
                 await interactions.resolve(
                     item.id,
                     account,
-                    ResponseInput(index=0),
+                    ResponseInput(index=0)
+                    if item.choices
+                    else ResponseInput(text='Yes'),
                     channel=channel,
                     chat=chat,
-                    via='button',
+                    via='button' if item.choices else 'text',
                 )
             calls = notifier.set_actions.call_count
             await interactions.lock(stale, 'Stale answer')
@@ -702,7 +748,7 @@ async def test_card_anchor_invariants_across_operation_sequences(
 
     current = await check()
     operations = (
-        *(() if initial_decisions else ('add',)),
+        *(('add',) if scenario == 'plain' else ()),
         'remove',
         'text',
         'add',
@@ -717,9 +763,62 @@ async def test_card_anchor_invariants_across_operation_sequences(
         'delete',
         'delete',
     )
+    operations = {
+        'refused_swap': ('refused_swap',),
+        'refused_remove': ('refused_remove',),
+        'refused_delete': ('refused_delete',),
+        'new_chat': ('new_chat', 'remove', 'add'),
+        'expire': ('expire', 'remove', 'add'),
+        'links_only': ('links', 'remove', 'add_links'),
+        'http_created': ('remove', 'add'),
+        'superseded': ('supersede', 'add'),
+    }.get(scenario, operations)
     for step, operation in enumerate(operations):
         previous = await interactions.get(current) if current is not None else None
-        if operation in {'answer', 'lock', 'cancel'}:
+        if operation.startswith('refused_'):
+            assert previous is not None
+            rejected_delete = operation == 'refused_delete'
+            mutation = notifier.delete if rejected_delete else notifier.edit
+            mutation.side_effect = MessageMutationUnavailableError('refused')
+            try:
+                result = await lifecycle.mutate(
+                    anchor_id,
+                    client,
+                    'delete' if rejected_delete else 'edit',
+                    None
+                    if rejected_delete
+                    else EditMessageRequest(
+                        actions=()
+                        if operation == 'refused_remove'
+                        else (ActionButton(kind='decision', label='No', value='no'),),
+                    ),
+                    None,
+                )
+            finally:
+                mutation.side_effect = None
+            assert result.anchor_id == anchor_id
+            assert result.status == 'unavailable'
+            assert await check() == current
+            assert (await interactions.get(previous.id)).status == (
+                'cancelled' if rejected_delete else 'pending'
+            )
+        elif operation in {'new_chat', 'expire', 'supersede'}:
+            assert previous is not None
+            if operation == 'new_chat':
+                await interactions.cancel(channel, chat)
+            elif operation == 'expire':
+                clock.advance(timedelta(days=2))
+                await interactions.sweep()
+            else:
+                await interactions.create(
+                    channel,
+                    chat,
+                    InteractionSpec(kind='ask_user', prompt='Other?', agent='scout'),
+                )
+            assert (await interactions.get(previous.id)).status == (
+                'expired' if operation == 'expire' else 'cancelled'
+            )
+        elif operation in {'answer', 'lock', 'cancel'}:
             assert previous is not None
             if operation == 'answer':
                 answered = await interactions.resolve(
@@ -741,12 +840,16 @@ async def test_card_anchor_invariants_across_operation_sequences(
                     CancelInteractionRequest(),
                     None,
                 )
-                assert result.anchor_id == receipt.anchor_id
+                assert result.anchor_id == anchor_id
                 assert result.status == 'cancelled'
         else:
             body = (
                 EditMessageRequest(actions=())
                 if operation == 'remove'
+                else EditMessageRequest(actions=links)
+                if operation == 'links'
+                else EditMessageRequest(actions=decisions + links)
+                if operation == 'add_links'
                 else EditMessageRequest(actions=decisions)
                 if operation == 'add'
                 else EditMessageRequest(
@@ -758,14 +861,25 @@ async def test_card_anchor_invariants_across_operation_sequences(
                 else EditMessageRequest(text=f'PR 42 step {step}')
             )
             result = await lifecycle.mutate(
-                receipt.anchor_id,
+                anchor_id,
                 client,
                 'delete' if operation == 'delete' else 'edit',
                 None if operation == 'delete' else body,
                 None,
             )
-            assert result.anchor_id == receipt.anchor_id
+            assert result.anchor_id == anchor_id
             assert result.status == ('deleted' if operation == 'delete' else 'updated')
-            if previous is not None and operation in {'remove', 'swap'}:
+            if previous is not None and operation in {
+                'remove',
+                'swap',
+                'links',
+                'add',
+                'add_links',
+            }:
                 retired.append(previous)
         current = await check()
+        if operation in {'remove', 'links'}:
+            assert current is None
+        elif operation in {'add', 'add_links', 'swap'}:
+            assert current is not None
+            assert (await interactions.get(current)).status == 'pending'
