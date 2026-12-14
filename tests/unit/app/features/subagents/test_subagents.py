@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import override
 
@@ -27,6 +27,8 @@ from app.features.assets.entities import Asset, AssetKind
 from app.features.assets.services import AssetsService
 from app.features.subagents.tools import SubagentToolSource
 from lib.llm import (
+    CompletionChunk,
+    CompletionRequest,
     LLMClient,
     LLMContract,
     ModelRef,
@@ -281,17 +283,39 @@ async def test_allow_config_precedence_fresh_vault_body_and_disabled(
 
 async def test_child_timeout_returns_a_result_and_preserves_parent_time(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    llm = StallingLLM('private draft')
-    runner = SubagentRunner(Models(llm), FakeClock(), logger=make_logger())
+    clock = FakeClock()
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, 'time', lambda: clock.monotonic)
     parent = context(seconds=0.2)
+    parent_deadline = parent.deadline
+
+    class ExpiringLLM(StallingLLM):
+        @override
+        async def stream(
+            self,
+            request: CompletionRequest,
+        ) -> AsyncIterator[CompletionChunk]:
+            async for chunk in super().stream(request):
+                yield chunk
+                # Expire the child only after its stream has started.
+                clock.monotonic = parent_deadline - parent.budget.min_iteration_budget
+
+    llm = ExpiringLLM('private draft')
+    runner = SubagentRunner(Models(llm), clock, logger=make_logger())
     with execution(parent):
         tool = (
             await source(tmp_path, runner).collect(configured(), parent.scope)
         ).tools[0][1]
         result = await tool.invoke('{"name":"review","task":"task"}')
     assert 'timed out' in str(result) or 'timeout' in str(result)
-    assert parent.deadline > asyncio.get_running_loop().time()
+    assert 'private draft' not in str(result)
+    assert len(llm.requests) == 1
+    assert parent.deadline == parent_deadline
+    assert parent.deadline - loop.time() == pytest.approx(
+        parent.budget.min_iteration_budget,
+    )
 
 
 async def test_parent_turn_uses_child_result_without_storing_child_conversation(
