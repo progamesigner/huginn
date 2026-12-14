@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -11,7 +12,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 
 from app.contracts.messages import PushRetentionContract
-from lib.database import DatabaseContract
+from lib.database import DatabaseContract, DatabaseManager
 from lib.guid import GUIDContract
 from lib.temporal import ClockContract
 
@@ -28,6 +29,7 @@ class PushStore(PushRetentionContract):
     guid: GUIDContract
     clock: ClockContract
     _owned_engine: AsyncEngine | None
+    _owned_engine_lock: asyncio.Lock
 
     def __init__(
         self,
@@ -39,6 +41,7 @@ class PushStore(PushRetentionContract):
         self.guid = guid
         self.clock = clock
         self._owned_engine = None
+        self._owned_engine_lock = asyncio.Lock()
 
     async def reserve(
         self,
@@ -149,10 +152,16 @@ class PushStore(PushRetentionContract):
         interaction: bool = False,
     ) -> AsyncGenerator[OwnedMessageRecord | None]:
         # Keep ownership locks out of the pool used by nested interaction transactions.
-        if self._owned_engine is None:
-            async with self.database().session() as source:
+        async with self._owned_engine_lock:
+            if self._owned_engine is None:
+                database = self.database()
+                if isinstance(database, DatabaseManager):
+                    url = database.urls[None]
+                else:
+                    async with database.session() as source:
+                        url = source.get_bind().engine.url
                 self._owned_engine = create_async_engine(
-                    source.get_bind().engine.url,
+                    url,
                     pool_size=4,
                     max_overflow=0,
                     pool_timeout=10,

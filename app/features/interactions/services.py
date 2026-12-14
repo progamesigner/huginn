@@ -661,6 +661,7 @@ class InteractionService(InteractionServiceContract):
                     ),
                 )
         except Exception:
+            # If a slow replacement rolls back after this timeout, old buttons can remain visible.
             self.logger.warning(
                 'Could not lock interaction %s',
                 interaction.id,

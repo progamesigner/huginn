@@ -6,6 +6,7 @@ from pydantic import SecretStr
 
 from app.contracts.channels import (
     ContentBlock,
+    MessageMutationTransientError,
     MessageMutationUnavailableError,
     MessageOptions,
 )
@@ -97,14 +98,14 @@ async def test_long_edit_is_refused_before_telegram(http: MockHTTP) -> None:
 
 
 @pytest.mark.parametrize('status', [429, 500])
-async def test_unclassified_errors_are_not_disguised_as_success(
+async def test_transient_errors_are_retryable(
     http: MockHTTP,
     status: int,
 ) -> None:
     http.post(f'{BASE}/deleteMessage').mock(
         return_value=httpx2.Response(status, json={'ok': False}),
     )
-    with pytest.raises(httpx2.HTTPStatusError):
+    with pytest.raises(MessageMutationTransientError):
         await TelegramNotifyRepository(http.manager()).delete(TOKEN, '123', '42')
 
 
@@ -143,7 +144,7 @@ async def test_mutations_retry_rate_limits(http: MockHTTP, method: str) -> None:
 
 
 @pytest.mark.parametrize('method', ['edit', 'delete', 'set_actions'])
-async def test_long_rate_limit_returns_unavailable_without_sleep(
+async def test_long_rate_limit_returns_transient_without_sleep(
     http: MockHTTP,
     method: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -173,7 +174,8 @@ async def test_long_rate_limit_returns_unavailable_without_sleep(
         else:
             await repository.set_actions(TOKEN, '123', '42', ())
 
-    with pytest.raises(MessageMutationUnavailableError, match='later retry'):
+    with pytest.raises(MessageMutationTransientError, match='later retry') as caught:
         await invoke()
+    assert caught.value.retry_after == 30
     sleep.assert_not_awaited()
     assert route.call_count == 1

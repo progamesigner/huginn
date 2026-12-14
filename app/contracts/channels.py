@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal
 from uuid import UUID
@@ -321,3 +322,9 @@ class ChannelError(Exception):
 
 class MessageMutationUnavailableError(Exception):
     pass
+
+
+@dataclass
+class MessageMutationTransientError(Exception):
+    message: str
+    retry_after: float = 1

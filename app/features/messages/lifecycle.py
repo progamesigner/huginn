@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import math
 from typing import Literal
 from uuid import UUID
 
@@ -12,6 +13,7 @@ from app.contracts.channels import (
     DECISION_DONE,
     ActionButton,
     ChannelNotifierContract,
+    MessageMutationTransientError,
     MessageMutationUnavailableError,
     MessageOptions,
 )
@@ -22,7 +24,12 @@ from app.features.interactions.exceptions import InteractionRefusedError
 from lib.observability import create_logger
 from lib.router import RequestValidationError
 
-from .exceptions import ForbiddenAgentError, ForbiddenTargetError, MessageNotFoundError
+from .exceptions import (
+    ForbiddenAgentError,
+    ForbiddenTargetError,
+    MessageMutationBusyError,
+    MessageNotFoundError,
+)
 from .push import _target
 from .push_store import PushStore
 from .schemas import (
@@ -116,6 +123,11 @@ class MessageLifecycle:
         except BaseException as error:
             if reserved and key is not None:
                 await asyncio.shield(self.store.forget(namespace, key))
+            if isinstance(error, MessageMutationTransientError):
+                raise MessageMutationBusyError(
+                    str(error),
+                    headers={'Retry-After': str(max(0, math.ceil(error.retry_after)))},
+                ) from error
             if isinstance(error, ValidationError):
                 raise RequestValidationError(
                     [
@@ -313,6 +325,8 @@ class MessageLifecycle:
                             interaction.id,
                             CancelInteractionRequest(),
                         )
+            except MessageMutationTransientError:
+                raise
             except Exception:
                 logger.warning(
                     'Could not close deleted card %s',

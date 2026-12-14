@@ -9,6 +9,7 @@ from app.contracts.channels import (
     ATTACHMENT_LIMITS,
     DECISION_DONE,
     ActionButton,
+    MessageMutationTransientError,
     MessageMutationUnavailableError,
     MessageOptions,
     ReplyArtifact,
@@ -485,12 +486,34 @@ class TelegramClient:
     ) -> bytes:
         async with self.http.connect(base_url) as client:
             for attempt in range(attempts):
-                if files is not None:
-                    response = await client.post(path, data=payload, files=files)
-                elif payload is not None:
-                    response = await client.post(path, json=payload)
-                else:
-                    response = await client.get(path)
+                try:
+                    if files is not None:
+                        response = await client.post(path, data=payload, files=files)
+                    elif payload is not None:
+                        response = await client.post(path, json=payload)
+                    else:
+                        response = await client.get(path)
+                except (httpx2.RequestError, TimeoutError) as error:
+                    if max_retry_delay is not None:
+                        raise MessageMutationTransientError(
+                            'Telegram mutation failed; retry later',
+                        ) from error
+                    raise
+                if max_retry_delay is not None and (
+                    response.status_code == 429 or response.status_code >= 500
+                ):
+                    delay = (
+                        response.json().get('parameters', {}).get('retry_after')
+                        if response.status_code == 429
+                        else None
+                    )
+                    if attempt + 1 == attempts or (
+                        delay is not None and float(delay) > max_retry_delay
+                    ):
+                        raise MessageMutationTransientError(
+                            'Telegram mutation requires a later retry',
+                            retry_after=float(delay) if delay is not None else 1,
+                        )
                 if (
                     response.status_code == 429 or response.status_code >= 500
                 ) and attempt + 1 < attempts:
@@ -502,8 +525,9 @@ class TelegramClient:
                         max_retry_delay is not None
                         and float(retry_after) > max_retry_delay
                     ):
-                        raise MessageMutationUnavailableError(
-                            'Telegram rate limit requires a later retry',
+                        raise MessageMutationTransientError(
+                            'Telegram mutation requires a later retry',
+                            retry_after=float(retry_after),
                         )
                     await asyncio.sleep(float(retry_after))
                     continue
