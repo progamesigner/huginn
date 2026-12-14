@@ -85,3 +85,12 @@ class InteractionAnchorServiceContract(ABC):
         identifier: UUID,
         external: str,
     ) -> None: ...
+
+    @abstractmethod
+    async def detach(
+        self,
+        session: AsyncSession,
+        identifier: UUID,
+        *,
+        preserve_reply: bool,
+    ) -> None: ...

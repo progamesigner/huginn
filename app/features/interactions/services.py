@@ -37,6 +37,7 @@ from .entities import (
 from .exceptions import InteractionNotFoundError, InteractionRefusedError
 from .repositories import CHANNEL, InteractionRepository
 
+_lock_deadline = asyncio.timeout
 _LOCK_TIMEOUT = 5
 # NOTE: longer than the chat lock wait plus a turn, so queued presses keep their own turn
 _RETRY_AFTER = timedelta(minutes=5)
@@ -274,10 +275,10 @@ class InteractionService(InteractionServiceContract):
             await notifier.edit(channel, chat, message, text, options)
             if previous is not None:
                 # Keep stale answers from changing a message after its actions were replaced.
-                await self.anchors.delivered(
+                await self.anchors.detach(
                     session,
                     previous,
-                    f'interaction:{previous}',
+                    preserve_reply=spec is None,
                 )
             if interaction is not None:
                 interaction = await repository.delivered(interaction.id, message)
@@ -641,7 +642,7 @@ class InteractionService(InteractionServiceContract):
             return
         try:
             async with (
-                asyncio.timeout(_LOCK_TIMEOUT),
+                _lock_deadline(_LOCK_TIMEOUT),
                 self.database().transaction() as session,
             ):
                 current = await InteractionRepository(

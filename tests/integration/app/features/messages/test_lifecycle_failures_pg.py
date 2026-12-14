@@ -37,6 +37,7 @@ FAILURES = [
     '429_long',
     '429_exhausted',
     '429_html',
+    '429_non_numeric',
     '502_html',
     '429_then_success',
     '500_then_success',
@@ -157,7 +158,13 @@ async def test_mutation_failure_receipts_and_same_key_retry(
                         '48h': "message can't be deleted after 48 hours",
                         'too_long': 'message is too long',
                     }.get(failure, 'refused'),
-                    'parameters': {'retry_after': 30 if failure == '429_long' else 0},
+                    'parameters': {
+                        'retry_after': 'abc'
+                        if failure == '429_non_numeric'
+                        else 30
+                        if failure == '429_long'
+                        else 0,
+                    },
                 },
             ),
         )
@@ -251,6 +258,7 @@ async def test_mutation_failure_receipts_and_same_key_retry(
                 '429_long',
                 '429_exhausted',
                 '429_html',
+                '429_non_numeric',
                 '502_html',
                 '500',
                 'network',

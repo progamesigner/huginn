@@ -1,4 +1,5 @@
 import asyncio
+import math
 from collections.abc import Mapping, Sequence
 from functools import partial
 
@@ -506,7 +507,9 @@ class TelegramClient:
                     except ValueError:
                         parameters = {}
                     if isinstance(parameters, dict):
-                        delay = parameters.get('retry_after')
+                        value = parameters.get('retry_after')
+                        if isinstance(value, (int, float)) and math.isfinite(value):
+                            delay = max(0, value)
                 if (
                     max_retry_delay is not None
                     and (response.status_code == 429 or response.status_code >= 500)

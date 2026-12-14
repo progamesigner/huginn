@@ -146,3 +146,35 @@ class InteractionAnchorService(InteractionAnchorServiceContract):
             )
             .values(external_message_id=external),
         )
+
+    @override
+    async def detach(
+        self,
+        session: AsyncSession,
+        identifier: UUID,
+        *,
+        preserve_reply: bool,
+    ) -> None:
+        anchor = await session.scalar(
+            select(ConversationAnchorRecord).where(
+                ConversationAnchorRecord.interaction_id == identifier,
+            ),
+        )
+        if anchor is None:
+            raise LookupError(f'interaction {identifier} has no anchor')
+        external = anchor.external_message_id
+        anchor.external_message_id = f'interaction:{identifier}'
+        await session.flush()
+        if preserve_reply:
+            session.add(
+                ConversationAnchorRecord(
+                    id=self.guid.generate(),
+                    conversation_id=anchor.conversation_id,
+                    external_message_id=external,
+                    kind='external_push',
+                    agent=anchor.agent,
+                    context=anchor.context,
+                    created_at=self.clock.now(),
+                ),
+            )
+            await session.flush()

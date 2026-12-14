@@ -5,13 +5,17 @@ from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import delete, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from app.contracts.auth import ApiClient, ApiMessageTarget
 from app.contracts.channels import ActionButton, MessageMutationUnavailableError
 from app.features.conversations.services import ConversationAnchorService
+from app.features.conversations.sources.sqlalchemy import (
+    ConversationAnchorRecord,
+    ConversationRecord,
+)
 from app.features.interactions.entities import Choice, Interaction, ResponseInput
 from app.features.interactions.exceptions import InteractionRefusedError
 from app.features.interactions.services import InteractionService
@@ -563,7 +567,7 @@ async def test_answer_keyboard_lock_releases_row_after_timeout(
         return timeout
 
     monkeypatch.setattr(
-        'app.features.interactions.services.asyncio.timeout',
+        'app.features.interactions.services._lock_deadline',
         capture_timeout,
     )
     setup[3].set_actions.side_effect = blocked
@@ -611,3 +615,157 @@ async def test_answer_keyboard_lock_releases_row_after_timeout(
     current = await setup[0].get(identifier)
     assert current.external_message_id is not None
     assert current.external_message_id.startswith('interaction:')
+
+
+@pytest.mark.parametrize('initial_decisions', [True, False], ids=['decision', 'plain'])
+async def test_card_anchor_invariants_across_operation_sequences(
+    lifecycle_setup: LifecycleSetup,
+    setup: Setup,
+    initial_decisions: bool,
+) -> None:
+    sender, lifecycle, store, client = lifecycle_setup
+    interactions, database, account, notifier, clock = setup
+    anchors = ConversationAnchorService(database, GUIDManager(), clock)
+    decisions = (ActionButton(kind='decision', label='Yes', value='yes'),)
+    receipt, _ = await sender.send(
+        PushMessageRequest(
+            text='PR 42',
+            agent='scout',
+            context={'pr': 42},
+            actions=decisions if initial_decisions else (),
+        ),
+        client,
+        None,
+    )
+    retired = list[Interaction]()
+    interaction_anchors = dict[UUID, UUID | None]()
+    assert client.messages is not None
+    channel, chat = client.messages.channel, client.messages.chat
+    async with store.owned(client.key, receipt.anchor_id) as owned:
+        assert owned is not None
+        message = owned.external_message_id
+
+    async def check() -> UUID | None:
+        async with store.owned(client.key, receipt.anchor_id) as owned:
+            assert owned is not None
+            assert owned.id == receipt.anchor_id
+            assert owned.external_message_id == message
+            current = owned.interaction_id
+            deleted = owned.deleted
+            identifiers = tuple(owned.interaction_ids)
+        async with database.session() as session:
+            live = tuple(
+                await session.scalars(
+                    select(ConversationAnchorRecord)
+                    .join(ConversationRecord)
+                    .where(
+                        ConversationRecord.channel == channel,
+                        ConversationRecord.chat_id == chat,
+                        ConversationAnchorRecord.external_message_id == message,
+                    ),
+                ),
+            )
+        assert len(live) == 1
+        routed = await anchors.lookup(channel, chat, message)
+        assert routed is not None
+        assert routed.agent == 'scout'
+        assert routed.context == {'pr': 42}
+        assert live[0].interaction_id == current
+        for identifier in identifiers:
+            item = await interactions.get(identifier)
+            if identifier in interaction_anchors:
+                assert item.anchor_id == interaction_anchors[identifier]
+            else:
+                assert item.anchor_id is not None
+                interaction_anchors[identifier] = item.anchor_id
+            if identifier == current:
+                assert item.external_message_id == message
+                if deleted:
+                    assert item.status != 'pending'
+        for stale in retired:
+            item = await interactions.get(stale.id)
+            assert item.status in {'cancelled', 'resolved', 'consumed'}
+            assert item.external_message_id == f'interaction:{item.id}'
+            with pytest.raises(InteractionRefusedError):
+                await interactions.resolve(
+                    item.id,
+                    account,
+                    ResponseInput(index=0),
+                    channel=channel,
+                    chat=chat,
+                    via='button',
+                )
+            calls = notifier.set_actions.call_count
+            await interactions.lock(stale, 'Stale answer')
+            assert notifier.set_actions.call_count == calls
+        return current
+
+    current = await check()
+    operations = (
+        *(() if initial_decisions else ('add',)),
+        'remove',
+        'text',
+        'add',
+        'cancel',
+        'text',
+        'swap',
+        'answer',
+        'lock',
+        'remove',
+        'add',
+        'swap',
+        'delete',
+        'delete',
+    )
+    for step, operation in enumerate(operations):
+        previous = await interactions.get(current) if current is not None else None
+        if operation in {'answer', 'lock', 'cancel'}:
+            assert previous is not None
+            if operation == 'answer':
+                answered = await interactions.resolve(
+                    previous.id,
+                    account,
+                    ResponseInput(index=0),
+                    channel=channel,
+                    chat=chat,
+                    via='button',
+                )
+                assert answered.status == 'resolved'
+            elif operation == 'lock':
+                await interactions.lock(previous, 'Closed')
+            else:
+                result = await lifecycle.mutate(
+                    previous.id,
+                    client,
+                    'cancel',
+                    CancelInteractionRequest(),
+                    None,
+                )
+                assert result.anchor_id == receipt.anchor_id
+                assert result.status == 'cancelled'
+        else:
+            body = (
+                EditMessageRequest(actions=())
+                if operation == 'remove'
+                else EditMessageRequest(actions=decisions)
+                if operation == 'add'
+                else EditMessageRequest(
+                    actions=(
+                        ActionButton(kind='decision', label=f'No {step}', value='no'),
+                    ),
+                )
+                if operation == 'swap'
+                else EditMessageRequest(text=f'PR 42 step {step}')
+            )
+            result = await lifecycle.mutate(
+                receipt.anchor_id,
+                client,
+                'delete' if operation == 'delete' else 'edit',
+                None if operation == 'delete' else body,
+                None,
+            )
+            assert result.anchor_id == receipt.anchor_id
+            assert result.status == ('deleted' if operation == 'delete' else 'updated')
+            if previous is not None and operation in {'remove', 'swap'}:
+                retired.append(previous)
+        current = await check()
