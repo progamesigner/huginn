@@ -577,7 +577,11 @@ class RunRepository:
                     AgentRunRecord.expires_at > now,
                 ),
             )
-            .order_by(AgentRunRecord.priority.desc(), AgentRunRecord.created_at)
+            .order_by(
+                AgentRunRecord.priority.desc(),
+                AgentRunRecord.created_at,
+                AgentRunRecord.id,
+            )
             .limit(1)
             .with_for_update(skip_locked=True),
         )

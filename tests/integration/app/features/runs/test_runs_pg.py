@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 import httpx2
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from app.contracts.runs import (
     ANCHOR,
@@ -32,7 +32,7 @@ from app.features.runs.entities import ADMIN, Run, RunDetail, RunScope, RunSpec
 from app.features.runs.exceptions import RunConflictError, RunNotFoundError
 from app.features.runs.locals import LocalRuns
 from app.features.runs.services import CANCEL, RunService
-from app.features.runs.sources.sqlalchemy import AgentRunSteerRecord
+from app.features.runs.sources.sqlalchemy import AgentRunRecord, AgentRunSteerRecord
 from app.features.runs.turns import TurnDelegate
 from app.features.tools.runs.config import RunsToolConfig
 from app.features.tools.runs.tool import RunsParams, build_runs
@@ -235,6 +235,35 @@ async def test_the_next_executor_may_claim_once_the_first_waits_a_window(
         assert claimed.status_code == 201
         assert claimed.json()['run']['id'] == str(run.id)
         assert claimed.json()['attempt']['executor'] == second
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_claims_break_creation_time_ties_by_id(database_url: str) -> None:
+    executor = _EXECUTORS[26]
+    clock = FakeClock(datetime.now(UTC))
+    async with _harness(database_url, clock=clock) as h:
+        first = await h.create(executor)
+        second = await h.create(executor)
+        urgent = await h.create(executor, priority=1)
+        assert first.created_at == second.created_at == urgent.created_at
+        assert first.id < second.id < urgent.id
+
+        # Move the oldest row behind its peers without changing its queue order.
+        async with h.database.transaction() as session:
+            await session.execute(
+                update(AgentRunRecord)
+                .where(AgentRunRecord.id == first.id)
+                .values(prompt='updated'),
+            )
+
+        for run in (urgent, first, second):
+            claimed = (await h.claim(executor)).json()
+            assert claimed['run']['id'] == str(run.id)
+            await h.report(
+                claimed['attempt']['id'],
+                claimed['token'],
+                status='succeeded',
+            )
 
 
 @pytest.mark.usefixtures('_migrated')
