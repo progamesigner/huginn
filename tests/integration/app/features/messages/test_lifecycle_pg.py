@@ -6,7 +6,8 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import delete
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.engine import URL
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from app.contracts.auth import ApiClient, ApiMessageTarget
 from app.contracts.channels import ActionButton, MessageMutationUnavailableError
@@ -61,6 +62,7 @@ async def lifecycle_setup(setup: Setup) -> AsyncGenerator[LifecycleSetup]:
     try:
         yield sender, MessageLifecycle(store, notifier, interactions), store, client
     finally:
+        await store.dispose()
         async with database.transaction() as session:
             await session.execute(
                 delete(OwnedMessageRecord).where(
@@ -443,10 +445,15 @@ async def test_concurrent_cards_cannot_exhaust_two_connection_pool(
     lifecycle_setup: LifecycleSetup,
     setup: Setup,
 ) -> None:
-    sender, lifecycle, _store, client = lifecycle_setup
-    receipts = [
-        await sender.send(PushMessageRequest(text='hello'), client, None)
-        for _ in range(4)
+    _sender, lifecycle, _store, client = lifecycle_setup
+    http = InteractionHTTP(setup[0], AsyncMock(), _store)
+    asked = [
+        await http.create(
+            CreateInteraction(kind='ask_user', prompt='Continue?'),
+            client,
+            None,
+        )
+        for _ in range(8)
     ]
     database = setup[1]
     await database.dispose()
@@ -459,26 +466,110 @@ async def test_concurrent_cards_cannot_exhaust_two_connection_pool(
     database.engines[None] = engine
     database.session_makers[None] = async_sessionmaker(engine, expire_on_commit=False)
 
-    async def slow_edit(*args: object) -> None:
+    async def slow_actions(*args: object) -> None:
         await asyncio.sleep(0.05)
 
-    setup[3].edit.side_effect = slow_edit
-    results = await asyncio.gather(
-        *[
-            lifecycle.mutate(
-                receipt.anchor_id,
-                client,
-                'edit',
-                EditMessageRequest(text='updated'),
-                'edit',
-            )
-            for receipt, _ in receipts
-        ],
-        return_exceptions=True,
+    setup[3].set_actions.side_effect = slow_actions
+    results = await asyncio.wait_for(
+        asyncio.gather(
+            *[
+                lifecycle.mutate(
+                    interaction.id,
+                    client,
+                    'cancel',
+                    CancelInteractionRequest(),
+                    'cancel',
+                )
+                for interaction, _ in asked
+            ],
+            return_exceptions=True,
+        ),
+        5,
     )
-    assert any(not isinstance(result, BaseException) for result in results)
+    assert all(not isinstance(result, BaseException) for result in results), results
     assert all(
-        not isinstance(result, BaseException)
-        or isinstance(result, IdempotencyInProgressError)
+        result.status == 'cancelled'
         for result in results
+        if not isinstance(result, BaseException)
     )
+    assert setup[3].set_actions.await_count == len(asked)
+
+
+async def test_ownership_pool_timeout_is_busy_and_recovers(
+    lifecycle_setup: LifecycleSetup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import AsyncExitStack
+
+    from app.features.messages.exceptions import MessageMutationBusyError
+
+    sender, lifecycle, store, client = lifecycle_setup
+    receipt, _ = await sender.send(PushMessageRequest(text='hello'), client, None)
+
+    def small_pool(url: str | URL, **kwargs: object) -> AsyncEngine:
+        return create_async_engine(
+            url,
+            pool_size=4,
+            max_overflow=0,
+            pool_timeout=0.05,
+        )
+
+    monkeypatch.setattr(
+        'app.features.messages.push_store.create_async_engine',
+        small_pool,
+    )
+    async with AsyncExitStack() as stack:
+        for _ in range(4):
+            await stack.enter_async_context(store.owned(client.key, uuid4()))
+        with pytest.raises(MessageMutationBusyError) as busy:
+            await lifecycle.mutate(receipt.anchor_id, client, 'delete', None, None)
+        assert busy.value.status == 503
+        assert busy.value.headers == {'Retry-After': '1'}
+    result = await lifecycle.mutate(receipt.anchor_id, client, 'delete', None, None)
+    assert result.status == 'deleted'
+
+
+async def test_answer_keyboard_lock_releases_row_after_timeout(
+    lifecycle_setup: LifecycleSetup,
+    setup: Setup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sender, lifecycle, store, client = lifecycle_setup
+    receipt, _ = await sender.send(
+        PushMessageRequest(
+            text='Choose',
+            actions=(ActionButton(label='Old', kind='decision', value='old'),),
+        ),
+        client,
+        None,
+    )
+    async with store.owned(client.key, receipt.anchor_id) as owned:
+        assert owned is not None
+        identifier = owned.interaction_id
+    assert identifier is not None
+    interaction = await setup[0].get(identifier)
+    started = asyncio.Event()
+
+    async def blocked(*args: object) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr('app.features.interactions.services._LOCK_TIMEOUT', 0.1)
+    setup[3].set_actions.side_effect = blocked
+    lock = asyncio.create_task(setup[0].lock(interaction, 'Closed'))
+    await asyncio.wait_for(started.wait(), 1)
+    result = await asyncio.wait_for(
+        lifecycle.mutate(
+            receipt.anchor_id,
+            client,
+            'edit',
+            EditMessageRequest(actions=()),
+            None,
+        ),
+        1,
+    )
+    await lock
+    assert result.status == 'updated'
+    current = await setup[0].get(identifier)
+    assert current.external_message_id is not None
+    assert current.external_message_id.startswith('interaction:')

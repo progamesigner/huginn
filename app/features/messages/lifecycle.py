@@ -19,6 +19,7 @@ from app.core.exceptions import InvalidRequestError
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.entities import Choice, Interaction, InteractionSpec
 from app.features.interactions.exceptions import InteractionRefusedError
+from lib.observability import create_logger
 from lib.router import RequestValidationError
 
 from .exceptions import ForbiddenAgentError, ForbiddenTargetError, MessageNotFoundError
@@ -31,6 +32,8 @@ from .schemas import (
     PushMessageRequest,
 )
 from .sources.sqlalchemy import OwnedMessageRecord
+
+logger = create_logger(__name__)
 
 
 class MessageLifecycle:
@@ -301,14 +304,21 @@ class MessageLifecycle:
                 record.external_message_id,
             )
         except MessageMutationUnavailableError as error:
-            if record.interaction_id is not None:
-                interaction = await self.current(record)
-                if interaction is not None and interaction.status == 'cancelled':
-                    await self.cancel(
-                        record,
-                        interaction.id,
-                        CancelInteractionRequest(),
-                    )
+            try:
+                if record.interaction_id is not None:
+                    interaction = await self.current(record)
+                    if interaction is not None and interaction.status == 'cancelled':
+                        await self.cancel(
+                            record,
+                            interaction.id,
+                            CancelInteractionRequest(),
+                        )
+            except Exception:
+                logger.warning(
+                    'Could not close deleted card %s',
+                    record.id,
+                    exc_info=True,
+                )
             return MutationResult(
                 anchor_id=record.id,
                 status='unavailable',

@@ -1,4 +1,3 @@
-import asyncio
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -8,14 +7,15 @@ from uuid import UUID
 from pydantic import JsonValue
 from sqlalchemy import any_, delete, select
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 
 from app.contracts.messages import PushRetentionContract
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.temporal import ClockContract
 
-from .exceptions import IdempotencyInProgressError
+from .exceptions import IdempotencyInProgressError, MessageMutationBusyError
 from .repositories import PushRepository
 from .schemas import MutationResult, PushedMessage
 from .sources.sqlalchemy import OwnedMessageRecord
@@ -27,6 +27,7 @@ class PushStore(PushRetentionContract):
     database: Callable[[], DatabaseContract]
     guid: GUIDContract
     clock: ClockContract
+    _owned_engine: AsyncEngine | None
 
     def __init__(
         self,
@@ -37,7 +38,7 @@ class PushStore(PushRetentionContract):
         self.database = database
         self.guid = guid
         self.clock = clock
-        self._mutation_lock = asyncio.Lock()
+        self._owned_engine = None
 
     async def reserve(
         self,
@@ -147,10 +148,26 @@ class PushStore(PushRetentionContract):
         *,
         interaction: bool = False,
     ) -> AsyncGenerator[OwnedMessageRecord | None]:
-        # Reserve pool capacity for the nested interaction transactions before taking a connection.
-        if self._mutation_lock.locked():
-            raise IdempotencyInProgressError('A message mutation is still pending')
-        async with self._mutation_lock, self.database().transaction() as session:
+        # Keep ownership locks out of the pool used by nested interaction transactions.
+        if self._owned_engine is None:
+            async with self.database().session() as source:
+                self._owned_engine = create_async_engine(
+                    source.get_bind().engine.url,
+                    pool_size=4,
+                    max_overflow=0,
+                    pool_timeout=10,
+                )
+        async with (
+            AsyncSession(self._owned_engine, expire_on_commit=False) as session,
+            session.begin(),
+        ):
+            try:
+                await session.connection()
+            except PoolTimeoutError as error:
+                raise MessageMutationBusyError(
+                    'Message mutation capacity is busy; retry later',
+                    headers={'Retry-After': '1'},
+                ) from error
             try:
                 record = await session.scalar(
                     select(OwnedMessageRecord)
@@ -171,3 +188,8 @@ class PushStore(PushRetentionContract):
                     ) from error
                 raise
             yield record
+
+    async def dispose(self) -> None:
+        if self._owned_engine is not None:
+            await self._owned_engine.dispose()
+            self._owned_engine = None

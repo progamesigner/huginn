@@ -123,6 +123,7 @@ class TelegramClient:
                 **_formatting(entities),
                 'reply_markup': markup or {'inline_keyboard': []},
             },
+            max_retry_delay=5,
         )
 
     async def delete_message(self, chat: str, message_id: str) -> None:
@@ -130,6 +131,7 @@ class TelegramClient:
             self.base_url,
             'deleteMessage',
             {'chat_id': chat, 'message_id': message_id},
+            max_retry_delay=5,
         )
 
     async def download_file(self, file_path: str) -> bytes:
@@ -416,6 +418,7 @@ class TelegramClient:
                 'message_id': message_id,
                 **({'reply_markup': markup} if markup is not None else {}),
             },
+            max_retry_delay=5,
         )
 
     async def answer_callback_query(
@@ -478,6 +481,7 @@ class TelegramClient:
         *,
         files: Multipart | None = None,
         attempts: int = MAX_ATTEMPTS,
+        max_retry_delay: float | None = None,
     ) -> bytes:
         async with self.http.connect(base_url) as client:
             for attempt in range(attempts):
@@ -494,6 +498,13 @@ class TelegramClient:
                     if response.status_code == 429:
                         parameters = response.json().get('parameters', {})
                         retry_after = parameters.get('retry_after', retry_after)
+                    if (
+                        max_retry_delay is not None
+                        and float(retry_after) > max_retry_delay
+                    ):
+                        raise MessageMutationUnavailableError(
+                            'Telegram rate limit requires a later retry',
+                        )
                     await asyncio.sleep(float(retry_after))
                     continue
                 return _checked(response, path).content

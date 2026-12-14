@@ -140,3 +140,40 @@ async def test_mutations_retry_rate_limits(http: MockHTTP, method: str) -> None:
     else:
         await repository.set_actions(TOKEN, '123', '42', ())
     assert route.call_count == 2
+
+
+@pytest.mark.parametrize('method', ['edit', 'delete', 'set_actions'])
+async def test_long_rate_limit_returns_unavailable_without_sleep(
+    http: MockHTTP,
+    method: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    sleep = AsyncMock()
+    monkeypatch.setattr('app.exts.telegram.clients.asyncio.sleep', sleep)
+    endpoint = {
+        'edit': 'editMessageText',
+        'delete': 'deleteMessage',
+        'set_actions': 'editMessageReplyMarkup',
+    }[method]
+    route = http.post(f'{BASE}/{endpoint}').mock(
+        return_value=httpx2.Response(
+            429,
+            json={'ok': False, 'parameters': {'retry_after': 30}},
+        ),
+    )
+    repository = TelegramNotifyRepository(http.manager())
+
+    async def invoke() -> None:
+        if method == 'edit':
+            await repository.edit(TOKEN, '123', '42', 'updated', MessageOptions())
+        elif method == 'delete':
+            await repository.delete(TOKEN, '123', '42')
+        else:
+            await repository.set_actions(TOKEN, '123', '42', ())
+
+    with pytest.raises(MessageMutationUnavailableError, match='later retry'):
+        await invoke()
+    sleep.assert_not_awaited()
+    assert route.call_count == 1

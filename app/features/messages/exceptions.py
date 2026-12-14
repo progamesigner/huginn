@@ -75,3 +75,8 @@ class IdempotencyInProgressError(AppError):
 class MessageNotFoundError(AppError):
     status = 404
     code = Code.MESSAGE_NOT_FOUND
+
+
+class MessageMutationBusyError(AppError):
+    status = 503
+    code = Code.MESSAGE_MUTATION_BUSY

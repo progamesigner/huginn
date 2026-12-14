@@ -420,3 +420,33 @@ async def test_failed_ownership_commit_releases_reservation() -> None:
         with pytest.raises(RuntimeError, match='commit failed'):
             await request(client, 'delete', key='retry')
         store.forget.assert_awaited_once()
+
+
+@pytest.mark.parametrize('failure', [RuntimeError('network'), TimeoutError('timeout')])
+async def test_delete_fallback_failure_keeps_unavailable(failure: Exception) -> None:
+    owned = record()
+    owned.interaction_id = INTERACTION
+    async with lifecycle_client(owned) as (client, notifier, _service, store):
+        notifier.delete.side_effect = MessageMutationUnavailableError('too old')
+        notifier.set_actions.side_effect = failure
+        response = await request(client, 'delete', key='delete')
+    assert response.status_code == 200
+    assert response.json()['status'] == 'unavailable'
+    assert response.json()['detail'] == 'too old'
+    assert owned.closed_label is None
+    assert not owned.deleted
+    store.finish.assert_awaited_once()
+
+
+async def test_mutation_busy_response_has_retry_after() -> None:
+    from app.features.messages.exceptions import MessageMutationBusyError
+
+    async with lifecycle_client(record()) as (client, _notifier, _service, store):
+        store.owned.side_effect = MessageMutationBusyError(
+            'busy',
+            headers={'Retry-After': '1'},
+        )
+        response = await request(client, 'delete')
+    assert response.status_code == 503
+    assert response.headers['Retry-After'] == '1'
+    assert response.json()['error'] == 'MESSAGE_MUTATION_BUSY'

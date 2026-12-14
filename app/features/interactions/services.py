@@ -37,6 +37,7 @@ from .entities import (
 from .exceptions import InteractionNotFoundError, InteractionRefusedError
 from .repositories import CHANNEL, InteractionRepository
 
+_LOCK_TIMEOUT = 5
 # NOTE: longer than the chat lock wait plus a turn, so queued presses keep their own turn
 _RETRY_AFTER = timedelta(minutes=5)
 # NOTE: past this an answer whose turn keeps failing stays resolved instead of looping
@@ -639,7 +640,10 @@ class InteractionService(InteractionServiceContract):
         if notifier is None or message is None or message.startswith('interaction:'):
             return
         try:
-            async with self.database().transaction() as session:
+            async with (
+                asyncio.timeout(_LOCK_TIMEOUT),
+                self.database().transaction() as session,
+            ):
                 current = await InteractionRepository(
                     session,
                     self.guid,
