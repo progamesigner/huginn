@@ -110,6 +110,7 @@ class InteractionHTTP:
                 receipt,
                 PushMessageRequest(
                     text=body.prompt,
+                    urgency=body.urgency,
                     channel=channel,
                     chat=chat,
                     agent=body.agent,
@@ -123,7 +124,8 @@ class InteractionHTTP:
                     )
                     + body.links,
                     context=body.context,
-                ).model_dump(mode='json'),
+                ).model_dump(mode='json')
+                | {'expires_in_s': body.expires_in_s},
                 interaction.id,
             )
             if key is not None:

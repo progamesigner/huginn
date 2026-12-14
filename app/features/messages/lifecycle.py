@@ -72,33 +72,48 @@ class MessageLifecycle:
         key: str | None,
     ) -> MutationResult:
         namespace = f'lifecycle:{operation}:{identifier}:{client.key}'
-        async with self.store.owned(
-            client.key,
-            identifier,
-            interaction=operation == 'cancel',
-        ) as owned:
-            record = self.authorize(owned, client)
-            if key is not None:
-                fingerprint = hashlib.sha256(
-                    json.dumps(
-                        body.model_dump(mode='json') if body else {},
-                        sort_keys=True,
-                        separators=(',', ':'),
-                    ).encode(),
-                ).hexdigest()
-                replay = await self.store.reserve_mutation(namespace, key, fingerprint)
-                if replay is not None:
-                    return replay
-            try:
+        reserved = False
+        try:
+            async with self.store.owned(
+                client.key,
+                identifier,
+                interaction=operation == 'cancel',
+            ) as owned:
+                record = self.authorize(owned, client)
+                if key is not None:
+                    fingerprint = hashlib.sha256(
+                        json.dumps(
+                            body.model_dump(mode='json') if body else {},
+                            sort_keys=True,
+                            separators=(',', ':'),
+                        ).encode(),
+                    ).hexdigest()
+                    replay = await self.store.reserve_mutation(
+                        namespace,
+                        key,
+                        fingerprint,
+                    )
+                    if replay is not None:
+                        return replay
+                    reserved = True
                 if operation == 'cancel' and isinstance(body, CancelInteractionRequest):
                     result = await self.cancel(record, identifier, body)
                 elif operation == 'edit' and isinstance(body, EditMessageRequest):
                     result = await self.edit(record, body)
                 else:
                     result = await self.delete(record)
-            except ValidationError as error:
                 if key is not None:
-                    await asyncio.shield(self.store.forget(namespace, key))
+                    await self.store.finish(
+                        namespace,
+                        key,
+                        result,
+                        session=async_object_session(record),
+                    )
+            return result
+        except BaseException as error:
+            if reserved and key is not None:
+                await asyncio.shield(self.store.forget(namespace, key))
+            if isinstance(error, ValidationError):
                 raise RequestValidationError(
                     [
                         {**item, 'loc': ('body', 'actions', *item['loc'])}
@@ -109,18 +124,7 @@ class MessageLifecycle:
                         )
                     ],
                 ) from error
-            except InvalidRequestError, InteractionRefusedError:
-                if key is not None:
-                    await asyncio.shield(self.store.forget(namespace, key))
-                raise
-            if key is not None:
-                await self.store.finish(
-                    namespace,
-                    key,
-                    result,
-                    session=async_object_session(record),
-                )
-            return result
+            raise
 
     async def cancel(
         self,
@@ -191,7 +195,11 @@ class MessageLifecycle:
     ) -> MutationResult:
         if record.deleted:
             raise InvalidRequestError('message has been deleted')
-        original = PushMessageRequest.model_validate(record.content)
+        content = record.content if isinstance(record.content, dict) else {}
+        expires_in_s = content.get('expires_in_s', 86400)
+        if not isinstance(expires_in_s, int):
+            expires_in_s = 86400
+        original = PushMessageRequest.model_validate(content)
         updated = PushMessageRequest.model_validate(
             {
                 **original.model_dump(),
@@ -205,7 +213,11 @@ class MessageLifecycle:
                 interaction_id=record.interaction_id,
             )
         interaction = await self.current(record)
-        options = MessageOptions(blocks=updated.blocks, actions=updated.actions)
+        options = MessageOptions(
+            blocks=updated.blocks,
+            actions=updated.actions,
+            urgency=updated.urgency,
+        )
         actions_changed = updated.actions != original.actions
         spec = None
         if actions_changed:
@@ -218,6 +230,8 @@ class MessageLifecycle:
                     if interaction and interaction.kind != 'propose_action'
                     else 'options',
                     prompt=updated.text,
+                    expires_in_s=expires_in_s,
+                    urgency=updated.urgency,
                     free_text=interaction.free_text if interaction else False,
                     account=interaction.account_id if interaction else None,
                     choices=tuple(
@@ -268,7 +282,7 @@ class MessageLifecycle:
                 detail=str(error),
                 interaction_id=record.interaction_id,
             )
-        record.content = updated.model_dump(mode='json')
+        record.content = content | updated.model_dump(mode='json')
         return MutationResult(
             anchor_id=record.id,
             status='updated',
@@ -287,6 +301,14 @@ class MessageLifecycle:
                 record.external_message_id,
             )
         except MessageMutationUnavailableError as error:
+            if record.interaction_id is not None:
+                interaction = await self.current(record)
+                if interaction is not None and interaction.status == 'cancelled':
+                    await self.cancel(
+                        record,
+                        interaction.id,
+                        CancelInteractionRequest(),
+                    )
             return MutationResult(
                 anchor_id=record.id,
                 status='unavailable',

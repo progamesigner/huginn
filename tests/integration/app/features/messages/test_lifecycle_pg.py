@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncGenerator
 from datetime import timedelta
 from unittest.mock import AsyncMock
@@ -5,11 +6,12 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import delete
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.contracts.auth import ApiClient, ApiMessageTarget
 from app.contracts.channels import ActionButton, MessageMutationUnavailableError
 from app.features.conversations.services import ConversationAnchorService
-from app.features.interactions.entities import ResponseInput
+from app.features.interactions.entities import Choice, Interaction, ResponseInput
 from app.features.interactions.exceptions import InteractionRefusedError
 from app.features.interactions.services import InteractionService
 from app.features.messages.exceptions import (
@@ -322,3 +324,161 @@ async def test_text_edit_updates_pending_prompt_and_rolls_back_on_refusal(
     )
     assert closed.status == 'updated'
     assert setup[3].edit.call_args.args[4].actions[0].label == 'Merged'
+
+
+async def test_ownership_expires_after_thirty_days(
+    lifecycle_setup: LifecycleSetup,
+    setup: Setup,
+) -> None:
+    sender, lifecycle, store, client = lifecycle_setup
+    receipt, _ = await sender.send(PushMessageRequest(text='hello'), client, None)
+    setup[4].advance(timedelta(days=30))
+    await store.sweep()
+    async with store.owned(client.key, receipt.anchor_id) as owned:
+        assert owned is not None
+    setup[4].advance(timedelta(seconds=1))
+    await store.sweep()
+    with pytest.raises(MessageNotFoundError):
+        await lifecycle.mutate(receipt.anchor_id, client, 'delete', None, None)
+
+
+async def test_replacement_preserves_expiry_and_urgency(
+    lifecycle_setup: LifecycleSetup,
+    setup: Setup,
+) -> None:
+    _sender, lifecycle, store, client = lifecycle_setup
+
+    http = InteractionHTTP(setup[0], AsyncMock(), store)
+    asked, _ = await http.create(
+        CreateInteraction(
+            kind='options',
+            prompt='Choose',
+            expires_in_s=600,
+            urgency='silent',
+            choices=(Choice(label='Old', value='old'),),
+        ),
+        client,
+        None,
+    )
+    assert asked.anchor_id is not None
+    setup[4].advance(timedelta(seconds=60))
+    result = await lifecycle.mutate(
+        asked.anchor_id,
+        client,
+        'edit',
+        EditMessageRequest(
+            actions=(ActionButton(label='New', kind='decision', value='new'),),
+        ),
+        None,
+    )
+    assert result.interaction_id is not None
+    replacement = await setup[0].get(result.interaction_id)
+    assert replacement.expires_at == setup[4].now() + timedelta(seconds=600)
+    assert setup[3].edit.call_args.args[4].urgency == 'silent'
+    async with store.owned(client.key, asked.anchor_id) as owned:
+        assert owned is not None
+        assert isinstance(owned.content, dict)
+        assert owned.content['expires_in_s'] == 600
+        assert owned.content['urgency'] == 'silent'
+
+
+async def test_delayed_answer_lock_cannot_overwrite_replacement(
+    lifecycle_setup: LifecycleSetup,
+    setup: Setup,
+) -> None:
+    sender, lifecycle, store, client = lifecycle_setup
+    receipt, _ = await sender.send(
+        PushMessageRequest(
+            text='Choose',
+            actions=(ActionButton(label='Old', kind='decision', value='old'),),
+        ),
+        client,
+        None,
+    )
+    async with store.owned(client.key, receipt.anchor_id) as owned:
+        assert owned is not None
+        old = owned.interaction_id
+    assert old is not None
+    service, _database, account, notifier, _clock = setup
+    started, proceed = asyncio.Event(), asyncio.Event()
+    original_lock = service.lock
+
+    async def delayed(interaction: Interaction, label: str) -> None:
+        started.set()
+        await proceed.wait()
+        await original_lock(interaction, label)
+
+    service.lock = delayed
+    answer = asyncio.create_task(
+        service.resolve(
+            old,
+            account,
+            ResponseInput(index=0),
+            channel='assistant',
+            chat=str(account),
+        ),
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        result = await lifecycle.mutate(
+            receipt.anchor_id,
+            client,
+            'edit',
+            EditMessageRequest(
+                actions=(ActionButton(label='New', kind='decision', value='new'),),
+            ),
+            None,
+        )
+        notifier.set_actions.reset_mock()
+    finally:
+        proceed.set()
+        await answer
+        service.lock = original_lock
+    notifier.set_actions.assert_not_awaited()
+    assert result.interaction_id is not None
+    assert (await service.get(result.interaction_id)).status == 'pending'
+
+
+async def test_concurrent_cards_cannot_exhaust_two_connection_pool(
+    lifecycle_setup: LifecycleSetup,
+    setup: Setup,
+) -> None:
+    sender, lifecycle, _store, client = lifecycle_setup
+    receipts = [
+        await sender.send(PushMessageRequest(text='hello'), client, None)
+        for _ in range(4)
+    ]
+    database = setup[1]
+    await database.dispose()
+    engine = create_async_engine(
+        database.urls[None],
+        pool_size=2,
+        max_overflow=0,
+        pool_timeout=0.3,
+    )
+    database.engines[None] = engine
+    database.session_makers[None] = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def slow_edit(*args: object) -> None:
+        await asyncio.sleep(0.05)
+
+    setup[3].edit.side_effect = slow_edit
+    results = await asyncio.gather(
+        *[
+            lifecycle.mutate(
+                receipt.anchor_id,
+                client,
+                'edit',
+                EditMessageRequest(text='updated'),
+                'edit',
+            )
+            for receipt, _ in receipts
+        ],
+        return_exceptions=True,
+    )
+    assert any(not isinstance(result, BaseException) for result in results)
+    assert all(
+        not isinstance(result, BaseException)
+        or isinstance(result, IdempotencyInProgressError)
+        for result in results
+    )

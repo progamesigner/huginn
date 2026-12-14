@@ -117,3 +117,26 @@ async def test_forbidden_message_has_clear_status(http: MockHTTP) -> None:
     )
     with pytest.raises(MessageMutationUnavailableError, match='missing access'):
         await TelegramNotifyRepository(http.manager()).delete(TOKEN, '123', '42')
+
+
+@pytest.mark.parametrize('method', ['edit', 'delete', 'set_actions'])
+async def test_mutations_retry_rate_limits(http: MockHTTP, method: str) -> None:
+    endpoint = {
+        'edit': 'editMessageText',
+        'delete': 'deleteMessage',
+        'set_actions': 'editMessageReplyMarkup',
+    }[method]
+    route = http.post(f'{BASE}/{endpoint}').mock(
+        responses=[
+            httpx2.Response(429, json={'ok': False, 'parameters': {'retry_after': 0}}),
+            httpx2.Response(200, json={'ok': True, 'result': True}),
+        ],
+    )
+    repository = TelegramNotifyRepository(http.manager())
+    if method == 'edit':
+        await repository.edit(TOKEN, '123', '42', 'updated', MessageOptions())
+    elif method == 'delete':
+        await repository.delete(TOKEN, '123', '42')
+    else:
+        await repository.set_actions(TOKEN, '123', '42', ())
+    assert route.call_count == 2

@@ -35,8 +35,11 @@ class OwnedMessageRecord(AppRecord):
     __tablename__ = 'message_owner'
     __table_args__ = (
         Index('ix_message_owner_interaction', 'interaction_id', unique=True),
+        Index('ix_message_owner_api_key', 'api_key'),
+        Index('ix_message_owner_created_at', 'created_at'),
     )
 
+    created_at: Mapped[Annotated[datetime, mapped_column(Timestamp())]]
     api_key: Mapped[str]
     channel: Mapped[str]
     chat: Mapped[str]

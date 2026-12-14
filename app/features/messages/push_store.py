@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -5,7 +6,7 @@ from typing import override
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import any_, select
+from sqlalchemy import any_, delete, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,6 +37,7 @@ class PushStore(PushRetentionContract):
         self.database = database
         self.guid = guid
         self.clock = clock
+        self._mutation_lock = asyncio.Lock()
 
     async def reserve(
         self,
@@ -106,6 +108,12 @@ class PushStore(PushRetentionContract):
     async def sweep(self) -> None:
         async with self.database().transaction() as session:
             await PushRepository(session).prune(self.clock.now() - RETENTION)
+            await session.execute(
+                delete(OwnedMessageRecord).where(
+                    OwnedMessageRecord.created_at
+                    < self.clock.now() - timedelta(days=30),
+                ),
+            )
 
     async def own(
         self,
@@ -118,6 +126,7 @@ class PushStore(PushRetentionContract):
             session.add(
                 OwnedMessageRecord(
                     id=receipt.anchor_id,
+                    created_at=self.clock.now(),
                     api_key=client,
                     channel=receipt.channel,
                     chat=receipt.chat,
@@ -138,7 +147,10 @@ class PushStore(PushRetentionContract):
         *,
         interaction: bool = False,
     ) -> AsyncGenerator[OwnedMessageRecord | None]:
-        async with self.database().transaction() as session:
+        # Reserve pool capacity for the nested interaction transactions before taking a connection.
+        if self._mutation_lock.locked():
+            raise IdempotencyInProgressError('A message mutation is still pending')
+        async with self._mutation_lock, self.database().transaction() as session:
             try:
                 record = await session.scalar(
                     select(OwnedMessageRecord)

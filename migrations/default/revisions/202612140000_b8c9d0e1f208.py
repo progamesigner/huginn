@@ -12,6 +12,7 @@ def upgrade() -> None:
     op.create_table(
         'message_owner',
         sa.Column('id', sa.UUID(), nullable=False),
+        sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
         sa.Column('api_key', sa.Text(), nullable=False),
         sa.Column('channel', sa.Text(), nullable=False),
         sa.Column('chat', sa.Text(), nullable=False),
@@ -31,6 +32,14 @@ def upgrade() -> None:
         unique=True,
         schema='public',
     )
+
+    for name in ('api_key', 'created_at'):
+        op.create_index(
+            f'ix_message_owner_{name}',
+            'message_owner',
+            [name],
+            schema='public',
+        )
 
 
 def downgrade() -> None:

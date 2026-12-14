@@ -247,6 +247,7 @@ class InteractionService(InteractionServiceContract):
         async with self.database().transaction() as session:
             repository = InteractionRepository(session, self.guid, self.anchors)
             if previous is not None:
+                await repository.get(previous, for_update=True)
                 await repository.cancel_one(previous, self.clock.now())
             interaction = None
             if spec is not None:
@@ -270,14 +271,14 @@ class InteractionService(InteractionServiceContract):
                 )
                 options = options.model_copy(update={'actions': actions})
             await notifier.edit(channel, chat, message, text, options)
+            if previous is not None:
+                # Keep stale answers from changing a message after its actions were replaced.
+                await self.anchors.delivered(
+                    session,
+                    previous,
+                    f'interaction:{previous}',
+                )
             if interaction is not None:
-                if previous is not None:
-                    # Each Telegram message has one live anchor; keep the old interaction addressable.
-                    await self.anchors.delivered(
-                        session,
-                        previous,
-                        f'interaction:{previous}',
-                    )
                 interaction = await repository.delivered(interaction.id, message)
         for item in cancelled:
             if item.id != previous:
@@ -638,15 +639,23 @@ class InteractionService(InteractionServiceContract):
         if notifier is None or message is None or message.startswith('interaction:'):
             return
         try:
-            await notifier.set_actions(
-                interaction.channel,
-                interaction.chat,
-                message,
-                (
-                    ActionButton(label=label, kind='decision', value=DECISION_DONE),
-                    *interaction.links,
-                ),
-            )
+            async with self.database().transaction() as session:
+                current = await InteractionRepository(
+                    session,
+                    self.guid,
+                    self.anchors,
+                ).get(interaction.id, for_update=True)
+                if current.external_message_id != message:
+                    return
+                await notifier.set_actions(
+                    interaction.channel,
+                    interaction.chat,
+                    message,
+                    (
+                        ActionButton(label=label, kind='decision', value=DECISION_DONE),
+                        *interaction.links,
+                    ),
+                )
         except Exception:
             self.logger.warning(
                 'Could not lock interaction %s',

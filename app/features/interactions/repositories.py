@@ -132,11 +132,12 @@ class InteractionRepository:
         )
         return None if identifier is None else await self.get(identifier)
 
-    async def get(self, identifier: UUID) -> Interaction:
+    async def get(self, identifier: UUID, *, for_update: bool = False) -> Interaction:
         record = await self.session.get(
             InteractionRecord,
             identifier,
             populate_existing=True,
+            with_for_update=for_update,
         )
         if record is None:
             raise InteractionNotFoundError('interaction not found')

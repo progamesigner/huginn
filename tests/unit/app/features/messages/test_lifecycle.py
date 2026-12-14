@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -19,6 +20,7 @@ from app.core.config.registry import HuginnConfig
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.messages.push_store import PushStore
 from app.features.messages.schemas import (
+    CancelInteractionRequest,
     EditMessageRequest,
     MutationResult,
     PushMessageRequest,
@@ -347,3 +349,74 @@ async def test_mutations_require_authentication(operation: str) -> None:
         response = await request(client, operation)
     assert response.status_code == 401
     store.owned.assert_not_called()
+
+
+@pytest.mark.parametrize('operation', ['edit', 'delete', 'cancel'])
+@pytest.mark.parametrize(
+    'failure',
+    [RuntimeError, TimeoutError, asyncio.CancelledError],
+)
+async def test_failed_mutations_release_reservation(
+    operation: str,
+    failure: type[BaseException],
+) -> None:
+    owned = record()
+    owned.interaction_id = INTERACTION
+    async with lifecycle_client(owned) as (client, notifier, service, store):
+        method = {
+            'edit': service.edit_message,
+            'delete': notifier.delete,
+            'cancel': notifier.set_actions,
+        }[operation]
+        method.side_effect = failure('temporary failure')
+        with pytest.raises(failure):
+            await request(client, operation, key='retry')
+        store.forget.assert_awaited_once()
+        store.finish.assert_not_awaited()
+        method.side_effect = None
+        response = await request(client, operation, key='retry')
+        assert response.status_code == 200
+
+
+async def test_refused_delete_locks_cancelled_buttons_and_keeps_links() -> None:
+    owned = record()
+    owned.interaction_id = INTERACTION
+    async with lifecycle_client(owned) as (client, notifier, service, _store):
+        link = ActionButton(label='Details', kind='link', value='https://example.com')
+        service.get.return_value = service.get.return_value.model_copy(
+            update={'links': (link,)},
+        )
+        service.cancel_one.side_effect = None
+        service.get.return_value = service.get.return_value.model_copy(
+            update={'status': 'cancelled'},
+        )
+        notifier.delete.side_effect = MessageMutationUnavailableError('too old')
+        response = await request(client, 'delete')
+    assert response.json()['status'] == 'unavailable'
+    assert notifier.set_actions.call_args.args[3] == (
+        ActionButton(
+            label=CancelInteractionRequest().label,
+            kind='decision',
+            value=DECISION_DONE,
+        ),
+        link,
+    )
+    assert owned.closed_label == CancelInteractionRequest().label
+
+
+async def test_failed_ownership_commit_releases_reservation() -> None:
+    owned = record()
+    async with lifecycle_client(owned) as (client, _notifier, _service, store):
+
+        @asynccontextmanager
+        async def failed_commit(
+            *args: object,
+            **kwargs: object,
+        ) -> AsyncGenerator[OwnedMessageRecord]:
+            yield owned
+            raise RuntimeError('commit failed')
+
+        store.owned.side_effect = failed_commit
+        with pytest.raises(RuntimeError, match='commit failed'):
+            await request(client, 'delete', key='retry')
+        store.forget.assert_awaited_once()

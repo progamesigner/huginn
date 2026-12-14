@@ -123,7 +123,6 @@ class TelegramClient:
                 **_formatting(entities),
                 'reply_markup': markup or {'inline_keyboard': []},
             },
-            attempts=1,
         )
 
     async def delete_message(self, chat: str, message_id: str) -> None:
@@ -131,7 +130,6 @@ class TelegramClient:
             self.base_url,
             'deleteMessage',
             {'chat_id': chat, 'message_id': message_id},
-            attempts=1,
         )
 
     async def download_file(self, file_path: str) -> bytes:
@@ -418,7 +416,6 @@ class TelegramClient:
                 'message_id': message_id,
                 **({'reply_markup': markup} if markup is not None else {}),
             },
-            attempts=1,
         )
 
     async def answer_callback_query(
