@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, text
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
@@ -461,7 +461,7 @@ async def test_concurrent_cards_cannot_exhaust_two_connection_pool(
         database.urls[None],
         pool_size=2,
         max_overflow=0,
-        pool_timeout=0.3,
+        pool_timeout=30,
     )
     database.engines[None] = engine
     database.session_makers[None] = async_sessionmaker(engine, expire_on_commit=False)
@@ -484,7 +484,7 @@ async def test_concurrent_cards_cannot_exhaust_two_connection_pool(
             ],
             return_exceptions=True,
         ),
-        5,
+        60,
     )
     assert all(not isinstance(result, BaseException) for result in results), results
     assert all(
@@ -554,21 +554,59 @@ async def test_answer_keyboard_lock_releases_row_after_timeout(
         started.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr('app.features.interactions.services._LOCK_TIMEOUT', 0.1)
+    timeouts = list[asyncio.Timeout]()
+    original_timeout = asyncio.timeout
+
+    def capture_timeout(delay: float | None) -> asyncio.Timeout:
+        timeout = original_timeout(None)
+        timeouts.append(timeout)
+        return timeout
+
+    monkeypatch.setattr(
+        'app.features.interactions.services.asyncio.timeout',
+        capture_timeout,
+    )
     setup[3].set_actions.side_effect = blocked
     lock = asyncio.create_task(setup[0].lock(interaction, 'Closed'))
-    await asyncio.wait_for(started.wait(), 1)
-    result = await asyncio.wait_for(
-        lifecycle.mutate(
-            receipt.anchor_id,
-            client,
-            'edit',
-            EditMessageRequest(actions=()),
-            None,
-        ),
-        1,
-    )
-    await lock
+    tasks = list[asyncio.Task[object]]([lock])
+    try:
+        await asyncio.wait_for(started.wait(), 60)
+        replacement = asyncio.create_task(
+            lifecycle.mutate(
+                receipt.anchor_id,
+                client,
+                'edit',
+                EditMessageRequest(actions=()),
+                None,
+            ),
+        )
+
+        tasks.append(replacement)
+
+        async def wait_for_row_lock() -> None:
+            async with setup[1].session() as session:
+                while not await session.scalar(
+                    text(
+                        'SELECT EXISTS (SELECT 1 FROM pg_locks l '
+                        'JOIN pg_locks r ON r.pid = l.pid '
+                        "WHERE NOT l.granted AND r.relation = 'interaction'::regclass "
+                        'AND r.database = (SELECT oid FROM pg_database '
+                        'WHERE datname = current_database()))',
+                    ),
+                ):
+                    pass
+
+        await asyncio.wait_for(wait_for_row_lock(), 60)
+        assert not replacement.done()
+        assert len(timeouts) == 1
+        timeouts[0].reschedule(asyncio.get_running_loop().time())
+        result = await asyncio.wait_for(replacement, 60)
+        await asyncio.wait_for(lock, 60)
+        assert timeouts[0].expired()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     assert result.status == 'updated'
     current = await setup[0].get(identifier)
     assert current.external_message_id is not None

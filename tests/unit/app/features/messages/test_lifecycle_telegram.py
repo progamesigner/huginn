@@ -98,12 +98,18 @@ async def test_long_edit_is_refused_before_telegram(http: MockHTTP) -> None:
 
 
 @pytest.mark.parametrize('status', [429, 500])
+@pytest.mark.parametrize('json_body', [True, False])
 async def test_transient_errors_are_retryable(
     http: MockHTTP,
     status: int,
+    json_body: bool,
 ) -> None:
     http.post(f'{BASE}/deleteMessage').mock(
-        return_value=httpx2.Response(status, json={'ok': False}),
+        return_value=(
+            httpx2.Response(status, json={'ok': False})
+            if json_body
+            else httpx2.Response(status, text='<html>Try later</html>')
+        ),
     )
     with pytest.raises(MessageMutationTransientError):
         await TelegramNotifyRepository(http.manager()).delete(TOKEN, '123', '42')

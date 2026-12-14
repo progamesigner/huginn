@@ -499,28 +499,30 @@ class TelegramClient:
                             'Telegram mutation failed; retry later',
                         ) from error
                     raise
-                if max_retry_delay is not None and (
-                    response.status_code == 429 or response.status_code >= 500
-                ):
-                    delay = (
-                        response.json().get('parameters', {}).get('retry_after')
-                        if response.status_code == 429
-                        else None
+                delay = None
+                if response.status_code == 429:
+                    try:
+                        parameters = response.json().get('parameters', {})
+                    except ValueError:
+                        parameters = {}
+                    if isinstance(parameters, dict):
+                        delay = parameters.get('retry_after')
+                if (
+                    max_retry_delay is not None
+                    and (response.status_code == 429 or response.status_code >= 500)
+                    and (
+                        attempt + 1 == attempts
+                        or (delay is not None and float(delay) > max_retry_delay)
                     )
-                    if attempt + 1 == attempts or (
-                        delay is not None and float(delay) > max_retry_delay
-                    ):
-                        raise MessageMutationTransientError(
-                            'Telegram mutation requires a later retry',
-                            retry_after=float(delay) if delay is not None else 1,
-                        )
+                ):
+                    raise MessageMutationTransientError(
+                        'Telegram mutation requires a later retry',
+                        retry_after=float(delay) if delay is not None else 1,
+                    )
                 if (
                     response.status_code == 429 or response.status_code >= 500
                 ) and attempt + 1 < attempts:
-                    retry_after = 2**attempt
-                    if response.status_code == 429:
-                        parameters = response.json().get('parameters', {})
-                        retry_after = parameters.get('retry_after', retry_after)
+                    retry_after = 2**attempt if delay is None else delay
                     if (
                         max_retry_delay is not None
                         and float(retry_after) > max_retry_delay

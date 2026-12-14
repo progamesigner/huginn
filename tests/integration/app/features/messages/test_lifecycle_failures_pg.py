@@ -10,6 +10,7 @@ from app.contracts.channels import ActionButton, ChannelNotifierContract, Messag
 from app.core.config.registry import HuginnConfig
 from app.features.auth.config import API_KEYS, ApiKeyMessagesConfig
 from app.features.channels.telegram.repositories import TelegramNotifyRepository
+from app.features.conversations.sources.sqlalchemy import ConversationAnchorRecord
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.messages.push_store import PushStore
 from app.features.messages.schemas import PushMessageRequest
@@ -35,6 +36,10 @@ FAILURES = [
     'too_long',
     '429_long',
     '429_exhausted',
+    '429_html',
+    '502_html',
+    '429_then_success',
+    '500_then_success',
     '500',
     'network',
     'timeout',
@@ -43,7 +48,17 @@ FAILURES = [
 
 @pytest.mark.parametrize(
     'operation',
-    ['cancel', 'edit', 'edit_interaction', 'delete', 'replace', 'fallback', 'lock'],
+    [
+        'cancel',
+        'edit',
+        'edit_interaction',
+        'delete',
+        'replace',
+        'replace_remove',
+        'replace_add',
+        'fallback',
+        'lock',
+    ],
 )
 @pytest.mark.parametrize('failure', FAILURES)
 async def test_mutation_failure_receipts_and_same_key_retry(
@@ -61,7 +76,7 @@ async def test_mutation_failure_receipts_and_same_key_retry(
     receipt, _ = await sender.send(
         PushMessageRequest(
             text='hello',
-            actions=decisions if operation != 'edit' else (),
+            actions=decisions if operation not in {'edit', 'replace_add'} else (),
         ),
         principal,
         None,
@@ -105,6 +120,23 @@ async def test_mutation_failure_receipts_and_same_key_retry(
             error=httpx2.ConnectError('offline')
             if failure == 'network'
             else httpx2.ReadTimeout('timeout'),
+        )
+    elif failure.endswith('_html'):
+        route.mock(
+            return_value=httpx2.Response(
+                429 if failure == '429_html' else 502,
+                text='<html>Try later</html>',
+            ),
+        )
+    elif failure.endswith('_then_success'):
+        route.mock(
+            responses=[
+                httpx2.Response(
+                    429 if failure == '429_then_success' else 500,
+                    json={'ok': False, 'parameters': {'retry_after': 0}},
+                ),
+                httpx2.Response(200, json={'ok': True, 'result': True}),
+            ],
         )
     else:
         status = (
@@ -173,8 +205,10 @@ async def test_mutation_failure_receipts_and_same_key_retry(
         else f'/v1/messages/{identifier}'
     )
     body = dict[str, JsonValue]({'text': 'updated'} if method == 'patch' else {})
-    if operation == 'replace':
+    if operation in {'replace', 'replace_add'}:
         body['actions'] = [{'label': 'No', 'kind': 'decision', 'value': 'no'}]
+    elif operation == 'replace_remove':
+        body['actions'] = []
     application = build()
     assert principal.messages is not None
     key = api_key().model_copy(
@@ -216,6 +250,8 @@ async def test_mutation_failure_receipts_and_same_key_retry(
             transient = failure in {
                 '429_long',
                 '429_exhausted',
+                '429_html',
+                '502_html',
                 '500',
                 'network',
                 'timeout',
@@ -231,6 +267,17 @@ async def test_mutation_failure_receipts_and_same_key_retry(
                     if failure == '429_exhausted'
                     else '1'
                 )
+            elif failure.endswith('_then_success'):
+                assert response.json()['status'] == (
+                    'cancelled'
+                    if operation == 'cancel'
+                    else 'unavailable'
+                    if operation == 'fallback'
+                    else 'deleted'
+                    if operation == 'delete'
+                    else 'updated'
+                )
+                assert route.call_count == 2
             else:
                 assert response.json()['status'] == 'unavailable'
             operation_name = (
@@ -260,3 +307,37 @@ async def test_mutation_failure_receipts_and_same_key_retry(
             assert route.call_count == calls + int(transient)
             if not transient:
                 assert retried.json() == response.json()
+
+            if operation in {'replace_remove', 'replace_add'} and (
+                transient or failure.endswith('_then_success')
+            ):
+                async with store.owned(principal.key, receipt.anchor_id) as owned:
+                    assert owned is not None
+                    if operation == 'replace_remove':
+                        assert owned.interaction_id is None
+                    else:
+                        assert interaction_id is None
+                        assert owned.interaction_id is not None
+                        current = await interactions.get(owned.interaction_id)
+                        assert current.status == 'pending'
+                        assert (
+                            current.external_message_id == receipt.external_message_id
+                        )
+                if operation == 'replace_add':
+                    async with database.session() as session:
+                        original = await session.get(
+                            ConversationAnchorRecord,
+                            receipt.anchor_id,
+                        )
+                        assert original is not None
+                        assert (
+                            original.external_message_id == f'push:{receipt.anchor_id}'
+                        )
+                        assert original.interaction_id is None
+                if operation == 'replace_remove':
+                    assert interaction_id is not None
+                    previous = await interactions.get(interaction_id)
+                    assert previous.status == 'cancelled'
+                    assert (
+                        previous.external_message_id == f'interaction:{interaction_id}'
+                    )

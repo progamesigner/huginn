@@ -3,7 +3,7 @@ from typing import override
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import select, update
+from sqlalchemy import String, cast, literal, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -121,6 +121,24 @@ class InteractionAnchorService(InteractionAnchorServiceContract):
         identifier: UUID,
         external: str,
     ) -> None:
+        conversation = select(ConversationAnchorRecord.conversation_id).where(
+            ConversationAnchorRecord.interaction_id == identifier,
+        )
+        await session.execute(
+            update(ConversationAnchorRecord)
+            .where(
+                ConversationAnchorRecord.conversation_id
+                == conversation.scalar_subquery(),
+                ConversationAnchorRecord.external_message_id == external,
+                ConversationAnchorRecord.kind == 'external_push',
+                ConversationAnchorRecord.interaction_id.is_(None),
+            )
+            .values(
+                external_message_id=literal('push:').concat(
+                    cast(ConversationAnchorRecord.id, String()),
+                ),
+            ),
+        )
         await session.execute(
             update(ConversationAnchorRecord)
             .where(
