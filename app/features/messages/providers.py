@@ -9,7 +9,7 @@ from app.core.providers.guid import GUIDProvider
 from app.core.providers.redis import RedisProvider
 from app.core.providers.router import RouterProvider
 from app.core.providers.temporal import ClockProvider
-from app.features.agents.contracts import TurnServiceContract
+from app.features.agents.contracts import TranscriptServiceContract, TurnServiceContract
 from app.features.agents.providers import TurnProvider
 from app.features.auth.providers import AuthProvider
 from app.features.blobs.config import BLOBS
@@ -108,6 +108,8 @@ class MessageProvider(ProviderContract):
                 c.resolve(PushStore),
                 c.resolve(InteractionServiceContract),
                 c.resolve(HuginnConfig),
+                transcripts=lambda: c.resolve(TranscriptServiceContract),
+                logger=c.resolve(Logger),
             ),
             shared=True,
         )
@@ -118,6 +120,8 @@ class MessageProvider(ProviderContract):
                 c.resolve(IdentityResolutionServiceContract),
                 c.resolve(PushStore),
                 c.resolve(HuginnConfig),
+                transcripts=lambda: c.resolve(TranscriptServiceContract),
+                logger=c.resolve(Logger),
             ),
             shared=True,
         )

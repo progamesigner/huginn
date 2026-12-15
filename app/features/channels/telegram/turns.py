@@ -559,11 +559,11 @@ class TelegramTurnProcessor:
                 if anchor is not None:
                     if anchor.agent is not None and not answered_interaction:
                         routed_agent = anchor.agent
+                    if message.reply_text:
+                        body = f'[Replied message: {message.reply_text}]\n{body}'
                     if anchor.context:
                         serialized = json.dumps(anchor.context, ensure_ascii=False)
                         body = f'[Replied anchor ({anchor.kind}): {serialized}]\n{body}'
-                    elif message.reply_text:
-                        body = f'[Replied message: {message.reply_text}]\n{body}'
                 elif message.reply_text:
                     body = f'[Replied message: {message.reply_text}]\n{body}'
             prompts.append(

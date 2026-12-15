@@ -9,6 +9,7 @@ from fastapi import FastAPI
 
 from app.contracts.channels import ChannelNotifierContract, SentMessage
 from app.core.config.registry import HuginnConfig
+from app.features.agents.contracts import TranscriptServiceContract
 from app.features.auth.config import ApiKeyConfig
 from app.features.conversations.contracts import ConversationAnchorServiceContract
 from app.features.messages.push_store import PushStore
@@ -35,6 +36,10 @@ async def push_client(
         application.use(HuginnConfig, make_config(key)),
         application.use(ChannelNotifierContract, notifier),
         application.use(ConversationAnchorServiceContract, anchors),
+        application.use(
+            TranscriptServiceContract,
+            AsyncMock(spec=TranscriptServiceContract),
+        ),
     ):
         app = application.resolve(RouterContract).app
         assert isinstance(app, FastAPI)

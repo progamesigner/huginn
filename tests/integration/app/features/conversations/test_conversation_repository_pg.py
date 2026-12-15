@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.features.conversations.entities import Part
+from app.features.conversations.entities import PUSHED_AGENT, Part
 from app.features.conversations.repositories import ConversationRepository
 from lib.guid import GUIDManager
 from lib.temporal import ClockManager
@@ -161,6 +161,24 @@ async def test_latest_agent_reads_the_newest_turn(session: AsyncSession) -> None
     await repository.append_turn(
         conversation,
         'sage',
+        [Part(role='assistant', kind='text')],
+    )
+
+    assert await repository.latest_agent(conversation) == 'sage'
+
+
+async def test_latest_agent_skips_pushed_turns(session: AsyncSession) -> None:
+    repository = _repository(session)
+    conversation = await repository.get_or_create('telegram', 'pushed')
+
+    await repository.append_turn(
+        conversation,
+        'sage',
+        [Part(role='assistant', kind='text')],
+    )
+    await repository.append_turn(
+        conversation,
+        PUSHED_AGENT,
         [Part(role='assistant', kind='text')],
     )
 

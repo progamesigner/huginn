@@ -7,6 +7,9 @@ from pydantic import Field, JsonValue
 
 from app.core.schema import AppEntity, AppValue
 
+# NOTE: turns recorded for pushed messages and card answers, never a configured agent
+PUSHED_AGENT = 'push'
+
 
 class Conversation(AppEntity):
     id: Annotated[UUID, Field()]

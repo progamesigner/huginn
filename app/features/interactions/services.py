@@ -16,8 +16,10 @@ from app.contracts.channels import (
 )
 from app.contracts.runs import RunOrigin, ScheduledTurnContract
 from app.core.exceptions import InvalidRequestError
-from app.features.agents.entities import SelectionPolicy
+from app.features.agents.contracts import TranscriptServiceContract
+from app.features.agents.entities import SelectionPolicy, TurnPrompt
 from app.features.conversations.contracts import InteractionAnchorServiceContract
+from app.features.conversations.entities import PUSHED_AGENT
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from lib.database import DatabaseContract
 from lib.decision import DecisionContract
@@ -61,7 +63,9 @@ class InteractionService(InteractionServiceContract):
         identities: Callable[[], IdentityResolutionServiceContract | None] = lambda: (
             None
         ),
+        transcripts: Callable[[], TranscriptServiceContract | None] = lambda: None,
     ) -> None:
+        self.transcripts = transcripts
         self.identities = identities
         self.decisions = decisions
         self.anchors = anchors
@@ -410,7 +414,30 @@ class InteractionService(InteractionServiceContract):
             else answer.text or ''
         )
         await self.lock(resolved, f'✓ {label}')
+        await self._remember(resolved, account)
         return resolved
+
+    async def _remember(self, interaction: Interaction, account: UUID) -> None:
+        # NOTE: agent, chat-turn and run answers already reach a turn of their own
+        if (
+            interaction.agent is not None
+            or interaction.chat_turn
+            or interaction.agent_run_id is not None
+            or interaction.kind == 'propose_action'
+            or (transcripts := self.transcripts()) is None
+        ):
+            return
+        prompt = TurnPrompt(text=interaction.answer_text(), actor=f'user:{account}')
+        try:
+            await transcripts.record(
+                interaction.channel,
+                interaction.chat,
+                PUSHED_AGENT,
+                (prompt,),
+                '',
+            )
+        except Exception:
+            self.logger.warning('Could not record an interaction answer', exc_info=True)
 
     @staticmethod
     def check_target(interaction: Interaction, channel: str, chat: str) -> None:

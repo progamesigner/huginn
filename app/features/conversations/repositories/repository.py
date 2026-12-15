@@ -8,7 +8,12 @@ from sqlalchemy import or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.features.conversations.entities import Conversation, Part, Turn
+from app.features.conversations.entities import (
+    PUSHED_AGENT,
+    Conversation,
+    Part,
+    Turn,
+)
 from app.features.conversations.exceptions import NoTurnsToCompactError
 from app.features.conversations.sources.sqlalchemy import (
     ConversationRecord,
@@ -134,7 +139,10 @@ class ConversationRepository:
     async def latest_agent(self, conversation: Conversation) -> str | None:
         query = (
             select(TurnRecord.agent)
-            .where(TurnRecord.conversation_id == conversation.id)
+            .where(
+                TurnRecord.conversation_id == conversation.id,
+                TurnRecord.agent != PUSHED_AGENT,
+            )
             .order_by(TurnRecord.id.desc())
             .limit(1)
         )

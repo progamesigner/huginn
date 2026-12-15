@@ -178,3 +178,29 @@ async def test_other_messages_wait_their_turn() -> None:
     )
     assert runs.cancelled == runs.steered == []
     assert gateway.replies == []
+
+
+async def test_a_reply_to_a_pushed_card_carries_its_text_and_context() -> None:
+    gateway = FakeGateway()
+    processor = _processor(gateway, None)
+    anchors = Anchors(
+        {
+            'd1': ConversationAnchor(
+                id=_RUN,
+                kind='external_push',
+                context={'job': 'journal'},
+            ),
+        },
+    )
+    processor.anchors = lambda: anchors
+    replied = _reply('d1', '你覺得該怎麼處理').model_copy(
+        update={'reply_text': '今晚的日記'},
+    )
+
+    request = await processor._request(channel(), gateway, (replied,))
+
+    assert request.prompts[0].text == (
+        '[Replied anchor (external_push): {"job": "journal"}]\n'
+        '[Replied message: 今晚的日記]\n'
+        '你覺得該怎麼處理'
+    )

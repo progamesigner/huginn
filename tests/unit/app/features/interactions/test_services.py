@@ -43,6 +43,7 @@ from tests.unit.app.features.interactions.test_tools import interaction
 def service(
     notifier: AsyncMock | None = None,
     turns: AsyncMock | None = None,
+    transcripts: AsyncMock | None = None,
 ) -> InteractionService:
     return InteractionService(
         lambda: MagicMock(spec=DatabaseContract),
@@ -52,6 +53,7 @@ def service(
         turns=lambda: turns,
         anchors=AsyncMock(spec=InteractionAnchorServiceContract),
         logger=make_logger(),
+        transcripts=lambda: transcripts,
     )
 
 
@@ -337,3 +339,68 @@ async def test_api_answer_for_an_unavailable_agent_is_refused_before_recording(
             chat='42',
         )
     recorded.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ('update', 'recorded'),
+    [
+        ({'agent': None}, True),
+        ({'agent': 'scout'}, False),
+        ({'agent': None, 'chat_turn': True}, False),
+        ({'agent': None, 'agent_run_id': uuid4()}, False),
+    ],
+)
+async def test_an_agentless_card_answer_joins_the_conversation_history(
+    monkeypatch: pytest.MonkeyPatch,
+    update: dict[str, object],
+    recorded: bool,
+) -> None:
+    from app.features.agents.contracts import TranscriptServiceContract
+    from app.features.agents.entities import TurnPrompt
+    from app.features.conversations.entities import PUSHED_AGENT
+    from app.features.interactions.entities import InteractionResponse, ResponseInput
+
+    turns = AsyncMock(spec=ScheduledTurnContract)
+    turns.accepts = lambda _: True
+    transcripts = AsyncMock(spec=TranscriptServiceContract)
+    instance = service(turns=turns, transcripts=transcripts)
+    card = interaction().model_copy(update={'prompt': '今晚的日記', **update})
+    account = uuid4()
+    monkeypatch.setattr(instance, '_get', AsyncMock(return_value=card))
+    answered = card.model_copy(
+        update={
+            'status': 'resolved',
+            'response': InteractionResponse(text='有點低', via='text'),
+        },
+    )
+    monkeypatch.setattr(
+        InteractionRepository,
+        'resolve',
+        AsyncMock(return_value=answered),
+    )
+    monkeypatch.setattr(instance, 'lock', AsyncMock())
+
+    await instance.resolve(
+        card.id,
+        account,
+        ResponseInput(text='有點低'),
+        channel='primary',
+        chat='42',
+        via='text',
+    )
+
+    if recorded:
+        transcripts.record.assert_awaited_once_with(
+            'primary',
+            '42',
+            PUSHED_AGENT,
+            (
+                TurnPrompt(
+                    text='[Answer to "今晚的日記": 有點低]',
+                    actor=f'user:{account}',
+                ),
+            ),
+            '',
+        )
+    else:
+        transcripts.record.assert_not_awaited()

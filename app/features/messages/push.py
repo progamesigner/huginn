@@ -1,8 +1,9 @@
 import asyncio
 import hashlib
 import json
+from collections.abc import Callable, Mapping
 
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
 from app.contracts.auth import ApiClient
 from app.contracts.channels import (
@@ -11,12 +12,15 @@ from app.contracts.channels import (
     MessageOptions,
 )
 from app.core.config.registry import HuginnConfig
+from app.features.agents.contracts import TranscriptServiceContract
 from app.features.channels.config import CHANNELS
 from app.features.channels.exceptions import ChannelError
 from app.features.conversations.contracts import ConversationAnchorServiceContract
+from app.features.conversations.entities import PUSHED_AGENT
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.entities import Choice, Interaction, InteractionSpec
 from lib.guid import GUIDContract
+from lib.observability import Logger
 from lib.router import RequestValidationError
 
 from .exceptions import ForbiddenAgentError, ForbiddenTargetError
@@ -45,6 +49,30 @@ def _target(body: PushMessageRequest, client: ApiClient) -> tuple[str, str]:
     if body.channel is None or body.chat is None:
         raise RuntimeError('push target was not resolved')
     return body.channel, body.chat
+
+
+async def remember_push(
+    transcripts: Callable[[], TranscriptServiceContract | None],
+    logger: Logger | None,
+    channel: str,
+    chat: str,
+    source: str,
+    agent: str | None,
+    text: str,
+    context: Mapping[str, JsonValue],
+    *,
+    sensitive: bool = False,
+) -> None:
+    job = context.get('job')
+    label = f'{source} · job={job}' if isinstance(job, str) else source
+    note = f'[Pushed by {label}]' if sensitive else f'[Pushed by {label}]\n{text}'
+    try:
+        if (store := transcripts()) is not None:
+            await store.record(channel, chat, agent or PUSHED_AGENT, (), note)
+    except Exception:
+        # NOTE: the message is already out; failing here would make a retry resend it
+        if logger is not None:
+            logger.warning('Could not record a pushed message', exc_info=True)
 
 
 async def _require_delivery(
@@ -78,7 +106,12 @@ class PushMessages:
         store: PushStore,
         interactions: InteractionServiceContract | None = None,
         config: HuginnConfig | None = None,
+        *,
+        transcripts: Callable[[], TranscriptServiceContract | None] = lambda: None,
+        logger: Logger | None = None,
     ) -> None:
+        self.transcripts = transcripts
+        self.logger = logger
         self.config = config
         self.interactions = interactions
         self.notifier = notifier
@@ -196,6 +229,17 @@ class PushMessages:
                     chat=chat,
                     external_message_id=external_id,
                 )
+            await remember_push(
+                self.transcripts,
+                self.logger,
+                channel,
+                chat,
+                client.key,
+                body.agent,
+                body.text,
+                body.context,
+                sensitive=body.sensitive,
+            )
             await self.store.own(
                 client.key,
                 receipt,

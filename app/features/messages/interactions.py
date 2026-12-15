@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+from collections.abc import Callable
 from typing import Annotated
 from uuid import UUID
 
@@ -11,6 +12,7 @@ from app.contracts.channels import ActionButton, ChannelError, MessageNotSentErr
 from app.contracts.runs import RunOrigin
 from app.core.config.registry import HuginnConfig
 from app.core.exceptions import InvalidRequestError
+from app.features.agents.contracts import TranscriptServiceContract
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import LinkedPrincipal
 from app.features.interactions.contracts import InteractionServiceContract
@@ -21,9 +23,10 @@ from app.features.interactions.entities import (
     ResponseInput,
 )
 from app.features.messages.identity import asserted
-from app.features.messages.push import _require_delivery, _target
+from app.features.messages.push import _require_delivery, _target, remember_push
 from app.features.messages.push_store import PushStore
 from app.features.messages.schemas import PushedMessage, PushMessageRequest
+from lib.observability import Logger
 from lib.router import RequestValidationError
 
 
@@ -40,7 +43,12 @@ class InteractionHTTP:
         identities: IdentityResolutionServiceContract,
         store: PushStore,
         config: HuginnConfig | None = None,
+        *,
+        transcripts: Callable[[], TranscriptServiceContract | None] = lambda: None,
+        logger: Logger | None = None,
     ) -> None:
+        self.transcripts = transcripts
+        self.logger = logger
         self.config = config
         self.service = service
         self.identities = identities
@@ -104,6 +112,16 @@ class InteractionHTTP:
                 channel=channel,
                 chat=chat,
                 external_message_id=interaction.external_message_id or '',
+            )
+            await remember_push(
+                self.transcripts,
+                self.logger,
+                channel,
+                chat,
+                client.key,
+                body.agent,
+                body.prompt,
+                body.context,
             )
             await self.store.own(
                 client.key,
