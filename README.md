@@ -28,6 +28,7 @@ Configuration and secrets, including agent names and instructions, never live in
 - [Identity administration](#identity-administration)
 - [Development](#development)
 - [Architecture](#architecture)
+- [License](#license)
 
 ## Requirements
 
@@ -1072,3 +1073,7 @@ Errors follow four rules.
    - Request validation failures add `details` naming where and what was wrong, never the input that arrived. Nothing else carries details.
 
 Until `ty` narrows a generic class inside `match`, test `isinstance(result, Err)` or `isinstance(result, Ok)` first and read the other case on the fall-through, where the type arguments survive.
+
+## License
+
+Released under the [MIT License](LICENSE).
