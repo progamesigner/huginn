@@ -1076,4 +1076,6 @@ Until `ty` narrows a generic class inside `match`, test `isinstance(result, Err)
 
 ## License
 
-Released under the [MIT License](LICENSE).
+The source code and documentation for Huginn are licensed under the [Apache License 2.0](LICENSE). Third-party materials retain their own licenses.
+
+Copyright (c) 2026 Yang Sheng Han
