@@ -3,8 +3,8 @@ from datetime import datetime
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import or_, select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import or_, select, type_coerce
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.features.conversations.entities import ConversationAnchor
@@ -130,7 +130,10 @@ class AnchorRepository:
                 ConversationRecord.channel == channel,
                 ConversationRecord.chat_id == chat,
                 ConversationAnchorRecord.kind == kind,
-                ConversationAnchorRecord.context.contains(dict(context)),
+                # NOTE: Json has no containment operator; the column is jsonb, so use @>
+                type_coerce(ConversationAnchorRecord.context, JSONB).contains(
+                    dict(context),
+                ),
             ),
         )
         return tuple(rows)
