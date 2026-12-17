@@ -104,7 +104,11 @@ def _v013_merge_agent_dict(
     for key, value in override.items():
         if key == 'extends':
             continue
-        if key in keyed and isinstance(result.get(key), list) and isinstance(value, list):
+        if (
+            key in keyed
+            and isinstance(result.get(key), list)
+            and isinstance(value, list)
+        ):
             result[key] = _v013_merge_keyed_list(
                 cast(list[JsonValue], result[key]),
                 value,

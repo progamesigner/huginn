@@ -826,9 +826,7 @@ def _backfill_outbox(connection: Connection) -> None:
         placeholder = external.startswith(('push:', 'interaction:'))
         if event is None and not active(run, interaction, now):
             continue
-        if placeholder and (
-            interaction is None or not active(None, interaction, now)
-        ):
+        if placeholder and (interaction is None or not active(None, interaction, now)):
             continue
         if event is None:
             binding = (interaction or run or {}).get('conversation_id')

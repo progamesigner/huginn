@@ -27,6 +27,8 @@ repos:
   rev: v0.21.0
   hooks:
   - id: yamlfmt
+    # Indented `# Default:` comments in the example mark nesting that config tests parse.
+    exclude: ^huginn\.example\.yaml$
     args:
     - -formatter
     - force_array_style=block,indentless_arrays=true,retain_line_breaks_single=true

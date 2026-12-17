@@ -516,7 +516,8 @@ class InteractionService(InteractionServiceContract):
         try:
             try:
                 await asyncio.wait_for(
-                    self._listener_ready.wait(), timeout=min(wait, 2),
+                    self._listener_ready.wait(),
+                    timeout=min(wait, 2),
                 )
             except TimeoutError:
                 pass

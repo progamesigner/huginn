@@ -154,7 +154,11 @@ def test_executor_model_migration_upgrade_and_downgrade_sql(
     from alembic.operations import Operations
 
     migration = import_module('migrations.default.revisions.202612170000_d0e1f2a3b410')
-    for fn in ('_backfill_events', '_backfill_bindings_and_sessions', '_backfill_outbox'):
+    for fn in (
+        '_backfill_events',
+        '_backfill_bindings_and_sessions',
+        '_backfill_outbox',
+    ):
         monkeypatch.setattr(migration, fn, lambda _conn: None)
     buffer = io.StringIO()
     context = MigrationContext.configure(
