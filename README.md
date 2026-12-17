@@ -12,6 +12,7 @@ Configuration and secrets, including agent names and instructions, never live in
 
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
+- [Conversation history and delivery](#conversation-history-and-delivery)
 - [Configuration](#configuration)
   - [Secrets](#secrets)
   - [Choosing the LLM](#choosing-the-llm)
@@ -21,10 +22,12 @@ Configuration and secrets, including agent names and instructions, never live in
   - [Personal commands and Telegram menus](#personal-commands-and-telegram-menus)
   - [Constrained subagents](#constrained-subagents)
   - [Collaboration brief](#collaboration-brief)
-- [HTTP chat API](#http-chat-api)
+- [Language and time zones](#language-and-time-zones)
+- [HTTP API](#http-api)
 - [Runs for runners](#runs-for-runners)
 - [Deployment](#deployment)
   - [Releasing](#releasing)
+- [Upgrading from v0.13](#upgrading-from-v013)
 - [Identity administration](#identity-administration)
 - [Development](#development)
 - [Architecture](#architecture)
@@ -35,7 +38,7 @@ Configuration and secrets, including agent names and instructions, never live in
 - Python 3.15
 - [uv](https://docs.astral.sh/uv/)
 - PostgreSQL, for conversations, file storage and identities. Point `HUGINN_DATABASE_URL` at it and apply the migrations (see [Migrations](#migrations)) before starting the server.
-- Redis, for the per-conversation locks of Telegram and the HTTP chat API, and for Telegram update deduplication. Point `HUGINN_REDIS_URL` at it.
+- Redis, for chat locks, live run streams and Telegram update deduplication. Point `HUGINN_REDIS_URL` at it.
 
 Both URLs are optional settings, but `/readyz` checks both, so the service reports ready only when PostgreSQL and Redis are reachable. The test suite does not need either one: it starts throwaway containers when Docker is available (see [Database integration tests](#database-integration-tests)).
 
@@ -77,7 +80,21 @@ curl http://localhost:8000/healthz
 curl http://localhost:8000/readyz
 ```
 
+## Conversation history and delivery
+
+PostgreSQL stores an append-only event log for each conversation. A chat identifies a channel and external chat ID; a conversation is one segment of that chat's history. `/new` closes the current segment and opens another. Closing a segment preserves its events, and work already bound to it can still finish there.
+
+Messages, service pushes, cards, answers, steers, run results and system notices share the log. A per-conversation `seq` determines their committed order. Pushes replay where they occurred, including pushes received while a turn was running. Event UUIDs and timestamps do not determine replay order. Revisions and retractions append events instead of rewriting earlier bodies.
+
+The model's history is rendered from these events with UTC timestamps and authors. The current input also carries the current UTC time, the user's local time and weekday, and elapsed time since the previous event. Service and webhook text is marked as external content. System notices use stable English code/parameter text in model history. Stored tool-call and tool-result events are excluded from replay. Compaction runs before a model call when needed and records the sequence range covered by its summary.
+
+An event and its complete outbound delivery plan commit in one transaction. A channel outbox worker then delivers the plan, retries temporary failures and records permanent refusals. External sends cannot roll back a committed event. Telegram shows typing status and sends completed segments; it no longer streams character-by-character drafts. A network failure after Telegram accepted a send can cause a duplicate on retry.
+
+Runner sessions track the last input sequence consumed by each agent and executor. A resumed session catches up on later events without replaying its own recorded output. Only successful reports replace the saved session. Failed or cancelled runs keep the last successful session and catch up from there on the next turn.
+
 ## Configuration
+
+The v0.14 configuration uses qualified model references, ordered execution chains and shared profiles. The YAML `version` marker remains optional and accepts only `1` or `2`; `version: 3` is not accepted. Use [config upgrade](#validating-a-config-file) to convert a v0.13 file.
 
 One `huginn.yaml` declares agents, MCP server connections, tool wiring, channel routing, LLM providers, and the API keys that may call the HTTP surface. Huginn validates it against the `HuginnConfig` Pydantic schema in `app/core/config/schema.py`.
 
@@ -103,9 +120,10 @@ or translate `cache_control` markers into Google cache entries.
 
 Decision providers can also use `adapter: gemini` to call the Gemini Decisions API
 with choice questions and text state. This adapter uses REST and needs no SDK.
-Set `vendor: gemini` on an `images` or `speech` tool to use native media generation
-through `generateContent`. The tools default to Google's API host; an explicit
-`base_url` overrides it. The image sizes select aspect ratios (1:1, 3:2 or 2:3),
+Set `model: google/MODEL` on an `images` or `speech` tool, where `google` names
+a provider with `adapter: gemini`, to use native media generation through
+`generateContent`. The tools inherit the provider's endpoint and use Google's API host
+when it has no `base_url`. The image sizes select aspect ratios (1:1, 3:2 or 2:3),
 not exact pixel dimensions. Gemini ignores image `quality` with a configuration warning.
 Speech accepts a Google voice name, supports `format: opus`, and converts mono 16-bit
 PCM or WAV to ogg/opus using ffmpeg. Gemini speech configuration fails at startup if
@@ -115,12 +133,64 @@ documentation and component versions live under `/usr/local/share/doc/ffmpeg`.
 Local installs need an ffmpeg build with libopus. See the commented examples in
 `huginn.example.yaml`; existing OpenAI tool settings keep their defaults.
 
-Which LLM answers is a `(provider, model)` pair. Huginn resolves it the same way everywhere a model can be named: `agents.<name>`, `defaults`, `channels.<name>.router`, and `api_keys.<name>.router`.
+Every chat or decision model reference uses `provider/model`: the prefix names a configured
+provider, and the remainder names the model. Huginn splits at the first slash,
+so `bifrost/openai/gpt-5.6-sol` selects provider `bifrost` and model `openai/gpt-5.6-sol`.
+This applies to defaults, agents, API runtimes and fallbacks, subagent definitions, routers,
+and router shadows. Decision routers and shadows require a decision provider; chat models
+require an LLM provider. Bare model names and separate `provider` fields are rejected.
+An omitted chat model inherits the complete `defaults.model` reference.
 
-- Naming a `model` alone means "whichever provider offers it". This was the behaviour before providers could be pinned.
-- Adding `provider` demands that exact provider, and that provider must list that model. This lets one model name reach two routes (native Anthropic and a gateway, say).
-- `defaults.provider` backs `defaults.model` and nothing else. An agent that names its own `model` does not inherit `defaults.provider`, because the default provider has no reason to offer a model the default never mentioned.
-- A model that several providers offer cannot be reached by name alone. Huginn refuses that at startup and lists the contending providers. It does not resolve the name to whichever provider happened to load last.
+For LLM providers, `models` is optional. Omit it to accept any model name; include a list
+or mapping to restrict the provider to those names. An empty list or mapping allows no models.
+Capabilities follow the model name, after removing a leading gateway vendor segment:
+Claude models support vision, PDF documents and explicit cache breakpoints; GPT-4o,
+GPT-4.1, GPT-5, o3, o4 and Gemini models support vision and PDF documents. Unknown model
+names have no capabilities unless overridden. Startup summaries list declared or referenced unknown chat models
+that have no overrides.
+
+A `models` mapping overrides individual capabilities, while omitted fields keep catalog defaults:
+
+```yaml
+models:
+  anthropic/claude-sonnet-5: {cache: false}
+  custom-model: {vision: true, documents: true}
+```
+
+The provider-level `vision`, `documents` and `cache_control` lists are removed.
+Image and speech tools and top-level `transcription` also accept `model: provider/model`.
+They inherit the LLM provider's API key, adapter (`openai` or `gemini`) and base URL;
+the provider's `models` allow-list applies only to chat models. Media clients add their
+own API version path, so an inherited trailing `/v1` (OpenAI) or `/v1beta` (Gemini)
+is removed before that path is added. A provider without `base_url` uses the vendor default.
+Do not combine this form with `api_key`, `base_url`, or `vendor` (`kind` for transcription).
+The explicit form with a bare model name and its own API key still works, including
+ElevenLabs transcription with `kind: elevenlabs`.
+
+Agents can list built-in tools such as `read_document`, `write_document` and `fetch`
+directly under their `tools`, without top-level declarations. Any registered kind whose
+settings all have defaults can be used this way; `params`, `inject` and `bind` are
+validated as usual. Tools that require settings, such as `websearch`, need a top-level
+`tools` entry. A declaration with the same name overrides the implicit tool.
+`huginn config describe` marks automatically configured tools as `implicit`.
+
+Agent tool lists can mix names and objects, for example:
+`tools: [read_document, fetch, {name: websearch, params: {max_results: 5}}]`.
+
+MCP references are keyed by server name. Use `mcp: {memory: [recall_memory_notes]}`
+for an allowlist, or `mcp: {memory: {allow: [recall_memory_notes], inject: {agent: advisor}}}`
+for per-agent settings. The object also accepts `delegate` and `bind`.
+Server declarations under `mcp_servers` accept default `allow` and `delegate` lists.
+An agent must still list the server, for example `mcp: {memory: {}}`, to inherit its
+tools. An explicit `allow` or `delegate` replaces that entire default list; use
+`{allow: [], delegate: []}` to clear both. The list shorthand replaces `allow` and
+inherits `delegate`. Delegated tools must be in the effective allowlist.
+The old list of `{server: ...}` references is removed.
+Server `inject` and `bind` defaults apply to agent references and MCP asset sources;
+local values override individual keys. A key shared by the effective `inject` and `bind` is rejected.
+Local turns and Worker MCP lending use the same effective permissions and bindings.
+Config upgrade hoists each permission list only when every agent consumer of that
+server has the same effective value. Agents without a reference gain no tools.
 
 ### Validating a config file
 
@@ -134,6 +204,34 @@ The `huginn` command is the project's CLI. Run it as `uv run huginn ...` in a ch
 
 `huginn config schema` prints the `HuginnConfig` JSON Schema for editor completion (e.g. `yaml-language-server`).
 
+`huginn config upgrade OLD.yaml -o NEW.yaml` converts a v0.13 config to the current
+format. Without `-o`, YAML goes to stdout. PyYAML preserves key order but drops
+comments. Environment variables stay unexpanded. A setting that cannot be converted
+exits 1 and names its field path.
+
+Upgrade accepts one self-contained file. A root containing `includes` is refused
+before any included file is read or any output is written. `-o` names a file.
+Every upgrade compares runtime behavior before and after conversion, including
+preset inheritance, answer chains and budgets, tool and MCP permissions, assets,
+model capabilities, routing, runner permissions, and media credentials. Differences
+are listed by projection path with old and new values; no output is written.
+The old projection uses the preset merge rules frozen from v0.13, while the new
+projection uses the current loader's normalization and schema defaults.
+
+Use `--rename-executors` to rename legacy executors to
+`<owning-runner>/<old-name>/default`. Update the runner machines to the same names
+before using the new config. Without this flag, legacy names are listed as errors.
+Values equal to Pydantic defaults are omitted when their removal preserves behavior.
+Executor allowlists and required union discriminators are retained.
+Repeated agent execution chains become `p1`, `p2`, ... profiles; `--no-profiles`
+keeps chains inline. Redundant default budgets and router models are also omitted
+when the runtime projection proves that inheritance gives the same result.
+
+`--check` validates the result with the production loader and the process environment.
+The summary goes to stderr, alongside the before/after count of setting values
+(YAML scalars and empty collections), so stdout stays valid YAML. Validation runs before writing the destination.
+
+
 ### How the config reaches production
 
 The real config lives in the separate deployment repository, never in this one:
@@ -144,23 +242,69 @@ The real config lives in the separate deployment repository, never in this one:
 
 There is no live-reload. A config change is applied by redeploying the manifests. The generated `ConfigMap` gets a new name when its content changes, so applying it rolls the pod and the new process reads the new file.
 
+Preset overrides of `mcp`, `use`, `tools`, and `assets` replace the entire field.
+For example, `mcp: {}` removes all MCP references inherited from a preset.
+
+### Agent variables
+
+Presets and agents accept `vars` with scalar JSON values, including `${ENV}` strings.
+Variables merge by key through `extends`; the agent's own values win. Reference them
+with `vars.<name>` in a server default, MCP reference, hook, asset source, or tool binding.
+An undefined variable stops config loading and names the agent and reference.
+
+```yaml
+presets:
+  research:
+    vars: {agent: research}
+mcp_servers:
+  memory:
+    transport: http
+    url: https://memory.example/mcp
+    bind: {agent: vars.agent, user: memory_scope}
+hooks:
+  context:
+    kind: mcp
+    server: memory
+    tool: load_session_context
+    bind: {agent: vars.agent, user: memory_scope}
+agents:
+  scout:
+    extends: research
+    description: Research assistant
+    instructions: Help with research.
+    mcp: {memory: {}}
+    hooks: [context]
+```
+
+Bindings use the originating agent's variables for turns, subagents, and worker tools.
+Hook and asset caches include the resolved values. `huginn config upgrade` consolidates
+MCP hooks and asset sources that differ only in scalar arguments or injected values,
+and moves those values into variables on their consuming presets or agents. It also
+moves common child values into their parent preset. For majority values, differing
+children keep explicit overrides, and the change must reduce the leaf count.
+Consolidated asset sources receive a shared name. Hoisting repeats until the document
+stops changing; the equivalence oracle checks each pass.
+
 ### Scoped agent assets
 
 Assets are the skills, commands, subagents, and collaboration brief that an agent loads from a named library. Use this section when you want an agent to pick up those files from a memory service (over MCP) or from a directory on disk.
 
-Declare named libraries in `assets.sources`. Each agent selects its own source for `skills`, `commands`, `subagents`, and `brief`.
+Declare named libraries in `assets.sources`. Enable kinds with an agent's `assets` list;
+select a library and other settings in the corresponding per-kind block.
 
 ```yaml
+mcp_servers:
+  memory:
+    transport: http
+    url: https://memory.example/mcp
+    inject: {agent: default}
+    bind: {user: memory_scope}
 assets:
   max_entries: 256
   sources:
     personal:
       kind: mcp
       server: memory
-      inject:
-        agent: default
-      bind:
-        user: memory_scope
     local:
       kind: filesystem
       root: /opt/huginn/assets
@@ -172,16 +316,19 @@ agents:
   advisor:
     description: Advice and planning
     instructions: Help the user plan their work.
-    skills: {enabled: true, source: personal}
-    commands: {enabled: true, source: personal}
-    subagents: {enabled: true, source: personal, max_concurrency: 1}
-    brief: {enabled: false, writable: false, source: personal}
+    assets: [skills, commands, subagents]
+    skills: {source: personal}
+    commands: {source: personal}
+    subagents: {source: personal, max_concurrency: 1}
+    brief: {writable: false, source: personal}
 ```
 
 #### Selecting a source
 
 - An omitted source means `default`, never the first available library.
-- The first three selectors (`skills`, `commands`, `subagents`) have `enabled: false` and `allow: []` defaults.
+- `assets` defaults to an empty list. List any subset of `skills`, `commands`,
+  `subagents`, and `brief`, without duplicates. The per-kind `enabled` key is removed.
+- The first three selectors (`skills`, `commands`, `subagents`) default to `allow: []`.
 - Once a selector is enabled, an empty allowlist offers all valid assets in that selected source and scope. A nonempty list narrows it.
 
 #### Source kinds
@@ -218,7 +365,8 @@ Existing `skills.sources` and legacy `skills.source` remain supported. Migrate o
 | `skills.sources.<name>` | `assets.sources.<name>` |
 | source `glob` | source `globs.skill` (copy the exact value) |
 | source `kind`, `server`, `root`, `list_tool`, `read_tool`, `inject`, `bind` | same fields on the named asset source |
-| `agents.<role>.skills.{source,enabled,allow}` | unchanged |
+| `agents.<role>.skills.{source,allow}` | unchanged |
+| `agents.<role>.skills.enabled: true` | add `skills` to `agents.<role>.assets` |
 
 Migration rules:
 
@@ -281,7 +429,8 @@ A subagent is a child agent that the parent agent calls as a tool to handle one 
 
 #### Delegation rules
 
-- Delegation requires `subagents.enabled: true`.
+- List `subagents` in `assets` to discover vault definitions. Inline
+  `subagents.definitions` also permit delegation when `subagents` is absent from the list.
 - The default concurrency is 1. `max_concurrency` accepts positive integers.
 - Every call shares the parent's semaphore, cancellation, and monotonic deadline, and reserves at least one parent iteration to collect the answer. Queueing and prompt reads spend that budget.
 - Delegation uses its reserved deadline instead of the ordinary `tool_timeout`. Other tools keep their configured timeout.
@@ -310,8 +459,10 @@ The brief contains recent agreements, summaries and links. Current task progress
 
 #### Reading the brief
 
-- `brief.enabled` reads the selected scope's `Agents/AGENTS.md` afresh each turn.
-- `brief.enabled` and `brief.writable` default to `false`, `brief.source` defaults to `default`, and `brief.writers` defaults to an empty list. `brief.writable` requires `brief.enabled`; a config that sets only `writable` is rejected.
+- Listing `brief` in `assets` reads the selected scope's `Agents/AGENTS.md` afresh each turn.
+- The brief is disabled until listed in `assets`. `brief.writable` defaults to `false`,
+  `brief.source` defaults to `default`, and `brief.writers` defaults to an empty list.
+  `brief.writable` requires `brief` in `assets`; a config that sets only `writable` is rejected.
 - The brief follows the static system prompt's cache breakpoint. It does not modify that static prefix.
 - A missing brief is acceptable.
 
@@ -377,180 +528,145 @@ MUNINN_TEST_BINARY=/absolute/path/to/muninn/target/debug/muninn \
 - It checks creation, next-turn reads, approved memory bindings, read-only enforcement, managed-path protection, and conflicting updates/initial creations across independent servers.
 - Build the binary from Muninn's matching `feat/m7-briefs` branch before running it.
 
-## HTTP chat API
+## Language and time zones
 
-A browser front end talks to Huginn over HTTP and receives the answer as a stream of Server-Sent Events. Three surfaces sit on the same service, the same authentication, and the same turn pipeline. Only the wire dialect differs, so an agent gains all three at once.
+System notices, command replies, card labels and Telegram menus support `zh-TW`, `zh-CN`, `en`, `ja` and `ko`. Notices are stored as `author: system` events with `code` and scalar `params`, separate from agent text. Telegram sends notices silently with a localized prefix such as `[系統]` or `[System]`. HTTP clients receive structured notices and render them for their users.
 
-| Surface | Path | Shape |
-| --- | --- | --- |
-| Native | `POST /v1/chat` | `event: opened \| routed \| run \| delta \| tool \| attachment \| unfinished \| done \| cancelled \| error`, each with a JSON payload |
-| OpenAI-compatible | `POST /openai/v1/chat/completions` | `data: {chat.completion.chunk}` … `data: [DONE]`, or one `chat.completion` body when `stream` is false |
-| Anthropic-compatible | `POST /anthropic/v1/messages` | `message_start` / `content_block_delta` / `message_delta` / `message_stop`, or one `message` body when `stream` is false |
+A linked account's locale takes precedence over the sender's Telegram `language_code`, then `defaults.locale`, then `en`. Telegram Traditional Chinese tags (`zh-Hant`, `zh-TW`, `zh-HK`, `zh-MO`) select `zh-TW`; other Chinese tags select `zh-CN`. An unsupported Telegram language selects English. Time zones resolve from the linked account, then `defaults.time_zone`, then `UTC`.
 
-### Reading conversations from Gungnir
+```yaml
+defaults:
+  locale: zh-TW
+  time_zone: Asia/Taipei
+```
 
-Gungnir's server sends its bearer token and the signed-in user's stable ID in `X-Huginn-User`, just as it does for `POST /v1/chat`. Both read endpoints require these headers. The server is responsible for authenticating the user before asserting the ID.
+In a private Telegram chat, a linked user can send `/language zh-TW` or `/timezone Asia/Taipei`. With no argument, either command reports the current setting. An argument changes the account preference across its linked identities. Time zones must be IANA names. `PATCH /v1/identity` also accepts `locale` and `time_zone`; null clears that preference so resolution uses the defaults again.
 
-| Request | Response |
+The recipient's locale and time zone are resolved when a notice is enqueued. Its rendered delivery plan stays fixed during retries. Changing a preference affects later notices, without rewriting historical events or pending plans. Telegram menus refresh on interaction using the account's locale; group members can have different menus.
+
+## HTTP API
+
+HTTP clients write events, read conversations, and follow runs. Authenticate with `Authorization: Bearer <token>` from `api_keys`. A trusted application server may add `X-Huginn-User` after authenticating its user. An API key alone writes as a service; the asserted user writes as a user. An active attempt token writes as the agent attached to that run. Clients cannot supply event authors, account IDs, run authorship, or timestamps.
+
+v0.14.0 replaces `/v1/chat`, `/v1/chat/turns/*`, and `/v1/messages/*` with event writes and conversation/run streams. The complete method-and-path inventory is [routes.json](tests/contract/routes.json).
+
+### Targets and access
+
+Telegram sends channel updates to `POST /webhooks/telegram`.
+
+Requests use `target: {channel, chat}`. The public channel `http` selects the caller's own namespace. Each API key and asserted user has a separate namespace. An external channel must be configured and must name a chat. An API key bound with `messages: {channel, chat}` may omit its target; an explicit target must match the binding. Agent and executor allowlists still apply.
+
+A foreign resource UUID and a missing UUID both return 404. Conversation and event reads enforce target binding and agent access. Run reads also enforce run permissions and executor access. Attempt credentials can access only their run's conversation; they cannot create schedules, manage conversation lifecycle, or change service-owned cards.
+
+### Writing events and starting replies
+
+| Request | Result |
 | --- | --- |
-| `GET /v1/conversations` | `conversations` lists threads with visible messages, most recently active first. Each item has the original `conversation` ID, the last turn's `agent` and `last_message_at`, and a `preview` of up to 120 characters. |
-| `GET /v1/conversations/{conversation}` | `conversation` and `turns` for the ID from the chat stream's `opened` event or the list. Each turn includes its ID, agent, timestamp and ordered user/assistant parts. |
+| `POST /v1/events` | Accept a `message` or `card`; return 201 and `Location: /v1/events/{id}`. |
+| `GET /v1/events/{id}` | Read an event and its current delivery receipt. |
+| `POST /v1/events/{id}/revisions` | Replace supplied `text`, `blocks`, or `actions`; return 201. |
+| `PUT /v1/events/{id}/retraction` | Retract a message or card and cancel its pending interaction. |
+| `PUT /v1/events/{id}/reaction` | Set the caller's reaction with `{emoji}`. |
+| `DELETE /v1/events/{id}/reaction` | Clear the caller's reaction. |
 
-Both endpoints accept `limit` (default 20, maximum 100). Pass the returned `next_cursor` back as `cursor` to load the next page. A null cursor marks the end. History starts with the most recent page, ordered oldest to newest within that page so the client can prepend older pages. URL-encode the conversation ID when building the detail URL.
-
-The read scope is the exact API key and asserted user pair used to write the chat. A missing conversation and one outside that scope both return 404. A reset hides preceding turns. Compaction retains original messages in the Web history and omits internal summaries. Attachment parts carry stored metadata; downloads use the same key and asserted user as the upload or generating turn.
-
-### Pushing a message
-
-`POST /v1/messages` sends `text` to a configured `channel` and `chat`, then returns `201` with a `PushedMessage` receipt (`anchor_id`, `channel`, `chat`, `external_message_id`). Optional `agent` must belong to the API key's `agents`. The payload also accepts `actions`, `blocks`, `urgency`, `sensitive`, and `context`; shared examples are in [`tests/contract/push_messages.json`](tests/contract/push_messages.json).
-
-`POST /v1/interactions` creates an `options` or `ask_user` interaction with `prompt`, `choices` (`label`/`value`), optional `free_text`, `links`, `agent`, account handle, `expires_in_s`, `context`, and `urgency`. Target binding and `Idempotency-Key` work as for `/v1/messages`. `POST /v1/interactions/{id}/respond` accepts a zero-based `{index}` or `{text}`, requires a linked `X-Huginn-User`, locks the buttons and continues the asking agent's conversation. `GET /v1/interactions/{id}?wait=0..30` waits until an answer, expiry, or cancellation; script-created interactions without an agent remain `resolved`. Decision actions sent through `/v1/messages` also create interactions.
-
-Each delivered push and each interaction created here also joins the chat's conversation history, so the next agent turn sees it. The text is recorded as an assistant turn that starts with `[Pushed by <API key name>]`, followed by ` · job=<job>` when `context.job` is a string. A `sensitive` push records only that label. An answer to an interaction that has no `agent`, is not a chat turn and does not belong to a run is recorded as a user turn in the `[Answer to "<prompt>": <answer>]` form. These turns are stored under the agent name `push` unless the request named an `agent`, and `/compact` skips them when it picks the latest agent. If the history cannot be written, the message is still delivered and a warning is logged.
-
-
-An API key can bind its push target with `messages: {channel: assistant, chat: "123"}`. Requests using that key may omit `channel` and `chat`. An explicit value must match the binding or the request returns `403 FORBIDDEN_TARGET`. An unknown bound channel is a startup configuration error. Keys without a binding must supply both fields; omission returns `422 INVALID_REQUEST` in the validation error format.
-
-Send `Idempotency-Key` (1–128 printable ASCII characters, no spaces) to retry a push safely. PostgreSQL reserves the pair of API key name and idempotency key before sending, so concurrent requests and replicas cannot send the same reservation twice. The SHA-256 fingerprint covers the validated request body with defaults and sorted object keys. An identical request after success returns `200` with the first receipt and sends no new message. A different body returns `422 IDEMPOTENCY_MISMATCH`; a pending reservation returns `409 IDEMPOTENCY_IN_PROGRESS`, meaning delivery is uncertain. Without this header, each request sends a new message.
-
-A clear Telegram 4xx rejection, failure to establish a connection, or local failure before sending releases the reservation for retry. A timeout, connection reset, or failure after some message chunks were sent keeps it pending. Failure to save the receipt after sending also keeps it pending. Delivery failures return `500 UNKNOWN_ERROR`. After any 5xx response, retry once with the same `Idempotency-Key`: `201` means the previous attempt did not send, `200` replays a successful delivery, and `409 IDEMPOTENCY_IN_PROGRESS` means delivery is uncertain. Both pending and sent records are retained for at least 24 hours (from reservation or successful completion, respectively), then removed by the existing sweep. After removal, the same key can send again.
-
-`PATCH /v1/messages/{anchor_id}` replaces any supplied `text`, `blocks`, or `actions`; omitted fields stay as they are. Send `"actions": []` to remove buttons, or `"blocks": []` to remove blocks. Empty requests and explicit `null` fields return `422`. `DELETE /v1/messages/{anchor_id}` deletes the message and cancels its pending interaction. Use the receipt's `anchor_id`: it is globally unique and remains stable when buttons change, whereas Telegram message IDs are only unique within a chat.
-
-`POST /v1/interactions/{id}/cancel` cancels a pending interaction without starting an agent turn. The optional body `{"label": "已處理（自動）"}` sets the closed button label (1–200 characters); the same label is used by default. The button stops accepting answers, including free-text replies. Agent-bound interactions use the same cancellation transition as `/new`. An answered, consumed, or expired interaction returns `409 INTERACTION_REFUSED`; a repeated cancellation succeeds without changing the first label. Replacing decision actions creates a fresh interaction and cancels the old one so stale buttons cannot answer the new choices. The mutation result includes the current `interaction_id`; the original `anchor_id` still addresses the card. Removing actions cancels the pending interaction without creating another, while preserving reply routing to the card's agent and context. `GET /v1/interactions/{id}` returns that interaction's own conversation `anchor_id`, which can differ from the card's after replacement. It is not a card mutation address: save the creation receipt's `anchor_id` for `PATCH` and `DELETE /v1/messages/{anchor_id}`.
-
-Only the creating API key name, with its current channel/chat binding and agent permissions, can cancel, edit, or delete a card. Other keys, changed bindings, unknown IDs, and cards created before ownership tracking return `404 MESSAGE_NOT_FOUND`. Ownership is retained for 30 days from creation, then removed by the same sweep that cleans up idempotency records. After cleanup, older cards return `404 MESSAGE_NOT_FOUND`. Mutations support the same `Idempotency-Key` validation, fingerprinting, retention, and `422 IDEMPOTENCY_MISMATCH` / `409 IDEMPOTENCY_IN_PROGRESS` behavior as pushes. Their keys are scoped to the API key name, operation, and resource ID: the same key can edit two different cards or edit and delete one card independently. A mismatch is detected only within that scope. Failed mutations release their reservation so the same key can retry. A successful replay returns the first mutation result without contacting Telegram; without a key, repeated edits to the current content and repeated deletes also succeed without another Telegram request. Each server process uses a separate four-connection pool for ownership locks, leaving the main pool available for interaction updates. Requests beyond that capacity wait up to 10 seconds, then return `503 MESSAGE_MUTATION_BUSY` with `Retry-After: 1`. Concurrent mutations of the same card still return `409 IDEMPOTENCY_IN_PROGRESS`. Telegram lifecycle calls wait at most 5 seconds per retry. A 429 beyond that wait or after retries are exhausted, a 5xx after retries are exhausted, or a network/timeout failure returns `503 MESSAGE_MUTATION_BUSY` with `Retry-After` (Telegram’s delay when known, otherwise 1 second). These transient failures release the reservation, including failures while closing buttons after a refused delete, so the same key re-executes the mutation. Permanent refusals return `200` with `status: unavailable` and store that receipt. Account for four extra database connections per server process when setting PostgreSQL connection limits. Closing an answered interaction holds its row lock for at most 5 seconds.
-
-All successful mutation requests return `200` with `anchor_id`, `status`, optional `detail`, and optional `interaction_id`. Status is `updated`, `deleted`, `cancelled`, `unchanged`, or `unavailable`. Telegram's "message is not modified" is treated as success, and deleting an already missing Telegram message also succeeds. Telegram can refuse old edits or deletes (including its 48-hour deletion limit), invalid content, or missing access; these return `status: "unavailable"` with an explanation instead of `500`. Cancellation and deletion close the pending interaction even if Telegram cannot update the chat; a later answer is still rejected. If Telegram refuses deletion, Huginn also tries to replace the cancelled interaction's buttons with its closed label and links. A refused edit leaves the previous content and interaction intact. Telegram 429 and 5xx responses use the existing bounded retries. An edited Telegram message must fit its 4,096 UTF-16-unit text limit after rendering. For a push split across Telegram messages, the receipt addresses the final message carrying its buttons.
+`POST /v1/events` accepts `text`, `attachments`, `agent`, `context`, `blocks`, `actions`, `urgency`, and `sensitive`. A card uses `kind: "card"` and decision actions. A message can set `respond: true` to start an agent reply; cards cannot. An event needs text or attachments. Unknown request fields are rejected.
 
 ```sh
-curl -X POST "$HUGINN_URL/v1/interactions/$INTERACTION_ID/cancel" \
+curl -X POST "$HUGINN_URL/v1/events" \
   -H "Authorization: Bearer $HUGINN_TOKEN" \
-  -H 'Content-Type: application/json' -H 'Idempotency-Key: pr-42-merged' \
-  -d '{"label":"PR merged"}'
-# {"anchor_id":"...","status":"cancelled","detail":null,"interaction_id":"..."}
+  -H 'X-Huginn-User: alice' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: question-42' \
+  -d '{"target":{"channel":"http","chat":"research"},"text":"Review this change","respond":true}'
+```
 
-curl -X PATCH "$HUGINN_URL/v1/messages/$ANCHOR_ID" \
+The response is an `EventReceipt`: `{version: 1, event, receipt, run}`. The public event includes its UUID, conversation UUID, sequence, kind, credential-derived author, UTC timestamps, related event/run/interaction IDs, content, and attachment metadata. Private owner and delivery payloads are excluded. Sensitive content is masked on reads.
+
+`receipt` is null for HTTP-only events with no external delivery. Otherwise it contains the root `anchor_id`, this operation's `delivery_event_id`, `delivery_status` (`pending`, `sent`, or `failed`), nullable `external_message_id`, and mutation status. A committed pending or failed delivery is a successful HTTP acceptance. Read or replay the receipt to observe later delivery results.
+
+For `respond: true`, input events, the native run, and its receipt commit together before the response. `run` contains the run UUID and URL. Follow `/v1/runs/{id}/events` for progress. A disconnected HTTP client does not cancel the run; cancellation uses `PUT /v1/runs/{id}/cancellation`. A busy conversation returns 409. `agent`, the API key's default agent or router, tool restrictions, and `max_completion_tokens` apply to the turn.
+
+### Idempotency and delivery
+
+Supply `Idempotency-Key` with 1–128 printable ASCII characters and no spaces when retrying an event write or mutation. Keys are scoped to the credential and operation; mutation keys also include the resource ID. Identical retries return 200 with the original event and run IDs and refreshed delivery state. They neither append another event nor start another model call. A different validated body under the same key returns `422 IDEMPOTENCY_MISMATCH`; an acceptance still in progress returns `409 IDEMPOTENCY_IN_PROGRESS`.
+
+Event acceptance, the idempotency reservation, and the delivery plan share a PostgreSQL transaction. A failure before acceptance rolls them back. Accepted requests retain their receipt even if external delivery fails. Receipt and idempotency records are retained for 24 hours.
+
+The outbox worker retries retryable Telegram and network failures. Permanent refusals record failure without undoing the event or releasing its key. A refused revision retains its new content and interaction state. A pending retraction temporarily prevents further edits; a permanent delivery refusal makes the message editable again. To close buttons after a refused retraction, cancel the interaction explicitly.
+
+### Mutating service-owned content
+
+Revisions accept only supplied fields. Send `actions: []` or `blocks: []` to remove them. Empty revisions and explicit null values are rejected. Replacing decisions cancels the old interaction and creates a new one; removing decisions cancels it without replacement. Text-only changes keep the current interaction. Repeated current-content revisions and repeated retractions are no-ops. A concurrent mutation of the same event returns `503 MESSAGE_MUTATION_BUSY` with `Retry-After: 1`.
+
+Only the creating service API key, with its current target and agent permissions, may revise, retract, or cancel its content. An asserted-user or attempt credential cannot take over a service-owned event. Ownership is available for 30 days from creation. Use the creation event UUID to mutate a card; an interaction's own anchor may differ after replacement.
+
+Each mutation appends a new event and owner snapshot. Existing event bodies remain unchanged. API owner snapshots determine content, interaction, closed label, and deletion state; system or agent display revisions do not overwrite them. Mutation receipt status is `updated`, `deleted`, `cancelled`, `unchanged`, `committed_delivery_pending`, or `committed_delivery_failed`.
+
+```sh
+curl -X POST "$HUGINN_URL/v1/events/$EVENT_ID/revisions" \
   -H "Authorization: Bearer $HUGINN_TOKEN" \
   -H 'Content-Type: application/json' -H 'Idempotency-Key: pr-42-summary' \
   -d '{"text":"PR merged.","actions":[],"blocks":[]}'
-# {"anchor_id":"...","status":"updated","detail":null,"interaction_id":null}
 
-curl -X DELETE "$HUGINN_URL/v1/messages/$ANCHOR_ID" \
+curl -X PUT "$HUGINN_URL/v1/events/$EVENT_ID/retraction" \
   -H "Authorization: Bearer $HUGINN_TOKEN" -H 'Idempotency-Key: pr-42-delete'
-# {"anchor_id":"...","status":"deleted","detail":null,"interaction_id":null}
 ```
 
-Lifecycle contract examples are in [`tests/contract/message_lifecycle.json`](tests/contract/message_lifecycle.json).
+### Conversations and event streams
 
-### Reconnecting a native chat stream
-
-Gungnir can send `"resumable": true` in `POST /v1/chat` with its bearer token and `X-Huginn-User`. Save the turn ID from the `X-Huginn-Turn` response header or the `turn` field of the `opened` event. Each event has a numeric SSE `id` starting at 1. Save the ID of the last event applied to the UI.
-
-| Request | Behavior |
+| Request | Result |
 | --- | --- |
-| `GET /v1/chat/turns/{turn}/events` | Send `Last-Event-ID` to replay events after that ID and follow the running turn. Omit the header to replay from the start. |
-| `PUT /v1/chat/turns/{turn}/cancellation` | Stop generation. Readers receive a final `cancelled` event when a running turn is stopped. Repeated requests return 204. |
+| `POST /v1/conversations` | Open a conversation segment for the target, closing the prior open segment; return 201. |
+| `GET /v1/conversations` | List visible segments, including empty and closed segments. |
+| `GET /v1/conversations/{id}` | Read its target, thread key, agent, timestamps, last sequence, and preview. |
+| `PUT /v1/conversations/{id}/closure` | Close the segment and cancel its pending interactions; repeated closure keeps the first end time. |
+| `GET /v1/conversations/{id}/events` | Read committed public events as JSON or SSE. |
+| `GET /v1/runs/{id}/events` | Read provisional run progress as JSON or SSE. |
 
-Use the original bearer token and asserted user for both requests. A foreign or expired turn returns 404. After expiry, reload the saved conversation history. Reconnect with GET after a disconnect.
+Closure preserves history and does not cancel runs. Mutations and output already bound to a closed segment may still append there.
 
-To retry a `POST /v1/chat` whose response was lost, send an `Idempotency-Key` header (1 to 128 printable ASCII characters, no spaces) with `"resumable": true`. The key is scoped to the API key and asserted user. Repeating the request with the same body returns the same turn, replayed from the first event, and never starts a second model call, even when the retries arrive at the same time or reach another process. A different body under the same key returns 409 `IDEMPOTENCY_CONFLICT`, as does a retry that arrives while the first request is still being prepared for more than 30 seconds. A key sent without `"resumable": true` returns 400. Without the header, posting the message again starts another turn. If preparation exceeds its two-minute reservation, the original request returns 409. Retry with the same key. A request refused before its turn starts, such as a 403 or a busy conversation, releases its key.
+All collection responses use `{data: [...], next_cursor: string|null}`. `limit` defaults to 20 and ranges from 1 to 100. Pass `next_cursor` back as `cursor`; null marks the end. Cursors belong to their resource, normalized filters, and caller scope. Invalid or cross-scope cursors return 400. Conversation lists use `(started_at, id)` descending; runs and schedules use `(created_at, id)` descending. Conversation events use sequence ascending.
 
-Events are stored in Redis, so any process can serve reconnects and cancellation without sticky routing; only the process that started a turn runs the model. The store keeps up to 128 running or retained turns across all processes and rejects new resumable turns with 503 at capacity. A turn that exceeds the 1 MiB replay budget ends with an error event. Redis keeps the events and the idempotency key for five minutes after the turn ends, and for as long as its owner renews them while it runs.
+For SSE, send `Accept: text/event-stream`. Conversation frames use `event: <kind>`, a decimal sequence `id`, and an `EventView` as data. `Last-Event-ID` resumes strictly after that sequence. Conversation streams contain committed events and remain readable after closure. They have no history-pruning expiry.
 
-A process that did not start the turn passes cancellation on through Redis. The owner stops the model within a few seconds and readers receive `cancelled`; the request returns 204 once the turn has ended, or after 10 seconds if the owner is still stopping.
+Run JSON items are `{seq, event, data}`. Both JSON `after` and SSE `Last-Event-ID` use `<epoch>:<seq>` from the retained Redis stream. These IDs are independent of conversation sequences. Run frames include routed agent, text fragments, tools, child runs, attachments, structured notices, and terminal `done`, `error`, or `cancelled` events. A terminal run closes its stream after retained frames are read. Expired history or a mismatched epoch returns `410 STREAM_EXPIRED` with a run resource link; reload committed conversation events for durable history.
 
-Each running turn holds a 6-second lease that its owner renews. If the owner crashes or restarts without finishing, the next reader or cancel request after the lease lapses ends the turn: readers receive an `error` event ("Turn interrupted"), a cancel request receives `cancelled`, and nothing reruns the model. A graceful shutdown ends its turns as interrupted at once. An owner that lost its lease stops and can no longer write, so a stale process cannot add events to a turn someone else ended. The conversation lock follows the same lease and frees itself within 30 seconds of a crash. Post again with a new key to retry an interrupted turn.
+Streams send a heartbeat comment every 15 seconds, `Cache-Control: no-store`, and `X-Accel-Buffering: no`. Errors before streaming use problem responses. A stream failure after headers sends an unnumbered `problem` frame and closes the connection.
 
-### Using the compatible surfaces
+### Interactions
 
-Point an existing SDK at the compatible surfaces by base URL: `https://host/openai/v1` for the OpenAI client, `https://host/anthropic` for the Anthropic one.
+`POST /v1/interactions` creates an `options` or `ask_user` interaction. It accepts `prompt`, choices with `label` and `value`, optional free text, links, agent, recipient account handle, expiry, context, and urgency. Target binding and idempotency apply. `GET /v1/interactions/{id}?wait=0..30` can wait for an answer, expiry, or cancellation.
 
-- Both surfaces read `model` as an agent name when it matches an agent the caller's key may use. A client whose only knob is a model picker chooses an agent this way.
-- Any other `model` value is left alone, because the agent's configuration decides which LLM answers and the caller does not.
-- Both surfaces ignore the message history a client resends and answer from the transcript this service already keeps.
-- The thread is named by `conversation`, or by `user` when a drop-in client has no field for it.
-- The native surface's first event reports the id a request was given.
-- A turn nobody named a conversation for gets a fresh one.
+`PUT /v1/interactions/{id}/answer` accepts a zero-based `{index}` or `{text}` and requires a linked `X-Huginn-User` authorized for that recipient. Repeating the same terminal answer succeeds without continuing the agent again; a conflicting terminal answer returns 409. Script-created interactions without an agent remain resolved.
 
-### Authentication and refusals
+`PUT /v1/interactions/{id}/cancellation` closes an owned pending interaction without starting a turn. An optional `{label}` sets the button label; otherwise a localized handled label is used. Repeated cancellation preserves the first label. Answered, consumed, or expired interactions return `409 INTERACTION_REFUSED`. Cancellation returns an `EventReceipt`, and button delivery may remain pending after the interaction is closed.
 
-Callers authenticate with `Authorization: Bearer <token>` against the `api_keys` config section. A key carries:
+### Schedules
 
-- the agents it may reach;
-- optionally a default `agent`;
-- optionally a `router`, where an LLM picks among the key's agents, with `fallback` when it cannot;
-- optionally `tools.deny`, to take tools away from what the agent is configured with.
+`GET` and `POST /v1/schedules`, plus `PATCH` and `DELETE /v1/schedules/{id}`, manage native turns and runner jobs. Creation takes a target, agent, prompt, timezone, and exactly one of `at`, `rrule`, or `cron`. `at` must include a UTC offset and is rounded to minute precision. Runner jobs accept an executor, kind, timeout, and maximum attempts; omitted kind defaults to `prompt` for a runner and `turn` for a native schedule.
 
-Every refusal lands before the stream opens, because an SSE response has spent its status line by the time the first frame is out.
+Listing accepts target channel/chat, agent, cursor, and limit. External targets require chat. PATCH updates supplied fields; empty patches and null non-nullable fields are rejected. Changing a completed schedule's recurrence reactivates it and resets its count. Partial changes preserve its timing and state. Creation returns 201 with a Location header, PATCH returns 200, and DELETE returns 204. Every operation checks target, agent, run permission, and executor access.
 
-| Status | Cause |
-| --- | --- |
-| `401` | The token is unknown or missing. |
-| `403` | The key may not use the agent. |
-| `400` | The key pins no agent and cannot route. |
-| `409` | The conversation is already answering. |
+### Files
 
-Huginn allows one question at a time per conversation. A second question is rejected and not queued, because a rejection is what a web client can actually show. A failure after the first frame arrives as a terminal `error` event instead, in each dialect's own idiom.
+Upload with `POST /v1/blobs`, using multipart field `file`. The 201 response includes `id`, `kind`, `mime`, `size`, and name. Add up to 10 attachments to an event as `{blob: "<id>"}` or inline `{data: "<base64>", name: "..."}`. Files are typed from their bytes. Voice notes are transcribed and documents read before a responding turn starts. Remote URLs are refused without fetching them.
 
-### Unfinished turns
+Generated files are announced in run `attachment` frames with metadata and a relative `/v1/blobs/{id}` URL. Fetch the bytes using the same API key and asserted user. Missing, expired, or ungranted blobs all return 404. A failed grant emits an `attachment_unavailable` notice instead of a link. Unused uploads expire according to `blobs.retention.generated`.
 
-A turn can answer and still stop short of finishing. This happens when it spends its `turn_timeout`, or every iteration that `max_iterations` allowed. Each limit is set per agent, falls back to `defaults`, and then to 300 seconds and 10 iterations.
+### Errors
 
-Such a turn is not a failure. The answer stands, and the caller is told why it ends where it does. Each surface says so in its own idiom, because only the surface knows how its readers hear it:
-
-| Surface | How it reports an unfinished turn |
-| --- | --- |
-| Native | Emits an `unfinished` event naming the ending before `done`. A turn the chat stopped ends with `cancelled` instead, and no `done`. |
-| Compatible | Carry it on the stop reason they already have (`finish_reason: length`, `stop_reason: max_tokens`). A turn the chat stopped ends with the ordinary `stop` or `end_turn`, so no client asks for the rest. |
-| Telegram | Appends a plain sentence inviting the reader to ask for the rest. |
-
-The note is never folded into the transcript. It is written for the reader and is not remembered as the agent's own words.
-
-### Sending files
-
-The native request takes `attachments`. Each attachment is one of:
-
-- `{"blob": "<id>"}`, naming a file uploaded with `POST /v1/blobs`. The upload uses the multipart field `file` and is answered `201` with its `id`, `kind`, `mime` and `size`.
-- `{"data": "<base64>", "name": "..."}`, inline, for anything up to 1 MB.
-
-The compatible surfaces read the parts their SDKs already send:
-
-- OpenAI: `image_url` as a `data:` URI, `input_audio` and `file`.
-- Anthropic: `image` and `document` blocks with a `base64` source.
-
-Huginn hands these parts to the same pipeline Telegram uses, so a voice note is transcribed and a document read before the turn starts. What a file is comes from its bytes, never from the label on the request.
-
-These refusals also land before the stream opens:
-
-| Status | Cause |
-| --- | --- |
-| `400` | A link to a remote file. Huginn refuses it and does not fetch it. |
-| `415` | An unreadable type. |
-| `413` | A file over its kind's limit. |
-| `404` | A blob outside the caller’s attachment grants. |
-
-An upload no turn ever uses lapses with the `blobs.retention.generated` period.
-
-### Receiving files
-
-A file a tool produced (an image, a voice note, a document) never travels inside the stream.
-
-- The native surface announces it with an `attachment` event carrying `blob`, `kind`, `mime`, `size`, `name` and a relative `url`. The bytes come from `GET /v1/blobs/{id}` with the same bearer token and asserted user, when supplied.
-- Uploads and generated files are granted to the API key and asserted user that requested them. Anything else answers `404`, never `403`, so a guessed id learns nothing.
-- The compatible surfaces have no wire shape for a file. There the file arrives as a Markdown link appended to the answer text, because their SDKs would not understand an event.
-
-### Streaming details
-
-- A keepalive comment goes out every 15 seconds so an idle proxy does not close the connection during a long tool call.
-- `Cache-Control: no-cache` and `X-Accel-Buffering: no` keep an ingress from buffering the stream back into one late answer.
-- By default, a client that hangs up cancels the turn it was reading, so the turn does not keep spending tokens on nobody's behalf.
+Every HTTP error uses `application/problem+json` with `type`, `title`, `status`, `detail`, `instance`, numeric `code`, named `error`, and nullable `request_id`. Validation problems also include field locations, messages, and error types. Sensitive input is excluded. Common refusals are 401 for invalid credentials, 403 for explicit ACL violations, 404 for hidden resources, 409 for busy/conflicting operations, 422 for invalid input, 413 for oversized files, and 415 for unsupported file types.
 
 ## Runs for runners
 
 Huginn queues work that runs elsewhere, on machines that hold the agent subscriptions. A runner on such a machine pulls runs over HTTP; Huginn never connects to it.
 
-Each run names its executors in order of preference. An executor is an opaque name, up to 200 characters without spaces; Huginn never reads meaning into it, and the runner decides which harness and account it stands for. A runner claims only runs that list one of its own executors, and there is no implicit fallback. Several runners may list the same executor and share its runs. The `runners` config section gives each runner a token and the executors it may claim for:
+Each run names its executors in order of preference. Names use `runner/harness/account`,
+for example `workstation/codex/main`, with at least three nonempty segments and at most
+200 characters without spaces. The first segment names a configured runner; that runner
+alone may claim the executor. Further segments belong to the runner's harness and account
+selection. The `runners` section declares each token once; `runners.<name>.executors`
+is removed:
 
 ```yaml
 runners:
@@ -558,11 +674,13 @@ runners:
     token:
       value_from:
         env: HUGINN_RUNNER_WORKSTATION
-    executors:
-    - dev-codex
 ```
 
 A runner token can only claim runs. It cannot chat with an agent or manage runs.
+
+The executor migration backfills each existing attempt's position. Downgrading removes
+model selections. It refuses while any run lists the same executor twice, because the old
+schema allows each executor once per run; resolve those runs first.
 
 ### Who creates and manages runs
 
@@ -574,26 +692,53 @@ Agents, HTTP clients and the CLI all manage runs. Each sees only its own:
 | An API key with `runs` | Runs from its conversations; with `X-Huginn-User`, only that user's | The key's `runs.executors` |
 | `huginn runs` | Every run | Any executor a runner claims |
 
-Run completion notices show the run kind, then the full output from a new line so its Markdown renders, without a run UUID or truncation. Failure notices show the kind, then the reason on its own line.
+Localized run completion notices show the run kind and, when present, `output.summary` or `output.text` in a separate paragraph. Failure notices identify the run kind; read the run resource for its error details.
 
-Every message a person sends is a run as well. A turn that Huginn answers itself is a `turn` run with `runtime` `api`; a turn of an agent with the `runner` runtime is the runner run it queues. The turn still answers at once, under the chat's lock, so it adds no wait. While it works, the chat's `/cancel`, `GET /v1/runs` and a steer through `POST /v1/runs/{id}/steer` treat it like any other run. In Telegram, steering by reply needs a progress message, and only a runner run posts one. Triggers and callbacks queue `api` runs too, and PostgreSQL `NOTIFY` wakes the worker that answers them. A trigger or callback turn whose worker died counts as a failed try, so one that keeps crashing its worker fails after three. A turn whose process stopped before it ended is failed by the sweep a minute after its timeout. On `/v1/chat`, the `run` event names the turn's run, so a client can steer or cancel it while it works. Huginn deletes the runs of finished chat turns it answered itself after seven days; the chat's messages stay.
+Every message a person sends is a run as well. A turn that Huginn answers itself is a `turn` run with `runtime` `api`; a turn delegated through an agent's `use` chain is the runner run it queues. The turn still answers at once, under the chat's lock, so it adds no wait. While it works, the chat's `/cancel`, `GET /v1/runs` and a steer through `POST /v1/runs/{id}/steers` treat it like any other run. In Telegram, steering by reply needs a progress message, and only a runner run posts one. Triggers and callbacks queue `api` runs too, and PostgreSQL `NOTIFY` wakes the worker that answers them. A trigger or callback turn whose worker died counts as a failed try, so one that keeps crashing its worker fails after three. A turn whose process stopped before it ended is failed by the sweep a minute after its timeout. For HTTP replies, the event receipt names the run so a client can steer or cancel it while it works. Huginn deletes the runs of finished chat turns it answered itself after seven days; the chat's messages stay.
 
-An empty `executors` list lets a caller read and cancel but not queue. A key without `runs` gets `403` on every runs request. Huginn refuses a run whose executors no configured runner claims, so a typo fails at once instead of waiting a day to expire.
+Omit a tool or API key's `executors` allowlist to permit every executor under every
+configured runner. An explicit empty list permits reading and cancellation without
+queuing runner runs; `schedules.executors: []` still permits native schedules only.
+A key without `runs` gets `403` on every runs request. Huginn rejects executor names
+whose runner is not configured. A `runs` tool with no configured default needs an
+explicit `executor` when creating work.
 
 ```yaml
 tools:
   runs:
     kind: runs
     executors:
-    - dev-claude
+    - workstation/claude/main
     # Defaults: timeout_s 1800, max_attempts 2, notify finish.
 
 api_keys:
   web-frontend:
     runs:
       executors:
-      - dev-codex
+      - workstation/codex/main
 ```
+
+Executor entries in agent `use` chains and ordered lists in tools and API keys accept plain names
+or single-key YAML mappings such as `{workstation/claude/main: claude-sonnet-5}`.
+The model is a runner model name and does not use Huginn's LLM provider allowlist.
+Tools and API keys use that configured model when the caller selects the executor
+without choosing a model. Over HTTP, mix strings with objects:
+
+```json
+{"kind":"research","executors":["workstation/codex/main",{"executor":"workstation/claude/main","model":"claude-sonnet-5"}]}
+```
+
+The same executor may appear at several positions with different models, for example
+`[{workstation/claude/main: opus}, {workstation/claude/main: sonnet}]`.
+Exact duplicate executor/model pairs are rejected, including a plain name followed
+by the same name with `model: null`. Attempts retain their selected position, so a
+model cooldown can hand the run to the next model on the same account. A bare name
+uses the first configured default model when an allowlist contains several for that executor.
+
+The chosen model is stored with the run's executor and returned in `attempt.model`
+on claim (`null` when unset), including later attempts and detail reads. Runners that
+ignore this field keep their existing behavior. Scheduled runner work also preserves
+the selected model. Claim requests continue to list plain executor names.
 
 The `runs` tool takes one `action`: `create` (a `kind` and a `prompt`), `list`, `get`, `cancel` or `steer` (an `id` and the new instruction as `prompt`). `get` also shows the run's latest five events, so the agent can say how the work is going while the chat goes on. The tool manages the work beside the chat: `list` leaves out the chat's own turns, and the tool will not get, cancel or steer one. A `kind` uses `a-z`, `0-9` and `._:-`, and `turn` is kept for chat turns, for the tool, schedules and HTTP alike. Each run records what its chat hears when it ends: `failure` (the default for HTTP and the CLI), `finish` (the default for agents, which also reports success) or `none`. With `finish`, a run that succeeded also sends the chat the files its runner made, after the message. A file too large for the channel arrives as its `/v1/blobs/{id}` path instead.
 
@@ -604,10 +749,10 @@ API keys send `Authorization: Bearer` as for chat.
 | Request | What it does |
 | --- | --- |
 | `POST /v1/runs` | Queues a run: `kind`, `executors`, and optionally `payload`, `timeout_s`, `max_attempts`, `priority`, `not_before`, `expires_after_s` (default a day; `null` waits forever), `conversation`, `notify`, `session`, `claim_timeout_s` (default 45) and `inputs` (up to 20 blob ids this caller uploaded with `POST /v1/blobs`). Answers `201` with `Location`. |
-| `GET /v1/runs` | Lists runs newest first as `{"runs": [...], "next_cursor": ...}`. Filters: `status` (repeatable), `kind`. Pages with `limit` and the opaque `cursor` from the last page's `next_cursor`. |
+| `GET /v1/runs` | Lists runs newest first as `{"data": [...], "next_cursor": ...}`. Filters: `status` (repeatable), `kind`. Pages with `limit` and the opaque `cursor` from the last page's `next_cursor`. |
 | `GET /v1/runs/{id}` | `{"run": ..., "attempts": [...]}`. `?wait=30` holds the answer until the run ends or the seconds pass. |
-| `PUT /v1/runs/{id}/cancellation` | Cancels the run. Repeating it is safe; a run that already succeeded or failed answers `409`. A run Huginn answers itself stops its turn within two seconds. A chat turn then ends as cancelled: `/v1/chat` readers get `cancelled` and Telegram says "Stopped as asked." A trigger or callback turn posts nothing. |
-| `POST /v1/runs/{id}/steer` | `{"text": "..."}` gives a queued or running run a new instruction without starting another run. Answers `201` with the steer's `id`; a run that already ended answers `409`. A run Huginn answers itself, such as one a trigger or callback queued, takes its steers before its next model call; a steer that arrives while it writes its answer gets one more model call to apply it. A steer the run ended before taking is listed under `unapplied` in `GET /v1/runs/{id}` and by the `runs` tool's `get`, so an accepted steer is always either applied or reported. The steer records who gave it: the linked account behind `X-Huginn-User`, or in Telegram the person who replied. |
+| `PUT /v1/runs/{id}/cancellation` | Cancels the run. Repeating it is safe; a run that already succeeded or failed answers `409`. A run Huginn answers itself stops its turn within two seconds. A chat turn then ends as cancelled: `/v1/runs/{id}/events` readers get `cancelled` and Telegram receives a localized cancellation notice A trigger or callback turn posts nothing. |
+| `POST /v1/runs/{id}/steers` | `{"text": "..."}` gives a queued or running run a new instruction without starting another run. Answers `201` with the steer's `id`; a run that already ended answers `409`. A run Huginn answers itself, such as one a trigger or callback queued, takes its steers before its next model call; a steer that arrives while it writes its answer gets one more model call to apply it. A steer the run ended before taking is listed under `unapplied` in `GET /v1/runs/{id}` and by the `runs` tool's `get`, so an accepted steer is always either applied or reported. The steer records who gave it: the linked account behind `X-Huginn-User`, or in Telegram the person who replied. |
 
 v0.11.0 renamed `/v1/jobs` to `/v1/runs`, the `job` fields of its answers to `run`, the tool kind `jobs` to `runs`, the API key setting `jobs` to `runs`, the `huginn jobs` commands to `huginn runs`, and the errors `INVALID_JOB` and `FORBIDDEN_JOBS` to `INVALID_RUN` and `FORBIDDEN_RUNS` (their codes, 15 and 16, stay). The old names are gone.
 
@@ -635,64 +780,91 @@ Each claim creates an attempt and answers a token for that attempt only. Every l
 - A background worker can use `ask_user` or `propose_action` once per attempt when the originating chat supports inline buttons and the worker has a linked account. After sending the request, end the turn and report `succeeded` with the harness session ID in `output.session`. Huginn returns `waiting_for_input` for both the attempt and the run. Release the worker slot and keep the workspace. A missing or invalid session ID fails the run.
 - Once the linked account answers, the next sweep queues the same run for its original runner and executor. This also works when the answer arrived before the report. Skírnir resumes the saved session with the answer in `payload.prompt`. The payload includes `interaction_id` and `response`. The new attempt gets a fresh token and does not cost a retry. Cancelling the question cancels the run. An unanswered question that expires fails the run.
 - Executors for a new run are tried in the run's order. The first may claim at once; each later one waits one more `claim_timeout_s` while the run stays unclaimed, so a run that names `[a, b]` goes to `b` after 45 seconds if no runner took it for `a`.
-- A `rate_limited` failure rests its executor for `retry_after` seconds (5 minutes when absent) in Redis under `huginn:executor:cooldown:<executor>`. While it rests, no run is handed to it, and it no longer holds back the executors after it, so its run goes straight to the next one. Only `rate_limited` rests an executor; any other failure says nothing about the account. A rate-limited attempt still counts toward `max_attempts`, and a run that has none left fails with the time the executor comes back.
+- A `rate_limited` failure rests its executor for `retry_after` seconds (5 minutes when absent), using Redis key `huginn:executor:cooldown:<executor>`. By default every model on that executor rests. Add `"scope": "model"` to rest only the attempt's executor/model pair; other models and runs without that model remain eligible. Resting choices no longer hold back later executors in the run's preference order. Only `rate_limited` rests a choice; any other failure says nothing about the account. A rate-limited attempt still counts toward `max_attempts`, and a run that has none left fails with the recovery time.
 - A claimed run lists its `inputs` (`blob`, `mime`, `size`, `name`). An attempt reads only its own run's files: any other blob, and every request after the attempt ended, answers `404` or `409`. A file the run makes is granted to the run and to the conversation that queued it, and adds an `attachment` event to the run's stream. Huginn keeps no separate file store for runners.
 - Each attempt numbers its events from 1. Huginn drops any `seq` it already has, so a runner that lost an answer sends the same events again. Huginn sets `executor` and `attempt` on every event itself, so readers always see where the work actually ran.
-- The client that queued a run reads its events like a chat turn, at `GET /v1/chat/turns/run-<run id>/events` with the same `X-Huginn-User`, and resumes with `Last-Event-ID`. Every claim adds an `attempt` event naming the executor and runner; a retry adds `retry`, and the run's end adds `done`, `error` or `cancelled`, however it ends: by its runner, by the sweep, or by a cancel before any runner took it. The stream opens when the run is created, so its creator can follow it before any runner claims it. It stays open for as long as the run has not ended, however long it waits for its next attempt, and carries on from the same event ids. The run's ending is final: nothing is added after it, and the stream ends only as the run does. Cancel a run with `PUT /v1/runs/{id}/cancellation`; the chat turn route answers `400` for a run's stream. Huginn keeps a run's events in Redis for an hour after they stop. Nobody else can read them, and an attempt that ended can no longer add to them.
+- The client that queued a run reads `GET /v1/runs/{id}/events` with the same API key and asserted user. JSON and SSE use the same `<epoch>:<seq>` IDs; resume SSE with `Last-Event-ID`. Claims add `attempt` frames, retries add `retry`, and a terminal run ends with `done`, `error`, or `cancelled`. The stream remains readable while the run is queued or running. Cancel with `PUT /v1/runs/{id}/cancellation`. Redis retains finished run streams for an hour; expired history returns `410 STREAM_EXPIRED`. An ended attempt can no longer append frames.
 - Huginn repeats a steer on every renewal until the runner lists it in `consumed`, so a lost answer loses nothing. The runner injects each steer once by its `id` into the running harness session, then acknowledges it on the next renewal.
 - An attempt that ended answers `409` to its token. A cancelled run tells its runner through the lease, and finishes when that attempt ends.
 - The agent running a run calls back through the worker MCP server at `/v1/worker/mcp`, with the attempt token as its bearer token. `notify_user` sends a message to the chat the run came from.
-- A run that an agent queued with its `runs` tool, or a turn of an agent with the `runner` runtime, also gets that agent's MCP tools, under the servers' own tool names, and its built-in `reply_segment`, `present_options`, `ask_user`, `react`, `schedules`, `runs` and `create_callback` tools, under the names the agent gives them. Huginn builds them exactly as in chat, applying `params`, `allow`, `inject` and `bind`, so the remote agent reads and writes the same Muninn scope, replies in the same chat and cannot pick another; injected parameters stay hidden from it. Other built-in tools such as `fetch` and `browser` stay with Huginn's own turns, since a runner has its own network and shell. When the agent has no `schedules` tool, the run still manages the origin chat's schedules through Huginn's own. Huginn lists those tools once a minute per origin, so a burst of calls does not list every server each time. Runs from the CLI or the HTTP API get only `notify_user`.
+- A run that an agent queued with its `runs` tool, or an agent turn delegated through a `use` chain, also gets that agent's MCP tools, under the servers' own tool names, and its built-in `reply_segment`, `present_options`, `ask_user`, `react`, `schedules`, `runs` and `create_callback` tools, under the names the agent gives them. Huginn builds them exactly as in chat, applying `params`, `allow`, `inject` and `bind`, so the remote agent reads and writes the same Muninn scope, replies in the same chat and cannot pick another; injected parameters stay hidden from it. Other built-in tools such as `fetch` and `browser` stay with Huginn's own turns, since a runner has its own network and shell. When the agent has no `schedules` tool, the run still manages the origin chat's schedules through Huginn's own. Huginn lists those tools once a minute per origin, so a burst of calls does not list every server each time. Runs from the CLI or the HTTP API get only `notify_user`.
 - How many runs a runner holds at once is the runner's choice; Huginn hands out one per claim.
 
 ### Agents that run on a runner
 
-An agent answers with Huginn's own model and tools, the `default` runtime, unless its `runtime` says `runner`. Then it answers every turn through a runner:
+Each agent's `use` chain lists what may answer, in order: API models (`provider/model`),
+runner executors (`runner/harness/account`), or single-key executor/model mappings.
+The first segment must name an LLM provider or runner; provider and runner names must
+be distinct. A `use` string selects a shared profile; an inline list defines the chain
+directly. Profiles and inline chains must be non-empty. Omitting `use` selects
+`[defaults.model]`, which must then be configured.
+
+Consecutive executor entries share one delegated run. When no runner can take that
+run, Huginn tries the next entry. An API entry falls through only on a 429 or 5xx
+before streaming starts; an error after output or tool calls began ends the turn.
+An exhausted chain uses the unavailable reply. The former agent `model`, `runtime`
+and `fallback` keys are removed. Subagent definitions keep their API `model`.
+
+Agent budgets apply to every entry. Compaction and subagents use the first API model
+in the chain, or `defaults.model` when the chain contains only executors. Router
+candidates come from the channel or API key's `agents` list; `router.allowed` is removed.
 
 ```yaml
+profiles:
+  fast: [openai/gpt-5-mini]
+  development:
+  - workstation/codex/main: gpt-6.1-sol
+  - workstation/claude/main
+  - bifrost/claude-sonnet-5
 agents:
   dev:
     description: Works in the repositories on the runner machine.
     instructions: You are dev, working for the person in this chat.
+    use: development
     turn_timeout: 900
-    runtime:
-      kind: runner
-      executors:
-      - dev-codex
-      - dev-claude
-      claim_timeout: 45
-    # Answer with Huginn's own model when no runner can; leave it out for work
-    # that needs the runner's workspace.
-    fallback:
-      kind: api
-      provider: bifrost
-      model: claude-sonnet-5
+    claim_timeout: 45
 ```
 
-- Each turn queues a `turn` run over the agent's `executors`, in order, with one attempt per executor, and waits for it up to the agent's `turn_timeout`. The chat's lock keeps one turn per chat running at a time. A turn that runs out of time cancels its run and says the answer is unfinished; a failed run's `error` becomes the reply.
+- Each consecutive executor group queues a `turn` run over its entries, in order, with one attempt per executor, and waits for it up to the agent's `turn_timeout`. The chat's lock keeps one turn per chat running at a time. A turn that runs out of time cancels its run and appends a localized timeout notice. A failed run appends a failure notice; its error details remain in the run resource.
 - A turn no runner claims within `claim_timeout` per executor plus 15 seconds expires, so the person learns that no runner is serving the executors instead of waiting out the whole `turn_timeout`. The window bounds only the wait for a claim: a run handed on after a rate limit or a lost runner gets a fresh window per executor, so each executor still in line has its turn before the run expires.
-- When every executor is resting after a rate limit, or no runner claimed the turn, an agent with an `api` or `default` `fallback` answers the turn with Huginn's own model and says so first. Without one, the reply says no runner can take it and, when known, when the first executor is back.
-- A turn that a later executor answered ends with `(answered on <executor>)`, because that is a different harness or account.
-- In Telegram, each attempt of an agent's run, a turn or one its `runs` tool or a schedule queued, posts a silent progress message once a runner claims it. The message names the executor and, from the second attempt on, the attempt number. Replying to it while the run is still going steers the run, the same as `POST /v1/runs/{id}/steer`, its Cancel button cancels that run, and `/cancel` cancels every queued or running run of the chat; `/cancel <run id>` cancels only that run, and anything else after `/cancel` cancels nothing. A slow Telegram holds the claiming runner for at most five seconds; past that the run goes on without its progress message. All three act at once instead of waiting behind the busy turn. The button needs Telegram to send button presses: run `huginn telegram set-webhook` again after upgrading, since v0.11.0 registers `callback_query` updates as well as `message`. A cancelled turn ends with "Stopped as asked." and does not fall back to the API. A reply sent after the run has ended starts an ordinary turn. Anyone in the chat can steer or cancel its runs.
-- The payload is `{"prompt": ..., "instructions": ..., "session": ..., "sessions": {...}}`. `sessions` maps each executor to the session its latest run in the chat's workspace reported, since one harness cannot resume another's session; `session` is the first executor's. Huginn fills both in when a runner claims the turn, after the chat's previous turn ended, so turns sent back to back resume one session in order. The prompt joins the turn's message texts, with a voice note as its transcript and any other file as its one-line description. The files themselves are the run's `inputs`.
+- When every executor is resting after a rate limit, or no runner claimed the turn, a following API entry answers the turn with Huginn's own model and says so first. Without another entry, the reply says no runner can take it and, when known, when the first executor is back.
+- The answering model or executor is recorded in the agent event's `body.answering` metadata. Replies no longer append an `(answered on ...)` suffix.
+- In Telegram, each attempt of an agent's run, a turn or one its `runs` tool or a schedule queued, posts a silent progress message once a runner claims it. The message names the executor and, from the second attempt on, the attempt number. Replying to it while the run is still going steers the run, the same as `POST /v1/runs/{id}/steers`, its Cancel button cancels that run, and `/cancel` cancels every queued or running run of the chat; `/cancel <run id>` cancels only that run, and anything else after `/cancel` cancels nothing. A slow Telegram holds the claiming runner for at most five seconds; past that the run goes on without its progress message. All three act at once instead of waiting behind the busy turn. The button needs Telegram to send button presses: run `huginn telegram set-webhook` again after upgrading, since v0.11.0 registers `callback_query` updates as well as `message`. A cancelled turn ends with a localized cancellation notice and does not fall back to the API. A reply sent after the run has ended starts an ordinary turn. Anyone in the chat can steer or cancel its runs.
+- The payload is `{"prompt": ..., "instructions": ..., "session": ..., "sessions": {...}}`. `sessions` maps each executor to its last successful session in the conversation, since one harness cannot resume another's session; `session` is the first executor's. Huginn fills both in when a runner claims the turn, after the chat's previous turn ended, so turns sent back to back resume one session in order. The prompt joins the turn's message texts, with a voice note as its transcript and any other file as its one-line description. The files themselves are the run's `inputs`.
 - Telegram starts its typing status before attachment downloads, compaction or routing. The status refreshes while the turn is being prepared and answered. A failed turn replies with a failure note.
 - `present_options(prompt, choices, links?, expires_in_s?)` sends quick replies; `ask_user(question, choices?, free_text=true, expires_in_s?)` asks for an answer. Both return immediately. Do not repeat their content, or content sent by `reply_segment`, in the final reply; an empty final reply is fine. `reply_segment` accepts link and copy buttons; use `present_options` for decisions. Interactions expire after 24 hours by default (at most 7 days). Only the linked account whose turn asked may answer; the first answer wins. Telegram buttons lock after a successful answer. A numbered or case-insensitive label reply also answers; replying to an `ask_user` message accepts free text when enabled. With a Decision Model router, other messages may map to a choice or free-text answer using the router's confidence and margin thresholds; unrelated messages and model failures stay ordinary turns. Legacy decision buttons retain their text-reply behavior. `/new` cancels pending interactions, and another `ask_user` from the same agent replaces its previous question in that chat.
 - To let a worker request approval, add a tool with `kind: propose_action` and include its name in the agent's `tools`. Only background workers running on behalf of a linked account can see it. `propose_action(prompt, payload)` shows the prompt and the full JSON object in the originating chat. Everyone in that chat can read it, so keep secrets out of both fields. The prompt can contain up to 1,000 characters and the combined JSON must fit in 3,500 UTF-8 bytes. Only the linked account can select Approve or Reject using the buttons. The worker receives an interaction ID. Either decision resumes the session. The decision alone grants no authority to execute the action. Huginn keeps approval tokens out of model prompts.
-- The runner answers with `output` `{"text": ..., "session": ...}`. `text` is the reply. The latest `session` any turn of the chat reported is handed back as the next turn's `session`, so the runner can resume the same harness session. A failed or cancelled turn may report its `session` too, because the session holds what that turn began. A new chat, or one cleared with `/new`, starts with `session` `null`.
-- The agent's `skills` and `model` are not used, but the model must still resolve, because config validation applies to every agent. Its `mcp` entries and its chat and run tools are lent to the run through the worker MCP server.
+- The runner answers with `output` `{"text": ..., "session": ...}`. `text` is the reply. The last successful session for that agent and executor is handed back on the next turn, with events after its consumed-input cursor. A failed or cancelled report does not replace that session. A new chat, or one cleared with `/new`, starts with `session` `null`.
+- During a delegated turn, the agent's `mcp` entries and its chat and run tools are lent to the run through the worker MCP server.
 
 ### Recurring schedules
 
-Add a tool with `kind: schedules` and add its name to the agent's tools (see `huginn.example.yaml`). Leave `executors` empty to let the agent schedule its own native turns, or list runner executors to also schedule runner runs. In Telegram, for example, ask “Run my morning briefing every weekday at 08:00 Asia/Taipei.” The agent uses `0 8 * * 1-5` and the IANA timezone `Asia/Taipei`.
+HTTP clients with run permission can also manage schedules:
 
-- Omit `executor` to run a native agent turn in Huginn (which works for both `default` and `runner` agent runtimes) and deliver the reply to the original conversation. Like any turn, it holds the chat until it answers, and a scheduled turn the chat stops posts nothing; schedule long work with an `executor`, so the chat stays free while it runs.
+| Endpoint | Result |
+| --- | --- |
+| `GET /v1/schedules` | A `{data, next_cursor}` collection; optional `channel`, `chat`, `agent`, `cursor`, and `limit` filters. |
+| `POST /v1/schedules` | Creates a schedule and returns 201 with its `Location`. |
+| `PATCH /v1/schedules/{id}` | Updates supplied fields while preserving its status and run count. |
+| `DELETE /v1/schedules/{id}` | Deletes an accessible schedule and returns 204. |
+
+Creation takes `target: {channel, chat}` (optional for a bound key), `agent`, `prompt`, and exactly one of `at`, `rrule`, or `cron`. `timezone` defaults to `UTC`; `at` must include an offset and is rounded down to a UTC minute. Optional fields are `executor`, `kind`, `timeout_s`, and `max_attempts`. Omit `executor` for a native turn. The key must allow the agent and any requested executor. HTTP targets use `channel: "http"` and remain isolated by key and asserted user; configured external targets share schedules by target and agent.
+
+PATCH accepts a nonempty subset of those fields. Only `executor` accepts null, to select native execution. Public schedule objects contain the target, agent, prompt, recurrence, timezone, next run, executor, kind, timeout, attempt limit, creation time, and ID; private execution context stays on the server. Inaccessible schedule IDs return 404.
+
+
+Add a tool with `kind: schedules` and add its name to the agent's tools (see `huginn.example.yaml`). Set `executors: []` for native schedules only. Omit the allowlist to also permit any configured runner, or list specific runner executors. In Telegram, for example, ask “Run my morning briefing every weekday at 08:00 Asia/Taipei.” The agent uses `0 8 * * 1-5` and the IANA timezone `Asia/Taipei`.
+
+- Omit `executor` to run a native agent turn in Huginn (which follows the agent's `use` chain) and deliver the reply to the original conversation. Like any turn, it holds the chat until it answers, and a scheduled turn the chat stops posts nothing; schedule long work with an `executor`, so the chat stays free while it runs.
 - Pass an allowed `executor` (and `kind`) to queue a runner run carrying the originating `origin_scope`, so the run inherits the agent's scoped MCP tools and memory.
 - The tool can create, list, replace or delete schedules in the current conversation. Updates take the full definition and recompute `next_run`. Deletion stops future runs.
 - Apply the database migrations before starting the service. Huginn stores schedules in PostgreSQL and checks for due work every 15 seconds, coordinated across replicas by Redis. Missed runs older than the 5-minute grace window are skipped rather than re-run, and the schedule advances to its next future occurrence.
 
 ### Event triggers
 
-Declare named webhook triggers under `triggers` (see `huginn.example.yaml`). Each GitHub trigger exposes `POST /notify/github/{name}`, verifies `X-Hub-Signature-256` against its configured secret, deduplicates by `(trigger_name, X-GitHub-Delivery)`, and stores the delivery in PostgreSQL.
+Declare named webhook triggers under `triggers` (see `huginn.example.yaml`). Each GitHub trigger exposes `POST /webhooks/github/{name}`, verifies `X-Hub-Signature-256` against its configured secret, deduplicates by `(trigger_name, X-GitHub-Delivery)`, and stores the delivery in PostgreSQL.
+
+Generic triggers accept `POST /v1/triggers/{name}` with their configured bearer token. Anonymous webhooks accept `POST /v1/webhooks/{webhook_id}` with a webhook token. Both queue accepted requests and return 202.
 
 - A background worker claims due deliveries in a short database transaction (leasing them with `FOR UPDATE SKIP LOCKED`), runs the configured agent turn outside any database transaction, and delivers the reply to the configured channel and chat.
 - `session: shared` (default) runs the turn in the target `(channel, chat)` conversation so follow-up replies carry the trigger's context; `session: per_delivery` isolates each delivery in its own conversation.
@@ -761,6 +933,80 @@ Tag naming rules:
 
 Publishing a release does not deploy it. The manifests repository pins an explicit tag through kustomize `newTag`, so a rollout is a separate, deliberate change there. That change should pin an immutable `X.Y.Z` and not a floating `X.Y` or `X`, so that a pinned deployment cannot drift underneath itself.
 
+## Upgrading from v0.13
+
+This release changes the HTTP contract, configuration and conversation storage. Upgrade the service and its clients together. There are no aliases for removed HTTP routes.
+
+### Breaking changes
+
+| v0.13 request | v0.14 request or replacement |
+| --- | --- |
+| POST /v1/chat | `POST /v1/events` with `kind: "message"` and `respond: true`. |
+| POST /v1/messages | `POST /v1/events` with `kind: "message"` or `"card"`. |
+| PATCH /v1/messages/{id} | `POST /v1/events/{id}/revisions`. |
+| DELETE /v1/messages/{id} | `PUT /v1/events/{id}/retraction`. |
+| GET /v1/chat/turns/{id}/events | Committed history: `GET /v1/conversations/{id}/events`; live progress: `GET /v1/runs/{id}/events`. |
+| PUT /v1/chat/turns/{id}/cancellation | `PUT /v1/runs/{id}/cancellation`. |
+| POST /v1/interactions/{id}/respond | `PUT /v1/interactions/{id}/answer`. |
+| POST /v1/interactions/{id}/cancel | `PUT /v1/interactions/{id}/cancellation`. |
+| POST /v1/runs/{id}/steer | `POST /v1/runs/{id}/steers`. |
+| POST /notify/github/{name} | `POST /webhooks/github/{name}`. Update GitHub's webhook URL. |
+| POST /openai/v1/chat/completions; POST /anthropic/v1/messages | Removed. Clients must use the event API. |
+
+Client changes beyond URLs:
+
+- Send `target: {channel, chat}` instead of the old chat/message request shapes. Event authors and timestamps come from the credential and server. Use the event UUID returned at creation for later revisions and retractions, rather than a Telegram message ID. Discover conversation segment IDs through the conversation API; a run's `conversation` now refers to a segment, not the old chat row.
+- Read `{version: 1, event, receipt, run}` after event writes. An HTTP-only event has no external receipt. External delivery states are `pending`, `sent` and `failed`; HTTP acceptance does not imply Telegram delivery.
+- Treat `committed_delivery_pending` and `committed_delivery_failed` as accepted mutations. Telegram refusal leaves the event and API-owned content changes committed. Retry with the same `Idempotency-Key` to read the existing acceptance, rather than creating a second mutation.
+- Parse `application/problem+json`, including `detail`, instead of the old error envelope's `message`. Collections return `{data, next_cursor}`. Follow the opaque cursor with the same caller and filters.
+- Keep conversation sequence IDs separate from run stream IDs. Conversation SSE resumes with a decimal `seq`; run SSE resumes with `<epoch>:<seq>`. After `410 STREAM_EXPIRED`, reload committed conversation events. Run JSON streams now use the collection envelope too.
+- Render `author: system` notices from `code` and `params`. Answering model/executor metadata replaces the old `(answered on ...)` text suffix. Telegram uses typing status and completed segments instead of live drafts.
+
+Configuration changes:
+
+- Qualify chat and decision model references as `provider/model`; remove separate model `provider` fields. Provider capabilities now use the built-in catalog and per-model overrides. The old provider-level `vision`, `documents` and `cache_control` lists are removed.
+- Replace agent `model`, `runtime` and `fallback` with an ordered `use` chain or a shared `profiles` name. API models and runner executors can share a chain. Subagent definitions still use an API `model`. Router candidates come from the owning channel/API key's `agents`; `router.allowed` is removed.
+- Name executors `runner/harness/account` and declare runner tokens once under `runners`. The old `runners.<name>.executors` list is removed. Executor/model selections belong to chain or allowlist entries. A runner must honor `attempt.model` to select a configured model; claims still send executor names.
+- Use MCP mappings keyed by server name, and `assets` lists instead of per-kind `enabled` flags. `mcp`, `use`, `tools` and `assets` overrides replace the inherited field. Review preset inheritance after conversion. The converter also consolidates repeated hook and asset settings with `vars`.
+- Convert a self-contained config with `huginn config upgrade`; roots containing `includes` are refused. Do not set `version: 3`: the loader accepts only `1` or `2`, with the marker optional.
+
+History and session changes:
+
+- Pushes replay in their actual event order. `/new` starts a new conversation segment. Compaction runs before model calls. Failed or cancelled reports keep the last successful session, with later events supplied on resume.
+- Migration backfills events, delivery mappings and successful executor sessions. It renames unused tables to `legacy_conversation_turn`, `legacy_conversation_part`, `legacy_conversation_anchor` and `legacy_message_owner`; `legacy_conversation_session` is also retained. Their data stays for this release and is scheduled for removal in the next version. `message_push` remains active for idempotency and receipt caching.
+
+### Operator steps
+
+1. Inventory every HTTP caller, push/card producer, webhook sender and runner. Prepare the request, response, error and SSE changes above before cutover. Keep the v0.13 image, config and runner/client settings for rollback.
+2. With the v0.14 CLI, convert a copy of the config using the production environment for validation:
+
+   ```sh
+   uv run huginn config upgrade huginn.v0.13.yaml -o huginn.v0.14.yaml --check
+   uv run huginn config validate huginn.v0.14.yaml
+   ```
+
+   Add `--rename-executors` only when legacy executor names need conversion to `<owning-runner>/<old-name>/default`, and update those names on runner machines and client allowlists at cutover. The converter checks runtime equivalence before writing and refuses ambiguous or behavior-changing conversions. Review the output; YAML comments are lost. Keep credentials and real configs outside this repository.
+3. Pause ingress and external producers, stop claiming new runs, and let active work finish. Stop all Huginn replicas and workers before migrating. Do not run v0.13 and v0.14 writers against the same database.
+4. Back up the stopped PostgreSQL database and original config. Record `uv run alembic current`. Use the normal libpq connection environment for the backup; `HUGINN_DATABASE_URL` is the SQLAlchemy URL used by Huginn and Alembic.
+
+   ```sh
+   pg_dump --format=custom --file=huginn-v0.13.dump
+   uv run alembic current
+   uv run alembic upgrade default@head
+   ```
+
+   Run Alembic with the v0.14 code and `HUGINN_DATABASE_URL` pointing to the stopped service's database. The backfill takes table locks, so allow a maintenance window based on a rehearsal against a restored copy.
+5. Deploy the immutable v0.14.0 image and converted config, update clients and runner names, and change each GitHub webhook URL from /notify/github/{name} to `POST /webhooks/github/{name}`. Keep its configured secret and delivery headers. The Telegram webhook URL stays the same.
+6. Check `/healthz` and `/readyz`, then test one linked-user turn, a service push/card, a mutation, an interaction answer, a runner resume and a webhook delivery. Read the event and receipt after each write. Confirm conversation ordering, run progress, locale/time-zone preferences and runner model selection before restoring ingress and producers.
+
+### Rollback
+
+Keep ingress and writers stopped throughout rollback. Before the upgraded service has written anything, the v0.14 migrations can downgrade to the original revision recorded above. Migration backfills preserve existing dirty markers; their own writes do not require marker clearing. Use the v0.14 CLI for the downgrade, then restore the v0.13 image, config, clients, executor names and GitHub webhook URLs together.
+
+After any v0.14 event, delivery, session, conversation or locale/time-zone change, the old tables may no longer represent the database. Dirty markers in `conversation_event_store_meta` make downgrade refuse rather than silently discard those changes. Clearing a marker is not a data conversion. The normal rollback after new writes is to restore the pre-upgrade database backup with the old deployment; changes made after that backup are lost. Preserve a copy of the upgraded database before restoring, and reconcile external messages and producer retries before resuming traffic.
+
+An operator may deliberately clear the dirty marker only after reviewing the changes that will be discarded and explicitly accepting that loss. Do not put marker-clearing SQL in an automatic rollback. A downgrade can also refuse if a run lists the same executor more than once with different models, because v0.13 allows each executor only once per run. Resolve those runs or restore the backup.
+
 ## Identity administration
 
 Huginn links external identities (a Telegram user, or a user ID asserted by an HTTP application) to a canonical account with its own memory scope. Registration is invitation-only: an operator chooses the target and approves the memory ownership before a recipient claims an account.
@@ -823,7 +1069,7 @@ HTTP clients use the same bearer token as chat and send `X-Huginn-User` with the
 - `POST /v1/identity/link`: `{"code":"..."}` for an existing account's link invite.
 - `GET /v1/identity`: show the current link.
 - `POST /v1/identity/invite`: `{"target":"primary"}` to link your own account.
-- `PATCH /v1/identity`: `{"display_name":"New Display Name"}`.
+- `PATCH /v1/identity`: update `display_name`, `locale`, or `time_zone`, for example `{"display_name":"New Display Name","locale":"zh-TW","time_zone":"Asia/Taipei"}`. Null clears a locale or time-zone preference.
 
 ### Redemption rules
 
@@ -833,10 +1079,10 @@ HTTP clients use the same bearer token as chat and send `X-Huginn-User` with the
 - Expected registration failures leave an audit record without gaining memory access.
 - Handles use `[a-z0-9._-]{1,64}`, excluding `.` and `..`. Migration refuses incompatible existing handles before altering the schema.
 
-### Asserted users on the chat surfaces
+### Asserted users over HTTP
 
-- All three chat surfaces honor `X-Huginn-User`.
-- Asserted users get separate conversation namespaces within the application. Compatible `user` still names the conversation when `conversation` is absent.
+- HTTP requests honor `X-Huginn-User`.
+- Asserted users get separate conversation namespaces within the application. Use `target.chat` to name a thread.
 - Omitting the header retains the existing machine actor and conversation namespace.
 - File grants follow the exact HTTP conversation scope. Existing key-only grants remain accessible to machine requests made without an asserted user. To use a legacy attachment in an asserted-user conversation, upload it again as that user.
 - The application must enforce its own user authentication and file access policy.
@@ -1028,7 +1274,7 @@ Naming and placement inside a feature:
 - A transport is the other direction. It implements an `app/contracts` contract, and `app/providers/` wires it to the feature, so the feature is handed `ChannelGatewayFactoryContract` and never imports the ext.
 - Inbound traffic from a vendor is a feature concern. The payload shape stays in the ext, while the signature check and the dispatch live in a feature slice that can reach the domain above it.
 
-`app/exts/telegram` plus `app/features/channels/telegram` is the working example. A payment callback belongs in the same shape: one `POST /notify/{vendor}` route, a registry mapping vendor kind to config model, and a per-vendor slice beneath it.
+`app/exts/telegram` plus `app/features/channels/telegram` is the working example. A payment callback belongs in the same shape: one third-party webhook route under `/webhooks`, a registry mapping vendor kind to config model, and a per-vendor slice beneath it.
 
 ### Logging
 
@@ -1068,7 +1314,7 @@ Errors follow four rules.
 3. HTTP boundaries convert uniformly.
    - An endpoint calls `.unwrap()` on a `Result`, which raises an `Err`'s error.
    - Every error the API answers with subclasses `AppError` in `app/core/exceptions.py`, with a `status` and a `code` from the single `Code` table in `app/core/codespaces.py`. In that table the number is the code and the name is the error, so no two errors share one.
-4. A single set of exception handlers is the only place that turns an exception into the `{code, error, message, request_id}` envelope.
+4. A single set of exception handlers is the only place that turns an exception into an RFC 9457 `application/problem+json` response with `type`, `title`, `status`, `detail`, `instance`, `code`, `error` and `request_id`.
    - The handlers are wired through `RouterManager`'s `exception_handlers` constructor argument.
    - Request validation failures add `details` naming where and what was wrong, never the input that arrived. Nothing else carries details.
 
