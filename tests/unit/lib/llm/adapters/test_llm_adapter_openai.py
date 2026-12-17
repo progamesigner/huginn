@@ -493,14 +493,14 @@ def test_build_tools_flattens_chat_completion_function_tools() -> None:
     ]
 
 
-def _provider(cache_control: tuple[str, ...] = ()) -> ProviderConfig:
+def _provider(cache: bool | None = None) -> ProviderConfig:
     return ProviderConfig(
         name='openai',
         adapter='openai',
         api_key=SecretStr('secret'),
         models=('gpt-5', 'claude-sonnet-5'),
         base_url='https://api.example',
-        cache_control=cache_control,
+        overrides={} if cache is None else {'claude-sonnet-5': {'cache': cache}},
     )
 
 
@@ -722,12 +722,12 @@ def _cacheable_request(model: str) -> CompletionRequest:
     )
 
 
-async def test_stream_sends_cache_control_for_a_model_that_opted_in() -> None:
+async def test_stream_sends_cache_control_for_a_catalog_model() -> None:
     recorded = {}
 
     await _drain(
         OpenAIAdapter(
-            _provider(cache_control=('claude-sonnet-5',)),
+            _provider(),
             HTTPClientManager(),
             client_factory=_fake_client(recorded),
         ),
@@ -748,14 +748,13 @@ async def test_stream_sends_cache_control_for_a_model_that_opted_in() -> None:
     ]
 
 
-# NOTE: one gateway fronts several model families; a family that cannot read
-# cache_control rejects the unknown field outright, so the opt-in is per model
+# NOTE: a gateway may reject cache_control for model families without explicit caching.
 async def test_stream_omits_cache_control_for_a_sibling_model_on_the_provider() -> None:
     recorded = {}
 
     await _drain(
         OpenAIAdapter(
-            _provider(cache_control=('claude-sonnet-5',)),
+            _provider(),
             HTTPClientManager(),
             client_factory=_fake_client(recorded),
         ),
@@ -765,12 +764,12 @@ async def test_stream_omits_cache_control_for_a_sibling_model_on_the_provider() 
     assert recorded['input'] == [{'role': 'system', 'content': 'be brief'}]
 
 
-async def test_stream_omits_cache_control_when_the_provider_lists_no_models() -> None:
+async def test_stream_omits_cache_control_when_an_override_disables_it() -> None:
     recorded = {}
 
     await _drain(
         OpenAIAdapter(
-            _provider(),
+            _provider(cache=False),
             HTTPClientManager(),
             client_factory=_fake_client(recorded),
         ),

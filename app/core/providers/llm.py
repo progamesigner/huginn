@@ -23,11 +23,9 @@ def _build_providers(
             name=name,
             adapter=provider.adapter,
             api_key=provider.api_key,
-            models=provider.models,
+            models=None if provider.models is None else tuple(provider.models),
+            overrides=provider.models or {},
             base_url=provider.base_url,
-            cache_control=provider.cache_control,
-            vision=provider.vision,
-            documents=provider.documents,
         )
         for name, provider in providers.items()
     )

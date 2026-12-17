@@ -2,6 +2,7 @@ from .client import Adapter, LLMClient, ProviderConfig, ProviderRegistry
 from .contracts import LLMContract
 from .manager import LLMManager
 from .types import (
+    CapabilityOverrides,
     CompletionChunk,
     CompletionRequest,
     DocumentSegment,
@@ -26,6 +27,7 @@ from .types import (
 
 __all__ = [
     'Adapter',
+    'CapabilityOverrides',
     'CompletionChunk',
     'CompletionRequest',
     'DocumentSegment',

@@ -4,7 +4,9 @@ from typing import Annotated, Literal, Protocol
 from pydantic import Field, SecretStr
 from structlog.stdlib import BoundLogger
 
+from .catalog import model_capabilities
 from .types import (
+    CapabilityOverrides,
     CompletionChunk,
     CompletionRequest,
     LLMValue,
@@ -19,20 +21,22 @@ class ProviderConfig(LLMValue):
     name: Annotated[str, Field()]
     adapter: Annotated[Adapter, Field()]
     api_key: Annotated[SecretStr, Field()]
-    models: Annotated[tuple[str, ...], Field()]
+    models: Annotated[tuple[str, ...] | None, Field()] = None
     base_url: Annotated[str | None, Field()] = None
-    # NOTE: opt-in per model, not per provider
-    cache_control: Annotated[tuple[str, ...], Field()] = ()
-    vision: Annotated[tuple[str, ...], Field()] = ()
-    documents: Annotated[tuple[str, ...], Field()] = ()
+    overrides: Annotated[dict[str, CapabilityOverrides], Field()] = Field(
+        default_factory=dict,
+    )
 
     def caches(self, model: str) -> bool:
-        return model in self.cache_control
+        return self.capabilities(model).cache
 
     def capabilities(self, model: str) -> ModelCapabilities:
+        capabilities = model_capabilities(model) or ModelCapabilities()
+        overrides = self.overrides.get(model, {})
         return ModelCapabilities(
-            vision=model in self.vision,
-            documents=model in self.documents,
+            vision=overrides.get('vision', capabilities.vision),
+            documents=overrides.get('documents', capabilities.documents),
+            cache=overrides.get('cache', capabilities.cache),
         )
 
 
@@ -55,7 +59,9 @@ class ProviderRegistry:
     def resolve(self, ref: ModelRef) -> ProviderConfig | None:
         if ref.provider is not None:
             provider = self.providers.get(ref.provider)
-            if provider is None or ref.model not in provider.models:
+            if provider is None or (
+                provider.models is not None and ref.model not in provider.models
+            ):
                 return None
 
             return provider
@@ -72,9 +78,13 @@ def _index_models(
     logger: BoundLogger,
 ) -> dict[str, tuple[ProviderConfig, ...]]:
     claims = {
-        model: tuple(owner for owner in providers if model in owner.models)
+        model: tuple(
+            owner
+            for owner in providers
+            if owner.models is not None and model in owner.models
+        )
         for provider in providers
-        for model in provider.models
+        for model in provider.models or ()
     }
 
     for model, owners in sorted(claims.items()):

@@ -77,14 +77,18 @@ type _Block = (
 type _MediaType = Literal['image/gif', 'image/jpeg', 'image/png', 'image/webp']
 
 
-def build_messages(messages: tuple[Message, ...]) -> Iterator[MessageParam]:
+def build_messages(
+    messages: tuple[Message, ...],
+    *,
+    cache: bool = True,
+) -> Iterator[MessageParam]:
     def build_blocks(message: Message) -> Iterator[_Block]:
         last_index = len(message.segments) - 1
 
         for index, segment in enumerate(message.segments):
             cache_control = (
                 CacheControlEphemeralParam(type='ephemeral')
-                if message.cacheable and index == last_index
+                if cache and message.cacheable and index == last_index
                 else None
             )
 
@@ -258,7 +262,10 @@ class AnthropicAdapter:
             message = await client.messages.create(
                 model=request.model,
                 max_tokens=request.max_completion_tokens or self.max_tokens,
-                messages=build_messages(request.messages),
+                messages=build_messages(
+                    request.messages,
+                    cache=self.provider.caches(request.model),
+                ),
                 tools=build_tools(request.tools) if request.tools else omit,
                 thinking=thinking,
                 output_config=output_config,

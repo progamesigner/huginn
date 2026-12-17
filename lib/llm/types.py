@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 type Role = Literal['system', 'user', 'assistant', 'tool']
 type Effort = Literal['none', 'low', 'medium', 'high']
+type CapabilityOverrides = dict[Literal['vision', 'documents', 'cache'], bool]
 type FinishReason = Literal['stop', 'tool_calls', 'length', 'error']
 
 
@@ -20,6 +21,7 @@ class ModelRef(LLMValue):
 class ModelCapabilities(LLMValue):
     vision: Annotated[bool, Field()] = False
     documents: Annotated[bool, Field()] = False
+    cache: Annotated[bool, Field()] = False
 
 
 class TextSegment(LLMValue):

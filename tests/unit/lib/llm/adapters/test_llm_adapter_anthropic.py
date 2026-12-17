@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from types import SimpleNamespace
 from typing import cast
 
@@ -523,3 +523,43 @@ async def test_stream_sets_both_effort_and_format_when_both_requested() -> None:
         'effort': 'high',
         'format': {'type': 'json_schema', 'schema': {'type': 'object'}},
     }
+
+
+def test_build_messages_omits_cache_breakpoints_when_disabled() -> None:
+    messages = (
+        Message(role='user', segments=(TextSegment(text='hello'),), cacheable=True),
+    )
+    assert list(build_messages(messages, cache=False)) == [
+        {'role': 'user', 'content': [{'type': 'text', 'text': 'hello'}]},
+    ]
+
+
+async def test_stream_uses_the_provider_cache_override() -> None:
+    recorded = {}
+    provider = _provider().model_copy(
+        update={'overrides': {'claude-opus-4-8': {'cache': False}}},
+    )
+    request = _request().model_copy(
+        update={
+            'messages': (
+                Message(
+                    role='user',
+                    segments=(TextSegment(text='hi'),),
+                    cacheable=True,
+                ),
+            ),
+        },
+    )
+    await _drain(
+        AnthropicAdapter(
+            provider,
+            HTTPClientManager(),
+            client_factory=_fake_client(recorded),
+        ),
+        request,
+    )
+    messages = recorded['messages']
+    assert isinstance(messages, Iterator)
+    assert list(messages) == [
+        {'role': 'user', 'content': [{'type': 'text', 'text': 'hi'}]},
+    ]
