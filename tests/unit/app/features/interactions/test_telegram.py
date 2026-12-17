@@ -77,7 +77,14 @@ async def test_presses_acknowledge_and_only_success_enters_pipeline(
     )
     service.resolve.return_value = answered
     if refusal is not None:
-        service.resolve.side_effect = InteractionRefusedError(refusal)
+        service.resolve.side_effect = InteractionRefusedError(
+            refusal,
+            reason={
+                'not yours': 'not_yours',
+                'link your account first': 'link_required',
+                'expired': 'expired',
+            }.get(refusal, 'refused'),
+        )
     supervisor = TaskSupervisor(logger=make_logger())
     handler = TelegramMessageHandler(
         HuginnConfig(sections={'channels': ChannelConfigList({'primary': configured})}),
@@ -106,20 +113,32 @@ async def test_presses_acknowledge_and_only_success_enters_pipeline(
     await supervisor.drain()
     gateway.acknowledge.assert_not_awaited()
     gateway.answer_callback.assert_awaited_once()
+    identities.resolve.assert_awaited_once()
     if refusal is None:
         assert actor.handle.await_count == int(enters)
         assert gateway.answer_callback.call_args.kwargs['show_alert'] is False
     else:
         actor.handle.assert_not_awaited()
         assert gateway.answer_callback.call_args.kwargs['show_alert'] is True
-        assert gateway.answer_callback.call_args.kwargs['text'] == refusal
+        from app.features.notices.rendering import render_text
+
+        code = {
+            'not yours': 'not_yours',
+            'link your account first': 'link_required',
+            'expired': 'expired',
+        }.get(refusal, 'refused')
+        assert gateway.answer_callback.call_args.kwargs['text'] == render_text(
+            'callback.' + code,
+            {},
+            'en',
+        )
     await handler.handle(message)
     await supervisor.drain()
     service.resolve.assert_awaited_once()
 
 
 @pytest.mark.parametrize('press', [True, False])
-async def test_answer_routes_to_asking_agent_and_is_consumed_when_request_is_built(
+async def test_answer_routes_to_asking_agent_and_keeps_resolved_until_execution(
     press: bool,
 ) -> None:
     service = AsyncMock(spec=InteractionServiceContract)
@@ -132,7 +151,6 @@ async def test_answer_routes_to_asking_agent_and_is_consumed_when_request_is_bui
     )
     service.get.return_value = answered
     service.match.return_value = answered
-    service.consume.return_value = answered.model_copy(update={'status': 'consumed'})
     turns = FakeTurns()
     gateway = FakeGateway()
     processor = TelegramTurnProcessor(
@@ -152,7 +170,8 @@ async def test_answer_routes_to_asking_agent_and_is_consumed_when_request_is_bui
     request = await processor._request(channel(), gateway, (message,))
     assert request.policy.agent == 'concierge'
     assert request.prompts[0].text == '[Answer to "Continue?": Yes]'
-    service.consume.assert_awaited_once_with(answered)
+    assert request.prompts[0].interaction_id == answered.id
+    assert answered.status == 'resolved'
 
 
 async def test_queued_answers_for_different_agents_are_separate_turns() -> None:
@@ -196,7 +215,6 @@ async def test_mailbox_does_not_repeat_a_claimed_continuation() -> None:
         update={'status': 'consumed', 'agent': 'concierge'},
     )
     service.get.return_value = asked
-    service.consume.side_effect = InteractionRefusedError('already consumed')
     gateway = FakeGateway()
     processor = TelegramTurnProcessor(
         FakeTurns(),
@@ -248,7 +266,6 @@ async def test_answer_without_agent_reaches_the_chat_only_for_pushed_messages(
             update={'interaction_id': answered.id, 'interaction_choice_index': 0},
         )
     request = await processor._request(channel(), gateway, (message,))
-    service.consume.assert_not_awaited()
     if not chat_turn:
         # NOTE: a script reads the answer with GET; the chat gets no turn for it
         assert not request.prompts

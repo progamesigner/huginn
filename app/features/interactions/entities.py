@@ -6,6 +6,7 @@ from pydantic import ConfigDict, Field, JsonValue, model_validator
 
 from app.contracts.channels import ActionButton, MessageUrgency
 from app.core.schema import AppValue
+from app.features.notices.providers import render_label
 
 
 class Choice(AppValue):
@@ -38,14 +39,21 @@ class InteractionContent(AppValue):
 
 
 class InteractionSpec(InteractionContent):
+    request: dict[str, JsonValue] | None = None
+    request_fingerprint: str | None = None
+    author_agent: str | None = None
+    api_key: str | None = None
+    idempotency_key: str | None = None
+    sensitive: bool = False
     account: UUID | None = None
     agent_run_id: UUID | None = None
     worker_attempt: int | None = None
-    # NOTE: agent-less answers become a default-routed chat turn, as /v1/messages decisions did
+    # NOTE: event cards without an agent continue through the default router.
     chat_turn: bool = False
 
 
 class ActionProposal(AppValue):
+    author_agent: str | None = None
     account: UUID
     prompt: Annotated[str, Field(min_length=1, max_length=8000)]
     payload: Annotated[dict[str, JsonValue], Field(min_length=1, repr=False)]
@@ -57,8 +65,8 @@ class ActionProposal(AppValue):
 
     kind: ClassVar[Literal['propose_action']] = 'propose_action'
     choices: ClassVar = (
-        Choice(label='Approve', value='approve'),
-        Choice(label='Reject', value='reject'),
+        Choice(label=render_label('label.approve', 'en'), value='approve'),
+        Choice(label=render_label('label.reject', 'en'), value='reject'),
     )
     free_text: ClassVar = False
     links: ClassVar[tuple[ActionButton, ...]] = ()
@@ -89,6 +97,8 @@ class ResponseInput(AppValue):
 
 class Interaction(AppValue):
     model_config = ConfigDict(strict=False)
+    chat_id: Annotated[UUID | None, Field(exclude=True)] = None
+    conversation_id: Annotated[UUID | None, Field(exclude=True)] = None
     id: UUID
     status: Literal['pending', 'resolved', 'consumed', 'expired', 'cancelled']
     kind: Literal['options', 'ask_user', 'propose_action']
@@ -104,6 +114,7 @@ class Interaction(AppValue):
     chat_turn: bool = False
     anchor_id: UUID | None = None
     external_message_id: str | None = None
+    delivery_status: Literal['pending', 'sent', 'failed'] = 'sent'
     response: InteractionResponse | None = None
     resolved_by_account_id: UUID | None = None
     expires_at: datetime

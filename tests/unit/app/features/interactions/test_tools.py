@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -112,7 +113,14 @@ async def test_background_ask_only_pauses_a_linked_run(linked: bool) -> None:
 
 
 @pytest.mark.parametrize('linked', [True, False])
-async def test_repository_records_attempt_only_for_linked_runs(linked: bool) -> None:
+async def test_repository_records_attempt_only_for_linked_runs(
+    linked: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        'app.features.interactions.repositories.bind_conversation',
+        AsyncMock(return_value=SimpleNamespace(id=uuid4())),
+    )
     anchors = AsyncMock(spec=InteractionAnchorServiceContract)
     anchors.prepare.return_value = uuid4()
     session = AsyncMock(spec=AsyncSession)
@@ -122,6 +130,10 @@ async def test_repository_records_attempt_only_for_linked_runs(linked: bool) -> 
     repository.get = AsyncMock(return_value=interaction())
     run = uuid4()
     now = FakeClock().now()
+    monkeypatch.setattr(
+        'app.features.interactions.repositories.EventRepository.append',
+        AsyncMock(return_value=[SimpleNamespace(id=uuid4())]),
+    )
     await repository.create(
         'primary',
         '42',
@@ -147,12 +159,18 @@ async def test_repository_records_attempt_only_for_linked_runs(linked: bool) -> 
         session.scalar.assert_not_awaited()
         return
     statement = session.scalar.call_args.args[0].compile(dialect=postgresql.dialect())
-    assert 'FOR UPDATE' in str(statement)
+    assert 'FOR NO KEY UPDATE' in str(statement)
     assert 'interaction.status' not in str(statement)
     assert {'worker_attempt', run, 2} <= set(statement.params.values())
 
 
-async def test_attempt_already_has_a_blocking_interaction() -> None:
+async def test_attempt_already_has_a_blocking_interaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        'app.features.interactions.repositories.bind_conversation',
+        AsyncMock(return_value=SimpleNamespace(id=uuid4())),
+    )
     anchors = AsyncMock(spec=InteractionAnchorServiceContract)
     session = AsyncMock(spec=AsyncSession)
     existing = interaction().model_copy(update={'status': 'resolved'})
@@ -308,6 +326,7 @@ async def test_action_proposal_is_opt_in_for_linked_worker_runs() -> None:
     delivery = service.create.call_args.kwargs['delivery']
     assert (channel, chat) == (origin.channel, origin.chat)
     assert spec == ActionProposal(
+        author_agent=origin.agent,
         account=account,
         agent_run_id=run,
         worker_attempt=2,

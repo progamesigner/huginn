@@ -112,7 +112,7 @@ class ApprovalService:
                     InteractionApprovalRecord.token_hash == token_hash,
                     InteractionApprovalRecord.consumed_at.is_(None),
                 )
-                .with_for_update(),
+                .with_for_update(key_share=True),
             )
             now = self.clock.now()
             if (
@@ -147,7 +147,7 @@ class ApprovalService:
                 InteractionRecord.action_payload == payload,
                 InteractionRecord.payload_digest == digest,
             )
-            .with_for_update(),
+            .with_for_update(key_share=True),
         )
         if interaction is None:
             return None

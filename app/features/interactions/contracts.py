@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from typing import Literal
 from uuid import UUID
 
@@ -12,6 +13,10 @@ from .entities import ActionProposal, Interaction, InteractionSpec, ResponseInpu
 
 
 class InteractionServiceContract(ABC):
+    @property
+    @abstractmethod
+    def durable(self) -> bool: ...
+
     @abstractmethod
     async def create(
         self,
@@ -20,6 +25,8 @@ class InteractionServiceContract(ABC):
         spec: InteractionSpec | ActionProposal,
         *,
         delivery: MessageOptions | None = None,
+        acceptance: Callable[[AsyncSession], Awaitable[Interaction | None]]
+        | None = None,
     ) -> tuple[Interaction, bool]: ...
 
     @abstractmethod
@@ -29,6 +36,8 @@ class InteractionServiceContract(ABC):
         text: str,
         options: MessageOptions,
         closed_label: str | None = None,
+        *,
+        closed_label_code: str | None = None,
     ) -> None: ...
 
     @abstractmethod
@@ -74,6 +83,25 @@ class InteractionServiceContract(ABC):
         via: str = 'api',
     ) -> Interaction: ...
 
+    async def resolve_once(
+        self,
+        identifier: UUID,
+        account: UUID | None,
+        answer: ResponseInput,
+        *,
+        channel: str,
+        chat: str,
+        via: str = 'api',
+    ) -> tuple[Interaction, bool]:
+        return await self.resolve(
+            identifier,
+            account,
+            answer,
+            channel=channel,
+            chat=chat,
+            via=via,
+        ), False
+
     @abstractmethod
     async def match(
         self,
@@ -84,9 +112,6 @@ class InteractionServiceContract(ABC):
         reply_to: str | None,
         selection: SelectionPolicy | None,
     ) -> Interaction | None: ...
-
-    @abstractmethod
-    async def consume(self, interaction: Interaction) -> Interaction: ...
 
     @abstractmethod
     async def continue_turn(

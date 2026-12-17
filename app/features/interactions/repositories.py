@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import cast
 from uuid import UUID
 
 from pydantic import JsonValue
@@ -13,12 +14,23 @@ from sqlalchemy import (
     type_coerce,
     update,
 )
+from sqlalchemy import (
+    cast as cast_sql,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.dml import Update
 
+from app.contracts.channels import DECISION_DONE, ActionButton, MessageOptions
 from app.features.conversations.contracts import InteractionAnchorServiceContract
-from lib.database import GUID
+from app.features.conversations.providers import (
+    DeliveryRepository,
+    EventDraft,
+    EventRepository,
+    bind_conversation,
+    lock_chats,
+)
+from lib.database import GUID, Timestamp
 from lib.guid import GUIDContract
 
 from .approvals import payload_digest
@@ -28,12 +40,48 @@ from .sources.sqlalchemy import InteractionRecord
 
 CHANNEL = 'huginn_interactions'
 
-_ANCHORS = table(
-    'conversation_anchor',
+_EVENT = table(
+    'conversation_event',
+    column('id', GUID()),
+    column('kind', Text()),
+    column('body', JSONB()),
     column('interaction_id', GUID()),
-    column('agent', Text()),
     schema='public',
 )
+_MAPPING = table(
+    'conversation_event_message',
+    column('delivery', JSONB()),
+    schema='public',
+)
+_RUN = table(
+    'agent_run',
+    column('id', GUID()),
+    column('interaction_id', GUID()),
+    column('status', Text()),
+    column('created_at', Timestamp()),
+    schema='public',
+)
+
+
+def _card_body(spec: InteractionSpec | ActionProposal) -> dict[str, JsonValue]:
+    return (
+        {'request': spec.request}
+        if isinstance(spec, InteractionSpec) and spec.request is not None
+        else {}
+    ) | {
+        'request_fingerprint': spec.request_fingerprint
+        if isinstance(spec, InteractionSpec)
+        else None,
+        'kind': spec.kind,
+        'text': spec.prompt,
+        'context': spec.context,
+        'sensitive': spec.sensitive if isinstance(spec, InteractionSpec) else False,
+        'choices': [choice.model_dump(mode='json') for choice in spec.choices],
+        'free_text': spec.free_text,
+        'expires_in_s': spec.expires_in_s,
+        'urgency': spec.urgency,
+        'links': [link.model_dump(mode='json') for link in spec.links],
+    }
 
 
 class InteractionRepository:
@@ -54,8 +102,75 @@ class InteractionRepository:
         spec: InteractionSpec | ActionProposal,
         now: datetime,
         expires_at: datetime,
+        *,
+        delivery: MessageOptions | None = None,
+        target: UUID | None = None,
+        author: EventDraft | None = None,
+        conversation_id: UUID | None = None,
     ) -> tuple[Interaction, tuple[Interaction, ...]]:
+        if (
+            isinstance(spec, InteractionSpec)
+            and spec.api_key is not None
+            and spec.idempotency_key is not None
+        ):
+            existing = await EventRepository(self.session, self.guid, now).keyed(
+                spec.api_key,
+                spec.idempotency_key,
+            )
+            if existing is not None:
+                if existing.interaction_id is None or any(
+                    cast(dict[str, JsonValue], existing.body).get(key) != value
+                    for key, value in _card_body(spec).items()
+                ):
+                    raise ValueError('Idempotency conflict')
+                previous = await self.get(existing.interaction_id)
+                if (
+                    previous.channel,
+                    previous.chat,
+                    previous.agent,
+                    previous.account_id,
+                    previous.agent_run_id,
+                    previous.chat_turn,
+                ) != (
+                    channel,
+                    chat,
+                    spec.agent,
+                    spec.account,
+                    spec.agent_run_id,
+                    spec.chat_turn,
+                ):
+                    raise ValueError('Idempotency conflict')
+                if previous.chat_id is None or previous.conversation_id is None:
+                    raise ValueError('Card has no conversation binding')
+                await bind_conversation(
+                    self.session,
+                    self.guid,
+                    previous.chat_id,
+                    now,
+                    conversation_id=previous.conversation_id,
+                )
+                if previous.status == 'cancelled' and (
+                    previous.external_message_id or ''
+                ).startswith('interaction:'):
+                    await self.session.execute(
+                        update(InteractionRecord)
+                        .where(InteractionRecord.id == previous.id)
+                        .values(
+                            status='pending',
+                            expires_at=expires_at,
+                            updated_at=now,
+                        ),
+                    )
+                return await self.get(previous.id), ()
         conversation = await self.anchors.prepare(self.session, channel, chat)
+        binding = await bind_conversation(
+            self.session,
+            self.guid,
+            conversation,
+            now,
+            parent_run_id=spec.agent_run_id,
+            conversation_id=conversation_id,
+        )
         options = dict[str, JsonValue](
             choices=[choice.model_dump() for choice in spec.choices],
             free_text=spec.free_text,
@@ -86,19 +201,21 @@ class InteractionRepository:
                 cancelled = await self._change(
                     update(InteractionRecord)
                     .where(
-                        InteractionRecord.conversation_id == conversation,
+                        InteractionRecord.chat_id == conversation,
                         InteractionRecord.id.in_(previous),
                         InteractionRecord.status == 'pending',
                     )
                     .values(status='cancelled', updated_at=now)
                     .returning(InteractionRecord.id),
+                    now=now,
                 )
         payload = spec.payload if isinstance(spec, ActionProposal) else None
         record = InteractionRecord(
             action_payload=payload,
             payload_digest=payload_digest(payload) if payload is not None else None,
             id=self.guid.generate(),
-            conversation_id=conversation,
+            chat_id=conversation,
+            conversation_id=binding.id,
             account_id=spec.account,
             agent_run_id=spec.agent_run_id,
             kind=spec.kind,
@@ -111,12 +228,77 @@ class InteractionRepository:
         )
         self.session.add(record)
         await self.session.flush()
+        api_key = spec.api_key if isinstance(spec, InteractionSpec) else None
+        author_agent = spec.author_agent
+        body = _card_body(spec)
+        if (
+            isinstance(spec, InteractionSpec)
+            and api_key is not None
+            and spec.request is not None
+            and target is None
+        ):
+            body['owner'] = {
+                'content': spec.request,
+                'closed_label': None,
+                'interaction_id': str(record.id),
+                'interaction_ids': [str(record.id)],
+                'deleted': False,
+            }
+        events = await EventRepository(self.session, self.guid, now).append(
+            binding.id,
+            [
+                EventDraft(
+                    kind='card',
+                    author=author.author
+                    if author is not None
+                    else 'service'
+                    if api_key
+                    else 'agent'
+                    if author_agent
+                    else 'system',
+                    api_key=author.api_key if author is not None else api_key,
+                    agent=author.agent
+                    if author is not None
+                    else author_agent
+                    if not api_key
+                    else None,
+                    account_id=author.account_id if author is not None else None,
+                    actor_external_id=author.actor_external_id
+                    if author is not None
+                    else None,
+                    actor_name=author.actor_name if author is not None else None,
+                    interaction_id=record.id,
+                    agent_run_id=spec.agent_run_id,
+                    idempotency_key=spec.idempotency_key
+                    if isinstance(spec, InteractionSpec)
+                    else None,
+                    body=body
+                    | {
+                        'expires_at': expires_at.isoformat(),
+                        'delivery': {
+                            'kind': 'interaction',
+                            'agent': spec.agent,
+                            'target': str(target) if target else None,
+                            'enabled': target is None,
+                            'options': (
+                                delivery
+                                or MessageOptions(
+                                    urgency=spec.urgency,
+                                    sensitive=getattr(spec, 'sensitive', False),
+                                )
+                            ).model_dump(mode='json'),
+                        },
+                    },
+                ),
+            ],
+        )
         await self.anchors.attach(
             self.session,
             conversation,
             record.id,
             spec.agent,
             spec.context,
+            event_id=events[0].id,
         )
         return await self.get(record.id), cancelled
 
@@ -128,16 +310,18 @@ class InteractionRepository:
                 InteractionRecord.agent_run_id == run,
                 options['worker_attempt'].as_integer() == attempt,
             )
-            .with_for_update(),
+            .with_for_update(key_share=True),
         )
         return None if identifier is None else await self.get(identifier)
 
     async def get(self, identifier: UUID, *, for_update: bool = False) -> Interaction:
+        if for_update:
+            await self._lock_parent(identifier)
         record = await self.session.get(
             InteractionRecord,
             identifier,
             populate_existing=True,
-            with_for_update=for_update,
+            with_for_update={'key_share': True} if for_update else None,
         )
         if record is None:
             raise InteractionNotFoundError('interaction not found')
@@ -149,6 +333,8 @@ class InteractionRepository:
         return Interaction.model_validate(
             {
                 'id': record.id,
+                'chat_id': record.chat_id,
+                'conversation_id': record.conversation_id,
                 'status': record.status,
                 'kind': record.kind,
                 'channel': anchor.channel,
@@ -163,6 +349,7 @@ class InteractionRepository:
                 'agent': anchor.agent if anchor else None,
                 'anchor_id': anchor.id if anchor else None,
                 'external_message_id': anchor.external_message_id if anchor else None,
+                'delivery_status': anchor.delivery_status,
                 'response': record.response,
                 'resolved_by_account_id': record.resolved_by_account_id,
                 'expires_at': record.expires_at,
@@ -199,6 +386,24 @@ class InteractionRepository:
         response: InteractionResponse,
         now: datetime,
     ) -> Interaction:
+        interaction, replayed = await self.resolve_once(
+            identifier,
+            account,
+            response,
+            now,
+        )
+        if replayed:
+            raise InteractionRefusedError('already answered', reason='already_answered')
+        return interaction
+
+    async def resolve_once(
+        self,
+        identifier: UUID,
+        account: UUID,
+        response: InteractionResponse,
+        now: datetime,
+    ) -> tuple[Interaction, bool]:
+        await self._lock_parent(identifier)
         resolved = await self.session.scalar(
             update(InteractionRecord)
             .where(
@@ -223,15 +428,44 @@ class InteractionRepository:
         if resolved is None:
             interaction = await self.get(identifier)
             if interaction.account_id is not None and interaction.account_id != account:
-                raise InteractionRefusedError('not yours')
+                raise InteractionRefusedError('not yours', reason='not_yours')
+            previous = interaction.response
+            if (
+                interaction.status in ('resolved', 'consumed')
+                and interaction.resolved_by_account_id == account
+                and previous is not None
+                and (previous.index, previous.text) == (response.index, response.text)
+            ):
+                return interaction, True
             reason = interaction.status
             if reason == 'pending' and interaction.expires_at <= now:
                 reason = 'expired'
             if reason in {'resolved', 'consumed'}:
                 reason = 'already answered'
-            raise InteractionRefusedError(reason)
+            raise InteractionRefusedError(
+                reason,
+                reason={
+                    'expired': 'expired',
+                    'already answered': 'already_answered',
+                }.get(reason, 'refused'),
+            )
         await self.changed()
-        return await self.get(identifier)
+        interaction = await self.get(identifier)
+        label = (
+            interaction.choices[response.index].label
+            if response.index is not None
+            else response.text or ''
+        )
+        await self._queue_actions(
+            interaction,
+            f'✓ {label}',
+            now,
+            label_code=('label.approve' if response.index == 0 else 'label.reject')
+            if interaction.kind == 'propose_action' and response.index is not None
+            else None,
+            chosen=True,
+        )
+        return interaction, False
 
     async def consume(self, identifier: UUID, now: datetime) -> Interaction:
         claimed = await self.session.scalar(
@@ -240,12 +474,20 @@ class InteractionRepository:
                 InteractionRecord.id == identifier,
                 InteractionRecord.status == 'resolved',
                 InteractionRecord.kind != 'propose_action',
+                exists(
+                    select(_EVENT.c.id).where(
+                        _EVENT.c.kind == 'answer',
+                        _EVENT.c.interaction_id == InteractionRecord.id,
+                    ),
+                ),
             )
             .values(status='consumed', consumed_at=now, updated_at=now)
             .returning(InteractionRecord.id),
         )
         if claimed is None:
-            raise InteractionRefusedError('already consumed')
+            raise InteractionRefusedError(
+                'answer has not started or is already consumed',
+            )
         await self.changed()
         return await self.get(identifier)
 
@@ -256,6 +498,12 @@ class InteractionRepository:
                 InteractionRecord.id == interaction.id,
                 InteractionRecord.status == 'consumed',
                 InteractionRecord.consumed_at == interaction.consumed_at,
+                ~exists(
+                    select(_EVENT.c.id).where(
+                        _EVENT.c.kind == 'answer',
+                        _EVENT.c.interaction_id == InteractionRecord.id,
+                    ),
+                ),
             )
             .values(status='resolved', consumed_at=None, updated_at=now)
             .returning(InteractionRecord.id),
@@ -271,14 +519,34 @@ class InteractionRepository:
         ids = await self.session.scalars(
             select(InteractionRecord.id)
             .where(
-                InteractionRecord.status == 'resolved',
+                or_(
+                    InteractionRecord.status == 'resolved',
+                    (InteractionRecord.status == 'consumed')
+                    & select(_RUN.c.status)
+                    .where(_RUN.c.interaction_id == InteractionRecord.id)
+                    .order_by(_RUN.c.created_at.desc(), _RUN.c.id.desc())
+                    .limit(1)
+                    .scalar_subquery()
+                    .in_(('failed',)),
+                ),
                 InteractionRecord.kind != 'propose_action',
                 InteractionRecord.resolved_at >= after,
                 InteractionRecord.resolved_at < before,
-                exists(
-                    select(_ANCHORS.c.interaction_id).where(
-                        _ANCHORS.c.interaction_id == InteractionRecord.id,
-                        _ANCHORS.c.agent.is_not(None),
+                or_(
+                    exists(
+                        select(_EVENT.c.interaction_id).where(
+                            _EVENT.c.interaction_id == InteractionRecord.id,
+                            _EVENT.c.kind == 'card',
+                            _EVENT.c.body['delivery']['agent'].as_string().is_not(None),
+                        ),
+                    ),
+                    exists(
+                        select(_MAPPING.c.delivery).where(
+                            _MAPPING.c.delivery['legacy'].as_boolean().is_(True),
+                            _MAPPING.c.delivery['interaction_id'].as_string()
+                            == cast_sql(InteractionRecord.id, Text()),
+                            _MAPPING.c.delivery['agent'].as_string().is_not(None),
+                        ),
                     ),
                 ),
             )
@@ -294,7 +562,7 @@ class InteractionRepository:
         ids = await self.session.scalars(
             select(InteractionRecord.id)
             .where(
-                InteractionRecord.conversation_id == conversation,
+                InteractionRecord.chat_id == conversation,
                 InteractionRecord.status == 'pending',
             )
             .order_by(InteractionRecord.created_at.desc(), InteractionRecord.id.desc()),
@@ -310,14 +578,28 @@ class InteractionRepository:
         conversation = await self.anchors.conversation_id(self.session, channel, chat)
         if conversation is None:
             return ()
+        await lock_chats(self.session, [conversation])
+        pending = list(
+            await self.session.scalars(
+                select(InteractionRecord.id)
+                .where(
+                    InteractionRecord.chat_id == conversation,
+                    InteractionRecord.status == 'pending',
+                )
+                .order_by(InteractionRecord.conversation_id, InteractionRecord.id),
+            ),
+        )
+        for identifier in pending:
+            await self._lock_parent(identifier)
         return await self._change(
             update(InteractionRecord)
             .where(
-                InteractionRecord.conversation_id == conversation,
+                InteractionRecord.chat_id == conversation,
                 InteractionRecord.status == 'pending',
             )
             .values(status='cancelled', updated_at=now)
             .returning(InteractionRecord.id),
+            now=now,
         )
 
     async def cancel_one(
@@ -326,7 +608,9 @@ class InteractionRepository:
         now: datetime,
         *,
         delivery_failed: bool = False,
+        queue_actions: bool = True,
     ) -> None:
+        await self._lock_parent(identifier)
         statement = (
             update(InteractionRecord)
             .where(
@@ -344,9 +628,36 @@ class InteractionRepository:
             )
         changed = await self.session.scalar(statement)
         if changed is not None:
+            if queue_actions:
+                await self._queue_actions(
+                    await self.get(identifier),
+                    '',
+                    now,
+                    label_code='label.cancelled',
+                )
             await self.changed()
 
     async def expire(self, now: datetime) -> tuple[Interaction, ...]:
+        pending = list(
+            await self.session.scalars(
+                select(InteractionRecord)
+                .where(
+                    InteractionRecord.status == 'pending',
+                    InteractionRecord.expires_at <= now,
+                )
+                .order_by(
+                    InteractionRecord.chat_id,
+                    InteractionRecord.conversation_id,
+                    InteractionRecord.id,
+                ),
+            ),
+        )
+        await lock_chats(
+            self.session,
+            [item.chat_id for item in pending],
+        )
+        for item in pending:
+            await self._lock_parent(item.id)
         return await self._change(
             update(InteractionRecord)
             .where(
@@ -355,13 +666,87 @@ class InteractionRepository:
             )
             .values(status='expired', updated_at=now)
             .returning(InteractionRecord.id),
+            now=now,
         )
 
-    async def _change(self, statement: Update) -> tuple[Interaction, ...]:
+    async def _change(
+        self,
+        statement: Update,
+        *,
+        now: datetime,
+    ) -> tuple[Interaction, ...]:
         identifiers = list(await self.session.scalars(statement))
         if identifiers:
             await self.changed()
-        return tuple([await self.get(identifier) for identifier in identifiers])
+        items = tuple([await self.get(identifier) for identifier in identifiers])
+        for item in items:
+            if item.status in ('cancelled', 'expired'):
+                await self._queue_actions(
+                    item,
+                    '',
+                    now,
+                    label_code='label.expired'
+                    if item.status == 'expired'
+                    else 'label.cancelled',
+                )
+        return items
 
     async def changed(self) -> None:
         await self.session.execute(select(func.pg_notify(CHANNEL, 'changed')))
+
+    async def _lock_parent(self, identifier: UUID) -> None:
+        record = await self.session.get(InteractionRecord, identifier)
+        if record is not None and record.conversation_id is not None:
+            await bind_conversation(
+                self.session,
+                self.guid,
+                record.chat_id,
+                record.created_at,
+                conversation_id=record.conversation_id,
+            )
+
+    async def _queue_actions(
+        self,
+        interaction: Interaction,
+        label: str,
+        now: datetime,
+        *,
+        label_code: str | None = None,
+        chosen: bool = False,
+    ) -> None:
+        anchors = await self.anchors.find(self.session, identifier=interaction.id)
+        if not anchors or anchors[0].event_id is None:
+            return
+        mappings = DeliveryRepository(self.session, self.guid)
+        owner = await mappings.controller(anchors[0].event_id)
+        if owner is None or owner.interaction_id != interaction.id:
+            return
+        root = await mappings.root(owner.id)
+        options = MessageOptions(
+            actions=(
+                ActionButton(label=label, kind='decision', value=DECISION_DONE),
+                *interaction.links,
+            ),
+        )
+        await EventRepository(self.session, self.guid, now).append(
+            root.conversation_id,
+            [
+                EventDraft(
+                    kind='revision',
+                    author='system',
+                    target_id=root.id,
+                    body={
+                        'actions_only': True,
+                        'non_replay': True,
+                        'delivery': {
+                            'options': options.model_dump(mode='json'),
+                            'action_labels': {
+                                '0': {'code': label_code, 'chosen': chosen},
+                            }
+                            if label_code
+                            else {},
+                        },
+                    },
+                ),
+            ],
+        )

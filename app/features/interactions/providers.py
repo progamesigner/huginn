@@ -6,7 +6,6 @@ from app.core.providers.database import DatabaseProvider
 from app.core.providers.guid import GUIDProvider
 from app.core.providers.logging import LoggingProvider
 from app.core.providers.temporal import ClockProvider
-from app.features.agents.contracts import TranscriptServiceContract
 from app.features.conversations.contracts import InteractionAnchorServiceContract
 from app.features.conversations.providers import ConversationProvider
 from app.features.identities.contracts import IdentityResolutionServiceContract
@@ -20,10 +19,16 @@ from lib.temporal import ClockContract
 
 from .approvals import ApprovalService
 from .contracts import InteractionServiceContract
+from .repositories import InteractionRepository
 from .services import InteractionService
 from .sources.sqlalchemy import InteractionApprovalRecord, InteractionRecord
 
-__all__ = ('InteractionApprovalRecord', 'InteractionProvider', 'InteractionRecord')
+__all__ = (
+    'InteractionApprovalRecord',
+    'InteractionProvider',
+    'InteractionRecord',
+    'InteractionRepository',
+)
 
 
 class InteractionProvider(ProviderContract):
@@ -65,7 +70,6 @@ class InteractionProvider(ProviderContract):
                 anchors=c.resolve(InteractionAnchorServiceContract),
                 decisions=lambda: c.resolve(DecisionContract),
                 identities=lambda: c.resolve(IdentityResolutionServiceContract),
-                transcripts=lambda: c.resolve(TranscriptServiceContract),
                 inline=lambda channel: (
                     c.bound(ChannelCapabilitiesContract)
                     and c.resolve(ChannelCapabilitiesContract)

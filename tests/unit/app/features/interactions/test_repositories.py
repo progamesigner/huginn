@@ -30,6 +30,7 @@ async def test_refusal_preserves_terminal_reason_after_deadline(
 ) -> None:
     session = AsyncMock(spec=AsyncSession)
     session.scalar.return_value = None
+    session.get.return_value = None
     repository = InteractionRepository(
         session,
         GUIDManager(),

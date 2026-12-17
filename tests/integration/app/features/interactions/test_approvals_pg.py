@@ -59,7 +59,7 @@ async def proposal(
         session.add(
             InteractionRecord(
                 id=interaction,
-                conversation_id=conversation,
+                chat_id=conversation,
                 account_id=account,
                 kind='propose_action',
                 status='resolved',

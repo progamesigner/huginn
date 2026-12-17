@@ -24,7 +24,7 @@ async def test_unrun_continuation_restores_answer(
     restored = AsyncMock()
     monkeypatch.setattr(instance, '_restore', restored, raising=False)
     consumed = interaction().model_copy(
-        update={'status': 'consumed', 'consumed_at': instance.clock.now()},
+        update={'status': 'resolved', 'consumed_at': None},
     )
     await instance._continue_turn(turns, 'scout', consumed, None)
     restored.assert_awaited_once_with(consumed)
@@ -73,31 +73,6 @@ async def test_sweep_retries_old_answer_with_answerer_identity(
     assert origin.memory_scope == 'scope'
 
 
-async def test_atomic_consume_refuses_an_already_claimed_row(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from sqlalchemy.ext.asyncio import AsyncSession
-
-    from app.features.conversations.contracts import InteractionAnchorServiceContract
-    from app.features.interactions.exceptions import InteractionRefusedError
-    from lib.guid import GUIDManager
-
-    session = AsyncMock(spec=AsyncSession)
-    session.scalar.return_value = None
-    repository = InteractionRepository(
-        session,
-        GUIDManager(),
-        AsyncMock(spec=InteractionAnchorServiceContract),
-    )
-    monkeypatch.setattr(
-        repository,
-        'get',
-        AsyncMock(return_value=interaction().model_copy(update={'status': 'consumed'})),
-    )
-    with pytest.raises(InteractionRefusedError):
-        await repository.consume(uuid4(), service().clock.now())
-
-
 async def test_shutdown_restores_a_continuation_cancelled_before_start(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -105,9 +80,8 @@ async def test_shutdown_restores_a_continuation_cancelled_before_start(
     turns.accepts = lambda _: True
     instance = service(turns=turns)
     consumed = interaction().model_copy(
-        update={'status': 'consumed', 'consumed_at': instance.clock.now()},
+        update={'status': 'resolved', 'consumed_at': None},
     )
-    monkeypatch.setattr(instance, 'consume', AsyncMock(return_value=consumed))
     restored = AsyncMock()
     monkeypatch.setattr(instance, '_restore', restored)
     await instance.continue_turn(consumed, None)

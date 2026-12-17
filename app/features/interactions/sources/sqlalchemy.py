@@ -27,8 +27,14 @@ class InteractionRecord(TimestampRecordMixin, AppRecord):
     __tablename__ = 'interaction'
     __table_args__ = (
         ForeignKeyConstraint(
-            ['conversation_id'],
-            ['conversation.id'],
+            ['chat_id', 'conversation_id'],
+            ['conversation.chat_id', 'conversation.id'],
+            name='fk_interaction_conversation_binding',
+            ondelete='CASCADE',
+        ),
+        ForeignKeyConstraint(
+            ['chat_id'],
+            ['chat.id'],
             ondelete='CASCADE',
         ),
         ForeignKeyConstraint(
@@ -57,7 +63,7 @@ class InteractionRecord(TimestampRecordMixin, AppRecord):
         ),
         Index(
             'ix_interaction_pending_conversation',
-            'conversation_id',
+            'chat_id',
             'created_at',
             postgresql_where=text("status = 'pending'"),
         ),
@@ -66,9 +72,23 @@ class InteractionRecord(TimestampRecordMixin, AppRecord):
             'agent_run_id',
             postgresql_where=text('agent_run_id IS NOT NULL'),
         ),
+        Index(
+            'ix_interaction_pending_expires_at',
+            'expires_at',
+            postgresql_where=text("status = 'pending'"),
+        ),
     )
 
-    conversation_id: Mapped[UUID]
+    conversation_id: Mapped[
+        Annotated[
+            UUID | None,
+            mapped_column(
+                ForeignKey('conversation.id', ondelete='CASCADE'),
+                default=None,
+            ),
+        ]
+    ]
+    chat_id: Mapped[UUID]
     account_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     agent_run_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     kind: Mapped[str]
