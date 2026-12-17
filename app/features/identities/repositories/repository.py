@@ -4,8 +4,8 @@ from typing import cast
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import delete, select, text
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import delete, select, text, type_coerce, update
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.features.identities.entities import (
@@ -13,9 +13,11 @@ from app.features.identities.entities import (
     IdentityAuditEvent,
     IdentityBinding,
     IdentityLinkInvite,
+    IdentitySettingsPatch,
     LinkedPrincipal,
     User,
 )
+from app.features.identities.exceptions import IdentitySettingsError
 from app.features.identities.sources.sqlalchemy import (
     ExternalIdentityRecord,
     IdentityAuditEventRecord,
@@ -47,6 +49,8 @@ def _to_user(
         id=record.id,
         handle=record.handle,
         display_name=record.display_name,
+        locale=record.locale,
+        time_zone=record.time_zone,
         memory_scope=_muninn_scope(bindings),
         bindings=bindings,
         created_at=record.created_at,
@@ -368,6 +372,8 @@ class IdentityRepository:
                 ExternalIdentityRecord.id,
                 UserRecord.handle,
                 UserRecord.display_name,
+                UserRecord.locale,
+                UserRecord.time_zone,
             )
             .join(UserRecord, UserRecord.id == ExternalIdentityRecord.account_id)
             .where(
@@ -387,6 +393,38 @@ class IdentityRepository:
             memory_scope=_muninn_scope(bindings),
             bindings=bindings,
             display_name=row.display_name,
+            locale=row.locale,
+            time_zone=row.time_zone,
+        )
+
+    async def observe_language(
+        self,
+        provider: str,
+        realm: str,
+        external: str,
+        language_code: str,
+    ) -> None:
+        link = await self.find_external(provider, realm, external)
+        if (
+            link is None
+            or not language_code
+            or link.profile.get('language_code') == language_code
+        ):
+            return
+        await self.session.execute(
+            update(ExternalIdentityRecord)
+            .where(
+                ExternalIdentityRecord.id == link.id,
+                ExternalIdentityRecord.profile['language_code']
+                .as_string()
+                .is_distinct_from(language_code),
+            )
+            .values(
+                profile=type_coerce(ExternalIdentityRecord.profile, JSONB).op('||')(
+                    {'language_code': language_code},
+                ),
+                updated_at=self.clock.now(),
+            ),
         )
 
     async def find_external(
@@ -493,7 +531,7 @@ class IdentityRepository:
         query = (
             select(IdentityLinkInviteRecord)
             .where(IdentityLinkInviteRecord.token_digest == token_digest)
-            .with_for_update()
+            .with_for_update(key_share=True)
         )
         record = (await self.session.execute(query)).scalar_one_or_none()
         if record is None:
@@ -504,7 +542,7 @@ class IdentityRepository:
         query = (
             select(IdentityLinkInviteRecord)
             .where(IdentityLinkInviteRecord.id == invite_id)
-            .with_for_update()
+            .with_for_update(key_share=True)
         )
         record = (await self.session.execute(query)).scalar_one_or_none()
         if record is None:
@@ -559,12 +597,44 @@ class IdentityRepository:
                 IdentityLinkInviteRecord.expires_at > self.clock.now(),
             )
             .order_by(IdentityLinkInviteRecord.created_at.desc())
-            .with_for_update()
+            .with_for_update(key_share=True)
         )
         record = (await self.session.execute(query)).scalars().first()
         if record is None:
             return None
         return _to_invite(record, await self._invite_muninn_scope(record.id))
+
+    async def update_settings(
+        self,
+        provider: str,
+        realm: str,
+        external: str,
+        settings: IdentitySettingsPatch,
+    ) -> LinkedPrincipal:
+        query = (
+            select(UserRecord)
+            .join(
+                ExternalIdentityRecord,
+                ExternalIdentityRecord.account_id == UserRecord.id,
+            )
+            .where(
+                ExternalIdentityRecord.provider == provider,
+                ExternalIdentityRecord.realm == realm,
+                ExternalIdentityRecord.external_user_id == external,
+            )
+            .with_for_update(of=[UserRecord, ExternalIdentityRecord], key_share=True)
+        )
+        record = (await self.session.execute(query)).scalar_one_or_none()
+        if record is None:
+            raise IdentitySettingsError('unlinked')
+        for key, value in settings.model_dump(exclude_unset=True).items():
+            setattr(record, key, value.strip() if key == 'display_name' else value)
+        record.updated_at = self.clock.now()
+        await self.session.flush()
+        principal = await self.find_linked(provider, realm, external)
+        if principal is None:
+            raise LookupError('identity transaction lost its record')
+        return principal
 
     async def update_display_name(self, user_id: UUID, name: str) -> None:
         if not name.strip() or len(name) > 128:

@@ -279,6 +279,33 @@ class PrincipalResolver(IdentityResolutionServiceContract):
             )
 
     @override
+    async def observe_language(
+        self,
+        provider: str,
+        realm: str,
+        external: str,
+        language_code: str,
+    ) -> None:
+        if not language_code:
+            return
+        async with self.database.transaction() as session:
+            await IdentityRepository(session, self.guid, self.clock).observe_language(
+                provider,
+                realm,
+                external,
+                language_code,
+            )
+
+    @override
+    async def list_external(self, account: UUID) -> tuple[ExternalIdentity, ...]:
+        async with self.database.session() as session:
+            return await IdentityRepository(
+                session,
+                self.guid,
+                self.clock,
+            ).list_external(account)
+
+    @override
     async def find_by_handle(self, handle: str) -> User | None:
         async with self.database.session() as session:
             repository = IdentityRepository(session, self.guid, self.clock)

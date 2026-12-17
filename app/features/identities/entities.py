@@ -3,15 +3,36 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import Field, JsonValue
+from pydantic import ConfigDict, Field, JsonValue, model_validator
 
+from app.core.localization import LocaleSetting, TimeZoneSetting
 from app.core.schema import AppEntity, AppValue
+
+
+class IdentitySettingsPatch(AppValue):
+    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+
+    display_name: Annotated[str | None, Field(min_length=1, max_length=128)] = None
+    locale: LocaleSetting | None = None
+    time_zone: TimeZoneSetting | None = None
+
+    @model_validator(mode='after')
+    def valid_update(self) -> IdentitySettingsPatch:
+        if not self.model_fields_set:
+            raise ValueError('provide at least one identity setting')
+        if 'display_name' in self.model_fields_set and (
+            self.display_name is None or not self.display_name.strip()
+        ):
+            raise ValueError('display_name must not be empty or null')
+        return self
 
 
 class User(AppEntity):
     id: Annotated[UUID, Field()]
     handle: Annotated[str, Field()]
     display_name: Annotated[str, Field()]
+    locale: str | None = None
+    time_zone: str | None = None
     memory_scope: Annotated[str | None, Field()] = None
     bindings: Annotated[tuple[tuple[str, str, str], ...], Field()] = ()
     created_at: Annotated[datetime | None, Field()] = None
@@ -73,6 +94,8 @@ class LinkedPrincipal(AppValue):
     memory_scope: Annotated[str | None, Field()] = None
     bindings: Annotated[tuple[tuple[str, str, str], ...], Field()] = ()
     display_name: Annotated[str | None, Field()] = None
+    locale: str | None = None
+    time_zone: str | None = None
 
     @property
     def stable_key(self) -> str:

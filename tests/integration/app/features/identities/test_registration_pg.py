@@ -334,3 +334,135 @@ async def test_operator_can_continue_an_unowned_existing_default_scope(
     ).unwrap()
     assert principal.memory_scope == 'default'
     assert principal.handle != 'default'
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_concurrent_settings_updates_preserve_disjoint_fields_and_shared_scope(
+    database_url: str,
+) -> None:
+    database = DatabaseManager({None: database_url})
+    management = IdentityManagementService(
+        database,
+        GUIDManager(),
+        ClockManager(),
+        _TOKENS,
+        MagicMock(spec=IdentityTargetServiceContract),
+    )
+    handle = 'settings-' + uuid4().hex
+    try:
+        async with database.transaction() as transaction:
+            identities = repo(transaction)
+            user = await identities.create_user(handle, 'Original')
+            await identities.link(user.id, 'http', 'portal', handle)
+        await asyncio.gather(
+            management.update_settings('http', 'portal', handle, locale='ja'),
+            management.update_settings(
+                'http',
+                'portal',
+                handle,
+                time_zone='Asia/Tokyo',
+            ),
+        )
+        async with database.session() as transaction:
+            identities = repo(transaction)
+            principal = await identities.find_linked('http', 'portal', handle)
+            assert principal is not None
+            assert (principal.locale, principal.time_zone) == ('ja', 'Asia/Tokyo')
+            assert principal.memory_scope == handle
+            audits = (
+                await transaction.scalars(
+                    select(IdentityAuditEventRecord).where(
+                        IdentityAuditEventRecord.account_id == user.id,
+                        IdentityAuditEventRecord.event_type == 'settings_updated',
+                    ),
+                )
+            ).all()
+            fields = [
+                event.metadata_['fields']
+                for event in audits
+                if isinstance(event.metadata_, dict)
+            ]
+            assert sorted(fields, key=str) == [
+                ['locale'],
+                ['time_zone'],
+            ]
+    finally:
+        await database.dispose()
+
+
+async def test_telegram_locale_commands_share_settings_and_enqueue_translated_confirmations(
+    session: AsyncSession,
+) -> None:
+    from app.contracts.channels import InboundCommand, InboundMessage
+    from app.contracts.notices import Notice
+    from app.features.channels.handlers import CommandHandlers
+    from app.features.channels.registry import CommandRegistry
+    from app.features.conversations.outbox import OutboxService
+    from app.features.conversations.repositories.delivery import DeliveryRepository
+    from app.features.conversations.sources.sqlalchemy import EventRecord
+    from app.features.identities.services import PrincipalResolver
+    from tests.integration.app.features.runs.test_event_writers_pg import database_for
+
+    identities = repo(session)
+    user = await identities.create_user(name(), 'Person')
+    await identities.link(user.id, 'telegram', 'event-test', '9401')
+    database = database_for(session)
+    database.session = database.transaction
+    management = IdentityManagementService(
+        database,
+        GUIDManager(),
+        ClockManager(),
+        _TOKENS,
+        MagicMock(spec=IdentityTargetServiceContract),
+    )
+    resolver = PrincipalResolver(database, GUIDManager(), ClockManager())
+    registry = CommandRegistry()
+    handlers = CommandHandlers(
+        lambda: resolver,
+        lambda: MagicMock(),
+        lambda: MagicMock(),
+        lambda: registry,
+        lambda: management,
+    )
+    registry = CommandRegistry(handlers.commands())
+    session.info['outbox_delivery'] = lambda channel: channel == 'event-test'
+    inbound = InboundMessage(
+        channel='event-test',
+        chat='9401',
+        user='9401',
+        kind='telegram',
+        event='1',
+        id='1',
+        text='',
+        private=True,
+    )
+    outbox = OutboxService(database, GUIDManager(), ClockManager())
+    for command, args, field, value in [
+        ('language', 'ZH-tw', 'locale', 'zh-TW'),
+        ('timezone', 'Asia/Taipei', 'time_zone', 'Asia/Taipei'),
+    ]:
+        notice = await registry.dispatch(
+            InboundCommand(name=command, args=args),
+            inbound,
+        )
+        assert isinstance(notice, Notice)
+        assert notice.code == f'command.{command}_updated'
+        principal = await resolver.resolve('telegram', 'event-test', '9401')
+        assert isinstance(principal, LinkedPrincipal)
+        assert getattr(principal, field) == value
+        event = await outbox.publish('event-test', '9401', notice, source=inbound)
+        record = await session.get(EventRecord, event)
+        assert record is not None
+        assert isinstance(record.body, dict)
+        assert 'text' not in record.body
+        (delivery,) = await DeliveryRepository(session, GUIDManager()).for_event(event)
+        assert str(delivery.plan.payload['text']).startswith('[系統]')
+        assert delivery.plan.payload['disable_notification'] is True
+    rejected = await handlers.language(
+        InboundCommand(name='language', args='fr'),
+        inbound,
+    )
+    assert rejected.code == 'command.language_invalid'
+    principal = await resolver.resolve('telegram', 'event-test', '9401')
+    assert isinstance(principal, LinkedPrincipal)
+    assert principal.locale == 'zh-TW'

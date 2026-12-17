@@ -7,16 +7,29 @@ from app.core.providers.temporal import ClockProvider
 from app.core.settings import HuginnSettings
 from lib.command import CommandContract
 from lib.container import ContainerContract, ProviderContract
+from lib.database import DatabaseContract
+from lib.guid import GUIDContract
+from lib.temporal import ClockContract
 
 from .contracts import (
     IdentityLinkingServiceContract,
     IdentityManagementServiceContract,
+    IdentityMenuRefreshServiceContract,
     IdentityResolutionServiceContract,
+    IdentityTargetServiceContract,
 )
 from .exceptions import IdentityLinkSecretError
 from .management import IdentityManagementService
 from .services import PrincipalLinker, PrincipalResolver
+from .sources.sqlalchemy import ExternalIdentityRecord, UserRecord
 from .tokens import IdentityTokenCodec
+
+__all__ = (
+    'ExternalIdentityRecord',
+    'IdentityCommandProvider',
+    'IdentityProvider',
+    'UserRecord',
+)
 
 
 def _token_codec(container: ContainerContract) -> IdentityTokenCodec:
@@ -39,7 +52,18 @@ class IdentityProvider(ProviderContract):
         )
         container.bind(
             IdentityManagementServiceContract,
-            constructor=IdentityManagementService,
+            factory=lambda c: IdentityManagementService(
+                c.resolve(DatabaseContract),
+                c.resolve(GUIDContract),
+                c.resolve(ClockContract),
+                c.resolve(IdentityTokenCodec),
+                c.resolve(IdentityTargetServiceContract),
+                menus=lambda: (
+                    c.resolve(IdentityMenuRefreshServiceContract)
+                    if c.bound(IdentityMenuRefreshServiceContract)
+                    else None
+                ),
+            ),
             shared=True,
         )
         container.bind(

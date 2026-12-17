@@ -3,7 +3,13 @@ from uuid import UUID
 
 from lib.result import Result
 
-from .entities import IssuedIdentityLinkInvite, LinkedPrincipal, Principal, User
+from .entities import (
+    ExternalIdentity,
+    IssuedIdentityLinkInvite,
+    LinkedPrincipal,
+    Principal,
+    User,
+)
 from .exceptions import InvalidIdentityLinkError
 
 
@@ -26,6 +32,18 @@ class IdentityResolutionServiceContract(ABC):
         realm: str,
         external_user_id: str,
     ) -> Principal: ...
+
+    async def observe_language(
+        self,
+        provider: str,
+        realm: str,
+        external: str,
+        language_code: str,
+    ) -> None:
+        return None
+
+    async def list_external(self, account: UUID) -> tuple[ExternalIdentity, ...]:
+        return ()
 
     async def find_by_handle(self, handle: str) -> User | None:
         return None
@@ -71,6 +89,15 @@ class IdentityManagementServiceContract(ABC):
     ) -> IssuedIdentityLinkInvite: ...
 
     @abstractmethod
+    async def update_settings(
+        self,
+        provider: str,
+        realm: str,
+        external: str,
+        **settings: str | None,
+    ) -> LinkedPrincipal: ...
+
+    @abstractmethod
     async def display_name(
         self,
         provider: str,
@@ -78,3 +105,8 @@ class IdentityManagementServiceContract(ABC):
         external: str,
         name: str,
     ) -> None: ...
+
+
+class IdentityMenuRefreshServiceContract(ABC):
+    @abstractmethod
+    async def refresh_account(self, account: UUID) -> None: ...

@@ -1,14 +1,22 @@
+from collections.abc import Callable
 from datetime import timedelta
 from typing import override
 
+from pydantic import JsonValue, ValidationError
+
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
+from lib.observability import create_logger
 from lib.result import Ok, Result
 from lib.temporal import ClockContract
 
-from .contracts import IdentityManagementServiceContract, IdentityTargetServiceContract
-from .entities import IssuedIdentityLinkInvite, LinkedPrincipal
-from .exceptions import InvalidIdentityLinkError
+from .contracts import (
+    IdentityManagementServiceContract,
+    IdentityMenuRefreshServiceContract,
+    IdentityTargetServiceContract,
+)
+from .entities import IdentitySettingsPatch, IssuedIdentityLinkInvite, LinkedPrincipal
+from .exceptions import IdentitySettingsError, InvalidIdentityLinkError
 from .registration import RegistrationService
 from .repositories import IdentityRepository
 from .services import IdentityLinkingService
@@ -23,12 +31,16 @@ class IdentityManagementService(IdentityManagementServiceContract):
         clock: ClockContract,
         tokens: IdentityTokenCodec,
         targets: IdentityTargetServiceContract,
+        *,
+        menus: Callable[[], IdentityMenuRefreshServiceContract | None] = lambda: None,
     ) -> None:
         self.database = database
         self.guid = guid
         self.clock = clock
         self.tokens = tokens
         self.targets = targets
+        self.menus = menus
+        self.logger = create_logger(__name__)
 
     @override
     async def register(
@@ -157,6 +169,62 @@ class IdentityManagementService(IdentityManagementServiceContract):
         raise ValueError('link your account and choose a configured target')
 
     @override
+    async def update_settings(
+        self,
+        provider: str,
+        realm: str,
+        external: str,
+        **settings: str | None,
+    ) -> LinkedPrincipal:
+        principal = None
+        display_only = set(settings) == {'display_name'}
+        event = 'display_name' if display_only else 'settings'
+        async with self.database.transaction() as session:
+            repo = IdentityRepository(session, self.guid, self.clock)
+            try:
+                patch = IdentitySettingsPatch.model_validate(settings)
+                principal = await repo.update_settings(provider, realm, external, patch)
+            except ValidationError:
+                failure = IdentitySettingsError('invalid_settings')
+            except IdentitySettingsError as error:
+                failure = error
+            else:
+                await repo.record_audit(
+                    f'{event}_updated',
+                    provider,
+                    realm,
+                    user_id=principal.user_id,
+                    metadata={
+                        'fields': list[JsonValue](sorted(patch.model_fields_set)),
+                    },
+                )
+                failure = None
+            if failure is not None:
+                await self._failure(
+                    repo,
+                    f'{event}_failed',
+                    provider,
+                    realm,
+                    external,
+                    failure.reason,
+                )
+        if failure is not None:
+            raise failure
+        if principal is None:
+            raise LookupError('Identity update returned no principal')
+        if 'locale' in settings:
+            try:
+                refresh = self.menus()
+                if refresh is not None:
+                    await refresh.refresh_account(principal.user_id)
+            except Exception as error:
+                self.logger.exception(
+                    'Could not refresh identity menus: %s',
+                    type(error).__name__,
+                )
+        return principal
+
+    @override
     async def display_name(
         self,
         provider: str,
@@ -164,33 +232,7 @@ class IdentityManagementService(IdentityManagementServiceContract):
         external: str,
         name: str,
     ) -> None:
-        async with self.database.transaction() as session:
-            repo = IdentityRepository(session, self.guid, self.clock)
-            principal = await repo.find_linked(provider, realm, external)
-            try:
-                if principal is None:
-                    raise ValueError('link your account first')
-                await repo.update_display_name(principal.user_id, name)
-            except ValueError:
-                await self._failure(
-                    repo,
-                    'display_name_failed',
-                    provider,
-                    realm,
-                    external,
-                    'invalid_name_or_identity',
-                )
-            else:
-                await repo.record_audit(
-                    'display_name_updated',
-                    provider,
-                    realm,
-                    user_id=principal.user_id,
-                )
-                return
-        raise ValueError(
-            'link your account and use a display name of 1 to 128 characters',
-        )
+        await self.update_settings(provider, realm, external, display_name=name)
 
     async def _failure(
         self,

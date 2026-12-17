@@ -1,8 +1,9 @@
 import pytest
+from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.features.identities.entities import LinkedPrincipal
+from app.features.identities.entities import IdentitySettingsPatch, LinkedPrincipal
 from app.features.identities.repositories import IdentityRepository
 from lib.guid import GUIDManager
 from lib.temporal import ClockManager
@@ -101,3 +102,101 @@ async def test_find_linked_reads_the_principal_with_its_handle(
         )
     )
     assert await identities.find_linked('telegram', 'primary', '78') is None
+
+
+async def test_settings_are_shared_across_links_and_partial_updates_preserve_bindings(
+    session: AsyncSession,
+) -> None:
+    identities = repository(session)
+    user = await identities.create_user('settings-user', 'Original')
+    await identities.link(user.id, 'telegram', 'primary', '101')
+    await identities.link(user.id, 'http', 'web', 'same-person')
+    bindings = await identities.list_bindings(user.id)
+    updated = await identities.update_settings(
+        'telegram',
+        'primary',
+        '101',
+        IdentitySettingsPatch.model_validate(
+            {
+                'display_name': 'Updated',
+                'locale': 'zh-tw',
+                'time_zone': 'Asia/Taipei',
+            },
+        ),
+    )
+    assert (updated.display_name, updated.locale, updated.time_zone) == (
+        'Updated',
+        'zh-TW',
+        'Asia/Taipei',
+    )
+    other = await identities.find_linked('http', 'web', 'same-person')
+    assert other is not None
+    assert (other.locale, other.time_zone) == ('zh-TW', 'Asia/Taipei')
+    cleared = await identities.update_settings(
+        'http',
+        'web',
+        'same-person',
+        IdentitySettingsPatch(locale=None),
+    )
+    assert cleared.locale is None
+    assert cleared.time_zone == 'Asia/Taipei'
+    assert cleared.display_name == 'Updated'
+    assert cleared.bindings == bindings
+    reread = await identities.find_user_by_id(user.id)
+    assert reread is not None
+    assert reread.locale is None
+    assert reread.time_zone == 'Asia/Taipei'
+    with pytest.raises(ValueError, match='link your account'):
+        await identities.update_settings(
+            'telegram',
+            'primary',
+            'unknown',
+            IdentitySettingsPatch(locale='ko'),
+        )
+
+
+async def test_observed_language_merges_profile_and_skips_unchanged_or_empty_values(
+    session: AsyncSession,
+) -> None:
+    identities = repository(session)
+    user = await identities.create_user('language-user', 'Language User')
+    await identities.link(
+        user.id,
+        'telegram',
+        'primary',
+        '105',
+        {
+            'username': 'original',
+            'language_code': 'en',
+        },
+    )
+    statements = list[str]()
+    connection = (await session.connection()).sync_connection
+
+    def record_statement(
+        _connection: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _many: bool,
+    ) -> None:
+        statements.append(statement)
+
+    event.listen(connection, 'before_cursor_execute', record_statement)
+    try:
+        await identities.observe_language('telegram', 'primary', '105', 'en')
+        await identities.observe_language('telegram', 'primary', '105', '')
+        assert not any(
+            statement.lstrip().upper().startswith('UPDATE') for statement in statements
+        )
+        await identities.observe_language('telegram', 'primary', '105', 'ja')
+    finally:
+        event.remove(connection, 'before_cursor_execute', record_statement)
+    session.expire_all()
+    linked = await identities.find_external('telegram', 'primary', '105')
+    assert linked is not None
+    assert dict(linked.profile) == {'username': 'original', 'language_code': 'ja'}
+    principal = await identities.find_linked('telegram', 'primary', '105')
+    assert principal is not None
+    assert principal.locale is None

@@ -25,12 +25,18 @@ class UserRecord(TimestampRecordMixin, AppRecord):
     __tablename__ = 'identity_account'
     __table_args__ = (
         CheckConstraint(
+            "locale IN ('zh-TW', 'zh-CN', 'en', 'ja', 'ko')",
+            name='locale_known',
+        ),
+        CheckConstraint(
             'handle = lower(btrim(handle)) AND handle ~ '
             "'^[a-z0-9._-]{1,64}$' AND handle NOT IN ('.', '..')",
             name='handle_normalized',
         ),
     )
 
+    locale: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    time_zone: Mapped[Annotated[str | None, mapped_column(default=None)]]
     handle: Mapped[Annotated[str, mapped_column(unique=True)]]
     display_name: Mapped[str]
 
