@@ -3,9 +3,9 @@ from typing import Annotated
 
 from pydantic import BaseModel, Field, RootModel, SecretStr
 
-from app.contracts.runs import Executor
 from app.core.config.registry import HuginnConfig, SectionSpec
 from app.core.config.schema import ConfigValue
+from app.core.executors import ExecutorChoices
 from app.features.agents.config import (
     AGENTS,
     RouterConfig,
@@ -21,7 +21,6 @@ from .exceptions import (
     DuplicateApiKeyAgentError,
     DuplicateApiKeyTokenError,
     EmptyApiKeyTokenError,
-    IncompleteApiKeyRoutingError,
     MissingApiKeyAgentsError,
     UnknownApiKeyChannelError,
 )
@@ -32,7 +31,7 @@ class ApiKeyToolsConfig(ConfigValue):
 
 
 class ApiKeyRunsConfig(ConfigValue):
-    executors: Annotated[tuple[Executor, ...], Field()] = ()
+    executors: Annotated[ExecutorChoices | None, Field()] = None
 
 
 class ApiKeyMessagesConfig(ConfigValue):
@@ -125,27 +124,13 @@ def _validate_api_keys(config: HuginnConfig) -> None:
             _validate_allowed(key, base, 'agent', key.agent)
         if key.router is not None:
             router = f'{base}.router'
-            if not key.router.allowed:
-                raise IncompleteApiKeyRoutingError(
-                    f'{router}.allowed: at least one candidate is required',
-                )
-            _validate_agent_names(config, key.router.allowed, f'{router}.allowed')
-            if not set(key.router.allowed).issubset(key.agents):
-                raise UnknownAgentReferenceError(
-                    f'{router}.allowed: candidates must be in {base}.agents',
-                )
             _validate_allowed(key, base, 'router.fallback', key.router.fallback)
-            if key.router.fallback not in key.router.allowed:
-                raise UnknownAgentReferenceError(
-                    f'{router}.fallback: {key.router.fallback!r} is not in {router}.allowed',
-                )
             validate_router_selection(
                 config,
                 router,
                 engine=key.router.engine,
-                provider=key.router.provider,
                 model=key.router.model,
-                allowed=key.router.allowed,
+                allowed=key.agents,
                 thresholds=key.router.has_thresholds,
                 shadow=key.router.shadow,
             )

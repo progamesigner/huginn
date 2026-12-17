@@ -94,7 +94,14 @@ class SubagentTool(TypedTool[AgentParams]):
 
     async def _delegate(self, params: AgentParams, stream: SubagentStream) -> str:
         context = ExecutionAccess.current()
-        if context is None or context.depth or not self.agent.subagents.enabled:
+        if (
+            context is None
+            or context.depth
+            or (
+                'subagents' not in self.agent.assets
+                and not self.agent.subagents.definitions
+            )
+        ):
             return 'delegation denied: no parent execution or depth limit reached'
         if params.name not in self.names or (
             self.agent.subagents.allow and params.name not in self.agent.subagents.allow
@@ -181,14 +188,16 @@ class SubagentToolSource(ToolSource):
     @override
     async def collect(self, agent: AgentConfig, scope: TurnScope) -> ToolHarvest:
         context = ExecutionAccess.current()
-        if not agent.subagents.enabled or (context is not None and context.depth):
+        if ('subagents' not in agent.assets and not agent.subagents.definitions) or (
+            context is not None and context.depth
+        ):
             return ToolHarvest()
         setting = agent.subagents
         descriptions = {
             name: entry.description for name, entry in setting.definitions.items()
         }
         source = setting.source or 'default'
-        if source in self.settings.sources:
+        if 'subagents' in agent.assets and source in self.settings.sources:
             binding = self.settings.binding(source, scope)
             if binding is not None:
                 for meta in await self.assets.inventory(source, 'subagent', binding):

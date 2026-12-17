@@ -108,7 +108,7 @@ class SkillToolSource(ToolSource):
 
     @override
     async def collect(self, agent: AgentConfig, scope: TurnScope) -> ToolHarvest:
-        if not agent.skills.enabled:
+        if 'skills' not in agent.assets:
             return ToolHarvest()
 
         source_name = agent.skills.source or 'default'

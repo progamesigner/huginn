@@ -113,6 +113,7 @@ class DocumentBlobs(BlobServiceContract):
         owner: str,
         *,
         filename: str | None = None,
+        transaction: AsyncSession | None = None,
     ) -> None:
         raise NotImplementedError
 

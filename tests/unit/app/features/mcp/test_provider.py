@@ -18,9 +18,14 @@ from app.providers.contributions import (
 from lib.mcp import MCPClientContract, MCPServer, MCPTransport, UnknownMCPServerError
 from tests.helpers.settings import app_with, make_settings
 
-_CONFIG = """
+_CONFIG = """providers:
+  openai:
+    adapter: openai
+    api_key: test
+    models: [gpt-5-mini]
+
 defaults:
-  model: gpt-5-mini
+  model: openai/gpt-5-mini
 
 agents:
   scout:

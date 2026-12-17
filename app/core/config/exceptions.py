@@ -26,13 +26,9 @@ class MissingSectionError(ConfigError):
     pass
 
 
-class UnknownCacheControlModelError(ConfigError):
-    pass
-
-
-class UnknownCapabilityModelError(ConfigError):
-    pass
-
-
 class UnknownSectionError(ConfigError):
+    pass
+
+
+class MissingModelError(ConfigError):
     pass

@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import override
 from unittest.mock import AsyncMock, MagicMock
+from uuid import UUID
 
 import pytest
 
@@ -43,7 +44,11 @@ class Notes(ChannelNotifierContract):
         chat: str,
         text: str,
         options: MessageOptions | None = None,
+        *,
+        event_id: UUID | None = None,
     ) -> SentMessage | None:
+        assert options is not None
+        assert options.urgency == 'normal'
         self.sent.append(text)
         return None
 
@@ -68,11 +73,20 @@ class Notes(ChannelNotifierContract):
         message_id: str,
         text: str,
         options: MessageOptions,
+        *,
+        event_id: UUID | None = None,
     ) -> None:
         raise NotImplementedError
 
     @override
-    async def delete(self, channel: str, chat: str, message_id: str) -> None:
+    async def delete(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        *,
+        event_id: UUID | None = None,
+    ) -> None:
         raise NotImplementedError
 
     @override
@@ -82,6 +96,8 @@ class Notes(ChannelNotifierContract):
         chat: str,
         message_id: str,
         actions: tuple[ActionButton, ...],
+        *,
+        event_id: UUID | None = None,
     ) -> None:
         self.edits.append((channel, chat, message_id, actions))
 

@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from app.core.config.exceptions import ConfigError, MissingEnvironmentVariableError
 from app.core.config.loader import load_config
+from app.core.config.providers import PROVIDERS
 from app.core.config.registry import HuginnConfig, SectionRegistry
 from app.features.agents.config import AGENTS
 from app.features.agents.config import SkillsConfig as AgentSkills
@@ -28,11 +29,18 @@ def load(
     path.write_text(
         json.dumps(
             {
+                'providers': {'test': {'adapter': 'openai', 'api_key': 'test'}},
                 'agents': {
                     'scout': {
                         'description': 'Research',
                         'instructions': 'Research',
-                        'skills': agent_skills,
+                        'use': ['test/test'],
+                        'assets': ['skills'] if agent_skills.get('enabled') else [],
+                        'skills': {
+                            key: value
+                            for key, value in agent_skills.items()
+                            if key != 'enabled'
+                        },
                     },
                 },
                 'mcp_servers': {
@@ -47,7 +55,7 @@ def load(
     )
     return load_config(
         path,
-        SectionRegistry((AGENTS, MCP_SERVERS, SKILLS)),
+        SectionRegistry((AGENTS, MCP_SERVERS, SKILLS, PROVIDERS)),
         environment={} if environment is None else environment,
     )
 
@@ -263,11 +271,14 @@ async def test_migrated_asset_sources_preserve_effective_role_bindings(
         'bind': {'user': 'handle'},
     }
     payload = {
+        'providers': {'test': {'adapter': 'openai', 'api_key': 'test'}},
         'agents': {
             'advisor': {
                 'description': 'Advice',
                 'instructions': 'Help',
-                'skills': {'enabled': True, 'source': 'default', 'allow': ['review']},
+                'use': ['test/test'],
+                'assets': ['skills'],
+                'skills': {'source': 'default', 'allow': ['review']},
             },
         },
         'mcp_servers': {'memory': {'transport': 'http', 'url': 'https://memory.test'}},
@@ -279,7 +290,7 @@ async def test_migrated_asset_sources_preserve_effective_role_bindings(
     }
     path = tmp_path / 'config.yaml'
     path.write_text(json.dumps(payload))
-    registry = SectionRegistry((AGENTS, MCP_SERVERS, SKILLS, ASSETS))
+    registry = SectionRegistry((AGENTS, MCP_SERVERS, SKILLS, ASSETS, PROVIDERS))
     before = load_config(path, registry)
     migrated = {key: value for key, value in original.items() if key != 'glob'}
     migrated['globs'] = {'skill': original['glob']}

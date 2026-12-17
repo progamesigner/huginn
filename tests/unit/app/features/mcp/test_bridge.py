@@ -128,7 +128,7 @@ def test_delegate_tools_must_be_allowed() -> None:
     from app.features.agents.config import MCPRef
 
     with pytest.raises(ValidationError, match='delegate'):
-        MCPRef(server='tasks', allow=('task',), delegate=('dispatch',))
+        MCPRef(allow=('task',), delegate=('dispatch',))
 
 
 async def test_only_the_root_brief_is_protected_from_generic_mutations() -> None:

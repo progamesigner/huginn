@@ -5,8 +5,6 @@ import httpx2
 import pytest
 from pydantic import HttpUrl, SecretStr
 
-from app.exts.telegram.clients import TelegramClient
-from app.exts.telegram.gateways import TelegramReply
 from app.features.agents.services import AgentRunner
 from app.features.agents.tooling import ToolSet
 from app.features.tools.artifacts import ArtifactWriter
@@ -18,9 +16,9 @@ from app.features.tools.websearch.config import WebSearchToolConfig
 from lib.llm import FinishChunk, TextChunk, ToolCallChunk, ToolCallSegment
 from lib.temporal import ClockManager
 from tests.helpers.blobs import MemoryBlobs
-from tests.helpers.clock import FakeClock
 from tests.helpers.http import MockHTTP, Route
 from tests.helpers.logging import make_logger
+from tests.helpers.outbox import buffered_reply
 from tests.unit.app.features.agents.test_agent_runner import FakeLLM, make_turn
 
 _VENDOR = 'https://images.example'
@@ -185,12 +183,7 @@ async def test_an_image_asked_for_on_telegram_arrives_as_a_photo(
         {'illustrator': make_tool(http, MemoryBlobs())},
         logger=make_logger(),
     )
-    reply = TelegramReply(
-        TelegramClient(http=http.manager(), bot_token=SecretStr('telegram-token')),
-        5,
-        FakeClock(),
-        logger=make_logger(),
-    )
+    reply = buffered_reply(http)
 
     await AgentRunner(llm, tools, ClockManager(), logger=make_logger()).run(
         make_turn(),

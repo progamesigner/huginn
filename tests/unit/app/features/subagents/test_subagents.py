@@ -121,7 +121,7 @@ async def test_real_child_runner_uses_only_task_and_restricts_tools_and_limits()
             name='review',
             source='config',
             instructions='review carefully',
-            model='child',
+            model='upstream/child',
             max_iterations=99,
             max_completion_tokens=999,
         ),
@@ -152,7 +152,7 @@ async def test_refused_delegation_makes_no_child_llm_call(reason: str) -> None:
         name='review',
         source='config',
         instructions='review',
-        model='foreign' if reason == 'model' else None,
+        model='upstream/foreign' if reason == 'model' else None,
         tools=('forbidden',) if reason == 'tool' else None,
     )
     with pytest.raises(ValueError, match=r'delegation|model|tools|time'):
@@ -214,8 +214,8 @@ def configured(allow: tuple[str, ...] = ()) -> AgentConfig:
     return AgentConfig(
         description='parent',
         instructions='help',
+        assets=('subagents',),
         subagents=SubagentsConfig(
-            enabled=True,
             allow=allow,
             definitions={
                 'review': SubagentDefinitionConfig(
@@ -274,7 +274,7 @@ async def test_allow_config_precedence_fresh_vault_body_and_disabled(
         tool = (await src.collect(configured(), parent.scope)).tools[0][1]
         assert await tool.invoke('{"name":"review","task":"task"}') == 'config wins'
         agent = configured().model_copy(
-            update={'subagents': SubagentsConfig(enabled=True)},
+            update={'assets': ('subagents',), 'subagents': SubagentsConfig()},
         )
         tool = (await src.collect(agent, parent.scope)).tools[0][1]
         path.write_text('---\ndescription: Review\n---\nvault edited')
@@ -349,7 +349,7 @@ async def test_parent_turn_uses_child_result_without_storing_child_conversation(
     )
     models = Models(llm)
     agent = configured().model_copy(
-        update={'model': 'parent', 'provider': 'upstream', 'tool_timeout': 0.001},
+        update={'use': ('upstream/parent', 'unused/later'), 'tool_timeout': 0.001},
     )
     history = (Message(role='user', segments=(TextSegment(text='private history'),)),)
     store = FakeStore(FakeTranscript(history))
@@ -361,7 +361,7 @@ async def test_parent_turn_uses_child_result_without_storing_child_conversation(
         ToolSourceRegistry(lambda: (source(tmp_path, runner),)),
         store,
         FakeClock(),
-        defaults=DefaultsConfig(model='parent'),
+        defaults=DefaultsConfig(model='openai/parent'),
         logger=make_logger(),
     )
     await handler.handle(
@@ -398,7 +398,7 @@ async def test_queue_and_slow_prompt_load_spend_the_parent_deadline(
         tool = (
             await src.collect(
                 configured().model_copy(
-                    update={'subagents': SubagentsConfig(enabled=True)},
+                    update={'assets': ('subagents',), 'subagents': SubagentsConfig()},
                 ),
                 parent.scope,
             )
@@ -446,3 +446,23 @@ async def test_files_a_child_produces_reach_the_parent_turn(tmp_path: Path) -> N
     assert isinstance(result, ToolResult)
     assert result.text == 'chart attached'
     assert result.artifacts == (ARTIFACT,)
+
+
+async def test_inline_definitions_work_without_assets_or_a_library() -> None:
+    runner = MeasuringRunner()
+    runner.release.set()
+    settings = AssetsConfig()
+    src = SubagentToolSource(
+        AssetsService(settings, None, FakeClock(), logger=make_logger()),
+        settings,
+        runner,
+        logger=make_logger(),
+    )
+    agent = configured().model_copy(update={'assets': ()})
+    parent = context()
+    with execution(parent):
+        harvest = await src.collect(agent, parent.scope)
+        assert (
+            await harvest.tools[0][1].invoke('{"name":"review","task":"task"}')
+            == 'config wins'
+        )

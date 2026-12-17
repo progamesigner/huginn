@@ -10,6 +10,7 @@ from pydantic import (
     Discriminator,
     Field,
     JsonValue,
+    PrivateAttr,
     RootModel,
     Tag,
     TypeAdapter,
@@ -36,7 +37,7 @@ class ToolConfig(ConfigValue):
 
 
 class ToolConfigList(RootModel[dict[str, ToolConfig]]):
-    pass
+    _implicit: set[str] = PrivateAttr(default_factory=set)
 
 
 def _build_tools_config(registry: ToolRegistry) -> type[BaseModel]:
@@ -98,8 +99,11 @@ def _check_bindings(
 
 
 def _describe_tools(config: HuginnConfig) -> list[str]:
-    tools = config.section(TOOLS).root
-    entries = ', '.join(f'{name} ({tool.kind})' for name, tool in sorted(tools.items()))
+    section = config.section(TOOLS)
+    entries = ', '.join(
+        f'{name} ({tool.kind}{", implicit" if name in section._implicit else ""})'
+        for name, tool in sorted(section.root.items())
+    )
     return [f'tools: {entries or "none"}']
 
 
@@ -159,10 +163,26 @@ def _validate_agent_tool_refs(config: HuginnConfig, registry: ToolRegistry) -> N
         for index, ref in enumerate(agent.tools):
             base = f'agents.{agent_name}.tools[{index}]'
             if ref.name not in configured:
-                available = ', '.join(sorted(configured)) or 'none'
-                raise UnknownToolReferenceError(
-                    f'{base}.name: unknown tool {ref.name!r}; available: {available}',
+                if ref.name not in registry.config_models:
+                    available = ', '.join(sorted(configured)) or 'none'
+                    raise UnknownToolReferenceError(
+                        f'{base}.name: unknown tool {ref.name!r}; available: {available}',
+                    )
+                model = registry.config_models[ref.name] or ToolConfig
+                if any(
+                    field.is_required()
+                    for name, field in model.model_fields.items()
+                    if name != 'kind'
+                ):
+                    raise UnknownToolReferenceError(
+                        f'{base}.name: tool kind {ref.name!r} needs settings; '
+                        'declare it under tools',
+                    )
+                configured[ref.name] = cast(
+                    ToolConfig,
+                    model.model_validate({'kind': ref.name}),
                 )
+                config.section(TOOLS)._implicit.add(ref.name)
 
             problem = _check_overlay(
                 registry,

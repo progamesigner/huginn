@@ -47,6 +47,7 @@ _STATIC_BINDINGS = frozenset(
         'memory_scope',
     },
 )
+_VAR_BINDING_PATTERN = re.compile(r'^vars\.([A-Za-z0-9_][A-Za-z0-9_-]*)$')
 _SERVICE_BINDING_PATTERN = re.compile(
     r'^binding\.([a-z0-9][a-z0-9_-]*)\.([a-z0-9][a-z0-9_-]*)$',
 )
@@ -93,11 +94,15 @@ def parse_byte_size(value: object) -> int:
 
 
 def validate_binding_expr(value: str) -> str:
-    if value in _STATIC_BINDINGS or _SERVICE_BINDING_PATTERN.match(value):
+    if (
+        value in _STATIC_BINDINGS
+        or _SERVICE_BINDING_PATTERN.match(value)
+        or _VAR_BINDING_PATTERN.fullmatch(value)
+    ):
         return value
     raise ValueError(
         f'unknown binding expression {value!r}; use e.g. account.handle, '
-        'binding.<service>.<key>, or conversation.chat_id',
+        'vars.<name>, binding.<service>.<key>, or conversation.chat_id',
     )
 
 
@@ -121,3 +126,5 @@ type ByteSize = Annotated[
     Field(gt=0),
 ]
 type BindingExpr = Annotated[str, AfterValidator(validate_binding_expr)]
+
+type ScalarValue = str | int | float | bool | None

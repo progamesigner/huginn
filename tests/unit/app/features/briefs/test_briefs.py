@@ -106,7 +106,8 @@ def source(memory: VersionedMemory, *, shared: bool = False) -> BriefToolSource:
 def agent(writable: bool = True, writers: tuple[str, ...] = ()) -> AgentConfig:
     return AgentConfig(
         description='help',
-        brief=BriefConfig(enabled=True, writable=writable, writers=writers),
+        assets=('brief',),
+        brief=BriefConfig(writable=writable, writers=writers),
     )
 
 

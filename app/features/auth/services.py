@@ -3,6 +3,8 @@ from typing import override
 
 from app.contracts.auth import ApiClient, ApiMessageTarget, ApiRouting, AuthContract
 from app.core.config.registry import HuginnConfig
+from app.core.executors import executor_selection
+from app.features.agents.config import parse_model_ref
 from lib.observability import Logger
 
 from .config import API_KEYS, ApiKeyConfig
@@ -11,6 +13,16 @@ type Registered = tuple[tuple[bytes, ApiClient], ...]
 
 
 def _client(name: str, key: ApiKeyConfig) -> ApiClient:
+    ref = (
+        None
+        if key.router is None or key.router.model is None
+        else parse_model_ref(key.router.model)
+    )
+    shadow = (
+        None
+        if key.router is None or key.router.shadow is None
+        else parse_model_ref(key.router.shadow.model)
+    )
     return ApiClient(
         key=name,
         messages=None
@@ -28,21 +40,27 @@ def _client(name: str, key: ApiKeyConfig) -> ApiClient:
                 fallback=key.router.fallback,
                 engine=key.router.engine,
                 history_turns=key.router.history_turns,
-                model=key.router.model,
-                provider=key.router.provider,
-                allowed=frozenset(key.router.allowed),
+                model=None if ref is None else ref.model,
+                provider=None if ref is None else ref.provider,
+                allowed=frozenset(key.agents),
                 min_confidence=key.router.min_confidence,
                 min_margin=key.router.min_margin,
-                shadow_model=None
-                if key.router.shadow is None
-                else key.router.shadow.model,
-                shadow_provider=(
-                    None if key.router.shadow is None else key.router.shadow.provider
-                ),
+                shadow_model=None if shadow is None else shadow.model,
+                shadow_provider=(None if shadow is None else shadow.provider),
             )
         ),
         denied_tools=frozenset(() if key.tools is None else key.tools.deny),
-        run_executors=None if key.runs is None else frozenset(key.runs.executors),
+        run_executors=None
+        if key.runs is None
+        else '*'
+        if key.runs.executors is None
+        else frozenset(
+            executor_selection(value).executor for value in key.runs.executors
+        ),
+        run_executor_models=tuple(
+            (executor_selection(value).executor, executor_selection(value).model)
+            for value in (() if key.runs is None else key.runs.executors or ())
+        ),
     )
 
 

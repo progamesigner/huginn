@@ -15,9 +15,14 @@ from app.providers.contributions import (
 )
 from tests.helpers.settings import app_with, make_settings
 
-_CONFIGURED = """
+_CONFIGURED = """providers:
+  openai:
+    adapter: openai
+    api_key: test
+    models: [gpt-5-mini]
+
 defaults:
-  model: gpt-5-mini
+  model: openai/gpt-5-mini
 
 agents:
   scout:
@@ -37,9 +42,14 @@ skills:
       agent: default
 """
 
-_UNCONFIGURED = """
+_UNCONFIGURED = """providers:
+  openai:
+    adapter: openai
+    api_key: test
+    models: [gpt-5-mini]
+
 defaults:
-  model: gpt-5-mini
+  model: openai/gpt-5-mini
 
 agents:
   scout:
@@ -175,13 +185,20 @@ async def test_agents_keep_inventory_load_and_cache_in_their_selected_source(
     path.write_text(
         json.dumps(
             {
-                'defaults': {'model': 'test'},
+                'defaults': {'model': 'test/test'},
+                'providers': {
+                    'test': {
+                        'adapter': 'openai',
+                        'api_key': 'test',
+                        'models': ['test'],
+                    },
+                },
                 'agents': {
                     name: {
                         'description': name,
                         'instructions': 'Help',
+                        'assets': ['skills'],
                         'skills': {
-                            'enabled': True,
                             'source': 'shared' if mode == 'shared' else name,
                         },
                     }

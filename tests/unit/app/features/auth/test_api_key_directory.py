@@ -28,11 +28,10 @@ def test_a_known_token_resolves_to_the_client_that_carries_it() -> None:
             agent='scout',
             router=RouterConfig(
                 fallback='concierge',
-                allowed=('scout', 'concierge'),
-                model='gpt-5-mini',
+                model='openai/gpt-5-mini',
                 min_confidence=0.5,
                 min_margin=0.25,
-                shadow=RouterShadowConfig(model='jev', provider='gateway'),
+                shadow=RouterShadowConfig(model='gateway/jev'),
             ),
             tools=ApiKeyToolsConfig(deny=('dangerous-tool',)),
         ),
@@ -45,6 +44,7 @@ def test_a_known_token_resolves_to_the_client_that_carries_it() -> None:
     assert resolved.routing == ApiRouting(
         fallback='concierge',
         model='gpt-5-mini',
+        provider='openai',
         allowed=frozenset({'scout', 'concierge'}),
         min_confidence=0.5,
         min_margin=0.25,

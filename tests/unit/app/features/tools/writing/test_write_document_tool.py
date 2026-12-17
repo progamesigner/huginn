@@ -3,10 +3,7 @@ from datetime import timedelta
 
 import httpx2
 import pytest
-from pydantic import SecretStr
 
-from app.exts.telegram.clients import TelegramClient
-from app.exts.telegram.gateways import TelegramReply
 from app.features.agents.tooling import ToolSet
 from app.features.tools.artifacts import ArtifactWriter
 from app.features.tools.exceptions import ToolError
@@ -19,9 +16,9 @@ from app.features.tools.writing.tool import (
 )
 from lib.llm import ToolCallSegment
 from tests.helpers.blobs import MemoryBlobs
-from tests.helpers.clock import FakeClock
 from tests.helpers.http import MockHTTP
 from tests.helpers.logging import make_logger
+from tests.helpers.outbox import buffered_reply
 
 _TELEGRAM = 'https://api.telegram.org/bottelegram-token'
 _TTL = timedelta(days=30)
@@ -127,13 +124,9 @@ async def test_a_written_file_reaches_telegram_as_a_document_with_a_safe_name(
             content='a,b',
         ),
     )
-    reply = TelegramReply(
-        TelegramClient(http=http.manager(), bot_token=SecretStr('telegram-token')),
-        5,
-        FakeClock(),
-        logger=make_logger(),
-    )
+    reply = buffered_reply(http)
 
     await reply.on_artifact(result.artifacts[0])
+    await reply.finish()
 
     assert b'filename="passwd_X.csv"' in document.calls.last.request.content

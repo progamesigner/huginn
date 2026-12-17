@@ -4,7 +4,7 @@ from typing import override
 
 from pydantic import JsonValue
 
-from app.features.agents.config import AgentConfig, SkillsConfig
+from app.features.agents.config import AgentConfig
 from app.features.agents.entities import TurnInput, TurnPrompt, TurnScope
 from app.features.agents.services import AgentRunner, build_tool_set
 from app.features.skills.config import MCPSkillSourceConfig
@@ -65,7 +65,7 @@ async def test_agent_loads_a_skill_through_the_tool_loop() -> None:
     agent = AgentConfig(
         description='x',
         instructions='y',
-        skills=SkillsConfig(enabled=True),
+        assets=('skills',),
     )
     tools, _ = await build_tool_set(
         (

@@ -26,30 +26,30 @@ class MCPToolSource(ToolSource):
     async def collect(self, agent: AgentConfig, scope: TurnScope) -> ToolHarvest:
         collected = []
         unreachable = []
-        for ref in agent.mcp:
+        for server, ref in agent.mcp.items():
             inject = resolve_bindings(ref.inject, ref.bind, scope)
             if inject is None:
                 self.logger.info(
                     'mcp server %r omitted because bound keys are unavailable: %s',
-                    ref.server,
+                    server,
                     ', '.join(sorted(ref.bind)),
                 )
                 continue
             try:
-                infos = await self.client.list_tools(ref.server)
+                infos = await self.client.list_tools(server)
             except MCPError as error:
                 self.logger.warning(
                     'agent references mcp server %r which is unavailable;'
                     ' skipping (%s)',
-                    ref.server,
+                    server,
                     error,
                 )
-                unreachable.append(ref.server)
+                unreachable.append(server)
                 continue
 
             tools = build_mcp_tools(
                 self.client,
-                ref.server,
+                server,
                 infos,
                 ref.allow,
                 inject,
@@ -58,7 +58,7 @@ class MCPToolSource(ToolSource):
             if not tools:
                 self.logger.warning(
                     'mcp server %r contributed no tools for this agent (allow=%s)',
-                    ref.server,
+                    server,
                     list(ref.allow),
                 )
             collected.extend(

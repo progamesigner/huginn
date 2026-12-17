@@ -284,7 +284,7 @@ class BriefToolSource(ToolSource):
     @override
     async def collect(self, agent: AgentConfig, scope: TurnScope) -> ToolHarvest:
         context = ExecutionAccess.current()
-        if not agent.brief.enabled or (context is not None and context.depth):
+        if 'brief' not in agent.assets or (context is not None and context.depth):
             return ToolHarvest()
         source = agent.brief.source or 'default'
         binding = self.settings.binding(source, scope)

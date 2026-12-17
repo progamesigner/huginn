@@ -82,17 +82,22 @@ class AssetsConfig(ConfigValue):
 def _validate(config: HuginnConfig) -> None:
     assets = config.section(ASSETS)
     for name, source in assets.sources.items():
-        if (
-            isinstance(source, MCPAssetSourceConfig)
-            and source.server not in config.section(MCP_SERVERS).root
-        ):
-            raise ConfigError(
-                f'assets.sources.{name}: unknown server {source.server!r}',
+        if isinstance(source, MCPAssetSourceConfig):
+            servers = config.section(MCP_SERVERS).root
+            if source.server not in servers:
+                raise ConfigError(
+                    f'assets.sources.{name}: unknown server {source.server!r}',
+                )
+            assets.sources[name] = source.with_defaults(
+                servers[source.server],
+                f'assets.sources.{name}',
             )
     for name, agent in config.section(AGENTS).root.items():
         for kind in ('commands', 'subagents', 'brief'):
             setting = getattr(agent, kind, None)
-            if setting is not None and (setting.enabled or setting.source is not None):
+            if setting is not None and (
+                kind in agent.assets or setting.source is not None
+            ):
                 if (
                     kind == 'subagents'
                     and setting.definitions

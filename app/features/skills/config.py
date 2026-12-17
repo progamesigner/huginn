@@ -113,9 +113,9 @@ def _validate_skill_refs(config: HuginnConfig) -> None:
                 f'agents.{agent_name}.skills.source: unknown skill source {name!r};'
                 ' configure it in skills.sources',
             )
-        if agent.skills.enabled:
+        if 'skills' in agent.assets:
             raise SkillsNotConfiguredError(
-                f'agents.{agent_name}.skills.enabled is set but skill source'
+                f'agents.{agent_name}.assets includes skills but skill source'
                 f' {name!r} is not configured; set skills.sources.default'
                 ' or select a named source with skills.source on the agent',
             )

@@ -37,7 +37,6 @@ from app.features.agents.config import build_sections as build_agent_sections
 from app.features.agents.contracts import ToolOutput, ToolParams, TypedTool
 from app.features.agents.exceptions import (
     AmbiguousInstructionsError,
-    AmbiguousModelError,
     MissingModelError,
     ProviderModelMismatchError,
     UnknownAgentReferenceError,
@@ -155,6 +154,9 @@ def build_agent(**overrides: object) -> AgentConfig:
         'description': 'General-purpose research agent',
         'instructions': 'You are scout.',
     }
+    if 'model' in overrides:
+        model = overrides.pop('model')
+        overrides['use'] = None if model is None else (model,)
     return AgentConfig.model_validate(fields | overrides)
 
 
@@ -185,8 +187,23 @@ def build_app_config(
             'tools': ToolConfigList(tools or {}),
             'mcp_servers': MCPServerConfigList(mcp_servers or {}),
             'channels': channels or ChannelConfigList({}),
-            'defaults': defaults or DefaultsConfig(model='test-model'),
-            'providers': ProviderConfigList(providers or {}),
+            'defaults': defaults or DefaultsConfig(model='openai/test-model'),
+            'providers': ProviderConfigList(
+                providers
+                if providers is not None
+                else {
+                    'openai': ProviderConfig(
+                        adapter='openai',
+                        api_key=SecretStr('key'),
+                        models=('test-model',),
+                    ),
+                    'anthropic': ProviderConfig(
+                        adapter='anthropic',
+                        api_key=SecretStr('key'),
+                        models=('claude-sonnet-5',),
+                    ),
+                },
+            ),
         },
     )
 
@@ -340,8 +357,13 @@ def test_load_config_requires_agents_section(tmp_path: Path) -> None:
 def test_load_config_parses_read_document_tool(tmp_path: Path) -> None:
     config_file = tmp_path / 'huginn.yaml'
     config_file.write_text(
+        'providers:\n'
+        '  openai:\n'
+        '    adapter: openai\n'
+        '    api_key: test\n'
+        '    models: [test-model]\n'
         'defaults:\n'
-        '  model: test-model\n'
+        '  model: openai/test-model\n'
         'agents:\n'
         '  scout:\n'
         '    description: Test agent\n'
@@ -368,11 +390,16 @@ def test_load_config_rejects_unknown_section(tmp_path: Path) -> None:
 def test_load_config_defaults_optional_sections(tmp_path: Path) -> None:
     config_file = tmp_path / 'huginn.yaml'
     config_file.write_text(
+        'providers:\n'
+        '  openai:\n'
+        '    adapter: openai\n'
+        '    api_key: test\n'
+        '    models: [test-model]\n'
         'agents:\n'
         '  scout:\n'
         '    description: x\n'
         '    instructions: y\n'
-        '    model: test-model\n',
+        '    use: [openai/test-model]\n',
     )
 
     config = load_config(config_file, build_section_registry())
@@ -381,7 +408,7 @@ def test_load_config_defaults_optional_sections(tmp_path: Path) -> None:
     assert config.section(TOOLS).root == {}
     assert config.section(MCP_SERVERS).root == {}
     assert config.section(CHANNELS).root == {}
-    assert config.section(PROVIDERS).root == {}
+    assert 'openai' in config.section(PROVIDERS).root
 
 
 def test_load_config_resolves_env_and_value_from_then_validates(
@@ -401,7 +428,7 @@ def test_load_config_resolves_env_and_value_from_then_validates(
         '    adapter: openai\n'
         '    api_key:\n'
         '      value_from: {env: OPENAI_API_KEY}\n'
-        '    models: [gpt-5-mini]\n'
+        '    models: [gpt-5-mini, claude-sonnet-5]\n'
         'mcp_servers:\n'
         '  memory:\n'
         '    transport: http\n'
@@ -413,13 +440,14 @@ def test_load_config_resolves_env_and_value_from_then_validates(
         '    description: General-purpose research agent\n'
         '    instructions: You speak for ${AGENT_MODEL}.\n'
         '    tools: [{name: websearch, params: {max_results: 5}}]\n'
-        '    mcp: [{server: memory, allow: [recall_memory_notes]}]\n'
+        '    mcp: {memory: [recall_memory_notes]}\n'
         'channels:\n'
         '  support_bot:\n'
         '    kind: telegram\n'
         '    token: ${TELEGRAM_BOT_TOKEN}\n'
         '    secret_token: ${TELEGRAM_WEBHOOK_SECRET}\n'
-        '    router: {fallback: scout, allowed: [scout]}\n',
+        '    agents: [scout]\n'
+        '    router: {fallback: scout}\n',
     )
 
     config = load_config(
@@ -429,7 +457,7 @@ def test_load_config_resolves_env_and_value_from_then_validates(
             'FELO_API_KEY': 'felo-secret',
             'OPENAI_API_KEY': 'openai-secret',
             'MEMORY_MCP_TOKEN': 'secret-token',
-            'AGENT_MODEL': 'claude-sonnet-5',
+            'AGENT_MODEL': 'openai/claude-sonnet-5',
             'TELEGRAM_BOT_TOKEN': 'telegram-token',
             'TELEGRAM_WEBHOOK_SECRET': 'telegram-secret',
         },
@@ -443,12 +471,12 @@ def test_load_config_resolves_env_and_value_from_then_validates(
     websearch = tools['websearch']
     assert isinstance(websearch, WebSearchToolConfig)
 
-    assert config.section(DEFAULTS).model == 'claude-sonnet-5'
+    assert config.section(DEFAULTS).model == 'openai/claude-sonnet-5'
     assert websearch.api_key.get_secret_value() == 'felo-secret'
-    assert agents['scout'].instructions == 'You speak for claude-sonnet-5.'
+    assert agents['scout'].instructions == 'You speak for openai/claude-sonnet-5.'
     router = channels.root['support_bot'].router
     assert router is not None
-    assert router.allowed == ('scout',)
+    assert config.section(CHANNELS).root['support_bot'].agents == ('scout',)
     assert providers['openai'].api_key.get_secret_value() == 'openai-secret'
 
 
@@ -465,6 +493,11 @@ def test_new_tool_kind_parses_and_schemas_without_touching_config_module(
 
     config_file = tmp_path / 'huginn.yaml'
     config_file.write_text(
+        'providers:\n'
+        '  openai:\n'
+        '    adapter: openai\n'
+        '    api_key: test\n'
+        '    models: [test-model]\n'
         'tools:\n'
         '  custom:\n'
         '    kind: faketool\n'
@@ -473,7 +506,7 @@ def test_new_tool_kind_parses_and_schemas_without_touching_config_module(
         '  scout:\n'
         '    description: x\n'
         '    instructions: y\n'
-        '    model: test-model\n'
+        '    use: [openai/test-model]\n'
         '    tools: [{name: custom}]\n',
     )
 
@@ -496,6 +529,11 @@ def test_configless_tool_kind_parses_as_base_tool_config(tmp_path: Path) -> None
 
     config_file = tmp_path / 'huginn.yaml'
     config_file.write_text(
+        'providers:\n'
+        '  openai:\n'
+        '    adapter: openai\n'
+        '    api_key: test\n'
+        '    models: [test-model]\n'
         'tools:\n'
         '  custom:\n'
         '    kind: faketool\n'
@@ -503,7 +541,7 @@ def test_configless_tool_kind_parses_as_base_tool_config(tmp_path: Path) -> None
         '  scout:\n'
         '    description: x\n'
         '    instructions: y\n'
-        '    model: test-model\n'
+        '    use: [openai/test-model]\n'
         '    tools: [{name: custom}]\n',
     )
 
@@ -519,13 +557,15 @@ def test_unknown_tool_kind_fails_at_parse_listing_registered_tags(
 ) -> None:
     config_file = tmp_path / 'huginn.yaml'
     config_file.write_text(
+        'providers: {openai: {adapter: openai, api_key: test}}\n'
         'tools:\n'
         '  mystery:\n'
         '    kind: bogus\n'
         'agents:\n'
         '  scout:\n'
         '    description: x\n'
-        '    instructions: y\n',
+        '    instructions: y\n'
+        '    use: [openai/test-model]\n',
     )
 
     with pytest.raises(ValidationError, match=r"'bogus'.*'websearch'"):
@@ -564,7 +604,7 @@ def test_validators_accept_a_fully_consistent_config() -> None:
         agents={
             'scout': build_agent(
                 tools=(ToolRef(name='websearch'),),
-                mcp=(MCPRef(server='memory'),),
+                mcp={'memory': MCPRef()},
             ),
         },
         tools={'websearch': websearch_config()},
@@ -577,7 +617,8 @@ def test_validators_accept_a_fully_consistent_config() -> None:
         channels=ChannelConfigList(
             {
                 'support_bot': telegram_channel(
-                    router=RouterConfig(fallback='scout', allowed=('scout',)),
+                    agents=('scout',),
+                    router=RouterConfig(fallback='scout'),
                 ),
             },
         ),
@@ -610,12 +651,12 @@ def test_tools_section_rejects_unknown_tool_reference() -> None:
 
 def test_mcp_section_rejects_unknown_mcp_server() -> None:
     config = build_app_config(
-        agents={'scout': build_agent(mcp=(MCPRef(server='ghost'),))},
+        agents={'scout': build_agent(mcp={'ghost': MCPRef()})},
     )
 
     with pytest.raises(
         UnknownMCPServerReferenceError,
-        match=r'agents\.scout\.mcp\[0\]\.server',
+        match=r'agents\.scout\.mcp\.ghost',
     ):
         _validate_agent_mcp_refs(config)
 
@@ -632,66 +673,38 @@ def test_validate_agents_requires_exactly_one_instruction_source() -> None:
 
 
 def test_resolve_selection_prefers_explicit_over_default() -> None:
-    defaults = DefaultsConfig(model='gpt-5-mini')
-
-    assert resolve_selection(None, 'claude-sonnet-5', defaults) == ModelRef(
-        model='claude-sonnet-5',
-    )
-
-
-def test_resolve_selection_falls_back_to_default() -> None:
-    defaults = DefaultsConfig(model='gpt-5-mini')
-
-    assert resolve_selection(None, None, defaults) == ModelRef(model='gpt-5-mini')
-
-
-def test_resolve_selection_raises_when_neither_model_is_set() -> None:
-    with pytest.raises(MissingModelError):
-        resolve_selection(None, None, DefaultsConfig())
-
-
-def test_resolve_selection_keeps_an_explicit_provider() -> None:
-    defaults = DefaultsConfig(model='gpt-5-mini', provider='openai')
-
-    assert resolve_selection('bifrost', 'claude-sonnet-5', defaults) == ModelRef(
+    defaults = DefaultsConfig(model='openai/gpt-5-mini')
+    assert resolve_selection('bifrost/claude-sonnet-5', defaults) == ModelRef(
         model='claude-sonnet-5',
         provider='bifrost',
     )
 
 
-def test_resolve_selection_inherits_the_default_provider_with_the_default_model() -> (
-    None
-):
-    defaults = DefaultsConfig(model='gpt-5-mini', provider='openai')
-
-    assert resolve_selection(None, None, defaults) == ModelRef(
+def test_resolve_selection_falls_back_to_default() -> None:
+    defaults = DefaultsConfig(model='openai/gpt-5-mini')
+    assert resolve_selection(None, defaults) == ModelRef(
         model='gpt-5-mini',
         provider='openai',
     )
 
 
-def test_resolve_selection_drops_the_default_provider_when_a_model_is_named() -> None:
-    # NOTE: defaults.provider backs the model it was written next to, nothing else --
-    # naming a model alone means "whichever provider offers it"
-    defaults = DefaultsConfig(model='gpt-5-mini', provider='openai')
-
-    assert resolve_selection(None, 'claude-sonnet-5', defaults) == ModelRef(
-        model='claude-sonnet-5',
-    )
+def test_resolve_selection_raises_when_neither_model_is_set() -> None:
+    with pytest.raises(MissingModelError):
+        resolve_selection(None, DefaultsConfig())
 
 
 def test_validate_agents_rejects_an_unknown_provider() -> None:
     config = build_app_config(
-        agents={'scout': build_agent(model='gpt-5-mini', provider='ghost')},
+        agents={'scout': build_agent(model='ghost/gpt-5-mini')},
     )
 
-    with pytest.raises(UnknownProviderReferenceError, match=r'agents\.scout\.provider'):
+    with pytest.raises(UnknownProviderReferenceError, match=r'agents\.scout\.use'):
         _validate_agents(config)
 
 
 def test_validate_agents_rejects_a_model_the_named_provider_does_not_offer() -> None:
     config = build_app_config(
-        agents={'scout': build_agent(model='claude-sonnet-5', provider='openai')},
+        agents={'scout': build_agent(model='openai/claude-sonnet-5')},
         providers={
             'openai': ProviderConfig(
                 adapter='openai',
@@ -701,13 +714,13 @@ def test_validate_agents_rejects_a_model_the_named_provider_does_not_offer() -> 
         },
     )
 
-    with pytest.raises(ProviderModelMismatchError, match=r'agents\.scout\.model'):
+    with pytest.raises(ProviderModelMismatchError, match=r'agents\.scout\.use'):
         _validate_agents(config)
 
 
 def test_validate_agents_accepts_a_model_the_named_provider_offers() -> None:
     config = build_app_config(
-        agents={'scout': build_agent(model='claude-sonnet-5', provider='bifrost')},
+        agents={'scout': build_agent(model='bifrost/claude-sonnet-5')},
         providers={
             'anthropic': ProviderConfig(
                 adapter='anthropic',
@@ -742,7 +755,7 @@ def test_validate_agents_rejects_a_bare_model_several_providers_offer() -> None:
         },
     )
 
-    with pytest.raises(AmbiguousModelError, match='anthropic, bifrost'):
+    with pytest.raises(MissingModelError, match='must be provider/model'):
         _validate_agents(config)
 
 
@@ -752,13 +765,13 @@ def test_validate_agents_requires_an_effective_model() -> None:
         defaults=DefaultsConfig(),
     )
 
-    with pytest.raises(MissingModelError, match=r'agents\.scout\.model'):
+    with pytest.raises(MissingModelError, match=r'agents\.scout\.use'):
         _validate_agents(config)
 
 
 def test_validate_agents_accepts_agent_model_without_defaults() -> None:
     config = build_app_config(
-        agents={'scout': build_agent(model='claude-sonnet-5')},
+        agents={'scout': build_agent(model='anthropic/claude-sonnet-5')},
         defaults=DefaultsConfig(),
     )
 
@@ -771,7 +784,8 @@ def test_validate_channels_requires_an_effective_router_model() -> None:
         channels=ChannelConfigList(
             {
                 'support_bot': telegram_channel(
-                    router=RouterConfig(fallback='scout', allowed=('scout',)),
+                    agents=('scout',),
+                    router=RouterConfig(fallback='scout'),
                 ),
             },
         ),
@@ -799,7 +813,8 @@ def test_validate_channels_rejects_conflicting_routes() -> None:
             {
                 'support_bot': telegram_channel(
                     agent='scout',
-                    router=RouterConfig(fallback='scout', allowed=('scout',)),
+                    agents=('scout',),
+                    router=RouterConfig(fallback='scout'),
                 ),
             },
         ),
@@ -833,7 +848,7 @@ def test_validate_channels_requires_router_candidates() -> None:
         ),
     )
 
-    with pytest.raises(IncompleteChannelRoutingError, match=r'router.allowed'):
+    with pytest.raises(IncompleteChannelRoutingError, match=r'agents'):
         _validate_channels(config, build_channel_registry())
 
 
@@ -843,9 +858,9 @@ def test_validate_channels_rejects_duplicate_router_candidates() -> None:
         channels=ChannelConfigList(
             {
                 'support_bot': telegram_channel(
+                    agents=('scout', 'scout'),
                     router=RouterConfig(
                         fallback='scout',
-                        allowed=('scout', 'scout'),
                     ),
                 ),
             },
@@ -895,15 +910,14 @@ def test_validate_channels_rejects_router_candidates_outside_allowlist() -> None
                     agents=('scout',),
                     router=RouterConfig(
                         fallback='concierge',
-                        allowed=('scout', 'concierge'),
-                        model='model',
+                        model='openai/model',
                     ),
                 ),
             },
         ),
     )
 
-    with pytest.raises(UnknownAgentReferenceError, match=r'router.allowed: .+agents'):
+    with pytest.raises(UnknownAgentReferenceError, match=r'router.fallback: .+agents'):
         _validate_channels(config, build_channel_registry())
 
 
@@ -916,8 +930,7 @@ def test_validate_channels_rejects_router_fallback_outside_allowlist() -> None:
                     agents=('scout',),
                     router=RouterConfig(
                         fallback='concierge',
-                        allowed=('scout',),
-                        model='model',
+                        model='openai/model',
                     ),
                 ),
             },
@@ -926,7 +939,7 @@ def test_validate_channels_rejects_router_fallback_outside_allowlist() -> None:
 
     with pytest.raises(
         UnknownAgentReferenceError,
-        match=r'channels.support_bot.router.fallback: .+allowed',
+        match=r'channels.support_bot.router.fallback: .+agents',
     ):
         _validate_channels(config, build_channel_registry())
 
@@ -937,7 +950,8 @@ def test_validate_channels_rejects_unknown_router_fallback() -> None:
         channels=ChannelConfigList(
             {
                 'support_bot': telegram_channel(
-                    router=RouterConfig(fallback='ghost', allowed=('scout',)),
+                    agents=('scout',),
+                    router=RouterConfig(fallback='ghost'),
                 ),
             },
         ),
@@ -965,21 +979,54 @@ def test_validate_channels_rejects_duplicate_secret_token() -> None:
         _validate_channels(config, build_channel_registry())
 
 
-def test_validate_channels_accepts_a_router_without_any_provider_configured() -> None:
-    # NOTE: no providers registered at all -- a bare router model must not consult them
+def test_validate_channels_rejects_a_router_without_any_provider_configured() -> None:
     config = build_app_config(
+        providers={},
         agents={'scout': build_agent()},
         channels=ChannelConfigList(
             {
                 'support_bot': telegram_channel(
+                    agents=('scout',),
                     router=RouterConfig(
                         fallback='scout',
-                        allowed=('scout',),
-                        model='gpt-5-mini',
+                        model='openai/gpt-5-mini',
                     ),
                 ),
             },
         ),
     )
 
-    _validate_channels(config, build_channel_registry())
+    with pytest.raises(UnknownProviderReferenceError, match=r'router\.model'):
+        _validate_channels(config, build_channel_registry())
+
+
+def test_removed_key_hints_apply_to_any_section(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.config import loader
+    from app.core.config.exceptions import InvalidConfigError
+    from app.core.config.schema import ConfigValue
+
+    monkeypatch.setattr(
+        loader,
+        'REMOVED_KEYS',
+        {'legacy': 'removed; write replacement: {value}'},
+        raising=False,
+    )
+    path = tmp_path / 'config.yaml'
+    path.write_text('custom: {legacy: old}\n')
+    with pytest.raises(
+        InvalidConfigError,
+        match=r'custom\.legacy: removed; write replacement: old',
+    ):
+        load_config(path, SectionRegistry((SectionSpec('custom', ConfigValue),)))
+
+
+def test_removed_key_hints_preserve_other_validation_errors(tmp_path: Path) -> None:
+    from app.core.config.schema import ConfigValue
+
+    path = tmp_path / 'config.yaml'
+    path.write_text('custom: []\n')
+    with pytest.raises(ValidationError, match='ConfigValue'):
+        load_config(path, SectionRegistry((SectionSpec('custom', ConfigValue),)))

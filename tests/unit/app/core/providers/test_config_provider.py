@@ -10,9 +10,14 @@ from app.features.agents.config import AGENTS
 from app.providers.contributions import AgentContributions, CoreContributions
 from tests.helpers.settings import app_with, make_settings
 
-_MINIMAL = """
+_MINIMAL = """providers:
+  openai:
+    adapter: openai
+    api_key: test
+    models: [gpt-5-mini]
+
 defaults:
-  model: gpt-5-mini
+  model: openai/gpt-5-mini
 agents:
   scout:
     description: Research agent

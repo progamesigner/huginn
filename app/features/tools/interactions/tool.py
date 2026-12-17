@@ -259,6 +259,7 @@ class PresentOptionsTool(TypedTool[PresentOptionsParams]):
             self.service,
             self.turn,
             InteractionSpec(
+                author_agent=self.turn.agent,
                 kind='options',
                 prompt=params.prompt,
                 choices=params.choices,
@@ -297,6 +298,7 @@ class AskUserTool(TypedTool[AskUserParams]):
             self.service,
             self.turn,
             InteractionSpec(
+                author_agent=self.turn.agent,
                 kind='ask_user',
                 prompt=params.question,
                 choices=params.choices,
@@ -351,6 +353,7 @@ class ProposeActionTool(TypedTool[ProposeActionParams]):
         if length > 3500:
             return 'The action proposal must fit in 3500 bytes of JSON.'
         proposal = ActionProposal(
+            author_agent=self.turn.agent,
             account=account,
             agent_run_id=self.turn.run_id,
             worker_attempt=self.turn.worker_attempt,

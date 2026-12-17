@@ -8,12 +8,13 @@ from app.contracts.channels import (
     ChannelNotifierContract,
     ChannelReplyContract,
     ChatExclusiveContract,
+    MessageOptions,
     ReplyArtifact,
     ToolPhase,
     TurnEnding,
 )
 from app.contracts.runs import RunOrigin, ScheduledTurnContract
-from app.core.channels import conversation_lock_key
+from app.core.channels import ReplyDelivery, conversation_lock_key
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AGENTS
 from app.features.agents.contracts import TurnServiceContract
@@ -27,10 +28,16 @@ _LOCK_WAIT_ATTEMPTS = 60
 _LOCK_WAIT_INTERVAL = 1.0
 
 
-class _ScheduleReply(ChannelReplyContract):
+class _ScheduleReply(ReplyDelivery, ChannelReplyContract):
     def __init__(self) -> None:
+        self.events = tuple[UUID, ...]()
         self.fragments = list[str]()
         self.stopped = False
+
+    @override
+    async def bind_events(self, events: tuple[UUID, ...]) -> bool:
+        self.events += events
+        return True
 
     @override
     async def start(self) -> None:
@@ -114,11 +121,29 @@ class ScheduledTurnRunner(ScheduledTurnContract):
         reply = _ScheduleReply()
         request = TurnRequest(
             run_depth=origin.depth if origin is not None else 0,
+            conversation_id=origin.conversation_id if origin is not None else None,
+            agent_run_id=origin.run_id
+            if origin is not None and origin.interaction_id is None
+            else None,
+            trigger_schedule_id=origin.trigger_schedule_id
+            if origin is not None
+            else None,
             channel=channel,
             chat=chat,
             policy=RoutingPolicy(agent=agent),
             prompts=(
                 TurnPrompt(
+                    source='trigger'
+                    if origin is None or origin.interaction_id is None
+                    else None,
+                    origin='template'
+                    if origin is not None
+                    and origin.run_id is not None
+                    and origin.interaction_id is None
+                    else 'user',
+                    interaction_id=origin.interaction_id
+                    if origin is not None
+                    else None,
                     actor=origin.actor if origin is not None else 'schedule',
                     text=prompt,
                     account=origin.account if origin is not None else None,
@@ -139,7 +164,18 @@ class ScheduledTurnRunner(ScheduledTurnContract):
                 answer = ''.join(reply.fragments).strip()
                 notifier = self.notifier()
                 if answer and notifier is not None and not reply.stopped:
-                    await notifier.notify(channel, chat, answer)
+                    if reply.events:
+                        for event in reply.events:
+                            await notifier.notify(channel, chat, answer, event_id=event)
+                    else:
+                        sent = await notifier.notify(
+                            channel,
+                            chat,
+                            answer,
+                            MessageOptions(urgency='normal'),
+                        )
+                        if sent is not None and sent.external_id:
+                            await reply.sent(sent.external_id)
             except Exception:
                 if self.logger is not None:
                     self.logger.exception(

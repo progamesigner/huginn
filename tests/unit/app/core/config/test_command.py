@@ -17,9 +17,14 @@ from tests.helpers.settings import app_with, make_settings
 
 runner = CliRunner()
 
-_VALID = """
+_VALID = """providers:
+  openai:
+    adapter: openai
+    api_key: test
+    models: [gpt-5-mini]
+
 defaults:
-  model: gpt-5-mini
+  model: openai/gpt-5-mini
 tools:
   websearch:
     kind: websearch

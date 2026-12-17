@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from app.contracts.runs import ExecutorSelection
 from app.core.config.exceptions import InvalidConfigError
 from app.core.config.limits import LIMITS
 from app.core.config.loader import load_config
@@ -15,12 +16,11 @@ from app.core.config.types import (
 )
 from app.features.agents.config import (
     AGENTS,
-    ApiRuntimeConfig,
-    RunnerRuntimeConfig,
 )
 from app.features.agents.config import (
     build_sections as agent_sections,
 )
+from app.features.runs.config import RUNNERS
 
 
 def test_parse_duration_variants() -> None:
@@ -76,8 +76,6 @@ providers:
     kind: openai
     api_key: { value_from: { env: OPENAI_API_KEY } }
     models: [gpt-5-mini]
-    capabilities:
-      vision: [gpt-5-mini]
   jev:
     kind: decision
     protocol: openai
@@ -96,11 +94,9 @@ agents:
     extends: base_tools
     description: Dev runner agent
     instructions: { file: prompts/dev.md }
-    runtime:
-      kind: runner
-      executors: [codex, claude]
-      claim_timeout: 45s
-      turn_timeout: 15m
+    use: [workstation/codex/main, workstation/claude/main]
+    claim_timeout: 45s
+    turn_timeout: 15m
 """,
         encoding='utf-8',
     )
@@ -110,6 +106,10 @@ version: 2
 includes:
   - ./providers.yaml
   - ./agents/*.yaml
+
+runners:
+  workstation:
+    token: runner-key
 
 limits:
   max_run_depth: 4
@@ -128,11 +128,8 @@ agents:
     extends: [base_tools]
     description: Primary assistant
     instructions: Be helpful.
-    runtime:
-      kind: api
-      provider: openai
-      model: gpt-5-mini
-      turn_timeout: 5m
+    use: [openai/gpt-5-mini]
+    turn_timeout: 5m
     tools:
       - name: fetch
         defaults: { max_chars: 20000 }
@@ -140,14 +137,14 @@ agents:
         encoding='utf-8',
     )
 
-    registry = SectionRegistry((PROVIDERS, LIMITS, *agent_sections()))
+    registry = SectionRegistry((PROVIDERS, RUNNERS, LIMITS, *agent_sections()))
     config = load_config(
         tmp_path / 'huginn.yaml',
         registry,
         environment={'OPENAI_API_KEY': 'k1', 'BIFROST_API_KEY': 'k2'},
     )
 
-    assert llm_providers(config)['openai'].vision == ('gpt-5-mini',)
+    assert llm_providers(config)['openai'].models == {'gpt-5-mini': {}}
     assert decision_providers(config)['jev'].timeout == 3.0
     assert (
         decision_providers(config)['jev'].url
@@ -161,17 +158,18 @@ agents:
 
     agents = config.section(AGENTS).root
     dev = agents['dev']
-    assert isinstance(dev.runtime, RunnerRuntimeConfig)
-    assert dev.runtime.executors == ('codex', 'claude')
-    assert dev.runtime.executor == 'codex'
-    assert dev.runtime.claim_timeout == 45.0
-    assert dev.runtime.turn_timeout == 900.0
+    assert dev.use == (
+        ExecutorSelection(executor='workstation/codex/main'),
+        ExecutorSelection(executor='workstation/claude/main'),
+    )
+    assert dev.claim_timeout == 45.0
+    assert dev.turn_timeout == 900.0
     assert dev.instructions_file == 'prompts/dev.md'
     assert [t.name for t in dev.tools] == ['websearch', 'fetch']
 
     assistant = agents['assistant']
-    assert isinstance(assistant.runtime, ApiRuntimeConfig)
-    assert assistant.runtime.turn_timeout == 300.0
+    assert assistant.use == ('openai/gpt-5-mini',)
+    assert assistant.turn_timeout == 300.0
     fetch_tool = next(t for t in assistant.tools if t.name == 'fetch')
     assert fetch_tool.params == {'max_chars': 20000}
 
@@ -193,6 +191,6 @@ agents:
 """,
         encoding='utf-8',
     )
-    registry = SectionRegistry((PROVIDERS, LIMITS, *agent_sections()))
+    registry = SectionRegistry((PROVIDERS, RUNNERS, LIMITS, *agent_sections()))
     with pytest.raises(InvalidConfigError, match='presets cycle'):
         load_config(tmp_path / 'huginn.yaml', registry, environment={})

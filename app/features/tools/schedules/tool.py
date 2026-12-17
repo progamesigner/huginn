@@ -4,8 +4,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from app.contracts.runs import Executor
+from app.contracts.runs import ExecutorTarget
 from app.core.exceptions import AppError
+from app.core.executors import ExecutorChoices, executor_selection
 from app.core.recurrence import resolve_rrule
 from app.features.agents.contracts import ToolParams, TypedTool
 from app.features.agents.entities import TurnScope
@@ -17,17 +18,18 @@ from app.features.tools.exceptions import ToolError
 
 class SchedulesToolConfig(ToolConfig):
     kind: Annotated[Literal['schedules'], Field()]
-    # NOTE: empty allows native agent turn schedules without any runner executor
-    executors: Annotated[tuple[Executor, ...], Field()] = ()
+    # None permits all configured runners; an empty list permits native schedules only.
+    executors: Annotated[ExecutorChoices | None, Field()] = None
     timeout_s: Annotated[int, Field(ge=1, le=86400)] = 1800
     max_attempts: Annotated[int, Field(ge=1, le=10)] = 2
 
 
 class ScheduleParams(ToolParams):
     action: Literal['create', 'list', 'update', 'delete']
-    id: Annotated[UUID | None, Field(description='Required for update or delete.')] = (
-        None
-    )
+    id: Annotated[
+        UUID | None,
+        Field(description='Required when updating or deleting a schedule.'),
+    ] = None
     rrule: Annotated[
         str | None,
         Field(
@@ -67,9 +69,9 @@ class ScheduleParams(ToolParams):
     ] = None
     prompt: str | None = None
     executor: Annotated[
-        str | None,
+        ExecutorTarget | None,
         Field(
-            description='Runner executor name, or omit to run as a native agent turn.',
+            description='Runner executor name or {executor, model}; omit for a native agent turn.',
         ),
     ] = None
 
@@ -100,10 +102,18 @@ class SchedulesTool(TypedTool[ScheduleParams]):
             creator=f'agent:{turn.agent}',
             channel=turn.channel,
             chat=turn.chat,
-            executors=frozenset(config.executors),
+            executors=None
+            if config.executors is None
+            else frozenset(
+                executor_selection(value).executor for value in config.executors
+            ),
+            executor_models={
+                executor_selection(value).executor: executor_selection(value).model
+                for value in reversed(config.executors or ())
+            },
         )
         if config.executors:
-            self.description += f' Allowed executors: {", ".join(config.executors)}.'
+            self.description += f' Allowed executors: {", ".join(executor_selection(value).executor for value in config.executors)}.'
 
     @override
     async def run(self, params: ScheduleParams) -> str:
@@ -138,7 +148,7 @@ class SchedulesTool(TypedTool[ScheduleParams]):
                 if params.at is not None
                 else resolve_rrule(rrule=params.rrule, cron=params.cron)
             )
-            executor = params.executor or None
+            executor = self.scope.select(params.executor) if params.executor else None
             kind = params.kind or ('prompt' if executor is not None else 'turn')
             schedule = await self.service.save(
                 self.scope,

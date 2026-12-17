@@ -109,7 +109,8 @@ def _agent(*, enabled: bool = True, allow: tuple[str, ...] = ()) -> AgentConfig:
     return AgentConfig(
         description='x',
         instructions='y',
-        skills=SkillsConfig(enabled=enabled, allow=allow),
+        assets=('skills',) if enabled else (),
+        skills=SkillsConfig(allow=allow),
     )
 
 

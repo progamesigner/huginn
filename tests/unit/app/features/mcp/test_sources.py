@@ -77,13 +77,13 @@ def _info(name: str) -> MCPToolInfo:
     return MCPToolInfo(name=name, description='', input_schema={'type': 'object'})
 
 
-def _agent(*refs: MCPRef) -> AgentConfig:
+def _agent(**refs: MCPRef) -> AgentConfig:
     return AgentConfig(description='x', instructions='y', mcp=refs)
 
 
 async def test_collect_namespaces_and_applies_allowlist() -> None:
     client = FakeClient({'memory': (_info('recall'), _info('forget'))})
-    agent = _agent(MCPRef(server='memory', allow=('recall',), inject={'user': 'swag'}))
+    agent = _agent(memory=MCPRef(allow=('recall',), inject={'user': 'swag'}))
 
     harvest = await MCPToolSource(client, logger=make_logger()).collect(agent, _SCOPE)
 
@@ -102,7 +102,7 @@ async def test_collect_binds_the_turn_scope_into_tool_arguments() -> None:
     )
     client = FakeClient({'memory': (info,)})
     agent = _agent(
-        MCPRef(server='memory', allow=('recall',), bind={'user': 'handle'}),
+        memory=MCPRef(allow=('recall',), bind={'user': 'handle'}),
     )
     scope = TurnScope(
         actor='user:1',
@@ -123,7 +123,7 @@ async def test_collect_binds_the_turn_scope_into_tool_arguments() -> None:
 
 async def test_collect_withholds_a_server_when_a_binding_is_missing() -> None:
     client = FakeClient({'memory': (_info('recall'),)})
-    agent = _agent(MCPRef(server='memory', bind={'user': 'handle'}))
+    agent = _agent(memory=MCPRef(bind={'user': 'handle'}))
 
     harvest = await MCPToolSource(client, logger=make_logger()).collect(agent, _SCOPE)
 
@@ -133,8 +133,8 @@ async def test_collect_withholds_a_server_when_a_binding_is_missing() -> None:
 async def test_collect_skips_unavailable_servers() -> None:
     client = FakeClient({'memory': (_info('recall'),)})
     agent = _agent(
-        MCPRef(server='stock', allow=('quote',)),
-        MCPRef(server='memory', allow=('recall',)),
+        stock=MCPRef(allow=('quote',)),
+        memory=MCPRef(allow=('recall',)),
     )
 
     harvest = await MCPToolSource(client, logger=make_logger()).collect(agent, _SCOPE)
@@ -151,8 +151,8 @@ async def test_collect_skips_a_server_that_lost_its_session(
 ) -> None:
     client = FakeClient({'memory': (_info('recall'),)}, disconnected=('muninn',))
     agent = _agent(
-        MCPRef(server='muninn', allow=('recall_memory_notes',)),
-        MCPRef(server='memory', allow=('recall',)),
+        muninn=MCPRef(allow=('recall_memory_notes',)),
+        memory=MCPRef(allow=('recall',)),
     )
 
     with caplog.at_level('WARNING'):
@@ -211,7 +211,7 @@ async def test_two_accounts_on_one_bot_each_reach_their_own_memory_scope() -> No
         FakeLLM([*_recalling(), *_recalling()]),
         FakeStore(),
         MCPToolSource(client, logger=make_logger()),
-        mcp=(MCPRef(server='memory', allow=('recall',), bind={'user': 'handle'}),),
+        mcp={'memory': MCPRef(allow=('recall',), bind={'user': 'handle'})},
     )
 
     await handler.handle(_turn('account-1', 'alice'), RecordingReply())
@@ -232,7 +232,7 @@ class CountingClient(FakeClient):
 async def test_worker_tools_list_each_origins_tools_once_a_minute() -> None:
     now = [0.0]
     client = CountingClient({'memory': (_info('recall'),)})
-    agent = _agent(MCPRef(server='memory', allow=('recall',)))
+    agent = _agent(memory=MCPRef(allow=('recall',)))
     config = HuginnConfig({AGENTS.key: AgentConfigList({'test': agent})})
     source = MCPToolSource(client, logger=make_logger())
     tools = WorkerTools(

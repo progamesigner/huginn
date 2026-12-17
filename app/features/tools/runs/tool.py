@@ -6,8 +6,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from app.contracts.runs import RunFrame, RunOrigin
+from app.contracts.runs import ExecutorTarget, RunFrame, RunOrigin
 from app.core.exceptions import AppError
+from app.core.executors import executor_selection
 from app.features.agents.contracts import ToolParams, TypedTool
 from app.features.agents.entities import TurnScope
 from app.features.runs.contracts import RunServiceContract
@@ -54,9 +55,9 @@ class RunsParams(ToolParams):
         ),
     ] = None
     executor: Annotated[
-        str | None,
+        ExecutorTarget | None,
         Field(
-            description='For create: one of the allowed executors; default the first',
+            description='For create: executor name or {executor, model}; default the first configured',
         ),
     ] = None
     not_before: Annotated[
@@ -109,9 +110,7 @@ class RunsTool(TypedTool[RunsParams]):
         self.config = config
         self.origin = origin
         if config.executors:
-            self.description = (
-                f'{RunsTool.description} Executors: {", ".join(config.executors)}.'
-            )
+            self.description = f'{RunsTool.description} Executors: {", ".join(executor_selection(value).executor for value in config.executors)}.'
 
     @override
     async def run(self, params: RunsParams) -> str:
@@ -159,12 +158,17 @@ class RunsTool(TypedTool[RunsParams]):
             return f'The runs tool could not do that: {error.message}'
 
     async def _create(self, params: RunsParams) -> str:
-        if not self.config.executors:
+        if self.config.executors == ():
             return 'This agent may not queue runs, only list, read and cancel them.'
         if not params.kind or not params.prompt:
             return 'create needs a kind and a prompt.'
         check_kind(params.kind)
-        executor = params.executor or self.config.executors[0]
+        executor = params.executor or (
+            self.config.executors[0] if self.config.executors else None
+        )
+        if executor is None:
+            return 'create needs an executor when no default is configured.'
+        executor = self.scope.select(executor)
         run, _ = await self.service.create(
             self.scope,
             RunSpec(
@@ -182,7 +186,7 @@ class RunsTool(TypedTool[RunsParams]):
                 session_mode='isolated',
             ),
         )
-        return f'Queued run {run.id} ({run.kind}) for {executor}.'
+        return f'Queued run {run.id} ({run.kind}) for {executor_selection(executor).executor}.'
 
     def _detail(self, detail: RunDetail, recent: Sequence[RunFrame]) -> str:
         lines = [_line(detail.run)]
@@ -241,7 +245,15 @@ def build_runs(
         service,
         RunScope(
             creator=f'agent:{scope.agent}',
-            executors=frozenset(config.executors),
+            executors=None
+            if config.executors is None
+            else frozenset(
+                executor_selection(value).executor for value in config.executors
+            ),
+            executor_models={
+                executor_selection(value).executor: executor_selection(value).model
+                for value in reversed(config.executors or ())
+            },
             channel=scope.channel,
             chat=scope.chat,
         ),

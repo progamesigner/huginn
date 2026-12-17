@@ -32,7 +32,6 @@ from app.features.auth.exceptions import (
     DuplicateApiKeyAgentError,
     DuplicateApiKeyTokenError,
     EmptyApiKeyTokenError,
-    IncompleteApiKeyRoutingError,
     MissingApiKeyAgentsError,
 )
 from app.features.channels.config import CHANNELS, ChannelConfigList
@@ -116,9 +115,7 @@ def test_a_router_may_pin_the_provider_that_answers() -> None:
     configured = key(
         router=RouterConfig(
             fallback='concierge',
-            allowed=('scout', 'concierge'),
-            model='claude-sonnet-5',
-            provider='bifrost',
+            model='bifrost/claude-sonnet-5',
         ),
     )
     config = make_config(
@@ -139,15 +136,14 @@ def test_a_router_rejects_an_unknown_provider() -> None:
     configured = key(
         router=RouterConfig(
             fallback='concierge',
-            allowed=('scout', 'concierge'),
-            provider='ghost',
+            model='ghost/gpt-5-mini',
         ),
     )
     config = make_config({'web-frontend': configured})
 
     with pytest.raises(
         UnknownProviderReferenceError,
-        match=r'api_keys\.web-frontend\.router\.provider',
+        match=r'api_keys\.web-frontend\.router\.model',
     ):
         validate(config)
 
@@ -156,9 +152,7 @@ def test_a_router_rejects_a_model_the_named_provider_does_not_offer() -> None:
     configured = key(
         router=RouterConfig(
             fallback='concierge',
-            allowed=('scout', 'concierge'),
-            model='claude-sonnet-5',
-            provider='openai',
+            model='openai/claude-sonnet-5',
         ),
     )
     config = make_config(
@@ -245,8 +239,8 @@ def test_the_router_fallback_must_be_in_the_allowed_list() -> None:
     config = make_config(
         {
             'web-frontend': key(
-                agents=('scout', 'concierge'),
-                router=RouterConfig(fallback='concierge', allowed=('scout',)),
+                agents=('scout',),
+                router=RouterConfig(fallback='concierge'),
             ),
         },
     )
@@ -261,7 +255,6 @@ def test_a_router_without_a_model_anywhere_is_rejected() -> None:
             'web-frontend': key(
                 router=RouterConfig(
                     fallback='concierge',
-                    allowed=('scout', 'concierge'),
                 ),
             ),
         },
@@ -279,7 +272,6 @@ def test_a_key_cannot_configure_an_agent_and_a_router_together() -> None:
                 agent='scout',
                 router=RouterConfig(
                     fallback='concierge',
-                    allowed=('scout', 'concierge'),
                 ),
             ),
         },
@@ -291,10 +283,10 @@ def test_a_key_cannot_configure_an_agent_and_a_router_together() -> None:
 
 def test_a_router_requires_at_least_one_candidate() -> None:
     config = make_config(
-        {'web-frontend': key(router=RouterConfig(fallback='scout'))},
+        {'web-frontend': key(agents=(), router=RouterConfig(fallback='scout'))},
     )
 
-    with pytest.raises(IncompleteApiKeyRoutingError, match=r'router.allowed'):
+    with pytest.raises(MissingApiKeyAgentsError, match=r'agents'):
         validate(config)
 
 
@@ -311,9 +303,9 @@ def test_a_router_rejects_duplicate_candidate_names() -> None:
     config = make_config(
         {
             'web-frontend': key(
+                agents=('scout', 'scout'),
                 router=RouterConfig(
                     fallback='scout',
-                    allowed=('scout', 'scout'),
                 ),
             ),
         },

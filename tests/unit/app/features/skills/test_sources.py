@@ -7,6 +7,7 @@ import pytest
 from pydantic import JsonValue, ValidationError
 
 from app.core.config.loader import load_config
+from app.core.config.providers import PROVIDERS
 from app.core.config.registry import SectionRegistry
 from app.features.agents.config import AGENTS, AgentConfig
 from app.features.agents.config import SkillsConfig as AgentSkills
@@ -139,10 +140,10 @@ async def test_filesystem_tool_enabled_allow_and_cached_inventory_without_mcp(
     write_skill(tmp_path)
     path = tmp_path / 'config.yaml'
     path.write_text(
-        f'agents: {{scout: {{description: x, instructions: y, model: test, skills: {{enabled: true}}}}}}\nskills:\n  source:\n    kind: filesystem\n    root: {tmp_path}\n',
+        f'providers: {{test: {{adapter: openai, api_key: test, models: [test]}}}}\nagents: {{scout: {{description: x, instructions: y, use: [test/test], assets: [skills]}}}}\nskills:\n  source:\n    kind: filesystem\n    root: {tmp_path}\n',
     )
     # No mcp_servers section is needed even when skills are enabled.
-    load_config(path, SectionRegistry((AGENTS, SKILLS)))
+    load_config(path, SectionRegistry((AGENTS, SKILLS, PROVIDERS)))
     app = app_with(make_settings(config_file=path)).build(
         AgentContributions(),
         CoreContributions(),
@@ -160,7 +161,8 @@ async def test_filesystem_tool_enabled_allow_and_cached_inventory_without_mcp(
     agent = AgentConfig(
         description='x',
         instructions='y',
-        skills=AgentSkills(enabled=True, allow=('triage',)),
+        assets=('skills',),
+        skills=AgentSkills(allow=('triage',)),
     )
     harvest = await tools.collect(agent, scope)
     assert await harvest.tools[0][1].invoke('{"name":"triage"}') == 'Steps'
@@ -169,7 +171,7 @@ async def test_filesystem_tool_enabled_allow_and_cached_inventory_without_mcp(
     assert 'unknown skill' in unknown
     write_skill(tmp_path, 'later', '---\nname: later\ndescription: Later\n---\nNew')
     assert len(await repository.inventory({})) == 1
-    disabled = agent.model_copy(update={'skills': AgentSkills(enabled=False)})
+    disabled = agent.model_copy(update={'assets': ()})
     assert (await tools.collect(disabled, scope)).tools == ()
 
 
@@ -206,7 +208,7 @@ async def test_local_inventory_failure_is_not_reported_as_unavailable(
     agent = AgentConfig(
         description='x',
         instructions='y',
-        skills=AgentSkills(enabled=True),
+        assets=('skills',),
     )
     with pytest.raises(OSError, match='local read failure'):
         await tools.collect(
@@ -244,12 +246,20 @@ async def test_named_filesystem_sources_keep_same_named_skills_separate(
     path.write_text(
         json.dumps(
             {
-                'defaults': {'model': 'test'},
+                'defaults': {'model': 'test/test'},
+                'providers': {
+                    'test': {
+                        'adapter': 'openai',
+                        'api_key': 'test',
+                        'models': ['test'],
+                    },
+                },
                 'agents': {
                     name: {
                         'description': name,
                         'instructions': 'Help',
-                        'skills': {'enabled': True, 'source': name},
+                        'assets': ['skills'],
+                        'skills': {'source': name},
                     }
                     for name in roots
                 },
