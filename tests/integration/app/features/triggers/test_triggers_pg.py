@@ -47,7 +47,7 @@ from app.features.triggers.config import (
 )
 from app.features.triggers.entities import CallbackSpec
 from app.features.triggers.repositories.deliveries import DeliveryRepository
-from app.features.triggers.services import POLL, TriggerWorker
+from app.features.triggers.services import TriggerWorker
 from bin.server import build
 from lib.database import DatabaseContract, DatabaseManager
 from lib.guid import GUIDManager
@@ -57,9 +57,9 @@ from lib.redis import RedisContract
 from lib.router import RouterContract
 from lib.temporal import ClockContract, Timer
 from tests.helpers.blobs import MemoryBlobs
+from tests.helpers.http_api import api_key, make_config
 from tests.helpers.listening import listeners, listening
 from tests.helpers.redis import FakeClient, make_redis
-from tests.unit.app.features.messages.test_native_chat import api_key, make_config
 
 pytestmark = pytest.mark.integration
 
@@ -95,6 +95,8 @@ class _Notes(ChannelNotifierContract):
         chat: str,
         text: str,
         options: MessageOptions | None = None,
+        *,
+        event_id: UUID | None = None,
     ) -> SentMessage | None:
         self.sent.append((channel, chat, text))
         return SentMessage(external_id=f'msg:{len(self.sent)}')
@@ -127,11 +129,20 @@ class _Notes(ChannelNotifierContract):
         message_id: str,
         text: str,
         options: MessageOptions,
+        *,
+        event_id: UUID | None = None,
     ) -> None:
         raise NotImplementedError
 
     @override
-    async def delete(self, channel: str, chat: str, message_id: str) -> None:
+    async def delete(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        *,
+        event_id: UUID | None = None,
+    ) -> None:
         raise NotImplementedError
 
     @override
@@ -141,6 +152,8 @@ class _Notes(ChannelNotifierContract):
         chat: str,
         message_id: str,
         actions: tuple[ActionButton, ...],
+        *,
+        event_id: UUID | None = None,
     ) -> None:
         self.edits.append((channel, chat, message_id, actions))
 
@@ -330,25 +343,25 @@ async def test_named_github_triggers_verify_deduplicate_and_process(
     }
 
     async with _harness(database_url) as h:
-        missing = await h.client.post('/notify/github/unknown', content=payload)
+        missing = await h.client.post('/webhooks/github/unknown', content=payload)
         assert missing.status_code == 404
 
         bad_sig = await h.client.post(
-            '/notify/github/repo_a',
+            '/webhooks/github/repo_a',
             content=payload,
             headers={**headers, 'x-hub-signature-256': 'sha256=deadbeef'},
         )
         assert bad_sig.status_code == 401
 
         ignored_event = await h.client.post(
-            '/notify/github/repo_a',
+            '/webhooks/github/repo_a',
             content=payload,
             headers={**headers, 'x-github-event': 'ping'},
         )
         assert ignored_event.status_code == 204
 
         accepted = await h.client.post(
-            '/notify/github/repo_a',
+            '/webhooks/github/repo_a',
             content=payload,
             headers=headers,
         )
@@ -356,7 +369,7 @@ async def test_named_github_triggers_verify_deduplicate_and_process(
 
         # Duplicate delivery id is accepted idempotently without queueing twice
         duplicate = await h.client.post(
-            '/notify/github/repo_a',
+            '/webhooks/github/repo_a',
             content=payload,
             headers=headers,
         )
@@ -392,7 +405,7 @@ async def test_named_github_triggers_verify_deduplicate_and_process(
         ).encode()
         beta_delivery = str(uuid4())
         beta_res = await h.client.post(
-            '/notify/github/repo_b',
+            '/webhooks/github/repo_b',
             content=beta_payload,
             headers={
                 'x-github-event': 'push',
@@ -525,18 +538,33 @@ async def test_an_api_run_takes_its_steers_and_stops_once_cancelled(
 @pytest.mark.usefixtures('_migrated')
 async def test_a_queued_api_run_wakes_the_idle_worker_before_its_poll(
     database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async with _harness(database_url) as h:
         database = DatabaseManager({None: database_url})
         h.worker.enabled = lambda: True
+        monkeypatch.setattr('app.features.triggers.services.POLL', 3600)
+        idle = asyncio.Event()
+        wait = h.worker.queued.wait
+
+        async def waiting() -> bool:
+            idle.set()
+            try:
+                return await wait()
+            finally:
+                idle.clear()
+
+        monkeypatch.setattr(h.worker.queued, 'wait', waiting)
         try:
             before = await listeners(database, RUN_CHANNEL)
             await h.worker.start()
-            # NOTE: past the worker's first look, so only the NOTIFY can wake it in time
             await listening(database, RUN_CHANNEL, before + 1)
+            while not idle.is_set():
+                await asyncio.wait_for(idle.wait(), 5)
             h.turns.started.clear()
             await _called_run(h, database, '80')
-            await asyncio.wait_for(h.turns.started.wait(), POLL / 2)
+            # Only NOTIFY can wake the idle worker; DB latency is outside the poll assertion.
+            await asyncio.wait_for(h.turns.started.wait(), 10)
         finally:
             await h.worker.dispose()
             await database.dispose()

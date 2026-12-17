@@ -1,11 +1,24 @@
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import Text, column, delete, insert, or_, select, table, update
+from sqlalchemy import (
+    Select,
+    Text,
+    column,
+    delete,
+    func,
+    insert,
+    or_,
+    select,
+    table,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.contracts.runs import RunOrigin
+from app.contracts.runs import ExecutorSelection, RunOrigin
+from app.core.executors import executor_selection
+from app.features.conversations.providers import lock_chats
 from app.features.runs.entities import RunScope, Schedule, ScheduleSpec
 from app.features.runs.exceptions import RunNotFoundError
 from app.features.runs.repositories.repository import upsert_conversation
@@ -13,11 +26,11 @@ from app.features.runs.sources.sqlalchemy import TriggerScheduleRecord
 from lib.database import GUID
 from lib.guid import GUIDContract
 
-_CONVERSATION = table(
-    'conversation',
+_CHAT = table(
+    'chat',
     column('id', GUID()),
     column('channel', Text()),
-    column('chat_id', Text()),
+    column('external_id', Text()),
     schema='public',
 )
 
@@ -40,12 +53,44 @@ def _to_schedule(
         rrule=record.rrule,
         timezone=record.time_zone,
         next_run=record.next_run_at or record.dtstart_at,
-        executor=record.executor,
+        executor=record.executor
+        if record.model is None or record.executor is None
+        else ExecutorSelection(executor=record.executor, model=record.model),
         kind=record.kind,
         prompt=record.prompt,
         origin_scope=origin,
         timeout_s=record.timeout_s,
         max_attempts=record.max_attempts,
+    )
+
+
+def _due_candidates(
+    now: datetime,
+    runners: Sequence[str],
+) -> Select[TriggerScheduleRecord, str, str]:
+    target = (
+        or_(
+            TriggerScheduleRecord.executor.is_(None),
+            func.split_part(TriggerScheduleRecord.executor, '/', 1).in_(runners),
+        )
+        if runners
+        else TriggerScheduleRecord.executor.is_(None)
+    )
+    return (
+        select(
+            TriggerScheduleRecord,
+            _CHAT.c.channel,
+            _CHAT.c.external_id,
+        )
+        .join(_CHAT, TriggerScheduleRecord.chat_id == _CHAT.c.id)
+        .where(
+            TriggerScheduleRecord.status == 'active',
+            TriggerScheduleRecord.next_run_at.is_not(None),
+            TriggerScheduleRecord.next_run_at <= now,
+            target,
+        )
+        .order_by(TriggerScheduleRecord.next_run_at, TriggerScheduleRecord.id)
+        .limit(100)
     )
 
 
@@ -60,16 +105,16 @@ class ScheduleRepository:
         rows = await self.session.execute(
             select(
                 TriggerScheduleRecord,
-                _CONVERSATION.c.channel,
-                _CONVERSATION.c.chat_id,
+                _CHAT.c.channel,
+                _CHAT.c.external_id,
             )
             .join(
-                _CONVERSATION,
-                TriggerScheduleRecord.conversation_id == _CONVERSATION.c.id,
+                _CHAT,
+                TriggerScheduleRecord.chat_id == _CHAT.c.id,
             )
             .where(
-                _CONVERSATION.c.channel == scope.channel,
-                _CONVERSATION.c.chat_id == scope.chat,
+                _CHAT.c.channel == scope.channel,
+                _CHAT.c.external_id == scope.chat,
                 TriggerScheduleRecord.status == 'active',
             )
             .order_by(TriggerScheduleRecord.next_run_at, TriggerScheduleRecord.id),
@@ -86,7 +131,7 @@ class ScheduleRepository:
     ) -> Schedule:
         if scope.channel is None or scope.chat is None:
             raise RunNotFoundError('Schedule requires a conversation.')
-        conversation_id = await upsert_conversation(
+        chat_id = await upsert_conversation(
             self.session,
             self.guid,
             scope.channel,
@@ -103,7 +148,12 @@ class ScheduleRepository:
             'rrule': spec.rrule,
             'dtstart_at': spec.start or now.replace(second=0, microsecond=0),
             'time_zone': spec.timezone,
-            'executor': spec.executor,
+            'executor': None
+            if spec.executor is None
+            else executor_selection(spec.executor).executor,
+            'model': None
+            if spec.executor is None
+            else executor_selection(spec.executor).model,
             'kind': spec.kind,
             'prompt': spec.prompt,
             'origin_scope': (
@@ -121,7 +171,7 @@ class ScheduleRepository:
         if id is None:
             statement = insert(TriggerScheduleRecord).values(
                 id=self.guid.generate(),
-                conversation_id=conversation_id,
+                chat_id=chat_id,
                 created_at=now,
                 **values,
             )
@@ -130,7 +180,7 @@ class ScheduleRepository:
                 update(TriggerScheduleRecord)
                 .where(
                     TriggerScheduleRecord.id == id,
-                    TriggerScheduleRecord.conversation_id == conversation_id,
+                    TriggerScheduleRecord.chat_id == chat_id,
                 )
                 .values(**values)
             )
@@ -146,21 +196,22 @@ class ScheduleRepository:
             raise RunNotFoundError(
                 f'Schedule {id} does not exist in this conversation.',
             )
-        conversation_id = await self.session.scalar(
-            select(_CONVERSATION.c.id).where(
-                _CONVERSATION.c.channel == scope.channel,
-                _CONVERSATION.c.chat_id == scope.chat,
+        chat_id = await self.session.scalar(
+            select(_CHAT.c.id).where(
+                _CHAT.c.channel == scope.channel,
+                _CHAT.c.external_id == scope.chat,
             ),
         )
-        if conversation_id is None:
+        if chat_id is None:
             raise RunNotFoundError(
                 f'Schedule {id} does not exist in this conversation.',
             )
+        await lock_chats(self.session, [chat_id])
         removed = await self.session.scalar(
             delete(TriggerScheduleRecord)
             .where(
                 TriggerScheduleRecord.id == id,
-                TriggerScheduleRecord.conversation_id == conversation_id,
+                TriggerScheduleRecord.chat_id == chat_id,
             )
             .returning(TriggerScheduleRecord.id),
         )
@@ -169,37 +220,58 @@ class ScheduleRepository:
                 f'Schedule {id} does not exist in this conversation.',
             )
 
+    async def compaction_targets(
+        self,
+        now: datetime,
+        runners: Sequence[str],
+        grace: timedelta,
+    ) -> list[tuple[str, str, str]]:
+        candidates = _due_candidates(now, runners).subquery()
+        rows = await self.session.execute(
+            select(candidates.c.channel, candidates.c.external_id, candidates.c.agent)
+            .where(
+                candidates.c.executor.is_not(None),
+                candidates.c.next_run_at >= now - grace,
+            )
+            .distinct(),
+        )
+        return [(channel, chat, agent) for channel, chat, agent in rows]
+
     async def due(
         self,
         now: datetime,
-        executors: Sequence[str],
+        runners: Sequence[str],
     ) -> list[tuple[TriggerScheduleRecord, str, str]]:
-        target = (
-            or_(
-                TriggerScheduleRecord.executor.is_(None),
-                TriggerScheduleRecord.executor.in_(executors),
-            )
-            if executors
-            else TriggerScheduleRecord.executor.is_(None)
-        )
-        rows = await self.session.execute(
-            select(
-                TriggerScheduleRecord,
-                _CONVERSATION.c.channel,
-                _CONVERSATION.c.chat_id,
-            )
-            .join(
-                _CONVERSATION,
-                TriggerScheduleRecord.conversation_id == _CONVERSATION.c.id,
-            )
-            .where(
-                TriggerScheduleRecord.status == 'active',
-                TriggerScheduleRecord.next_run_at.is_not(None),
-                TriggerScheduleRecord.next_run_at <= now,
-                target,
-            )
-            .order_by(TriggerScheduleRecord.next_run_at, TriggerScheduleRecord.id)
-            .limit(100)
-            .with_for_update(of=TriggerScheduleRecord, skip_locked=True),
-        )
-        return [(record, channel, chat) for record, channel, chat in rows]
+        candidates = _due_candidates(now, runners)
+        rows = (await self.session.execute(candidates)).all()
+        due = []
+        for record, _, _ in rows:
+            identifier, chat_id = record.id, record.chat_id
+            async with self.session.begin_nested() as reservation:
+                parent = await self.session.scalar(
+                    select(_CHAT.c.id)
+                    .where(_CHAT.c.id == chat_id)
+                    .with_for_update(key_share=True, skip_locked=True),
+                )
+                if parent is None:
+                    await reservation.rollback()
+                    continue
+                locked = (
+                    await self.session.execute(
+                        candidates.where(
+                            TriggerScheduleRecord.id == identifier,
+                            TriggerScheduleRecord.chat_id == chat_id,
+                        )
+                        .with_for_update(
+                            key_share=True,
+                            of=TriggerScheduleRecord,
+                            skip_locked=True,
+                        )
+                        .execution_options(populate_existing=True),
+                    )
+                ).one_or_none()
+                if locked is None:
+                    await reservation.rollback()
+                    continue
+                due.append(locked)
+        return [(record, channel, chat) for record, channel, chat in due]

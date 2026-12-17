@@ -7,11 +7,16 @@ from app.contracts.channels import (
     ToolPhase,
     TurnEnding,
 )
+from app.core.channels import ReplyDelivery
 
 
-class TriggerReply(ChannelReplyContract):
+class TriggerReply(ReplyDelivery, ChannelReplyContract):
     def __init__(self) -> None:
         self.fragments = list[str]()
+
+    @override
+    async def bind_events(self, events: tuple[UUID, ...]) -> bool:
+        return True
 
     @override
     async def start(self) -> None:

@@ -2,6 +2,8 @@ from collections.abc import Sequence
 from typing import override
 from uuid import UUID
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.contracts.runs import LocalOutcome, LocalRunsContract, RunOrigin, RunSteer
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
@@ -33,9 +35,18 @@ class LocalRuns(LocalRunsContract):
         *,
         source: str,
         timeout_s: int,
+        session: AsyncSession | None = None,
     ) -> UUID:
-        async with self.database.transaction() as session:
+        if session is not None:
             return await RunRepository(session, self.guid).start_local(
+                origin,
+                prompt,
+                creator=f'{source}:{origin.channel}',
+                timeout_s=timeout_s,
+                now=self.clock.now(),
+            )
+        async with self.database.transaction() as transaction:
+            return await RunRepository(transaction, self.guid).start_local(
                 origin,
                 prompt,
                 creator=f'{source}:{origin.channel}',

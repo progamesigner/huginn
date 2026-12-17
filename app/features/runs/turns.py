@@ -8,12 +8,14 @@ from uuid import UUID
 from app.contracts.runs import (
     DelegatedTurn,
     DelegatedTurnError,
+    ExecutorTarget,
     RunFile,
     RunnerUnavailableError,
     RunOrigin,
     RunSteer,
     TurnDelegateContract,
 )
+from app.core.executors import executor_selection
 from app.features.blobs.contracts import BlobServiceContract
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
@@ -76,10 +78,13 @@ class TurnDelegate(TurnDelegateContract):
     async def run(
         self,
         origin: RunOrigin,
-        executors: Sequence[str],
+        executors: Sequence[ExecutorTarget],
         prompt: str,
         *,
         instructions: str | None,
+        history: str = '',
+        first_seq: int | None = None,
+        summary_seq: int | None = None,
         resume: bool,
         timeout_s: int,
         claim_timeout_s: int,
@@ -106,10 +111,16 @@ class TurnDelegate(TurnDelegateContract):
                 kind=TURN,
                 executors=tuple(executors),
                 payload={
-                    'prompt': prompt,
+                    'prompt': '\n\n'.join(filter(None, (history, prompt))),
+                    'input': prompt,
+                    'history': history,
+                    'first_seq': first_seq,
+                    'summary_seq': summary_seq,
                     'instructions': instructions,
                     'session': None,
-                    'sessions': dict.fromkeys(executors),
+                    'sessions': dict.fromkeys(
+                        executor_selection(value).executor for value in executors
+                    ),
                 },
                 timeout_s=timeout_s,
                 claim_timeout_s=claim_timeout_s,
@@ -146,6 +157,18 @@ class TurnDelegate(TurnDelegateContract):
             return DelegatedTurn(
                 text=_text(done.output),
                 executor=executor,
+                model=model
+                if isinstance(done.output, dict)
+                and isinstance(model := done.output.get('model'), str)
+                else detail.attempts[-1].model
+                if detail.attempts
+                else None,
+                run_id=done.id,
+                attempt=detail.attempts[-1].number if detail.attempts else None,
+                external_session_id=external
+                if isinstance(done.output, dict)
+                and isinstance(external := done.output.get('session'), str)
+                else None,
                 artifacts=await service.artifacts(run.id),
             )
         # NOTE: the chat asked for this, so no fallback answers in the runner's place
@@ -175,7 +198,13 @@ class TurnDelegate(TurnDelegateContract):
                 return detail
             for steer in await guidance():
                 try:
-                    await service.steer(scope, run, steer.text, steer.account)
+                    await service.steer(
+                        scope,
+                        run,
+                        steer.text,
+                        steer.account,
+                        forwarded=True,
+                    )
                 except RunConflictError:
                     return await service.get(scope, run)
 
@@ -207,7 +236,7 @@ class TurnDelegate(TurnDelegateContract):
             kept.append(blob.id)
         return tuple(kept)
 
-    async def _usable(self, executors: Sequence[str]) -> None:
+    async def _usable(self, executors: Sequence[ExecutorTarget]) -> None:
         cooled = await self.cooldowns.cooled(executors, self.clock.now())
         if cooled and all(name in cooled for name in executors):
             raise RunnerUnavailableError(

@@ -4,10 +4,12 @@ from uuid import UUID
 
 from pydantic import JsonValue
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
+    Text,
     UniqueConstraint,
     column,
     func,
@@ -46,8 +48,8 @@ class TriggerScheduleRecord(TimestampRecordMixin, AppRecord):
     __tablename__ = 'trigger_schedule'
     __table_args__ = (
         ForeignKeyConstraint(
-            ['conversation_id'],
-            ['conversation.id'],
+            ['chat_id'],
+            ['chat.id'],
             ondelete='CASCADE',
         ),
         ForeignKeyConstraint(
@@ -60,7 +62,7 @@ class TriggerScheduleRecord(TimestampRecordMixin, AppRecord):
             'max_runs IS NULL OR run_count <= max_runs',
             name='run_count_bounds',
         ),
-        Index('ix_trigger_schedule_conversation_id', 'conversation_id'),
+        Index('ix_trigger_schedule_chat_id', 'chat_id'),
         Index(
             'ix_trigger_schedule_next_run_at',
             'next_run_at',
@@ -68,7 +70,7 @@ class TriggerScheduleRecord(TimestampRecordMixin, AppRecord):
         ),
     )
 
-    conversation_id: Mapped[UUID]
+    chat_id: Mapped[UUID]
     account_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     agent: Mapped[str]
     rrule: Mapped[str]
@@ -85,6 +87,7 @@ class TriggerScheduleRecord(TimestampRecordMixin, AppRecord):
     kind: Mapped[Annotated[str, mapped_column(server_default=text("'turn'"))]]
     prompt: Mapped[str]
     executor: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    model: Mapped[Annotated[str | None, mapped_column(Text(), default=None)]]
     origin_scope: Mapped[
         Annotated[JsonValue, mapped_column(nullable=True, default=None)]
     ]
@@ -96,8 +99,14 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
     __tablename__ = 'agent_run'
     __table_args__ = (
         ForeignKeyConstraint(
-            ['conversation_id'],
-            ['conversation.id'],
+            ['chat_id', 'conversation_id'],
+            ['conversation.chat_id', 'conversation.id'],
+            name='fk_agent_run_conversation_binding',
+            ondelete='CASCADE',
+        ),
+        ForeignKeyConstraint(
+            ['chat_id'],
+            ['chat.id'],
             ondelete='CASCADE',
         ),
         ForeignKeyConstraint(
@@ -135,6 +144,10 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
             column('runtime_kind').in_(_RUN_RUNTIME_KINDS),
             name='runtime_kind_known',
         ),
+        CheckConstraint(
+            'input_through_seq IS NULL OR input_through_seq >= 0',
+            name='input_through_seq_nonnegative',
+        ),
         CheckConstraint('length(btrim(kind)) > 0', name='kind_non_empty'),
         CheckConstraint(
             column('session_mode').in_(_RUN_SESSION_MODES),
@@ -167,7 +180,14 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
             'id',
             postgresql_where=text("status = 'queued'"),
         ),
-        Index('ix_agent_run_conversation_created', 'conversation_id', 'created_at'),
+        Index(
+            'ix_agent_run_runner_queued',
+            text('priority DESC'),
+            'created_at',
+            'id',
+            postgresql_where=text("runtime_kind = 'runner' AND status = 'queued'"),
+        ),
+        Index('ix_agent_run_conversation_created', 'chat_id', 'created_at'),
         Index(
             'ix_agent_run_parent_run_id',
             'parent_run_id',
@@ -187,7 +207,19 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
         ),
     )
 
-    conversation_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
+    conversation_id: Mapped[
+        Annotated[
+            UUID | None,
+            mapped_column(
+                ForeignKey('conversation.id', ondelete='CASCADE'),
+                default=None,
+            ),
+        ]
+    ]
+    input_through_seq: Mapped[
+        Annotated[int | None, mapped_column(BigInteger, default=None)]
+    ]
+    chat_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     account_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     agent: Mapped[str]
     runtime_kind: Mapped[str]
@@ -238,11 +270,6 @@ class AgentRunExecutorRecord(AppRecord):
     __tablename__ = 'agent_run_executor'
     __table_args__ = (
         UniqueConstraint('agent_run_id', 'position'),
-        UniqueConstraint(
-            'agent_run_id',
-            'executor',
-            name='uq_agent_run_executor_agent_run_id_executor',
-        ),
         Index('ix_agent_run_executor_executor_run', 'executor', 'agent_run_id'),
     )
 
@@ -256,6 +283,7 @@ class AgentRunExecutorRecord(AppRecord):
     ]
     position: Mapped[int]
     executor: Mapped[str]
+    model: Mapped[Annotated[str | None, mapped_column(Text(), default=None)]]
 
 
 class AgentRunAttemptRecord(AppRecord):
@@ -283,6 +311,7 @@ class AgentRunAttemptRecord(AppRecord):
         ]
     ]
     number: Mapped[int]
+    executor_position: Mapped[int]
     runner: Mapped[str]
     executor: Mapped[str]
     status: Mapped[Annotated[str, mapped_column(server_default=text("'running'"))]]

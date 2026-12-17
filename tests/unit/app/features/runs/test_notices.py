@@ -1,14 +1,38 @@
 import asyncio
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
 import pytest
 
-from app.contracts.channels import ChannelNotifierContract
+from app.contracts.channels import ChannelNotifierContract, MessageOptions
+from app.contracts.notices import Notice
 from app.contracts.runs import RunOrigin, ScheduledTurnContract
 from app.features.runs.entities import ADMIN, Run, RunStatus
 from app.features.runs.services import RunService, _summary
+
+
+async def test_runner_notification_uses_the_same_structured_notice_for_delivery() -> (
+    None
+):
+    run = MagicMock(spec=Run)
+    run.origin_channel, run.origin_chat = 'telegram', '42'
+    service = object.__new__(RunService)
+    service.running = AsyncMock(return_value=run)
+    service._notice = AsyncMock(return_value=UUID(int=1))
+    service.notifier = MagicMock(spec=ChannelNotifierContract)
+    service.notifier.notify = AsyncMock()
+    await service.notify('token', '**raw**')
+    service._notice.assert_awaited_once_with(
+        run,
+        Notice(code='run_notification', params={'text': '**raw**'}),
+    )
+    service.notifier.notify.assert_awaited_once_with(
+        'telegram',
+        '42',
+        '[System] **raw**',
+        event_id=UUID(int=1),
+    )
 
 
 @pytest.mark.parametrize('status', ['succeeded', 'failed'])
@@ -42,11 +66,13 @@ async def test_end_notice_starts_the_full_output_on_its_own_line(
 
     await service._tell(run)
 
-    ending = f'finished:\n\n{output}' if status == 'succeeded' else f'failed: {output}'
+    ending = f'finished:\n\n{output}' if status == 'succeeded' else 'failed.'
     notes.notify.assert_awaited_once_with(
         'telegram',
         '42',
-        f'Run digest {ending}',
+        f'[System] Run digest {ending}',
+        options=MessageOptions(urgency='normal'),
+        event_id=None,
     )
 
 
@@ -193,7 +219,7 @@ async def test_progress_only_announces_a_still_current_slow_turn(kind: str) -> N
     if kind == 'turn':
         assert (
             notes.notify.call_args.args[2]
-            == '⏳ Still working on local. Reply to steer.'
+            == '[System] Still working on local. Reply to steer.'
         )
         service.get.assert_awaited_once_with(
             ADMIN,
@@ -213,8 +239,9 @@ async def test_progress_only_announces_a_still_current_slow_turn(kind: str) -> N
         notes.notify.assert_not_awaited()
 
 
-async def test_ending_removes_progress_buttons_through_persisted_anchors() -> None:
-    from app.features.conversations.contracts import ConversationAnchorServiceContract
+async def test_ending_queues_one_revision_per_persisted_notice() -> None:
+    from collections.abc import AsyncGenerator
+    from contextlib import asynccontextmanager
 
     run = Run(
         id=UUID(int=1),
@@ -228,16 +255,42 @@ async def test_ending_removes_progress_buttons_through_persisted_anchors() -> No
         created_by='test',
         origin_channel='telegram',
         origin_chat='42',
+        conversation_id=UUID(int=2),
+        runtime='runner',
     )
-    anchors = MagicMock(spec=ConversationAnchorServiceContract)
-    anchors.messages = AsyncMock(return_value=('message1', 'message2'))
-    notes = MagicMock(spec=ChannelNotifierContract)
-    notes.set_actions = AsyncMock()
-    service = RunService(*(MagicMock() for _ in range(9)), anchors=lambda: anchors)
-    service.notifier = notes
-    await service._close(run, 'succeeded')
-    assert notes.set_actions.await_count == 2
-    notes.set_actions.assert_any_await('telegram', '42', 'message1', ())
+    session = MagicMock()
+
+    @asynccontextmanager
+    async def transaction() -> AsyncGenerator[MagicMock]:
+        yield session
+
+    database = MagicMock()
+    database.transaction = transaction
+    service = RunService(database, *(MagicMock() for _ in range(8)))
+    service.notifier = AsyncMock(spec=ChannelNotifierContract)
+    service._show = AsyncMock()
+    events = MagicMock()
+    events.run_notices = AsyncMock(
+        return_value=(MagicMock(id=UUID(int=3)), MagicMock(id=UUID(int=4))),
+    )
+    outbox = MagicMock()
+    outbox.revise = AsyncMock()
+    with (
+        patch('app.features.runs.services.EventRepository', return_value=events),
+        patch('app.features.runs.services.OutboxService', return_value=outbox),
+    ):
+        await service._queue_controls(session, run)
+        await service._close(run, 'succeeded')
+    events.run_notices.assert_awaited_once_with(run.id)
+    assert outbox.revise.await_count == 2
+    for identifier in (UUID(int=3), UUID(int=4)):
+        outbox.revise.assert_any_await(
+            session,
+            identifier,
+            options=MessageOptions(),
+            actions_only=True,
+        )
+    service.notifier.set_actions.assert_not_awaited()
 
 
 @pytest.mark.parametrize('raises', [False, True])
@@ -270,7 +323,9 @@ async def test_unsuccessful_wake_posts_raw_notice(raises: bool) -> None:
     notes.notify.assert_awaited_once_with(
         'telegram',
         '42',
-        'Run digest finished:\n\nresult',
+        '[System] Run digest finished:\n\nresult',
+        options=MessageOptions(urgency='normal'),
+        event_id=None,
     )
 
 
@@ -329,7 +384,9 @@ async def test_artifact_failure_cannot_skip_finish_notice(
         notes.notify.assert_awaited_once_with(
             'telegram',
             '42',
-            'Run digest finished:\n\nresult',
+            '[System] Run digest finished:\n\nresult',
+            options=MessageOptions(urgency='normal'),
+            event_id=None,
         )
     if artifact_error == 'sending':
         assert service._hand.await_count == 2

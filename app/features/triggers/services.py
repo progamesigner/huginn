@@ -3,7 +3,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from datetime import timedelta
 
-from app.contracts.channels import ChannelNotifierContract
+from app.contracts.channels import ChannelNotifierContract, MessageOptions
 from app.contracts.runs import RUN_CHANNEL, LocalRunsContract
 from app.core.channels import conversation_lock_key
 from app.core.config.registry import HuginnConfig
@@ -134,7 +134,14 @@ class TriggerWorker:
         renewer = asyncio.create_task(self._renew_loop(claimed))
         try:
             if claimed.answer is None:
-                answer = await self._watched(claimed)
+                async with self.database().transaction() as session:
+                    recovered = await DeliveryRepository(session).recover_answer(
+                        claimed.id,
+                        self.clock.now(),
+                    )
+                answer = (
+                    recovered if recovered is not None else await self._watched(claimed)
+                )
                 if answer is None:
                     return True
                 async with self.database().transaction() as session:
@@ -146,15 +153,18 @@ class TriggerWorker:
                         now,
                     )
             else:
-                await self.notifier().notify(
+                sent = await self.notifier().notify(
                     claimed.channel,
                     claimed.chat,
                     claimed.answer,
+                    options=MessageOptions(urgency='normal'),
+                    event_id=claimed.event_id,
                 )
                 async with self.database().transaction() as session:
                     await DeliveryRepository(session).mark_notified(
                         claimed.id,
                         self.clock.now(),
+                        sent.external_id if sent is not None else None,
                     )
         except Exception:
             failures = claimed.failures + 1
@@ -219,6 +229,7 @@ class TriggerWorker:
             memory_scope = user.memory_scope
             bindings = user.bindings
         return TurnPrompt(
+            source='trigger',
             actor=f'trigger:{claimed.trigger_name}',
             text=claimed.prompt,
             account=account,
@@ -238,6 +249,8 @@ class TriggerWorker:
         request = TurnRequest(
             channel=channel,
             chat=chat,
+            agent_run_id=claimed.id if claimed.session_mode == 'shared' else None,
+            parent_run_id=claimed.id if claimed.session_mode != 'shared' else None,
             policy=RoutingPolicy(agent=claimed.agent),
             prompts=(prompt,),
         )
@@ -266,5 +279,10 @@ class TriggerWorker:
             finally:
                 await lock.release()
         else:
-            await self.turns().handle(request, reply)
+            with (
+                guided(None)
+                if claimed.session_mode != 'shared'
+                else guided(RunGuidance(self.runs(), claimed.id))
+            ):
+                await self.turns().handle(request, reply)
         return ''.join(reply.fragments).strip() or 'Trigger event processed.'

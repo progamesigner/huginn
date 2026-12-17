@@ -14,12 +14,15 @@ from mcp.types import (
     TextContent,
     Tool,
 )
-from starlette.responses import JSONResponse
+from starlette.requests import Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.contracts.runs import RunOrigin, WorkerToolsContract
+from app.core.codespaces import Code
 from app.core.exceptions import AppError
+from app.core.executors import executor_selection
 from app.core.recurrence import resolve_rrule
+from app.core.renderers import problem_response
 from lib.mcp import MCPError
 
 from .contracts import RunServiceContract, ScheduleServiceContract
@@ -194,7 +197,9 @@ class WorkerMCP:
             creator=f'agent:{origin.agent}',
             channel=origin.channel,
             chat=origin.chat,
-            executors=frozenset(run.executors),
+            executors=frozenset(
+                executor_selection(value).executor for value in run.executors
+            ),
         )
         if action == 'list':
             rows = await scheduler.for_conversation(scope)
@@ -273,9 +278,11 @@ class WorkerMCP:
         if scope['type'] == 'http':
             token = _token(dict(scope.get('headers') or []))
             if not token or await self.service().running(token) is None:
-                response = JSONResponse(
-                    {'error': 'a running run token is required'},
-                    status_code=401,
+                response = problem_response(
+                    Request(scope),
+                    401,
+                    Code.UNAUTHORIZED,
+                    'a running run token is required',
                     headers={'WWW-Authenticate': 'Bearer'},
                 )
                 await response(scope, receive, send)

@@ -6,17 +6,32 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import ReplyArtifact, TurnEnding
 
-# NOTE: opaque to Huginn; a runner names what it can run and Huginn only matches names
-EXECUTOR_PATTERN = r'^\S{1,200}$'
+# NOTE: the first segment owns the executor; remaining segments name its harness and account
+EXECUTOR_PATTERN = r'^[^/\s]+(?:/[^/\s]+){2,}$'
 
-type Executor = Annotated[str, Field(pattern=EXECUTOR_PATTERN)]
+type Executor = Annotated[str, Field(pattern=EXECUTOR_PATTERN, max_length=200)]
+
+
+class ExecutorSelection(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+
+    executor: Executor
+    model: Annotated[str | None, Field(min_length=1)] = None
+
+
+type ExecutorTarget = Executor | ExecutorSelection
 
 
 class RunOrigin(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+
+    conversation_id: UUID | None = None
+    interaction_id: UUID | None = None
+    trigger_schedule_id: UUID | None = None
 
     run_id: UUID | None = None
     worker_attempt: int | None = Field(default=None, exclude=True)
@@ -30,6 +45,7 @@ class RunOrigin(BaseModel):
     account: str | None = None
     handle: str | None = None
     display_name: str | None = None
+    language_code: str | None = None
     memory_scope: str | None = None
     bindings: tuple[tuple[str, str, str], ...] = ()
 
@@ -69,8 +85,26 @@ class RunFrame(BaseModel):
 type RunEnding = Literal['done', 'error', 'cancelled']
 
 
+@dataclass(frozen=True)
+class RunStreamSnapshot:
+    state: str
+    alive: bool
+    count: int
+    frames: tuple[str, ...]
+    epoch: str = ''
+
+
 class RunStreamContract(ABC):
     """Where a run's progress goes, for the readers of its conversation to follow."""
+
+    @abstractmethod
+    async def read(
+        self,
+        stream: str,
+        owner: str,
+        after: int,
+        limit: int,
+    ) -> RunStreamSnapshot | None: ...
 
     @abstractmethod
     async def append(
@@ -113,6 +147,10 @@ class DelegatedTurn(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
 
     text: str
+    model: str | None = None
+    run_id: UUID | None = None
+    attempt: int | None = None
+    external_session_id: str | None = None
     # NOTE: timeout when the turn ran out of time, cancelled when the chat stopped it
     ending: TurnEnding = 'complete'
     # NOTE: the executor that answered, which need not be the first preference
@@ -148,10 +186,13 @@ class TurnDelegateContract(ABC):
     async def run(
         self,
         origin: RunOrigin,
-        executors: Sequence[str],
+        executors: Sequence[ExecutorTarget],
         prompt: str,
         *,
         instructions: str | None,
+        history: str = '',
+        first_seq: int | None = None,
+        summary_seq: int | None = None,
         resume: bool,
         timeout_s: int,
         claim_timeout_s: int,
@@ -205,6 +246,7 @@ class LocalRunsContract(ABC):
         *,
         source: str,
         timeout_s: int,
+        session: AsyncSession | None = None,
     ) -> UUID:
         """Record a running run for the turn and answer its id."""
 
@@ -242,3 +284,8 @@ class ScheduledTurnContract(ABC):
         origin: RunOrigin | None,
     ) -> bool:
         """True when the turn ran; False when unavailable or the chat stayed busy."""
+
+
+class RunDeliveryContract(ABC):
+    @abstractmethod
+    async def status(self, session: AsyncSession, run: UUID) -> str | None: ...

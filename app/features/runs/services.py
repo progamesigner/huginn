@@ -1,6 +1,4 @@
 import asyncio
-import base64
-import binascii
 import hmac
 import json
 from collections.abc import Callable, Sequence
@@ -10,26 +8,43 @@ from typing import Literal, override
 from uuid import UUID
 
 from pydantic import JsonValue
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import (
     ActionButton,
     ChannelNotifierContract,
+    MessageNotSentError,
     MessageOptions,
     ReplyArtifact,
 )
+from app.contracts.notices import Notice
 from app.contracts.runs import (
     ANCHOR,
+    ExecutorTarget,
     RunEnding,
     RunFrame,
     RunStreamContract,
     ScheduledTurnContract,
 )
 from app.core.config.registry import HuginnConfig
+from app.core.cursors import Cursor
+from app.core.executors import executor_selection, unique_executor_targets
 from app.features.blobs.config import BLOBS
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.blobs.entities import Blob, BlobKind
 from app.features.conversations.contracts import ConversationAnchorServiceContract
+from app.features.conversations.providers import (
+    EventDraft,
+    EventRepository,
+    OutboxService,
+    bind_conversation,
+)
 from app.features.interactions.contracts import InteractionServiceContract
+from app.features.notices.providers import (
+    artifact_failure_notice,
+    notice_body,
+    render_notice,
+)
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.observability import Logger
@@ -101,19 +116,6 @@ class Signals:
         self.finished = Wakeup()
 
 
-def _encode_cursor(id: UUID) -> str:
-    return base64.urlsafe_b64encode(id.bytes).decode().rstrip('=')
-
-
-def _decode_cursor(cursor: str) -> UUID:
-    try:
-        return UUID(bytes=base64.urlsafe_b64decode(cursor + '=' * (-len(cursor) % 4)))
-    except (binascii.Error, ValueError) as error:
-        raise InvalidRunError(
-            f'cursor {cursor!r} is not one this API gave out',
-        ) from error
-
-
 def _owner(run: UUID) -> str:
     """The grant owner that lets a run read a file."""
     return f'run:{run}'
@@ -154,26 +156,27 @@ def check_run(
     config: HuginnConfig,
     scope: RunScope,
     kind: str,
-    executors: Sequence[str],
+    executors: Sequence[ExecutorTarget],
 ) -> None:
     if not kind.strip():
         raise InvalidRunError('a run needs a kind')
     if not executors:
         raise InvalidRunError('a run needs at least one executor')
-    served = {
-        executor
-        for runner in config.section(RUNNERS).root.values()
-        for executor in runner.executors
-    }
-    for executor in executors:
-        if EXECUTOR.fullmatch(executor) is None:
+    runners = config.section(RUNNERS).root
+    try:
+        unique_executor_targets(executors)
+    except ValueError as error:
+        raise InvalidRunError(str(error)) from error
+    for value in executors:
+        executor = executor_selection(value).executor
+        if len(executor) > 200 or EXECUTOR.fullmatch(executor) is None:
             raise InvalidRunError(f'{executor!r} is not an executor name')
         if scope.executors is not None and executor not in scope.executors:
             raise ForbiddenExecutorError(
                 f'{scope.creator} may not queue runs for {executor!r}',
             )
         # NOTE: refused now, rather than left queued until it expires unclaimed
-        if executor not in served:
+        if executor.partition('/')[0] not in runners:
             raise InvalidRunError(f'no configured runner claims for {executor!r}')
 
 
@@ -240,25 +243,50 @@ class RunService(RunServiceContract):
                 run.origin_channel,
                 run.origin_chat,
                 prompt,
-                origin.model_copy(update={'depth': origin.depth + 1}),
+                origin.model_copy(
+                    update={
+                        'depth': origin.depth + 1,
+                        'conversation_id': run.conversation_id,
+                        'run_id': run.id,
+                    },
+                ),
             )
         except Exception:
             self.logger.exception('Could not wake agent for run %s', run.id)
         finally:
             if not ran and self.notifier is not None:
                 summary = _summary(run.output)
-                text = f'Run {run.kind} finished' + (
-                    f':\n\n{summary}' if summary else '.'
+                notice = (
+                    Notice(
+                        code='run_finished_with_summary',
+                        params={'kind': run.kind, 'summary': summary},
+                    )
+                    if summary
+                    else Notice(code='run_finished', params={'kind': run.kind})
                 )
+                text = render_notice(notice, 'en')
                 try:
+                    options = MessageOptions(urgency='normal')
+                    event = await self._notice(run, notice, options)
                     await asyncio.shield(
-                        self.notifier.notify(run.origin_channel, run.origin_chat, text),
+                        self.notifier.notify(
+                            run.origin_channel,
+                            run.origin_chat,
+                            text,
+                            options=options,
+                            event_id=event,
+                        ),
                     )
                 except Exception:
                     self.logger.exception('Could not report the end of run %s', run.id)
 
     @override
     async def create(self, scope: RunScope, spec: RunSpec) -> tuple[Run, bool]:
+        spec = spec.model_copy(
+            update={
+                'executors': tuple(scope.select(value) for value in spec.executors),
+            },
+        )
         self._check(scope, spec)
         names = await self._readable(scope, spec.inputs)
         now = self.clock.now()
@@ -320,7 +348,21 @@ class RunService(RunServiceContract):
         cursor: str | None = None,
         skip_kinds: Sequence[str] = (),
     ) -> RunPage:
-        before = None if cursor is None else _decode_cursor(cursor)
+        cursor_scope = scope.model_dump(mode='json')
+        cursor_scope['executors'] = (
+            None if scope.executors is None else sorted(scope.executors)
+        )
+        cursor_scope['agents'] = None if scope.agents is None else sorted(scope.agents)
+        paging_scope = dict[str, JsonValue](
+            {
+                'scope': cursor_scope,
+                'status': [str(status) for status in sorted(set(statuses))],
+                'kind': kind,
+                'skip_kinds': [str(kind) for kind in sorted(set(skip_kinds))],
+            },
+        )
+        paging = Cursor('runs', paging_scope)
+        before = paging.decode_time_uuid(cursor) if cursor is not None else None
         async with self.database.session() as session:
             runs, last = await RunRepository(session, self.guid).page(
                 scope,
@@ -332,7 +374,9 @@ class RunService(RunServiceContract):
             )
         return RunPage(
             runs=tuple(runs),
-            next_cursor=None if last is None else _encode_cursor(last),
+            next_cursor=None
+            if last is None
+            else paging.encode([last[0].isoformat(), str(last[1])]),
         )
 
     @override
@@ -368,15 +412,27 @@ class RunService(RunServiceContract):
     @override
     async def cancel(self, scope: RunScope, id: UUID) -> Run:
         async with self.database.transaction() as transaction:
-            run = await RunRepository(
-                transaction,
-                self.guid,
-                self.interactions(),
-            ).cancel(
+            repository = RunRepository(transaction, self.guid, self.interactions())
+            current = await repository.detail(scope, id)
+            if (
+                current is not None
+                and current.run.chat_id is not None
+                and current.run.conversation_id is not None
+            ):
+                await bind_conversation(
+                    transaction,
+                    self.guid,
+                    current.run.chat_id,
+                    self.clock.now(),
+                    conversation_id=current.run.conversation_id,
+                )
+            run = await repository.cancel(
                 scope,
                 id,
                 self.clock.now(),
             )
+            if run is not None:
+                await self._queue_controls(transaction, run)
         if run is None:
             raise RunNotFoundError(f'run {id} does not exist')
         # NOTE: a running run ends when its runner reports, which closes the stream then
@@ -398,10 +454,18 @@ class RunService(RunServiceContract):
         executors: Sequence[str],
         wait: float,
     ) -> ClaimedAttempt | None:
-        allowed = set(self.config.section(RUNNERS).root[runner].executors)
-        if not executors or not set(executors) <= allowed:
+        if (
+            runner not in self.config.section(RUNNERS).root
+            or not executors
+            or any(
+                len(executor) > 200
+                or EXECUTOR.fullmatch(executor) is None
+                or executor.partition('/')[0] != runner
+                for executor in executors
+            )
+        ):
             raise ForbiddenExecutorError(
-                f'runner {runner!r} may only claim for {sorted(allowed)}',
+                f'runner {runner!r} may only claim executors under {runner}/',
             )
 
         loop = asyncio.get_running_loop()
@@ -409,18 +473,22 @@ class RunService(RunServiceContract):
         while True:
             woken = self.signals.queued.current()
             now = self.clock.now()
-            cooled = await self.cooldowns.cooled(self.served(), now)
-            usable = [executor for executor in executors if executor not in cooled]
-            claimed = None
-            if usable:
-                async with self.database.transaction() as transaction:
-                    claimed = await RunRepository(transaction, self.guid).claim(
+            async with self.database.transaction() as transaction:
+                repository = RunRepository(transaction, self.guid)
+                targets = await repository.claim_targets(executors)
+                cooled = await self.cooldowns.cooled(targets, now)
+                claimed = (
+                    await repository.claim(
                         runner,
-                        usable,
+                        executors,
                         now,
                         LEASE,
                         cooled,
+                        checked=targets,
                     )
+                    if targets
+                    else None
+                )
             remaining = deadline - loop.time()
             if claimed is not None:
                 claimed = claimed.model_copy(
@@ -439,6 +507,7 @@ class RunService(RunServiceContract):
                             data={
                                 'number': attempt.number,
                                 'executor': attempt.executor,
+                                'model': attempt.model,
                                 'runner': attempt.runner,
                             },
                         ),
@@ -601,15 +670,52 @@ class RunService(RunServiceContract):
         id: UUID,
         text: str,
         account: UUID | None = None,
+        *,
+        forwarded: bool = False,
     ) -> Steer:
         async with self.database.transaction() as transaction:
-            steer = await RunRepository(transaction, self.guid).steer(
+            repository = RunRepository(transaction, self.guid)
+            existing = await repository.detail(scope, id)
+            if (
+                existing is not None
+                and existing.run.chat_id is not None
+                and existing.run.conversation_id is not None
+            ):
+                await bind_conversation(
+                    transaction,
+                    self.guid,
+                    existing.run.chat_id,
+                    self.clock.now(),
+                    conversation_id=existing.run.conversation_id,
+                )
+            steer = await repository.steer(
                 scope,
                 id,
                 text,
                 account,
                 self.clock.now(),
             )
+            if (
+                not forwarded
+                and steer is not None
+                and existing is not None
+                and existing.run.conversation_id is not None
+            ):
+                await EventRepository(transaction, self.guid, self.clock).append(
+                    existing.run.conversation_id,
+                    [
+                        EventDraft(
+                            kind='steer',
+                            author='user',
+                            account_id=account,
+                            actor_external_id=scope.creator
+                            if account is None
+                            else None,
+                            agent_run_id=id,
+                            body={'text': text},
+                        ),
+                    ],
+                )
         if steer is None:
             raise RunNotFoundError(f'run {id} does not exist')
         return steer
@@ -645,9 +751,16 @@ class RunService(RunServiceContract):
         error: str | None = None,
         retry_after: timedelta | None = None,
         reason: FailureReason | None = None,
+        scope: Literal['executor', 'model'] = 'executor',
     ) -> Outcome:
         if status == 'failed' and reason == 'rate_limited':
-            retry_after, error = await self._rest(attempt, token, retry_after, error)
+            retry_after, error = await self._rest(
+                attempt,
+                token,
+                retry_after,
+                error,
+                scope,
+            )
         async with self.database.transaction() as transaction:
             reported = await RunRepository(
                 transaction,
@@ -662,6 +775,8 @@ class RunService(RunServiceContract):
                 error=error,
                 retry_after=retry_after,
             )
+            if reported is not None and reported[2] is not None:
+                await self._queue_controls(transaction, reported[2])
         if reported is None:
             raise RunNotFoundError(f'attempt {attempt} is not held with this token')
         outcome, ended, run = reported
@@ -675,7 +790,10 @@ class RunService(RunServiceContract):
     async def sweep(self) -> None:
         async with self.database.transaction() as transaction:
             repository = RunRepository(transaction, self.guid, self.interactions())
+            await repository.lock_conversations(self.clock.now())
             ended, requeued = await repository.sweep(self.clock.now())
+            for run in (*ended, *requeued):
+                await self._queue_controls(transaction, run)
             unended = await repository.unended_streams()
         # NOTE: the database says which runs go on, so their streams live as long as they do
         for run, owner in unended:
@@ -700,7 +818,64 @@ class RunService(RunServiceContract):
             raise RunNotFoundError(f'run {run.id} has no conversation to notify')
         if self.notifier is None:
             raise RunNotFoundError('no channel can deliver notifications')
-        await self.notifier.notify(run.origin_channel, run.origin_chat, text)
+        notice = Notice(code='run_notification', params={'text': text})
+        event = await self._notice(run, notice)
+        await self.notifier.notify(
+            run.origin_channel,
+            run.origin_chat,
+            render_notice(notice, 'en'),
+            event_id=event,
+        )
+
+    async def _notice(
+        self,
+        run: Run,
+        text: str | Notice,
+        options: MessageOptions | None = None,
+    ) -> UUID | None:
+        if run.conversation_id is None:
+            return None
+        notice = (
+            text
+            if isinstance(text, Notice)
+            else Notice(code='run_notification', params={'text': text})
+        )
+        async with self.database.transaction() as session:
+            events = await EventRepository(session, self.guid, self.clock).append(
+                run.conversation_id,
+                [
+                    EventDraft(
+                        kind='notice',
+                        author='system',
+                        agent_run_id=run.id,
+                        trigger_schedule_id=run.schedule_id,
+                        body={
+                            **notice_body(notice),
+                            'non_replay': True,
+                            'delivery': {
+                                'recipient': {
+                                    'account': run.origin_scope.account,
+                                    'language_code': run.origin_scope.language_code,
+                                }
+                                if run.origin_scope
+                                else {},
+                                'action_labels': {'0': {'code': 'label.cancel'}}
+                                if options and options.actions
+                                else {},
+                                'kind': ANCHOR,
+                                'agent': run.origin_scope.agent
+                                if run.origin_scope
+                                else run.agent,
+                                'context': {'run': str(run.id)},
+                                'options': (
+                                    options or MessageOptions(urgency='silent')
+                                ).model_dump(mode='json'),
+                            },
+                        },
+                    ),
+                ],
+            )
+            return events[0].id
 
     async def _show(
         self,
@@ -714,10 +889,39 @@ class RunService(RunServiceContract):
             return len(frames)
         # NOTE: progress is a courtesy; a lost frame must never fail the runner's call
         try:
-            return await stream.append(str(run.id), run.origin_channel, frames, ending)
+            written = await stream.append(
+                str(run.id),
+                run.origin_channel,
+                frames,
+                ending,
+            )
         except Exception:
             self.logger.exception('Could not stream events of run %s', run.id)
             return 0
+        parent = run.origin_scope.run_id if run.origin_scope is not None else None
+        forwarded = [
+            RunFrame(event=frame.event, data={**frame.data, 'child_run': str(run.id)})
+            for frame in frames[:written]
+            if frame.event
+            in (
+                'attempt',
+                'progress',
+                'tool',
+                'segment',
+                'reaction',
+                'attachment',
+                'delta',
+            )
+        ]
+        if parent is not None and parent != run.id and run.kind == TURN and forwarded:
+            try:
+                await stream.append(str(parent), run.origin_channel, forwarded)
+            except Exception:
+                self.logger.exception(
+                    'Could not forward progress to parent run %s',
+                    parent,
+                )
+        return written
 
     def _announce_later(self, run: Run, attempt: Attempt) -> None:
         if run.kind != TURN:
@@ -736,65 +940,61 @@ class RunService(RunServiceContract):
         except Exception:
             self.logger.info('Run %s has no progress message', run.id, exc_info=True)
 
-    async def _clear_actions(self, run: Run) -> None:
-        notifier, anchors = self.notifier, self.anchors()
-        channel, chat = run.origin_channel, run.origin_chat
-        if notifier is None or anchors is None or channel is None or chat is None:
+    async def _queue_controls(self, session: AsyncSession, run: Run) -> None:
+        if run.status == 'running':
             return
-        try:
-            async with asyncio.timeout(ANNOUNCE):
-                messages = await anchors.messages(
-                    channel,
-                    chat,
-                    ANCHOR,
-                    {'run': str(run.id)},
+        if run.conversation_id is not None:
+            for event in await EventRepository(
+                session,
+                self.guid,
+                self.clock,
+            ).run_notices(run.id):
+                await OutboxService(self.database, self.guid, self.clock).revise(
+                    session,
+                    event.id,
+                    options=MessageOptions(),
+                    actions_only=True,
                 )
-                for message in messages:
-                    await notifier.set_actions(channel, chat, message, ())
-        except Exception:
-            self.logger.exception('Could not remove controls of run %s', run.id)
 
     async def _announce(self, run: Run, attempt: Attempt) -> None:
         """Post the message a person replies to in order to steer an agent's run."""
-        notifier, anchors = self.notifier, self.anchors()
+        notifier = self.notifier
         channel, chat = run.origin_channel, run.origin_chat
         # NOTE: only an agent's runs belong to a chat; a script's run has no one to steer it
         if run.origin_scope is None or channel is None or chat is None:
             return
-        if notifier is None or anchors is None:
+        if notifier is None:
             return
-        again = f' (attempt {attempt.number})' if attempt.number > 1 else ''
         try:
             async with asyncio.timeout(ANNOUNCE):
-                sent = await notifier.notify(
-                    channel,
-                    chat,
-                    f'⏳ Still working on {attempt.executor}{again}. Reply to steer.',
-                    MessageOptions(
-                        urgency='silent',
-                        # NOTE: a press arrives as this command, so it cancels this run only
-                        actions=(
-                            ActionButton(
-                                label=CANCEL,
-                                kind='decision',
-                                value=f'/cancel {run.id}',
-                                style='danger',
-                            ),
+                notice = (
+                    Notice(
+                        code='run_still_running_retry',
+                        params={
+                            'executor': attempt.executor,
+                            'attempt': attempt.number,
+                        },
+                    )
+                    if attempt.number > 1
+                    else Notice(
+                        code='run_still_running',
+                        params={'executor': attempt.executor},
+                    )
+                )
+                text = render_notice(notice, 'en')
+                options = MessageOptions(
+                    urgency='silent',
+                    actions=(
+                        ActionButton(
+                            label=CANCEL,
+                            kind='decision',
+                            value=f'/cancel {run.id}',
+                            style='danger',
                         ),
                     ),
                 )
-                if sent is not None and sent.external_id:
-                    await anchors.record(
-                        channel,
-                        chat,
-                        sent.external_id,
-                        ANCHOR,
-                        agent=run.origin_scope.agent,
-                        context={'run': str(run.id)},
-                    )
-                    current = (await self.get(ADMIN, run.id)).run
-                    if current.status != 'running' or current.attempt != attempt.number:
-                        await notifier.set_actions(channel, chat, sent.external_id, ())
+                event_id = await self._notice(run, notice, options)
+                await notifier.notify(channel, chat, text, options, event_id=event_id)
         except Exception:
             # NOTE: an HTTP chat has no message to reply to; its readers follow the stream
             self.logger.info('Run %s has no progress message', run.id, exc_info=True)
@@ -804,11 +1004,9 @@ class RunService(RunServiceContract):
         # NOTE: a run Huginn answers itself streams as its chat turn, not as a run
         if run.runtime != 'runner':
             return
-        if status in {'succeeded', 'failed', 'cancelled'}:
-            await self._clear_actions(run)
         match status:
             case 'waiting_for_input':
-                await self._clear_actions(run)
+                pass
             case 'succeeded':
                 await self._show(run, [RunFrame(event='done', data={})], 'done')
             case 'cancelled':
@@ -835,19 +1033,13 @@ class RunService(RunServiceContract):
         except Exception:
             self.logger.exception('Could not keep the stream of run %s', run)
 
-    def served(self) -> set[str]:
-        return {
-            executor
-            for runner in self.config.section(RUNNERS).root.values()
-            for executor in runner.executors
-        }
-
     async def _rest(
         self,
         attempt: UUID,
         token: str,
         retry_after: timedelta | None,
         error: str | None,
+        scope: Literal['executor', 'model'] = 'executor',
     ) -> tuple[timedelta, str]:
         """Cool the attempt's executor; how long its run waits, and the error to keep."""
         now = self.clock.now()
@@ -855,9 +1047,16 @@ class RunService(RunServiceContract):
             route = await RunRepository(session, self.guid).route(attempt, token)
         if route is None:
             return retry_after or COOLDOWN, error or 'rate limited'
-        executor, order = route
+        target, order = route
+        selection = executor_selection(target)
+        executor = selection.executor
         until = now + (retry_after or COOLDOWN)
-        await self.cooldowns.cool(executor, until, now)
+        await self.cooldowns.cool(
+            executor,
+            until,
+            now,
+            model=(selection.model or '') if scope == 'model' else None,
+        )
         cooled = await self.cooldowns.cooled(order, now)
         # NOTE: another executor may take it at once; with all resting, the first back
         wait = (
@@ -880,10 +1079,17 @@ class RunService(RunServiceContract):
             return
         if run.status == 'succeeded':
             summary = _summary(run.output)
-            text = f'Run {run.kind} finished' + (f':\n\n{summary}' if summary else '.')
+            notice = (
+                Notice(
+                    code='run_finished_with_summary',
+                    params={'kind': run.kind, 'summary': summary},
+                )
+                if summary
+                else Notice(code='run_finished', params={'kind': run.kind})
+            )
         else:
-            reason = ' '.join((run.error or 'no reason given').splitlines())
-            text = f'Run {run.kind} failed: {reason}'
+            notice = Notice(code='run_failed', params={'kind': run.kind})
+        text = render_notice(notice, 'en')
         if run.status == 'succeeded':
             artifacts = tuple[ReplyArtifact, ...]()
             try:
@@ -916,7 +1122,15 @@ class RunService(RunServiceContract):
                     self._tasks.add(task)
                     task.add_done_callback(self._tasks.discard)
                     return
-            await self.notifier.notify(run.origin_channel, run.origin_chat, text)
+            options = MessageOptions(urgency='normal')
+            event = await self._notice(run, notice, options)
+            await self.notifier.notify(
+                run.origin_channel,
+                run.origin_chat,
+                text,
+                options=options,
+                event_id=event,
+            )
         except Exception:
             self.logger.exception('Could not report the end of run %s', run.id)
 
@@ -928,10 +1142,21 @@ class RunService(RunServiceContract):
         ):
             return
         channel, chat = run.origin_channel, run.origin_chat
-        if not await self.notifier.send_artifact(channel, chat, artifact):
+        event = await OutboxService(self.database, self.guid, self.clock).publish(
+            channel,
+            chat,
+            '',
+            artifact=artifact,
+            conversation_id=run.conversation_id,
+            run_id=run.id,
+        )
+        try:
+            sent = await self.notifier.notify(channel, chat, '', event_id=event)
+        except MessageNotSentError:
+            sent = None
+        if sent is None and self.notifier.durable is not True:
             name = artifact.name or artifact.kind
-            await self.notifier.notify(
-                channel,
-                chat,
-                f'{name} is too large to send here; it is at /v1/blobs/{artifact.blob}.',
-            )
+            notice = artifact_failure_notice(name, artifact.blob, too_large=True)
+            text = render_notice(notice, 'en')
+            event = await self._notice(run, notice)
+            await self.notifier.notify(channel, chat, text, event_id=event)

@@ -8,7 +8,12 @@ from pydantic import ValidationError
 
 from app.core.config.registry import HuginnConfig
 from app.core.dependencies import Provide
-from app.core.exceptions import InvalidRequestError, UnauthorizedError
+from app.core.exceptions import (
+    InvalidRequestError,
+    NotFoundError,
+    PayloadTooLargeError,
+    UnauthorizedError,
+)
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.router import Depends, Request, Response, Router
@@ -51,7 +56,7 @@ def _generic_prompt(body: bytes) -> str:
     return text
 
 
-@router.post('/notify/github/{name}', status_code=202)
+@router.post('/webhooks/github/{name}', status_code=202)
 async def github(
     name: str,
     request: Request,
@@ -59,11 +64,11 @@ async def github(
 ) -> Response:
     target = config.section(TRIGGERS).root.get(name)
     if not isinstance(target, GitHubTriggerConfig):
-        return Response(status_code=404)
+        raise NotFoundError('Webhook or trigger not found')
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > _MAX_BODY:
-            return Response(status_code=413)
+            raise PayloadTooLargeError('Payload is too large')
         body.extend(chunk)
     digest = hmac.digest(target.secret.get_secret_value().encode(), body, 'sha256')
     signature = request.headers.get('x-hub-signature-256', '').encode()
@@ -100,7 +105,7 @@ async def generic_trigger(
 ) -> Response:
     target = config.section(TRIGGERS).root.get(name)
     if not isinstance(target, GenericTriggerConfig):
-        return Response(status_code=404)
+        raise NotFoundError('Webhook or trigger not found')
     expected = target.token.get_secret_value().encode()
     presented = _bearer(request).encode()
     if not presented or not hmac.compare_digest(presented, expected):
@@ -108,7 +113,7 @@ async def generic_trigger(
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > _MAX_BODY:
-            return Response(status_code=413)
+            raise PayloadTooLargeError('Payload is too large')
         body.extend(chunk)
     prompt = _generic_prompt(bytes(body))
     idempotency = request.headers.get('idempotency-key', '').strip()
@@ -144,7 +149,7 @@ async def anonymous_webhook(
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > _MAX_BODY:
-            return Response(status_code=413)
+            raise PayloadTooLargeError('Payload is too large')
         body.extend(chunk)
     prompt = _generic_prompt(bytes(body))
     idempotency = request.headers.get('idempotency-key', '').strip()
@@ -167,7 +172,7 @@ async def anonymous_webhook(
     if outcome == 'unauthorized':
         raise UnauthorizedError('Invalid webhook token')
     if outcome != 'accepted':
-        return Response(status_code=404)
+        raise NotFoundError('Webhook or trigger not found')
     return Response(status_code=202)
 
 
@@ -179,7 +184,7 @@ async def dynamic_callback(
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > _MAX_BODY:
-            return Response(status_code=413)
+            raise PayloadTooLargeError('Payload is too large')
         body.extend(chunk)
     prompt = _generic_prompt(bytes(body))
     idempotency = request.headers.get('idempotency-key', '').strip()
@@ -199,5 +204,5 @@ async def dynamic_callback(
             Provide(ClockContract)(request).now(),
         )
     if outcome != 'accepted':
-        return Response(status_code=404)
+        raise NotFoundError('Webhook or trigger not found')
     return Response(status_code=202)

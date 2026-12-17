@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
 
@@ -81,6 +81,8 @@ class RunServiceContract(ABC):
         id: UUID,
         text: str,
         account: UUID | None = None,
+        *,
+        forwarded: bool = False,
     ) -> Steer: ...
 
     @abstractmethod
@@ -102,6 +104,7 @@ class RunServiceContract(ABC):
         error: str | None = None,
         retry_after: timedelta | None = None,
         reason: FailureReason | None = None,
+        scope: Literal['executor', 'model'] = 'executor',
     ) -> Outcome: ...
 
     @abstractmethod
@@ -142,6 +145,15 @@ class RunServiceContract(ABC):
 
 
 class ScheduleServiceContract(ABC):
+    def prepare(
+        self,
+        scope: RunScope,
+        spec: ScheduleSpec,
+        *,
+        timing: tuple[datetime, datetime | None] | None = None,
+    ) -> tuple[ScheduleSpec, datetime | None]:
+        raise NotImplementedError('schedule validation is unavailable')
+
     @abstractmethod
     async def for_conversation(self, scope: RunScope) -> list[Schedule]: ...
 

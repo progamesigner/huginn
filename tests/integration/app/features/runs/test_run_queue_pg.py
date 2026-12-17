@@ -12,7 +12,7 @@ import httpx2
 import pytest
 from fastapi import FastAPI
 from pydantic import HttpUrl, JsonValue, SecretStr
-from sqlalchemy import func, update
+from sqlalchemy import func, select, update
 
 from app.contracts.channels import (
     ActionButton,
@@ -45,6 +45,10 @@ from app.features.auth.config import (
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.channels.telegram.notifier import TelegramCapabilities
 from app.features.conversations.contracts import ConversationAnchorServiceContract
+from app.features.conversations.events import EventDraft
+from app.features.conversations.repositories.events import EventRepository
+from app.features.conversations.repositories.sessions import EventSessionRepository
+from app.features.conversations.sources.sqlalchemy import EventRecord
 from app.features.identities.sources.sqlalchemy import UserRecord
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.entities import ResponseInput
@@ -68,7 +72,7 @@ from app.features.runs.exceptions import (
 )
 from app.features.runs.schedules import ScheduleService, next_run
 from app.features.runs.services import _summary
-from app.features.runs.sources.sqlalchemy import AgentRunAttemptRecord
+from app.features.runs.sources.sqlalchemy import AgentRunAttemptRecord, AgentRunRecord
 from app.features.tools.config import TOOLS, ToolConfigList
 from app.features.tools.fetch.tool import FetchToolConfig
 from app.features.tools.interactions.tool import (
@@ -86,7 +90,7 @@ from app.features.tools.sources import ConfiguredToolSource
 from app.features.triggers.callbacks import CallbackToolConfig
 from bin.server import build
 from lib.database import DatabaseContract, DatabaseManager
-from lib.guid import GUIDContract
+from lib.guid import GUIDContract, GUIDManager
 from lib.mcp import MCPClientContract, MCPToolInfo
 from lib.observability import Logger
 from lib.redis import RedisContract
@@ -94,10 +98,10 @@ from lib.router import RouterContract
 from lib.temporal import ClockContract, Timer
 from tests.helpers.blobs import MemoryBlobs
 from tests.helpers.clock import FakeClock
+from tests.helpers.http_api import api_key, make_config
 from tests.helpers.listening import listening
 from tests.helpers.logging import make_logger
 from tests.helpers.redis import FakeClient, make_redis
-from tests.unit.app.features.messages.test_native_chat import api_key, make_config
 
 pytestmark = pytest.mark.integration
 
@@ -113,7 +117,8 @@ _CHAT = {'Authorization': 'Bearer chat-key'}
 class Notes(ChannelNotifierContract):
     sent: list[tuple[str, str, str]]
 
-    def __init__(self) -> None:
+    def __init__(self, database: DatabaseContract | None = None) -> None:
+        self.database = database
         self.sent = []
         self.options = list[MessageOptions | None]()
         self.reactions = list[tuple[str, str, str, str]]()
@@ -128,11 +133,24 @@ class Notes(ChannelNotifierContract):
         chat: str,
         text: str,
         options: MessageOptions | None = None,
+        *,
+        event_id: UUID | None = None,
     ) -> SentMessage | None:
         self.sent.append((channel, chat, text))
         self.options.append(options)
+        external = f'msg:{len(self.sent)}'
+        if self.database is not None and event_id is not None:
+            from app.features.conversations.repositories.delivery import (
+                DeliveryRepository,
+            )
+
+            async with self.database.transaction() as session:
+                await DeliveryRepository(session, GUIDManager()).record_receipt(
+                    event_id,
+                    external,
+                )
         self.posted.set()
-        return SentMessage(external_id=f'msg:{len(self.sent)}')
+        return SentMessage(external_id=external)
 
     @override
     async def react(
@@ -162,11 +180,20 @@ class Notes(ChannelNotifierContract):
         message_id: str,
         text: str,
         options: MessageOptions,
+        *,
+        event_id: UUID | None = None,
     ) -> None:
         raise NotImplementedError
 
     @override
-    async def delete(self, channel: str, chat: str, message_id: str) -> None:
+    async def delete(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        *,
+        event_id: UUID | None = None,
+    ) -> None:
         raise NotImplementedError
 
     @override
@@ -176,6 +203,8 @@ class Notes(ChannelNotifierContract):
         chat: str,
         message_id: str,
         actions: tuple[ActionButton, ...],
+        *,
+        event_id: UUID | None = None,
     ) -> None:
         self.edits.append((channel, chat, message_id, actions))
 
@@ -282,28 +311,25 @@ def _key(token: str, runs: ApiKeyRunsConfig | None) -> ApiKeyConfig:
 
 def _config() -> HuginnConfig:
     config = make_config(api_key(agent='scout'))
-    runner = RunnerConfig(token=SecretStr('runner-key'), executors=_EXECUTORS)
+    runner = RunnerConfig(token=SecretStr('runner-key'))
     laptop = RunnerConfig(
         token=SecretStr('laptop-key'),
-        executors=('dev-codex', _EXECUTORS[47]),
     )
-    shared = runner.model_copy(update={'executors': (*_EXECUTORS, 'dev-codex')})
     keys = {
         'web': _key(
             'web-key',
             ApiKeyRunsConfig(executors=(*_EXECUTORS[6:9], *_EXECUTORS[20:])),
         ),
-        'ops': _key('ops-key', ApiKeyRunsConfig()),
+        'ops': _key('ops-key', ApiKeyRunsConfig(executors=())),
         'chat': _key('chat-key', None),
     }
     memory = MCPRef(
-        server='memory',
         allow=('recall_memory_notes',),
         inject={'agent': 'default'},
         bind={'user': 'handle'},
     )
     agents = config.section(AGENTS).root
-    scout = agents['scout'].model_copy(update={'mcp': (memory,)})
+    scout = agents['scout'].model_copy(update={'mcp': {'memory': memory}})
     crew = scout.model_copy(
         update={
             'tools': (
@@ -343,7 +369,7 @@ def _config() -> HuginnConfig:
                     ),
                 },
             ),
-            RUNNERS.key: RunnerConfigList({'workstation': shared, 'laptop': laptop}),
+            RUNNERS.key: RunnerConfigList({'workstation': runner, 'laptop': laptop}),
             API_KEYS.key: ApiKeyConfigList(keys),
         },
     )
@@ -358,7 +384,7 @@ async def _harness(
     clock: ClockContract | None = None,
 ) -> AsyncGenerator[Harness]:
     database = DatabaseManager({None: database_url})
-    notes = Notes()
+    notes = Notes(database)
     blobs = MemoryBlobs()
     application = build()
     with (
@@ -408,7 +434,7 @@ def _notify(token: str, text: str) -> tuple[dict[str, str], dict[str, object]]:
 
 
 def _ids(response: httpx2.Response) -> list[str]:
-    return [item['id'] for item in response.json()['runs']]
+    return [item['id'] for item in response.json()['data']]
 
 
 @pytest.mark.usefixtures('_migrated')
@@ -449,7 +475,7 @@ async def test_an_attempt_is_claimed_renewed_lost_and_fenced(database_url: str) 
             json=call,
         )
         assert told.json()['result']['isError'] is False
-        assert h.notes.sent == [('doraemon', '42', 'hello from the run')]
+        assert h.notes.sent == [('doraemon', '42', '[System] hello from the run')]
         assert refused.status_code == 401
 
         await h.overdue(run.id, lease_until=func.now() - timedelta(seconds=1))
@@ -530,11 +556,11 @@ async def test_every_way_a_run_ends_tells_its_chat(database_url: str) -> None:
         )
         assert await h.state(quiet.id) == ('succeeded', None, True)
         assert [text for *_, text in h.notes.sent] == [
-            'Run lost failed: lease expired with no attempts left',
-            'Run slow failed: attempt 1 ran past its 1800s timeout',
-            'Run broken failed: no PROMPT.md',
-            'Run stale failed: no runner claimed it before it expired',
-            'Run loud finished:\n\nwrote the digest',
+            '[System] Run lost failed.',
+            '[System] Run slow failed.',
+            '[System] Run broken failed.',
+            '[System] Run stale failed.',
+            '[System] Run loud finished:\n\nwrote the digest',
         ]
 
 
@@ -860,17 +886,33 @@ async def test_a_delegated_turn_runs_as_a_run_and_resumes_its_session(
         assert (run['kind'], run['notify'], run['max_attempts']) == ('turn', 'none', 1)
         assert run['payload'] == {
             'prompt': 'hello',
+            'input': 'hello',
+            'history': '',
+            'first_seq': None,
+            'summary_seq': None,
             'instructions': 'be brief',
             'session': None,
             'sessions': {executor: None},
         }
         assert run['origin_scope'] == origin.model_dump(mode='json')
-        assert await first == DelegatedTurn(text='hi', executor=executor)
+        assert await first == DelegatedTurn(
+            text='hi',
+            executor=executor,
+            run_id=UUID(run['id']),
+            attempt=1,
+            external_session_id='s1',
+        )
 
         resumed = asyncio.create_task(turn(resume=True))
         run = await answer({'text': 'again', 'session': 's2'})
         assert run['payload']['session'] == 's1'
-        assert await resumed == DelegatedTurn(text='again', executor=executor)
+        assert await resumed == DelegatedTurn(
+            text='again',
+            executor=executor,
+            run_id=UUID(run['id']),
+            attempt=1,
+            external_session_id='s2',
+        )
 
         fresh = asyncio.create_task(turn(resume=False))
         run = await answer({'text': 'new', 'session': 's3'})
@@ -910,11 +952,11 @@ async def test_a_delegated_turn_runs_as_a_run_and_resumes_its_session(
         page = await h.service.list(ADMIN, kind='turn', limit=1)
         assert page.runs[0].status == 'cancelled'
 
-        # NOTE: a turn cut off mid-run still reports its session; the next turn resumes it
+        # NOTE: failed and cancelled reports preserve the last successful session
         expired.clear()
         cut = asyncio.create_task(turn(resume=True))
         claimed = (await h.claim(executor, wait=5)).json()
-        assert claimed['run']['payload']['session'] == 's4'
+        assert claimed['run']['payload']['session'] == 's3'
         expired.set()
         assert await cut == DelegatedTurn(text='', ending='timeout', executor=executor)
         monkeypatch.setattr(h.service, 'get', get)
@@ -927,7 +969,7 @@ async def test_a_delegated_turn_runs_as_a_run_and_resumes_its_session(
         )
         after = asyncio.create_task(turn(resume=True))
         run = await answer({'text': 'back', 'session': 's5'})
-        assert run['payload']['session'] == 's5'
+        assert run['payload']['session'] == 's3'
         await after
 
 
@@ -965,23 +1007,23 @@ async def test_a_delegated_turn_nobody_claims_fails_after_the_claim_window(
 
 
 @pytest.mark.usefixtures('_migrated')
-async def test_any_runner_that_lists_an_executor_may_claim_its_runs(
+async def test_only_the_runner_named_by_the_executor_prefix_may_claim(
     database_url: str,
 ) -> None:
     async with _harness(database_url) as h:
-        first = await h.create('dev-codex', 'opaque')
-        second = await h.create('dev-codex', 'opaque')
+        executor = 'workstation/codex/main'
+        first = await h.create(executor, 'owned')
+        second = await h.create(executor, 'owned')
         laptop = await h.client.post(
             '/v1/attempts',
             headers={'Authorization': 'Bearer laptop-key'},
-            json={'executors': ['dev-codex']},
+            json={'executors': [executor]},
         )
-        workstation = await h.claim('dev-codex')
-        claimed = {laptop.json()['run']['id'], workstation.json()['run']['id']}
+        assert laptop.status_code == 403
+        claimed = {(await h.claim(executor)).json()['run']['id'] for _ in range(2)}
         assert claimed == {str(first.id), str(second.id)}
-
         with pytest.raises(InvalidRunError, match='no configured runner'):
-            await h.create('nobody-serves-this')
+            await h.create('nobody/codex/main')
 
 
 def _validate_runners(**runners: RunnerConfig) -> None:
@@ -990,37 +1032,23 @@ def _validate_runners(**runners: RunnerConfig) -> None:
     RUNNERS.validate(config)
 
 
-def _runner_config(token: str, *executors: str) -> RunnerConfig:
-    return RunnerConfig(token=SecretStr(token), executors=executors)
+def _runner_config(token: str) -> RunnerConfig:
+    return RunnerConfig(token=SecretStr(token))
 
 
-def test_executor_names_are_opaque_to_huginn() -> None:
-    _validate_runners(
-        skirnir=_runner_config('a', 'dev-codex', 'raccoon/claude/main', 'x.y'),
-    )
+def test_runner_needs_only_a_token() -> None:
+    _validate_runners(skirnir=_runner_config('a'))
 
 
-def test_two_runners_may_serve_the_same_executor() -> None:
-    _validate_runners(
-        skirnir=_runner_config('a', 'dev-codex'),
-        laptop=_runner_config('b', 'dev-codex'),
-    )
-
-
-@pytest.mark.parametrize('executor', ['', ' dev', 'dev codex'])
-def test_an_executor_needs_a_name_without_spaces(executor: str) -> None:
-    with pytest.raises(
-        InvalidRunnerConfigError,
-        match=r'runners\.skirnir\.executors\[0\]',
-    ):
-        _validate_runners(skirnir=_runner_config('a', executor))
+def test_distinct_runners_can_be_configured_without_executor_declarations() -> None:
+    _validate_runners(skirnir=_runner_config('a'), laptop=_runner_config('b'))
 
 
 def test_runner_tokens_must_differ() -> None:
     with pytest.raises(InvalidRunnerConfigError, match='duplicates'):
         _validate_runners(
-            skirnir=_runner_config('a', 'one'),
-            laptop=_runner_config('a', 'two'),
+            skirnir=_runner_config('a'),
+            laptop=_runner_config('a'),
         )
 
 
@@ -1181,7 +1209,15 @@ async def test_schedules_dispatch_runner_runs_native_turns_and_skip_missed(
 
         queued = await runs.list(ADMIN, kind='scheduled-dream')
         assert len(queued.runs) == 1
-        assert queued.runs[0].origin_scope == created_run.origin_scope
+        assert created_run.origin_scope is not None
+        assert queued.runs[0].origin_scope == created_run.origin_scope.model_copy(
+            update={
+                'conversation_id': None,
+                'run_id': None,
+                'interaction_id': None,
+                'trigger_schedule_id': created_run.id,
+            },
+        )
         assert queued.runs[0].notify == 'finish'
         assert queued.runs[0].workspace_key == f'run:{queued.runs[0].id}'
 
@@ -1307,6 +1343,36 @@ def _inline_buttons(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+async def _push_during_wait(h: Harness, run: Run) -> None:
+    assert run.conversation_id is not None
+    async with h.database.transaction() as session:
+        await EventRepository(session, GUIDManager(), FakeClock()).append(
+            run.conversation_id,
+            [
+                EventDraft(
+                    author='service',
+                    api_key='inventory',
+                    body={'text': 'late inventory update'},
+                ),
+            ],
+        )
+
+
+async def _assert_answer_watermark(h: Harness, run: Run, interaction: UUID) -> None:
+    async with h.database.session() as session:
+        row = await session.get(AgentRunRecord, run.id)
+        answer = await session.scalar(
+            select(EventRecord).where(
+                EventRecord.conversation_id == run.conversation_id,
+                EventRecord.interaction_id == interaction,
+                EventRecord.kind == 'answer',
+            ),
+        )
+        assert row is not None
+        assert answer is not None
+        assert row.input_through_seq == answer.seq
+
+
 @pytest.mark.usefixtures('_migrated', '_inline_buttons')
 @pytest.mark.parametrize(('decision', 'label'), [(0, 'Approve'), (1, 'Reject')])
 async def test_a_worker_proposal_waits_and_resumes_on_its_original_executor(
@@ -1373,6 +1439,7 @@ async def test_a_worker_proposal_waits_and_resumes_on_its_original_executor(
         assert (await h.renew(attempt, token)).status_code == 409
         assert (await h.claim(executor)).status_code == 204
 
+        await _push_during_wait(h, run)
         resolved = await h.interactions.resolve(
             interaction,
             account,
@@ -1396,6 +1463,9 @@ async def test_a_worker_proposal_waits_and_resumes_on_its_original_executor(
         assert continuation['sessions'][executor] == 'resume-42'
         assert continuation['interaction_id'] == str(interaction)
         assert label in continuation['prompt']
+        assert 'late inventory update' in continuation['prompt']
+        assert 'Prepare the report' not in continuation['prompt']
+        await _assert_answer_watermark(h, run, interaction)
         if decision == 1:
             assert 'do not execute' in continuation['prompt'].lower()
             assert 'approval_token' not in continuation
@@ -1446,6 +1516,7 @@ async def test_a_background_question_resumes_after_a_text_answer(
     async with _harness(database_url, Memory()) as h:
         origin, account = await _crew_origin(h)
         run, claimed, interaction = await _ask_background_run(h, executor, origin)
+        await _push_during_wait(h, run)
 
         async def answer() -> None:
             sent = await h.interactions.get(interaction)
@@ -1482,6 +1553,22 @@ async def test_a_background_question_resumes_after_a_text_answer(
 
         await h.service.sweep()
         await h.service.sweep()
+        assert run.conversation_id is not None
+        async with h.database.transaction() as session:
+            answer_seq = await session.scalar(
+                select(EventRecord.seq).where(
+                    EventRecord.interaction_id == interaction,
+                    EventRecord.kind == 'answer',
+                ),
+            )
+            assert answer_seq is not None
+            await EventSessionRepository(session, GUIDManager()).write(
+                run.conversation_id,
+                run.agent,
+                executor,
+                'another-session',
+                answer_seq,
+            )
         response = await h.claim(executor)
         assert response.status_code == 201
         resumed = response.json()
@@ -1491,6 +1578,9 @@ async def test_a_background_question_resumes_after_a_text_answer(
         assert continuation['session'] == 'draft-42'
         assert continuation['interaction_id'] == str(interaction)
         assert 'December inventory' in continuation['prompt']
+        assert 'late inventory update' in continuation['prompt']
+        assert 'Prepare the report' not in continuation['prompt']
+        await _assert_answer_watermark(h, run, interaction)
         done = await h.report(
             resumed['attempt']['id'],
             resumed['token'],
@@ -1521,6 +1611,7 @@ async def test_a_waiting_run_stops_when_cancelled_or_the_question_expires(
     async with _harness(database_url, Memory(), clock=clock) as h:
         origin, _ = await _crew_origin(h)
         run, claimed, interaction = await _ask_background_run(h, executor, origin)
+        await _push_during_wait(h, run)
         await h.report(
             claimed['attempt']['id'],
             claimed['token'],
@@ -1550,6 +1641,7 @@ async def test_a_worker_cannot_wait_without_reporting_a_session(
     async with _harness(database_url, Memory()) as h:
         origin, _ = await _crew_origin(h)
         run, claimed, interaction = await _ask_background_run(h, executor, origin)
+        await _push_during_wait(h, run)
         await h.report(
             claimed['attempt']['id'],
             claimed['token'],
@@ -1606,7 +1698,38 @@ async def test_a_wait_releases_the_workspace_but_keeps_its_session_private(
             headers={'Authorization': 'Bearer laptop-key'},
             json={'executors': [executor]},
         )
-        assert other_runner.status_code == 204
+        assert other_runner.status_code == 403
         resumed = (await h.claim(executor)).json()
         assert resumed['run']['id'] == str(run.id)
         assert resumed['run']['payload']['session'] == 'private-session'
+
+
+async def test_http_executor_model_survives_storage_claim_and_detail(
+    database_url: str,
+) -> None:
+    from sqlalchemy import select
+
+    from app.features.runs.sources.sqlalchemy import AgentRunExecutorRecord
+
+    executor = _EXECUTORS[48]
+    async with _harness(database_url) as h:
+        request = {
+            'kind': 'work',
+            'executors': [{'executor': executor, 'model': 'opus'}],
+        }
+        response = await h.client.post('/v1/runs', headers=_WEB, json=request)
+        assert response.status_code == 201
+        run_id = response.json()['id']
+        async with h.database.session() as session:
+            record = await session.scalar(
+                select(AgentRunExecutorRecord).where(
+                    AgentRunExecutorRecord.agent_run_id == UUID(run_id),
+                ),
+            )
+            assert record is not None
+            assert record.model == 'opus'
+        claimed = (await h.claim(executor)).json()
+        assert claimed['run']['id'] == run_id
+        assert claimed['attempt']['model'] == 'opus'
+        detail = (await h.client.get(f'/v1/runs/{run_id}', headers=_WEB)).json()
+        assert detail['attempts'][0]['model'] == 'opus'

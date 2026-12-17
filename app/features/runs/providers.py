@@ -7,6 +7,7 @@ from app.contracts.messages import PushRetentionContract
 from app.contracts.runs import (
     LocalRunsContract,
     RunControlContract,
+    RunDeliveryContract,
     RunStreamContract,
     ScheduledTurnContract,
     TurnDelegateContract,
@@ -24,8 +25,13 @@ from app.core.providers.temporal import ClockProvider
 from app.features.blobs.config import BLOBS
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.blobs.providers import BlobProvider
-from app.features.conversations.contracts import ConversationAnchorServiceContract
+from app.features.channels.providers import ChannelProvider
+from app.features.conversations.contracts import (
+    ConversationAnchorServiceContract,
+    ConversationServiceContract,
+)
 from app.features.conversations.providers import ConversationProvider
+from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.providers import IdentityProvider
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.providers import InteractionProvider
@@ -41,8 +47,11 @@ from lib.temporal import ClockContract
 from .chats import ChatRuns
 from .contracts import RunServiceContract, ScheduleServiceContract
 from .cooldowns import ExecutorCooldowns
+from .delivery import RunDelivery
 from .events import EventSequence
 from .locals import LocalRuns
+from .repositories import RunRepository
+from .schedule_http import ScheduleHTTP
 from .schedules import ScheduleService
 from .services import RunService, Signals
 from .supervisor import RunSupervisor
@@ -95,6 +104,7 @@ def _schedules(container: ContainerContract) -> ScheduleService:
         container.resolve(GUIDContract),
         container.resolve(ClockContract),
         container.resolve(HuginnConfig),
+        compaction=lambda: container.resolve(ConversationServiceContract),
         turns=lambda: (
             container.resolve(ScheduledTurnContract)
             if container.bound(ScheduledTurnContract)
@@ -135,6 +145,7 @@ def _supervisor(container: ContainerContract) -> RunSupervisor:
 
 class RunProvider(ProviderContract):
     dependencies = (
+        ChannelProvider,
         InteractionProvider,
         BlobProvider,
         ConversationProvider,
@@ -149,9 +160,22 @@ class RunProvider(ProviderContract):
 
     @override
     def __call__(self, container: ContainerContract) -> None:
+        container.bind(RunDeliveryContract, constructor=RunDelivery, shared=True)
         container.bind(Signals, constructor=Signals, shared=True)
         container.bind(RunServiceContract, factory=_service, shared=True)
         container.bind(ScheduleServiceContract, factory=_schedules, shared=True)
+        container.bind(
+            ScheduleHTTP,
+            factory=lambda c: ScheduleHTTP(
+                c.resolve(DatabaseContract),
+                c.resolve(GUIDContract),
+                c.resolve(ClockContract),
+                c.resolve(HuginnConfig),
+                c.resolve(ScheduleServiceContract),
+                c.resolve(IdentityResolutionServiceContract),
+            ),
+            shared=True,
+        )
         container.bind(RunSupervisor, factory=_supervisor, shared=True, eager=True)
         container.bind(
             TurnDelegateContract,
@@ -212,6 +236,7 @@ class RunEndpointProvider(ProviderContract):
     @override
     def __call__(self, container: ContainerContract) -> None:
         from .endpoints import router
+        from .schedule_endpoints import router as schedule_router
 
         worker = Router()
         worker.routes.append(
@@ -224,6 +249,7 @@ class RunEndpointProvider(ProviderContract):
         )
         routers = container.resolve(RouterContract)
         routers.include(router)
+        routers.include(schedule_router)
         routers.include(worker)
 
 
@@ -235,3 +261,6 @@ class RunCommandProvider(ProviderContract):
         from .commands import cli
 
         container.resolve(CommandContract).mount('runs', cli)
+
+
+__all__ = ('RunEndpointProvider', 'RunProvider', 'RunRepository')

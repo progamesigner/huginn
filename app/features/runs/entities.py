@@ -5,7 +5,8 @@ from uuid import UUID
 
 from pydantic import Field, JsonValue
 
-from app.contracts.runs import RunOrigin
+from app.contracts.runs import ExecutorSelection, ExecutorTarget, RunOrigin
+from app.core.executors import ExecutorChoices, executor_selection
 from app.core.schema import AppEntity, AppValue
 from app.features.blobs.entities import BlobKind
 
@@ -75,10 +76,14 @@ class Artifact(AppEntity):
 
 
 class Run(AppEntity):
+    schedule_id: Annotated[UUID | None, Field(exclude=True)] = None
+    agent: Annotated[str, Field(exclude=True)] = 'unknown'
+    chat_id: Annotated[UUID | None, Field(exclude=True)] = None
+    conversation_id: Annotated[UUID | None, Field(exclude=True)] = None
     id: Annotated[UUID, Field()]
     kind: Annotated[str, Field()]
     runtime: Annotated[RunRuntime, Field()] = 'runner'
-    executors: Annotated[tuple[str, ...], Field()]
+    executors: Annotated[tuple[str | ExecutorSelection, ...], Field()]
     payload: Annotated[JsonValue, Field()]
     priority: Annotated[int, Field()] = 0
     timeout_s: Annotated[int, Field()]
@@ -113,6 +118,7 @@ class Attempt(AppEntity):
     number: Annotated[int, Field()]
     runner: Annotated[str, Field()]
     executor: Annotated[str, Field()]
+    model: Annotated[str | None, Field()] = None
     status: Annotated[AttemptStatus, Field()]
     lease_until: Annotated[datetime, Field()]
     deadline: Annotated[datetime, Field()]
@@ -185,23 +191,44 @@ class Outcome(AppEntity):
 
 class RunScope(AppValue):
     creator: Annotated[str, Field()]
-    # NOTE: None means any executor (the CLI); empty means read and cancel only
+    # None permits every configured runner; an empty set permits reads and cancellation only.
     executors: Annotated[frozenset[str] | None, Field()]
+    executor_models: Annotated[dict[str, str | None], Field()] = Field(
+        default_factory=dict,
+    )
     channel: Annotated[str | None, Field()] = None
     channel_prefix: Annotated[str | None, Field()] = None
     chat: Annotated[str | None, Field()] = None
 
+    agents: frozenset[str] | None = None
+    bound_channel: str | None = None
+    bound_chat: str | None = None
+
+    def select(self, value: ExecutorTarget) -> ExecutorTarget:
+        target = executor_selection(value)
+        model = target.model or self.executor_models.get(target.executor)
+        return (
+            target.executor
+            if model is None
+            else ExecutorSelection(executor=target.executor, model=model)
+        )
+
     @property
     def unrestricted(self) -> bool:
-        return self.channel is None and self.channel_prefix is None
+        return (
+            self.channel is None
+            and self.channel_prefix is None
+            and self.bound_channel is None
+        )
 
 
 ADMIN = RunScope(creator='cli', executors=None)
 
 
 class RunSpec(AppValue):
+    schedule_id: Annotated[UUID | None, Field(exclude=True)] = None
     kind: Annotated[str, Field()]
-    executors: Annotated[tuple[str, ...], Field()]
+    executors: Annotated[ExecutorChoices, Field()]
     payload: Annotated[JsonValue, Field()]
     timeout_s: Annotated[int, Field()] = 1800
     claim_timeout_s: Annotated[int, Field()] = 45
@@ -226,7 +253,7 @@ class ScheduleSpec(AppValue):
     prompt: Annotated[str, Field()]
     kind: Annotated[str, Field()] = 'turn'
     # NOTE: None schedules a native agent turn; an executor name schedules a runner run
-    executor: Annotated[str | None, Field()] = None
+    executor: Annotated[ExecutorTarget | None, Field()] = None
     origin_scope: Annotated[RunOrigin | None, Field()] = None
     timeout_s: Annotated[int, Field()] = 1800
     max_attempts: Annotated[int, Field()] = 2
@@ -240,7 +267,7 @@ class Schedule(AppEntity):
     rrule: Annotated[str, Field()]
     timezone: Annotated[str, Field()]
     next_run: Annotated[datetime, Field()]
-    executor: Annotated[str | None, Field()] = None
+    executor: Annotated[ExecutorTarget | None, Field()] = None
     kind: Annotated[str, Field()]
     prompt: Annotated[str, Field()]
     origin_scope: Annotated[RunOrigin | None, Field()] = None

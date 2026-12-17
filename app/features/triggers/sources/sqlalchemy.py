@@ -26,8 +26,8 @@ class TriggerWebhookRecord(TimestampRecordMixin, AppRecord):
     __tablename__ = 'trigger_webhook'
     __table_args__ = (
         ForeignKeyConstraint(
-            ['conversation_id'],
-            ['conversation.id'],
+            ['chat_id'],
+            ['chat.id'],
             ondelete='CASCADE',
         ),
         ForeignKeyConstraint(
@@ -45,10 +45,10 @@ class TriggerWebhookRecord(TimestampRecordMixin, AppRecord):
             name='status_known',
         ),
         CheckConstraint('rate_limit_per_min > 0', name='rate_limit_positive'),
-        Index('ix_trigger_webhook_conversation_id', 'conversation_id'),
+        Index('ix_trigger_webhook_chat_id', 'chat_id'),
     )
 
-    conversation_id: Mapped[UUID]
+    chat_id: Mapped[UUID]
     account_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     agent: Mapped[str]
     name: Mapped[str]
@@ -62,8 +62,8 @@ class TriggerCallbackRecord(AppRecord):
     __tablename__ = 'trigger_callback'
     __table_args__ = (
         ForeignKeyConstraint(
-            ['conversation_id'],
-            ['conversation.id'],
+            ['chat_id'],
+            ['chat.id'],
             ondelete='CASCADE',
         ),
         ForeignKeyConstraint(
@@ -81,7 +81,7 @@ class TriggerCallbackRecord(AppRecord):
             'max_uses > 0 AND use_count >= 0 AND use_count <= max_uses',
             name='use_count_bounds',
         ),
-        Index('ix_trigger_callback_conversation_id', 'conversation_id'),
+        Index('ix_trigger_callback_chat_id', 'chat_id'),
         Index(
             'ix_trigger_callback_expires_at',
             'expires_at',
@@ -89,7 +89,7 @@ class TriggerCallbackRecord(AppRecord):
         ),
     )
 
-    conversation_id: Mapped[UUID]
+    chat_id: Mapped[UUID]
     account_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     parent_run_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     agent: Mapped[str]

@@ -121,7 +121,7 @@ async def test_steers_reach_the_runner_in_order_until_it_acks_them(
     async with _harness(database_url) as h:
         spec = {'kind': 'dev', 'executors': [executor], 'conversation': 'c2'}
         run = (await h.client.post('/v1/runs', headers=_ALICE, json=spec)).json()
-        steer = f'/v1/runs/{run["id"]}/steer'
+        steer = f'/v1/runs/{run["id"]}/steers'
         early = await h.client.post(steer, headers=_ALICE, json={'text': 'use pg 18'})
         assert early.status_code == 201
 
@@ -458,17 +458,24 @@ async def test_a_run_stream_carries_on_across_attempts_and_ends_with_the_run(
         assert await stream.append(run['id'], owner, [late]) == 1
         await stream.keep(run['id'], owner)
 
-        path = f'/v1/chat/turns/run-{run["id"]}/events'
-        events = _frames((await h.client.get(path, headers=_ALICE)).text)
+        path = f'/v1/runs/{run["id"]}/events'
+        events = _frames(
+            (
+                await h.client.get(
+                    path,
+                    headers={**_ALICE, 'Accept': 'text/event-stream'},
+                )
+            ).text,
+        )
         assert [(id, name) for id, name, _ in events] == [
             (1, 'attempt'),
             (2, 'retry'),
             (3, 'attempt'),
             (4, 'error'),
         ]
-        # NOTE: a run is cancelled as a run; the chat turn route would only seal its stream
+        # Failed runs retain their terminal state when cancellation is requested.
         refused = await h.client.put(f'{path[:-7]}/cancellation', headers=_ALICE)
-        assert refused.status_code == 400
+        assert refused.status_code == 409
 
 
 @pytest.mark.usefixtures('_migrated')
@@ -486,8 +493,15 @@ async def test_a_run_cancelled_before_any_runner_took_it_ends_its_stream(
         )
         assert cancelled.status_code == 200
 
-        path = f'/v1/chat/turns/run-{run["id"]}/events'
-        events = _frames((await h.client.get(path, headers=_ALICE)).text)
+        path = f'/v1/runs/{run["id"]}/events'
+        events = _frames(
+            (
+                await h.client.get(
+                    path,
+                    headers={**_ALICE, 'Accept': 'text/event-stream'},
+                )
+            ).text,
+        )
         assert [name for _, name, _ in events] == ['cancelled']
 
 
@@ -700,7 +714,11 @@ def _frames(body: str) -> list[tuple[int, str, dict[str, Any]]]:
         )
         if 'event' in fields:
             frames.append(
-                (int(fields['id']), fields['event'], json.loads(fields['data'])),
+                (
+                    int(fields['id'].rsplit(':', 1)[-1]),
+                    fields['event'],
+                    json.loads(fields['data']),
+                ),
             )
     return frames
 
@@ -758,7 +776,7 @@ async def test_a_run_streams_its_events_to_the_chat_that_queued_it(
         assert (sent.json(), again.json()) == ({'accepted': 2}, {'accepted': 3})
         assert (forged.status_code, unknown.status_code) == (404, 422)
 
-        stream = f'/v1/chat/turns/run-{run["id"]}/events'
+        stream = f'/v1/runs/{run["id"]}/events'
         bob = {**_WEB, 'X-Huginn-User': 'bob'}
         assert (await h.client.get(stream, headers=bob)).status_code == 404
 
@@ -770,7 +788,11 @@ async def test_a_run_streams_its_events_to_the_chat_that_queued_it(
         )
         assert late.status_code == 409
 
-        whole = _frames((await h.client.get(stream, headers=_ALICE)).text)
+        whole_response = await h.client.get(
+            stream,
+            headers={**_ALICE, 'Accept': 'text/event-stream'},
+        )
+        whole = _frames(whole_response.text)
         assert [(name, data.get('text')) for _, name, data in whole] == [
             ('attempt', None),
             ('progress', 'cloning'),
@@ -781,11 +803,24 @@ async def test_a_run_streams_its_events_to_the_chat_that_queued_it(
         assert whole[0][2] == {
             'number': 1,
             'executor': executor,
+            'model': None,
             'runner': 'workstation',
         }
         assert {data['executor'] for _, name, data in whole[1:4]} == {executor}
 
-        rest = await h.client.get(stream, headers={**_ALICE, 'Last-Event-ID': '3'})
+        epoch = next(
+            line[4:].split(':')[0]
+            for line in whole_response.text.splitlines()
+            if line.startswith('id: ')
+        )
+        rest = await h.client.get(
+            stream,
+            headers={
+                **_ALICE,
+                'Accept': 'text/event-stream',
+                'Last-Event-ID': f'{epoch}:3',
+            },
+        )
         assert [frame[:2] for frame in _frames(rest.text)] == [
             (4, 'delta'),
             (5, 'done'),
@@ -828,8 +863,8 @@ async def test_events_the_stream_could_not_keep_are_left_for_a_resend(
         whole = _frames(
             (
                 await h.client.get(
-                    f'/v1/chat/turns/run-{run["id"]}/events',
-                    headers=_ALICE,
+                    f'/v1/runs/{run["id"]}/events',
+                    headers={**_ALICE, 'Accept': 'text/event-stream'},
                 )
             ).text,
         )
@@ -880,8 +915,8 @@ async def test_events_a_lapsed_stream_dropped_are_left_for_a_resend(
         whole = _frames(
             (
                 await h.client.get(
-                    f'/v1/chat/turns/run-{run["id"]}/events',
-                    headers=_ALICE,
+                    f'/v1/runs/{run["id"]}/events',
+                    headers={**_ALICE, 'Accept': 'text/event-stream'},
                 )
             ).text,
         )
@@ -940,8 +975,8 @@ async def test_a_batch_cut_short_is_accepted_up_to_what_was_kept(
         whole = _frames(
             (
                 await h.client.get(
-                    f'/v1/chat/turns/run-{run["id"]}/events',
-                    headers=_ALICE,
+                    f'/v1/runs/{run["id"]}/events',
+                    headers={**_ALICE, 'Accept': 'text/event-stream'},
                 )
             ).text,
         )
@@ -1035,8 +1070,8 @@ async def test_a_run_reads_its_inputs_and_hands_back_artifacts(
         events = _frames(
             (
                 await h.client.get(
-                    f'/v1/chat/turns/run-{run["id"]}/events',
-                    headers=_ALICE,
+                    f'/v1/runs/{run["id"]}/events',
+                    headers={**_ALICE, 'Accept': 'text/event-stream'},
                 )
             ).text,
         )
@@ -1062,11 +1097,78 @@ async def test_a_background_run_hands_the_chat_the_files_it_made(
             content=b'# digest',
         )
         assert made.status_code == 201
-        await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
+        from sqlalchemy.dialects.postgresql import insert
 
-        [(channel, chat, artifact)] = h.notes.files
-        assert (channel, chat, artifact.name) == ('doraemon', '92', 'digest.md')
-        assert artifact.data == b'# digest'
+        from app.features.blobs.sources.sqlalchemy import BlobRecord
+        from app.features.conversations.delivery import Delivery
+        from app.features.conversations.sources.sqlalchemy import (
+            EventBlobRecord,
+            EventMessageRecord,
+            EventRecord,
+        )
+
+        blob = h.blobs.blobs[UUID(made.json()['blob'])]
+        async with h.database.transaction() as session:
+            await session.execute(
+                insert(BlobRecord)
+                .values(
+                    id=blob.id,
+                    sha256=blob.sha256,
+                    mime=blob.mime,
+                    size_bytes=blob.size,
+                    kind=blob.kind,
+                    data=blob.data,
+                )
+                .on_conflict_do_nothing(),
+            )
+            stored = await session.scalar(
+                select(BlobRecord).where(BlobRecord.sha256 == blob.sha256),
+            )
+            assert stored is not None
+            if stored.id != blob.id:
+                copied = blob.model_copy(update={'id': stored.id})
+                h.blobs.blobs[copied.id] = copied
+                for (identifier, owner), name in tuple(h.blobs.grants.items()):
+                    if identifier == blob.id:
+                        h.blobs.grants[copied.id, owner] = name
+                        del h.blobs.grants[identifier, owner]
+                blob = copied
+        h.database.session_info['outbox_delivery'] = lambda channel: (
+            channel == 'doraemon'
+        )
+        # Existing sessions copy info, so set the factory before recording the output.
+        for factory in h.database.session_makers.values():
+            factory.configure(info=h.database.session_info)
+        await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
+        async with h.database.session() as session:
+            event = await session.scalar(
+                select(EventRecord).where(
+                    EventRecord.agent_run_id == UUID(claimed['run']['id']),
+                    EventRecord.body['media_kind'].as_string() == 'document',
+                ),
+            )
+            assert event is not None
+            assert isinstance(event.body, dict)
+            assert event.body['name'] == 'digest.md'
+            assert (
+                await session.scalar(
+                    select(EventBlobRecord.blob_id).where(
+                        EventBlobRecord.event_id == event.id,
+                    ),
+                )
+                == blob.id
+            )
+            row = await session.scalar(
+                select(EventMessageRecord).where(
+                    EventMessageRecord.event_id == event.id,
+                ),
+            )
+            assert row is not None
+            plan = Delivery.model_validate(row).plan
+            assert plan.operation == 'artifact'
+            assert plan.payload['blob'] == str(blob.id)
+            assert row.external_chat_id == '92'
+        assert not h.notes.files
 
 
 @pytest.mark.usefixtures('_migrated')
@@ -1214,7 +1316,7 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
 
         # NOTE: the progress message is what a person replies to in order to steer
         channel, chat, text = h.notes.sent[-1]
-        progress = f'⏳ Still working on {executor}. Reply to steer.'
+        progress = f'[System] Still working on {executor}. Reply to steer.'
         assert (channel, chat, text) == ('doraemon', '88', progress)
         anchor = await h.anchors.lookup('doraemon', '88', f'msg:{len(h.notes.sent)}')
         assert anchor is not None
@@ -1635,3 +1737,116 @@ async def test_a_delegated_turn_that_times_out_as_its_run_succeeds_keeps_the_ans
             claim_timeout_s=45,
         )
         assert (turn.text, turn.ending) == ('just in time', 'complete')
+
+
+async def test_model_rate_limit_leaves_other_models_claimable(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    from app.contracts.runs import ExecutorSelection
+
+    executor = _EXECUTORS[49]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        await h.create(
+            executor,
+            executors=(ExecutorSelection(executor=executor, model='sonnet'),),
+        )
+        claimed = (await h.claim(executor)).json()
+        await live.fail(claimed, reason='rate_limited', scope='model', retry_after=600)
+        blocked = await h.create(
+            executor,
+            executors=(ExecutorSelection(executor=executor, model='sonnet'),),
+        )
+        alternate = await h.create(
+            executor,
+            executors=(ExecutorSelection(executor=executor, model='opus'),),
+        )
+        following = (await h.claim(executor)).json()
+        assert following['run']['id'] == str(alternate.id)
+        assert following['attempt']['model'] == 'opus'
+        assert following['run']['id'] != str(blocked.id)
+
+
+async def test_one_run_falls_back_between_models_on_the_same_executor(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    from app.contracts.runs import ExecutorSelection
+    from app.features.runs.repositories.repository import RunRepository
+
+    executor = _EXECUTORS[50]
+    opus = ExecutorSelection(executor=executor, model='opus')
+    sonnet = ExecutorSelection(executor=executor, model='sonnet')
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        run = await h.create(executor, executors=(opus, sonnet), max_attempts=4)
+        first = (await h.claim(executor)).json()
+        assert first['attempt']['model'] == 'opus'
+        await live.fail(first, reason='rate_limited', scope='model', retry_after=600)
+        second = (await h.claim(executor)).json()
+        assert second['run']['id'] == str(run.id)
+        assert second['attempt']['model'] == 'sonnet'
+        detail = await h.service.get(ADMIN, run.id)
+        assert [attempt.model for attempt in detail.attempts] == ['opus', 'sonnet']
+        async with h.database.session() as session:
+            repository = RunRepository(session, GUIDManager())
+            held = await repository.holding(
+                UUID(second['attempt']['id']),
+                second['token'],
+            )
+            assert held is not None
+            assert held[0].model == 'sonnet'
+            route = await repository.route(
+                UUID(second['attempt']['id']),
+                second['token'],
+            )
+            assert route is not None
+            assert route[0] == sonnet
+
+
+@pytest.mark.parametrize('existing', [False, True])
+async def test_claim_snapshot_excludes_a_new_cooled_model(
+    database_url: str,
+    redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    existing: bool,
+) -> None:
+
+    from app.contracts.runs import ExecutorSelection, ExecutorTarget
+    from app.features.runs.repositories.repository import RunRepository
+
+    executor = _EXECUTORS[51 + existing]
+    cooled = ExecutorSelection(executor=executor, model='opus')
+    checked = ExecutorSelection(executor=executor, model='sonnet')
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        assert isinstance(h.service, RunService)
+        await h.service.cooldowns.cool(
+            executor,
+            live.clock.now() + timedelta(minutes=5),
+            live.clock.now(),
+            model='opus' if existing else None,
+        )
+        known = await h.create(executor, executors=(checked,)) if existing else None
+        original = RunRepository.claim_targets
+        inserted = []
+
+        async def snapshot(
+            repository: RunRepository,
+            offered: Sequence[str],
+        ) -> list[ExecutorTarget]:
+            targets = await original(repository, offered)
+            if not inserted:
+                inserted.append(
+                    await h.create(executor, executors=(cooled,), priority=100),
+                )
+            return targets
+
+        monkeypatch.setattr(RunRepository, 'claim_targets', snapshot)
+        response = await h.claim(executor)
+        if known is None:
+            assert response.status_code == 204
+        else:
+            assert response.json()['run']['id'] == str(known.id)
+            assert response.json()['attempt']['model'] == 'sonnet'

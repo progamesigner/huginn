@@ -12,18 +12,25 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.runs import RUN_CHANNEL
+from app.features.conversations.providers import (
+    AnchorRepository,
+    EventDraft,
+    EventRepository,
+    bind_conversation,
+)
 from app.features.triggers.config import TriggerConfig
 from app.features.triggers.sources.sqlalchemy import (
     TriggerCallbackRecord,
     TriggerWebhookRecord,
 )
 from lib.database import GUID, Json, Timestamp
+from lib.guid import GUIDManager
 
-_CONVERSATION = table(
-    'conversation',
+_CHAT = table(
+    'chat',
     column('id', GUID()),
     column('channel', Text()),
-    column('chat_id', Text()),
+    column('external_id', Text()),
     column('created_at', Timestamp()),
     column('updated_at', Timestamp()),
     schema='public',
@@ -32,6 +39,7 @@ _CONVERSATION = table(
 _AGENT_RUN = table(
     'agent_run',
     column('id', GUID()),
+    column('chat_id', GUID()),
     column('conversation_id', GUID()),
     column('account_id', GUID()),
     column('agent', Text()),
@@ -50,6 +58,7 @@ _AGENT_RUN = table(
     column('created_by', Text()),
     column('webhook_id', GUID()),
     column('callback_id', GUID()),
+    column('parent_run_id', GUID()),
     column('output', Json()),
     column('created_at', Timestamp()),
     column('updated_at', Timestamp()),
@@ -73,6 +82,7 @@ class ClaimedDelivery:
     answer: str | None
     failures: int
     account: UUID | None = None
+    event_id: UUID | None = None
 
 
 class DeliveryRepository:
@@ -86,31 +96,31 @@ class DeliveryRepository:
         now: datetime,
     ) -> UUID:
         await self.session.execute(
-            insert(_CONVERSATION)
+            insert(_CHAT)
             .values(
                 id=uuid7(),
                 channel=channel,
-                chat_id=chat,
+                external_id=chat,
                 created_at=now,
                 updated_at=now,
             )
-            .on_conflict_do_nothing(index_elements=['channel', 'chat_id']),
+            .on_conflict_do_nothing(index_elements=['channel', 'external_id']),
         )
-        conversation_id = await self.session.scalar(
-            select(_CONVERSATION.c.id).where(
-                _CONVERSATION.c.channel == channel,
-                _CONVERSATION.c.chat_id == chat,
+        chat_id = await self.session.scalar(
+            select(_CHAT.c.id).where(
+                _CHAT.c.channel == channel,
+                _CHAT.c.external_id == chat,
             ),
         )
-        if conversation_id is None:
+        if chat_id is None:
             raise LookupError(f'conversation {channel}:{chat} vanished')
-        return cast(UUID, conversation_id)
+        return cast(UUID, chat_id)
 
     async def _enqueue_run(
         self,
         *,
         id: UUID,
-        conversation_id: UUID,
+        chat_id: UUID,
         account_id: UUID | None,
         trigger_name: str,
         delivery: UUID,
@@ -121,16 +131,34 @@ class DeliveryRepository:
         now: datetime,
         webhook_id: UUID | None = None,
         callback_id: UUID | None = None,
+        parent_run_id: UUID | None = None,
     ) -> None:
+        existing = await self.session.scalar(
+            select(_AGENT_RUN.c.id).where(
+                _AGENT_RUN.c.created_by == f'trigger:{trigger_name}',
+                _AGENT_RUN.c.idempotency_key == str(delivery),
+            ),
+        )
+        if existing is not None:
+            return
+        conversation = await bind_conversation(
+            self.session,
+            GUIDManager(),
+            chat_id,
+            now,
+            parent_run_id=parent_run_id,
+        )
         normalized_mode = 'shared' if session_mode == 'shared' else 'isolated'
         workspace_key = (
-            f'run:{id}' if normalized_mode == 'isolated' else f'conv:{conversation_id}'
+            f'run:{id}' if normalized_mode == 'isolated' else f'conv:{chat_id}'
         )
         await self.session.execute(
             insert(_AGENT_RUN)
             .values(
                 id=id,
-                conversation_id=conversation_id,
+                chat_id=chat_id,
+                conversation_id=conversation.id,
+                parent_run_id=parent_run_id,
                 account_id=account_id,
                 agent=agent,
                 runtime_kind='api',
@@ -171,14 +199,14 @@ class DeliveryRepository:
         prompt: str,
         now: datetime,
     ) -> None:
-        conversation_id = await self._upsert_conversation(
+        chat_id = await self._upsert_conversation(
             target.channel,
             target.chat,
             now,
         )
         await self._enqueue_run(
             id=id,
-            conversation_id=conversation_id,
+            chat_id=chat_id,
             account_id=None,
             trigger_name=trigger_name,
             delivery=delivery,
@@ -210,7 +238,7 @@ class DeliveryRepository:
             return 'unauthorized'
         await self._enqueue_run(
             id=id,
-            conversation_id=record.conversation_id,
+            chat_id=record.chat_id,
             account_id=record.account_id,
             trigger_name=f'webhook:{record.name}',
             delivery=delivery,
@@ -239,7 +267,7 @@ class DeliveryRepository:
         self.session.add(
             TriggerCallbackRecord(
                 id=id,
-                conversation_id=await self._upsert_conversation(channel, chat, now),
+                chat_id=await self._upsert_conversation(channel, chat, now),
                 account_id=account,
                 agent=agent,
                 token_hash=hashlib.sha256(token.encode()).digest(),
@@ -260,10 +288,22 @@ class DeliveryRepository:
         now: datetime,
     ) -> str:
         token_hash = hashlib.sha256(token.encode()).digest()
+        callback_chat = await self.session.scalar(
+            select(TriggerCallbackRecord.chat_id).where(
+                TriggerCallbackRecord.token_hash == token_hash,
+            ),
+        )
+        if callback_chat is None:
+            return 'not_found'
+        await self.session.execute(
+            select(_CHAT.c.id)
+            .where(_CHAT.c.id == callback_chat)
+            .with_for_update(key_share=True),
+        )
         record = await self.session.scalar(
             select(TriggerCallbackRecord)
             .where(TriggerCallbackRecord.token_hash == token_hash)
-            .with_for_update(),
+            .with_for_update(key_share=True),
         )
         if (
             record is None
@@ -281,7 +321,7 @@ class DeliveryRepository:
             )
         await self._enqueue_run(
             id=id,
-            conversation_id=record.conversation_id,
+            chat_id=record.chat_id,
             account_id=record.account_id,
             trigger_name=f'callback:{record.id}',
             delivery=delivery,
@@ -291,6 +331,7 @@ class DeliveryRepository:
             prompt=full_prompt,
             now=now,
             callback_id=record.id,
+            parent_run_id=record.parent_run_id,
         )
         return 'accepted'
 
@@ -313,12 +354,12 @@ class DeliveryRepository:
                     _AGENT_RUN.c.attempt_count,
                     _AGENT_RUN.c.max_attempts,
                     _AGENT_RUN.c.status,
-                    _CONVERSATION.c.channel,
-                    _CONVERSATION.c.chat_id,
+                    _CHAT.c.channel,
+                    _CHAT.c.external_id,
                 )
                 .join(
-                    _CONVERSATION,
-                    _AGENT_RUN.c.conversation_id == _CONVERSATION.c.id,
+                    _CHAT,
+                    _AGENT_RUN.c.chat_id == _CHAT.c.id,
                 )
                 .where(
                     _AGENT_RUN.c.runtime_kind == 'api',
@@ -328,7 +369,7 @@ class DeliveryRepository:
                 )
                 .order_by(_AGENT_RUN.c.not_before_at, _AGENT_RUN.c.id)
                 .limit(1)
-                .with_for_update(of=_AGENT_RUN, skip_locked=True),
+                .with_for_update(key_share=True, of=_AGENT_RUN, skip_locked=True),
             )
         ).one_or_none()
         if row is None:
@@ -360,12 +401,15 @@ class DeliveryRepository:
             delivery=UUID(str(payload.get('delivery', row.id))),
             agent=row.agent,
             channel=row.channel,
-            chat=row.chat_id,
+            chat=row.external_id,
             session_mode=row.session_mode,
             prompt=row.prompt,
             answer=answer if isinstance(answer, str) else None,
             failures=failures,
             account=row.account_id,
+            event_id=UUID(output['event_id'])
+            if isinstance(output.get('event_id'), str)
+            else None,
         )
 
     async def renew_lease(self, id: UUID, due: datetime, now: datetime) -> None:
@@ -375,6 +419,26 @@ class DeliveryRepository:
             .values(not_before_at=due, updated_at=now),
         )
 
+    async def recover_answer(self, id: UUID, now: datetime) -> str | None:
+        children = list(
+            await self.session.scalars(
+                select(_AGENT_RUN.c.id).where(_AGENT_RUN.c.parent_run_id == id),
+            ),
+        )
+        saved = await EventRepository(
+            self.session,
+            GUIDManager(),
+            now,
+        ).completed_output([id, *children])
+        if saved is None:
+            return None
+        answer = saved.body.get('text') if isinstance(saved.body, dict) else None
+        return (
+            answer.strip() or 'Trigger event processed.'
+            if isinstance(answer, str)
+            else None
+        )
+
     async def record_answer(
         self,
         id: UUID,
@@ -382,23 +446,133 @@ class DeliveryRepository:
         due: datetime,
         now: datetime,
     ) -> None:
+        parent = (
+            await self.session.execute(
+                select(
+                    _AGENT_RUN.c.chat_id,
+                    _AGENT_RUN.c.conversation_id,
+                    _AGENT_RUN.c.agent,
+                    _AGENT_RUN.c.kind,
+                    _AGENT_RUN.c.session_mode,
+                    _AGENT_RUN.c.output,
+                ).where(_AGENT_RUN.c.id == id),
+            )
+        ).one_or_none()
+        if (
+            parent is not None
+            and parent.chat_id is not None
+            and parent.conversation_id is not None
+        ):
+            await bind_conversation(
+                self.session,
+                GUIDManager(),
+                parent.chat_id,
+                now,
+                conversation_id=parent.conversation_id,
+            )
+        checkpoint = {'answer': answer}
+        if (
+            parent is not None
+            and isinstance(parent.output, dict)
+            and isinstance(parent.output.get('event_id'), str)
+        ):
+            checkpoint['event_id'] = parent.output['event_id']
         kept = await self.session.scalar(
             update(_AGENT_RUN)
             .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
             .values(
-                output={'answer': answer},
+                output=checkpoint,
                 not_before_at=due,
                 attempt_count=0,
                 updated_at=now,
             )
             .returning(_AGENT_RUN.c.id),
         )
+        if (
+            kept is not None
+            and parent is not None
+            and parent.conversation_id is not None
+            and not (
+                isinstance(parent.output, dict)
+                and isinstance(parent.output.get('answer'), str)
+            )
+        ):
+            events = await EventRepository(self.session, GUIDManager(), now).append(
+                parent.conversation_id,
+                [
+                    EventDraft(
+                        kind='run_result',
+                        author='agent',
+                        agent=parent.agent,
+                        agent_run_id=id,
+                        body={
+                            'text': answer,
+                            'run_kind': parent.kind,
+                            'delivery': {
+                                'enabled': parent.session_mode != 'shared',
+                                'agent': parent.agent,
+                                'kind': 'turn_reply',
+                            },
+                            'status': 'succeeded',
+                        },
+                    ),
+                ],
+            )
+            saved = (
+                await EventRepository(
+                    self.session,
+                    GUIDManager(),
+                    now,
+                ).completed_output([id])
+                if parent.session_mode == 'shared'
+                else None
+            )
+            event_id = saved.id if saved is not None else events[0].id
+            await self.session.execute(
+                update(_AGENT_RUN)
+                .where(_AGENT_RUN.c.id == id)
+                .values(
+                    output={'answer': answer, 'event_id': str(event_id)},
+                ),
+            )
         # NOTE: cancelled while the turn answered, so it ends now instead of at its lease
         if kept is None:
             await self._finish_cancelled(id, now)
             await self._wake('finished')
 
-    async def mark_notified(self, id: UUID, now: datetime) -> None:
+    async def mark_notified(
+        self,
+        id: UUID,
+        now: datetime,
+        external_id: str | None = None,
+    ) -> None:
+        if external_id is not None:
+            row = (
+                await self.session.execute(
+                    select(
+                        _CHAT.c.channel,
+                        _CHAT.c.external_id,
+                        _AGENT_RUN.c.agent,
+                        _AGENT_RUN.c.output,
+                    )
+                    .join(_AGENT_RUN, _AGENT_RUN.c.chat_id == _CHAT.c.id)
+                    .where(_AGENT_RUN.c.id == id),
+                )
+            ).one_or_none()
+            if (
+                row is not None
+                and isinstance(row.output, dict)
+                and isinstance(row.output.get('event_id'), str)
+            ):
+                await AnchorRepository(self.session, GUIDManager()).record(
+                    row.channel,
+                    row.external_id,
+                    external_id,
+                    'turn_reply',
+                    now,
+                    event_id=UUID(row.output['event_id']),
+                    agent=row.agent,
+                )
         await self._end(id, 'succeeded', 0, now)
 
     async def record_failure(

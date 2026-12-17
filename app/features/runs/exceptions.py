@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from app.core.codespaces import Code
 from app.core.config.exceptions import ConfigError
 from app.core.exceptions import AppError
@@ -49,3 +51,16 @@ class RunBlobTooLargeError(AppError):
 
 class InvalidRunnerConfigError(ConfigError):
     pass
+
+
+class StreamExpiredError(AppError):
+    status = 410
+    code = Code.STREAM_EXPIRED
+
+    def __init__(self, message: str, *, run: UUID | None = None) -> None:
+        url = f'/v1/runs/{run}' if run is not None else None
+        super().__init__(
+            message,
+            headers={'Link': f'<{url}>; rel="canonical"'} if url else None,
+            links={'run': url} if url else None,
+        )

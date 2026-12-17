@@ -6,9 +6,14 @@ from typing import override
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from app.contracts.runs import RunOrigin, ScheduledTurnContract
+from app.contracts.runs import ExecutorSelection, RunOrigin, ScheduledTurnContract
 from app.core.config.registry import HuginnConfig
 from app.core.recurrence import coerce_rrule, next_occurrence
+from app.features.conversations.contracts import ConversationServiceContract
+from app.features.conversations.providers import (
+    bind_conversation,
+    lock_chats,
+)
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.observability import Logger
@@ -71,6 +76,7 @@ class ScheduleService(ScheduleServiceContract):
         config: HuginnConfig,
         *,
         turns: Callable[[], ScheduledTurnContract | None] = lambda: None,
+        compaction: Callable[[], ConversationServiceContract | None] = lambda: None,
         logger: Logger | None = None,
         grace: timedelta = MISSED_GRACE,
     ) -> None:
@@ -79,6 +85,7 @@ class ScheduleService(ScheduleServiceContract):
         self.clock = clock
         self.config = config
         self.turns = turns
+        self.compaction = compaction
         self.logger = logger
         self.grace = grace
         self._tasks = set[asyncio.Task[None]]()
@@ -102,7 +109,22 @@ class ScheduleService(ScheduleServiceContract):
                 item.channel,
                 item.chat,
                 item.prompt,
-                item.origin,
+                (
+                    item.origin
+                    or RunOrigin(
+                        agent=item.agent,
+                        actor='schedule',
+                        channel=item.channel,
+                        chat=item.chat,
+                    )
+                ).model_copy(
+                    update={
+                        'conversation_id': None,
+                        'run_id': None,
+                        'interaction_id': None,
+                        'trigger_schedule_id': item.schedule_id,
+                    },
+                ),
             )
         except Exception:
             if self.logger is not None:
@@ -123,11 +145,34 @@ class ScheduleService(ScheduleServiceContract):
         spec: ScheduleSpec,
         id: UUID | None = None,
     ) -> Schedule:
+        canonical, due = self.prepare(scope, spec)
+        if due is None:
+            raise InvalidRunError('Schedule has no upcoming occurrence')
+        now = self.clock.now()
+        async with self.database.transaction() as session:
+            return await ScheduleRepository(session, self.guid).save(
+                scope,
+                canonical,
+                due,
+                id,
+                now,
+            )
+
+    @override
+    def prepare(
+        self,
+        scope: RunScope,
+        spec: ScheduleSpec,
+        *,
+        timing: tuple[datetime, datetime | None] | None = None,
+    ) -> tuple[ScheduleSpec, datetime | None]:
         if not scope.channel or not scope.chat or not spec.prompt.strip():
             raise InvalidRunError('A schedule needs a conversation and a prompt.')
         if spec.executor is not None:
             check_kind(spec.kind)
-            check_run(self.config, scope, spec.kind, (spec.executor,))
+            selected = scope.select(spec.executor)
+            spec = spec.model_copy(update={'executor': selected})
+            check_run(self.config, scope, spec.kind, (selected,))
         else:
             agent = _agent_name(scope.creator, spec.origin_scope)
             runner = self.turns()
@@ -142,7 +187,7 @@ class ScheduleService(ScheduleServiceContract):
             timezone = ZoneInfo(spec.timezone)
         except (ZoneInfoNotFoundError, ValueError) as error:
             raise InvalidRunError(f'Invalid timezone: {spec.timezone!r}') from error
-        start = spec.start or now
+        start = spec.start or (timing[0] if timing is not None else now)
         if start.tzinfo is None:
             local = start.replace(tzinfo=timezone)
             if local.astimezone(UTC).astimezone(timezone).replace(tzinfo=None) != start:
@@ -151,6 +196,10 @@ class ScheduleService(ScheduleServiceContract):
                 )
             start = local
         start = start.astimezone(UTC).replace(second=0, microsecond=0)
+        if timing is not None:
+            return spec.model_copy(
+                update={'rrule': normalized, 'start': start},
+            ), timing[1]
         if spec.start is not None:
             if start <= now:
                 raise InvalidRunError(
@@ -160,15 +209,7 @@ class ScheduleService(ScheduleServiceContract):
             due = start
         else:
             due = next_run(normalized, spec.timezone, now, dtstart=start)
-        canonical = spec.model_copy(update={'rrule': normalized, 'start': start})
-        async with self.database.transaction() as session:
-            return await ScheduleRepository(session, self.guid).save(
-                scope,
-                canonical,
-                due,
-                id,
-                now,
-            )
+        return spec.model_copy(update={'rrule': normalized, 'start': start}), due
 
     @override
     async def delete(self, scope: RunScope, id: UUID) -> None:
@@ -178,14 +219,39 @@ class ScheduleService(ScheduleServiceContract):
     @override
     async def dispatch(self) -> None:
         now = self.clock.now()
-        executors = [
-            executor
-            for runner in self.config.section(RUNNERS).root.values()
-            for executor in runner.executors
-        ]
+        runners = list(self.config.section(RUNNERS).root)
         pending_turns = list[_PendingTurn]()
+        compactor = self.compaction()
+        prepared = set[tuple[str, str, str]]()
+        if compactor is not None:
+            async with self.database.session() as session:
+                targets = await ScheduleRepository(
+                    session,
+                    self.guid,
+                ).compaction_targets(now, runners, self.grace)
+            for channel, chat, agent in targets:
+                await compactor.prepare(channel, chat, agent)
+                prepared.add((channel, chat, agent))
         async with self.database.transaction() as session:
-            due = await ScheduleRepository(session, self.guid).due(now, executors)
+            due = await ScheduleRepository(session, self.guid).due(now, runners)
+            due = [
+                (record, channel, chat)
+                for record, channel, chat in due
+                if record.executor is None
+                or compactor is None
+                or now - (record.next_run_at or now) > self.grace
+                or (channel, chat, record.agent) in prepared
+            ]
+            targets = {
+                record.chat_id
+                for record, _, _ in due
+                if record.executor is not None
+                and now - (record.next_run_at or now) <= self.grace
+            }
+            if targets:
+                await lock_chats(session, targets)
+            for chat_id in sorted(targets):
+                await bind_conversation(session, self.guid, chat_id, now)
             runs = RunRepository(session, self.guid)
             for record, channel, chat in due:
                 due_at = record.next_run_at or now
@@ -217,10 +283,27 @@ class ScheduleService(ScheduleServiceContract):
                     if record.origin_scope is None
                     else RunOrigin.model_validate(record.origin_scope, strict=False)
                 )
+                if origin is not None:
+                    origin = origin.model_copy(
+                        update={
+                            'conversation_id': None,
+                            'run_id': None,
+                            'interaction_id': None,
+                            'trigger_schedule_id': record.id,
+                        },
+                    )
                 if record.executor is not None:
                     spec = RunSpec(
+                        schedule_id=record.id,
                         kind=record.kind,
-                        executors=(record.executor,),
+                        executors=(
+                            record.executor
+                            if record.model is None
+                            else ExecutorSelection(
+                                executor=record.executor,
+                                model=record.model,
+                            ),
+                        ),
                         payload={'prompt': record.prompt},
                         timeout_s=record.timeout_s,
                         max_attempts=record.max_attempts,

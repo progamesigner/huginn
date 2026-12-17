@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.contracts.runs import RunOrigin
 from app.features.runs.entities import RunScope, ScheduleSpec
 from app.features.runs.exceptions import InvalidRunError
 from app.features.runs.schedules import ScheduleService
@@ -121,5 +122,185 @@ async def test_one_time_schedule_completes_after_one_dispatch() -> None:
     assert record.status == 'completed'
     assert record.next_run_at is None
     assert record.run_count == 1
-    runner.run.assert_awaited_once_with('scout', 'tg', '42', 'remind me', None)
+    runner.run.assert_awaited_once_with(
+        'scout',
+        'tg',
+        '42',
+        'remind me',
+        RunOrigin(
+            agent='scout',
+            actor='schedule',
+            channel='tg',
+            chat='42',
+            trigger_schedule_id=record.id,
+        ),
+    )
     await service.dispose()
+
+
+async def test_dispatch_locks_all_target_conversations_before_inserting_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uuid import UUID
+
+    from app.features.runs import schedules
+    from app.features.runs.sources.sqlalchemy import TriggerScheduleRecord
+
+    at = datetime(2026, 12, 14, 1, tzinfo=UTC)
+    records = [
+        TriggerScheduleRecord(
+            id=UUID(int=n),
+            chat_id=UUID(int=n),
+            agent='scout',
+            rrule='FREQ=DAILY;COUNT=1',
+            time_zone='UTC',
+            dtstart_at=at,
+            next_run_at=at,
+            status='active',
+            executor='host/codex/main',
+            kind='turn',
+            prompt='hello',
+            timeout_s=60,
+            max_attempts=1,
+            run_count=0,
+        )
+        for n in [2, 1]
+    ]
+    clock = MagicMock()
+    clock.now.return_value = at
+    instance = ScheduleService(MagicMock(), MagicMock(), clock, MagicMock())
+    trace = []
+
+    async def bind(*args: object, **kwargs: object) -> None:
+        trace.append(('bind', args[2]))
+
+    async def create(*args: object, **kwargs: object) -> tuple[object, bool]:
+        trace.append(('create', None))
+        return MagicMock(), False
+
+    binder = AsyncMock(side_effect=bind)
+    monkeypatch.setattr(schedules, 'bind_conversation', binder, raising=False)
+
+    async def chats(session: object, chat_ids: set[UUID]) -> None:
+        trace.append(('chats', sorted(chat_ids)))
+
+    monkeypatch.setattr(
+        schedules,
+        'lock_chats',
+        AsyncMock(side_effect=chats),
+        raising=False,
+    )
+    with (
+        patch.object(schedules, 'ScheduleRepository') as repository,
+        patch.object(schedules, 'RunRepository') as runs,
+    ):
+        repository.return_value.due = AsyncMock(
+            return_value=[(r, 'tg', str(r.id)) for r in records],
+        )
+        runs.return_value.create = AsyncMock(side_effect=create)
+        await instance.dispatch()
+    assert trace == [
+        ('chats', [UUID(int=1), UUID(int=2)]),
+        ('bind', UUID(int=1)),
+        ('bind', UUID(int=2)),
+        ('create', None),
+        ('create', None),
+    ]
+
+
+async def test_executor_compaction_finishes_outside_connections_before_dispatch_transaction() -> (
+    None
+):
+    from collections.abc import AsyncGenerator
+    from contextlib import asynccontextmanager
+
+    active = []
+    trace = []
+
+    @asynccontextmanager
+    async def connection() -> AsyncGenerator[object]:
+        active.append(True)
+        try:
+            yield object()
+        finally:
+            active.pop()
+
+    @asynccontextmanager
+    async def transaction() -> AsyncGenerator[object]:
+        trace.append('dispatch')
+        assert trace == ['compact', 'dispatch']
+        async with connection() as session:
+            yield session
+
+    async def prepare(channel: str, chat: str, agent: str) -> None:
+        assert (channel, chat, agent) == ('tg', '42', 'scout')
+        assert active == []
+        trace.append('compact')
+
+    database = MagicMock()
+    database.session = connection
+    database.transaction = transaction
+    compactor = MagicMock()
+    compactor.prepare = AsyncMock(side_effect=prepare)
+    service = ScheduleService(
+        database,
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        compaction=lambda: compactor,
+    )
+    with patch('app.features.runs.schedules.ScheduleRepository') as repository:
+        repository.return_value.compaction_targets = AsyncMock(
+            return_value=[('tg', '42', 'scout')],
+        )
+        repository.return_value.due = AsyncMock(return_value=[])
+        await service.dispatch()
+    assert trace == ['compact', 'dispatch']
+
+
+async def test_expired_executor_schedule_advances_without_compaction() -> None:
+    from datetime import timedelta
+    from uuid import UUID
+
+    from app.features.runs.sources.sqlalchemy import TriggerScheduleRecord
+
+    now = datetime(2026, 12, 14, 1, tzinfo=UTC)
+    old = now - timedelta(minutes=6)
+    record = TriggerScheduleRecord(
+        id=UUID(int=1),
+        chat_id=UUID(int=2),
+        agent='scout',
+        rrule='FREQ=DAILY;COUNT=1',
+        time_zone='UTC',
+        dtstart_at=old,
+        next_run_at=old,
+        status='active',
+        executor='host/codex/main',
+        kind='turn',
+        prompt='expired',
+        run_count=0,
+        max_runs=None,
+    )
+    clock, compactor = MagicMock(), MagicMock()
+    clock.now.return_value = now
+    compactor.prepare = AsyncMock()
+    service = ScheduleService(
+        MagicMock(),
+        MagicMock(),
+        clock,
+        MagicMock(),
+        compaction=lambda: compactor,
+    )
+    with (
+        patch('app.features.runs.schedules.ScheduleRepository') as repository,
+        patch('app.features.runs.schedules.RunRepository') as runs,
+    ):
+        repository.return_value.compaction_targets = AsyncMock(return_value=[])
+        repository.return_value.due = AsyncMock(return_value=[(record, 'tg', '42')])
+        runs.return_value.create = AsyncMock()
+        await service.dispatch()
+        runs.return_value.create.assert_not_awaited()
+    compactor.prepare.assert_not_awaited()
+    assert record.status == 'completed'
+    assert record.next_run_at is None
+    assert record.run_count == 0

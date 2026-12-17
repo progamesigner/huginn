@@ -14,7 +14,6 @@ EXECUTOR = re.compile(EXECUTOR_PATTERN)
 
 class RunnerConfig(ConfigValue):
     token: Annotated[SecretStr, Field()]
-    executors: Annotated[tuple[str, ...], Field()] = ()
 
 
 class RunnerConfigList(RootModel[dict[str, RunnerConfig]]):
@@ -25,10 +24,7 @@ def _describe_runners(config: HuginnConfig) -> list[str]:
     runners = config.section(RUNNERS).root
     if not runners:
         return []
-    entries = ', '.join(
-        f'{name} ({", ".join(runner.executors)})'
-        for name, runner in sorted(runners.items())
-    )
+    entries = ', '.join(sorted(runners))
     return [f'runners: {entries}']
 
 
@@ -43,16 +39,6 @@ def _validate_runners(config: HuginnConfig) -> None:
             raise InvalidRunnerConfigError(
                 f'{base}.token: duplicates runners.{owners[token]}',
             )
-        if not runner.executors:
-            raise InvalidRunnerConfigError(
-                f'{base}.executors: at least one is required',
-            )
-        for index, executor in enumerate(runner.executors):
-            if EXECUTOR.fullmatch(executor) is None:
-                raise InvalidRunnerConfigError(
-                    f'{base}.executors[{index}]: {executor!r} must be 1 to 200'
-                    ' characters without spaces',
-                )
 
 
 def build_sections() -> list[SectionSpec[BaseModel]]:

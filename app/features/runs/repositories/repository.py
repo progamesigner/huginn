@@ -2,7 +2,8 @@ import hashlib
 import re
 import secrets
 from collections import defaultdict
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Literal, cast
 from uuid import UUID
@@ -23,14 +24,34 @@ from sqlalchemy import (
     table,
     true,
     tuple_,
-    type_coerce,
     update,
 )
-from sqlalchemy.dialects.postgresql import JSONB, insert
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.contracts.runs import RUN_CHANNEL, LocalOutcome, RunOrigin, RunSteer
+from app.contracts.runs import (
+    RUN_CHANNEL,
+    ExecutorSelection,
+    ExecutorTarget,
+    LocalOutcome,
+    RunOrigin,
+    RunSteer,
+)
+from app.core.executors import executor_selection
+from app.core.history import now_line, resolve_time_zone
+from app.core.localization import localization_defaults
+from app.features.conversations.providers import (
+    ConversationRepository,
+    EventDraft,
+    EventRepository,
+    EventSessionRepository,
+    ResumeIdentity,
+    bind_conversation,
+    lock_chats,
+    render_events,
+    try_lock_conversation,
+)
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.entities import Interaction
 from app.features.runs.entities import (
@@ -71,13 +92,21 @@ LOCAL_GRACE_S = 60
 TURN_RETENTION = timedelta(days=7)
 PRUNE_BATCH = 500
 
-_CONVERSATION = table(
-    'conversation',
+_CHAT = table(
+    'chat',
     column('id', GUID()),
     column('channel', Text()),
-    column('chat_id', Text()),
+    column('external_id', Text()),
     column('created_at', Timestamp()),
     column('updated_at', Timestamp()),
+    schema='public',
+)
+
+
+_GRANT = table(
+    'blob_grant',
+    column('blob_id', GUID()),
+    column('owner', Text()),
     schema='public',
 )
 
@@ -104,34 +133,38 @@ async def upsert_conversation(
     now: datetime,
 ) -> UUID:
     await session.execute(
-        insert(_CONVERSATION)
+        insert(_CHAT)
         .values(
             id=guid.generate(),
             channel=channel,
-            chat_id=chat,
+            external_id=chat,
             created_at=now,
             updated_at=now,
         )
-        .on_conflict_do_nothing(index_elements=['channel', 'chat_id']),
+        .on_conflict_do_nothing(index_elements=['channel', 'external_id']),
     )
-    conversation_id = await session.scalar(
-        select(_CONVERSATION.c.id).where(
-            _CONVERSATION.c.channel == channel,
-            _CONVERSATION.c.chat_id == chat,
+    chat_id = await session.scalar(
+        select(_CHAT.c.id).where(
+            _CHAT.c.channel == channel,
+            _CHAT.c.external_id == chat,
         ),
     )
-    if not isinstance(conversation_id, UUID):
+    if not isinstance(chat_id, UUID):
         raise RunError(f'conversation {channel}:{chat} vanished during upsert')
-    return conversation_id
+    return chat_id
 
 
 def _to_run(
     record: AgentRunRecord,
-    executors: Sequence[str],
+    executors: Sequence[ExecutorTarget],
     origin: tuple[str, str] | None,
 ) -> Run:
     return Run(
         id=record.id,
+        schedule_id=record.schedule_id,
+        agent=record.agent,
+        chat_id=record.chat_id,
+        conversation_id=record.conversation_id,
         kind=record.kind,
         runtime=cast(RunRuntime, record.runtime_kind),
         executors=tuple(executors),
@@ -161,13 +194,14 @@ def _to_run(
     )
 
 
-def _to_attempt(record: AgentRunAttemptRecord) -> Attempt:
+def _to_attempt(record: AgentRunAttemptRecord, model: str | None = None) -> Attempt:
     return Attempt(
         id=record.id,
         run_id=record.agent_run_id,
         number=record.number,
         runner=record.runner,
         executor=record.executor,
+        model=model,
         status=cast(AttemptStatus, record.status),
         lease_until=record.lease_until,
         deadline=record.deadline_at,
@@ -177,19 +211,37 @@ def _to_attempt(record: AgentRunAttemptRecord) -> Attempt:
     )
 
 
+def _attempt_target(
+    attempt: AgentRunAttemptRecord,
+    order: Mapping[int, ExecutorTarget],
+) -> ExecutorTarget:
+    position = attempt.executor_position
+    if position not in order:
+        raise RunError(f'attempt {attempt.id} has no executor at position {position}')
+    target = order[position]
+    if executor_selection(target).executor != attempt.executor:
+        raise RunError(f'attempt {attempt.id} does not match its executor position')
+    return target
+
+
 def _first_due(
-    order: Sequence[str],
+    order: Mapping[int, ExecutorTarget],
     offered: Collection[str],
-    cooled: Collection[str],
+    cooled: Collection[ExecutorTarget],
     waited: timedelta,
     window: timedelta,
-) -> str:
+    checked: Collection[ExecutorTarget] | None = None,
+) -> tuple[int, ExecutorTarget]:
     ahead = 0
-    for executor in order:
+    for position, executor in order.items():
         if executor in cooled:
             continue
-        if executor in offered and ahead * window <= waited:
-            return executor
+        if (
+            executor_selection(executor).executor in offered
+            and ahead * window <= waited
+            and (checked is None or executor in checked)
+        ):
+            return position, executor
         ahead += 1
     raise RunError('the claimed run has no executor this runner may take')
 
@@ -203,14 +255,24 @@ def _visible(scope: RunScope) -> ColumnElement[bool]:
         return true()
     channels = list[ColumnElement[bool]]()
     if scope.channel is not None:
-        channels.append(_CONVERSATION.c.channel == scope.channel)
+        channels.append(_CHAT.c.channel == scope.channel)
     if scope.channel_prefix is not None:
         channels.append(
-            _CONVERSATION.c.channel.startswith(scope.channel_prefix, autoescape=True),
+            _CHAT.c.channel.startswith(scope.channel_prefix, autoescape=True),
+        )
+    if scope.bound_channel is not None and scope.bound_chat is not None:
+        channels.append(
+            and_(
+                _CHAT.c.channel == scope.bound_channel,
+                _CHAT.c.external_id == scope.bound_chat,
+                true()
+                if scope.agents is None
+                else AgentRunRecord.agent.in_(scope.agents),
+            ),
         )
     seen = or_(*channels)
     if scope.chat is not None:
-        seen = and_(seen, _CONVERSATION.c.chat_id == scope.chat)
+        seen = and_(seen, _CHAT.c.external_id == scope.chat)
     return seen
 
 
@@ -228,13 +290,18 @@ class RunRepository:
         self.session = session
         self.guid = guid
 
-    async def _executors_for(self, run_ids: Sequence[UUID]) -> dict[UUID, list[str]]:
+    async def _executor_choices_for(
+        self,
+        run_ids: Sequence[UUID],
+    ) -> dict[UUID, dict[int, ExecutorTarget]]:
         if not run_ids:
             return {}
         rows = await self.session.execute(
             select(
                 AgentRunExecutorRecord.agent_run_id,
+                AgentRunExecutorRecord.position,
                 AgentRunExecutorRecord.executor,
+                AgentRunExecutorRecord.model,
             )
             .where(AgentRunExecutorRecord.agent_run_id.in_(run_ids))
             .order_by(
@@ -242,23 +309,34 @@ class RunRepository:
                 AgentRunExecutorRecord.position,
             ),
         )
-        grouped = defaultdict[UUID, list[str]](list)
-        for run_id, executor in rows:
-            grouped[run_id].append(executor)
+        grouped = defaultdict[UUID, dict[int, ExecutorTarget]](dict)
+        for run_id, position, executor, model in rows:
+            grouped[run_id][position] = (
+                executor
+                if model is None
+                else ExecutorSelection(executor=executor, model=model)
+            )
         return dict(grouped)
+
+    async def _executors_for(
+        self,
+        run_ids: Sequence[UUID],
+    ) -> dict[UUID, list[ExecutorTarget]]:
+        choices = await self._executor_choices_for(run_ids)
+        return {run_id: list(order.values()) for run_id, order in choices.items()}
 
     async def _origins_for(
         self,
-        conversation_ids: Sequence[UUID],
+        chat_ids: Sequence[UUID],
     ) -> dict[UUID, tuple[str, str]]:
-        if not conversation_ids:
+        if not chat_ids:
             return {}
         rows = await self.session.execute(
             select(
-                _CONVERSATION.c.id,
-                _CONVERSATION.c.channel,
-                _CONVERSATION.c.chat_id,
-            ).where(_CONVERSATION.c.id.in_(conversation_ids)),
+                _CHAT.c.id,
+                _CHAT.c.channel,
+                _CHAT.c.external_id,
+            ).where(_CHAT.c.id.in_(chat_ids)),
         )
         return {conv_id: (channel, chat) for conv_id, channel, chat in rows}
 
@@ -266,20 +344,14 @@ class RunRepository:
         if not records:
             return []
         run_ids = [record.id for record in records]
-        conv_ids = [
-            record.conversation_id
-            for record in records
-            if record.conversation_id is not None
-        ]
+        conv_ids = [record.chat_id for record in records if record.chat_id is not None]
         executors = await self._executors_for(run_ids)
         origins = await self._origins_for(conv_ids)
         return [
             _to_run(
                 record,
                 executors.get(record.id, ()),
-                origins.get(record.conversation_id)
-                if record.conversation_id is not None
-                else None,
+                origins.get(record.chat_id) if record.chat_id is not None else None,
             )
             for record in records
         ]
@@ -295,10 +367,19 @@ class RunRepository:
         now: datetime,
     ) -> tuple[Run, bool]:
         """The run, and whether this call created it rather than found it."""
+        if spec.idempotency_key is not None:
+            existing = await self.session.scalar(
+                select(AgentRunRecord).where(
+                    AgentRunRecord.created_by == creator,
+                    AgentRunRecord.idempotency_key == spec.idempotency_key,
+                ),
+            )
+            if existing is not None:
+                return await self._repeat(spec, existing)
         run_id = self.guid.generate()
-        conversation_id = None
+        chat_id = None
         if spec.origin and spec.origin[0]:
-            conversation_id = await upsert_conversation(
+            chat_id = await upsert_conversation(
                 self.session,
                 self.guid,
                 spec.origin[0],
@@ -319,13 +400,38 @@ class RunRepository:
         # NOTE: an HTTP run with no chat sits in its key's blank chat, so it is isolated too
         chat = spec.origin[1] if spec.origin else None
         workspace_key = (
-            f'conv:{conversation_id}'
-            if conversation_id is not None and chat and spec.session_mode == 'shared'
+            f'conv:{chat_id}'
+            if chat_id is not None and chat and spec.session_mode == 'shared'
             else f'run:{run_id}'
         )
+        conversation = (
+            None
+            if chat_id is None
+            else await bind_conversation(
+                self.session,
+                self.guid,
+                chat_id,
+                now,
+                conversation_id=spec.origin_scope.conversation_id
+                if spec.origin_scope
+                else None,
+                parent_run_id=spec.origin_scope.run_id if spec.origin_scope else None,
+            )
+        )
+        input_through_seq = None
+        if spec.origin_scope is not None and spec.origin_scope.run_id is not None:
+            input_through_seq = await self.session.scalar(
+                select(AgentRunRecord.input_through_seq).where(
+                    AgentRunRecord.id == spec.origin_scope.run_id,
+                ),
+            )
         values = {
+            'schedule_id': spec.schedule_id,
+            'input_through_seq': input_through_seq,
+            'parent_run_id': spec.origin_scope.run_id if spec.origin_scope else None,
+            'conversation_id': None if conversation is None else conversation.id,
             'id': run_id,
-            'conversation_id': conversation_id,
+            'chat_id': chat_id,
             'agent': agent,
             'runtime_kind': 'runner',
             'kind': spec.kind,
@@ -369,7 +475,8 @@ class RunRepository:
                         id=self.guid.generate(),
                         agent_run_id=record.id,
                         position=position,
-                        executor=executor,
+                        executor=executor_selection(executor).executor,
+                        model=executor_selection(executor).model,
                     ),
                 )
             await self.session.flush()
@@ -385,6 +492,13 @@ class RunRepository:
         )
         if existing is None:
             raise RunError(f'run {spec.idempotency_key!r} vanished while being created')
+        return await self._repeat(spec, existing)
+
+    async def _repeat(
+        self,
+        spec: RunSpec,
+        existing: AgentRunRecord,
+    ) -> tuple[Run, bool]:
         existing_executors = (await self._executors_for([existing.id])).get(
             existing.id,
             [],
@@ -412,14 +526,14 @@ class RunRepository:
         statuses: Sequence[RunStatus] = (),
         kind: str | None = None,
         limit: int = 20,
-        before: UUID | None = None,
+        before: tuple[datetime, UUID] | None = None,
         skip_kinds: Sequence[str] = (),
-    ) -> tuple[list[Run], UUID | None]:
+    ) -> tuple[list[Run], tuple[datetime, UUID] | None]:
         query = (
             select(AgentRunRecord)
             .outerjoin(
-                _CONVERSATION,
-                AgentRunRecord.conversation_id == _CONVERSATION.c.id,
+                _CHAT,
+                AgentRunRecord.chat_id == _CHAT.c.id,
             )
             .where(_visible(scope))
         )
@@ -430,14 +544,8 @@ class RunRepository:
         if skip_kinds:
             query = query.where(AgentRunRecord.kind.not_in(list(skip_kinds)))
         if before is not None:
-            cursor = (
-                select(AgentRunRecord.created_at, AgentRunRecord.id)
-                .where(AgentRunRecord.id == before)
-                .subquery()
-            )
             query = query.where(
-                tuple_(AgentRunRecord.created_at, AgentRunRecord.id)
-                < select(cursor.c.created_at, cursor.c.id).scalar_subquery(),
+                tuple_(AgentRunRecord.created_at, AgentRunRecord.id) < before,
             )
         records = list(
             await self.session.scalars(
@@ -449,14 +557,17 @@ class RunRepository:
         )
         more = len(records) > limit
         runs = await self._hydrate(records[:limit])
-        return runs, runs[-1].id if more else None
+        return runs, (
+            records[limit - 1].created_at,
+            records[limit - 1].id,
+        ) if more else None
 
     async def detail(self, scope: RunScope, id: UUID) -> RunDetail | None:
         run = await self.session.scalar(
             select(AgentRunRecord)
             .outerjoin(
-                _CONVERSATION,
-                AgentRunRecord.conversation_id == _CONVERSATION.c.id,
+                _CHAT,
+                AgentRunRecord.chat_id == _CHAT.c.id,
             )
             .where(AgentRunRecord.id == id, _visible(scope)),
         )
@@ -467,9 +578,17 @@ class RunRepository:
             .where(AgentRunAttemptRecord.agent_run_id == id)
             .order_by(AgentRunAttemptRecord.number),
         )
+        hydrated = await self._hydrate_one(run)
+        choices = (await self._executor_choices_for([run.id])).get(run.id, {})
         return RunDetail(
-            run=await self._hydrate_one(run),
-            attempts=tuple(_to_attempt(attempt) for attempt in attempts),
+            run=hydrated,
+            attempts=tuple(
+                _to_attempt(
+                    attempt,
+                    executor_selection(_attempt_target(attempt, choices)).model,
+                )
+                for attempt in attempts
+            ),
             unapplied=()
             if run.finished_at is None
             else tuple(await self.pending_steers(run.id)),
@@ -483,11 +602,11 @@ class RunRepository:
         return await self.session.scalar(
             select(AgentRunRecord)
             .outerjoin(
-                _CONVERSATION,
-                AgentRunRecord.conversation_id == _CONVERSATION.c.id,
+                _CHAT,
+                AgentRunRecord.chat_id == _CHAT.c.id,
             )
             .where(AgentRunRecord.id == id, _visible(scope))
-            .with_for_update(of=AgentRunRecord),
+            .with_for_update(key_share=True, of=AgentRunRecord),
         )
 
     async def cancel(self, scope: RunScope, id: UUID, now: datetime) -> Run | None:
@@ -508,15 +627,49 @@ class RunRepository:
         await self.session.flush()
         return await self._hydrate_one(record)
 
+    async def claim_targets(self, offered: Sequence[str]) -> list[ExecutorTarget]:
+        offered_run = aliased(AgentRunExecutorRecord)
+        rows = await self.session.execute(
+            select(AgentRunExecutorRecord.executor, AgentRunExecutorRecord.model)
+            .join(
+                AgentRunRecord,
+                AgentRunRecord.id == AgentRunExecutorRecord.agent_run_id,
+            )
+            .where(
+                AgentRunRecord.status == 'queued',
+                exists(
+                    select(1).where(
+                        offered_run.agent_run_id == AgentRunRecord.id,
+                        offered_run.executor.in_(offered),
+                    ),
+                ),
+            )
+            .distinct(),
+        )
+        return [
+            name if model is None else ExecutorSelection(executor=name, model=model)
+            for name, model in rows
+        ]
+
     async def claim(
         self,
         runner: str,
         executors: Sequence[str],
         now: datetime,
         lease: timedelta,
-        cooled: Collection[str] = (),
+        cooled: Collection[ExecutorTarget] = (),
+        *,
+        checked: Collection[ExecutorTarget] | None = None,
     ) -> ClaimedAttempt | None:
-        """Claim for one of `executors`, none of which may be in `cooled`."""
+        """Claim an eligible executor/model, skipping its active cooldown."""
+        resting = [
+            (executor_selection(value).executor, executor_selection(value).model or '')
+            for value in cooled
+        ]
+        checked_pairs = [
+            (executor_selection(value).executor, executor_selection(value).model or '')
+            for value in checked or ()
+        ]
         mine = aliased(AgentRunExecutorRecord)
         ahead = aliased(AgentRunExecutorRecord)
         # NOTE: each usable executor ahead of this one holds it back one claim window
@@ -525,7 +678,9 @@ class RunRepository:
             .where(
                 ahead.agent_run_id == mine.agent_run_id,
                 ahead.position < mine.position,
-                ahead.executor.not_in(list(cooled)) if cooled else true(),
+                tuple_(ahead.executor, func.coalesce(ahead.model, '')).not_in(resting)
+                if resting
+                else true(),
             )
             .scalar_subquery()
         )
@@ -537,6 +692,12 @@ class RunRepository:
             select(1).where(
                 mine.agent_run_id == AgentRunRecord.id,
                 mine.executor.in_(list(executors)),
+                tuple_(mine.executor, func.coalesce(mine.model, '')).in_(checked_pairs)
+                if checked is not None
+                else true(),
+                tuple_(mine.executor, func.coalesce(mine.model, '')).not_in(resting)
+                if resting
+                else true(),
                 waiting_ahead * AgentRunRecord.claim_timeout_s <= waited,
             ),
         )
@@ -545,11 +706,24 @@ class RunRepository:
             AgentRunAttemptRecord.agent_run_id == AgentRunRecord.id,
             AgentRunAttemptRecord.status == 'waiting_for_input',
         )
+        pinned_usable = exists(
+            select(1).where(
+                mine.agent_run_id == AgentRunRecord.id,
+                mine.position == AgentRunAttemptRecord.executor_position,
+                tuple_(mine.executor, func.coalesce(mine.model, '')).in_(checked_pairs)
+                if checked is not None
+                else true(),
+                tuple_(mine.executor, func.coalesce(mine.model, '')).not_in(resting)
+                if resting
+                else true(),
+            ),
+        ).correlate(AgentRunRecord, AgentRunAttemptRecord)
         eligible = or_(
             and_(~paused.exists(), has_executor),
             paused.where(
                 AgentRunAttemptRecord.runner == runner,
                 AgentRunAttemptRecord.executor.in_(list(executors)),
+                pinned_usable,
             ).exists(),
         )
         busy = aliased(AgentRunRecord)
@@ -563,7 +737,7 @@ class RunRepository:
                 AgentRunAttemptRecord.status == 'running',
             ),
         )
-        run = await self.session.scalar(
+        candidate = (
             select(AgentRunRecord)
             .where(
                 AgentRunRecord.runtime_kind == 'runner',
@@ -583,30 +757,74 @@ class RunRepository:
                 AgentRunRecord.id,
             )
             .limit(1)
-            .with_for_update(skip_locked=True),
         )
-        if run is None:
-            return None
-        # NOTE: two claims may each see the workspace idle; the second to lock it backs off
-        await self.session.execute(
-            select(func.pg_advisory_xact_lock(func.hashtext(run.workspace_key))),
-        )
-        if await self.session.scalar(
-            select(
-                exists().where(
-                    AgentRunAttemptRecord.agent_run_id == AgentRunRecord.id,
-                    AgentRunRecord.workspace_key == run.workspace_key,
-                    AgentRunAttemptRecord.status == 'running',
-                ),
-            ),
-        ):
-            return None
+        skipped = set[UUID]()
+        while True:
+            async with self.session.begin_nested() as reservation:
+                run = await self.session.scalar(
+                    candidate.where(
+                        AgentRunRecord.id.not_in(skipped),
+                    ).execution_options(populate_existing=True),
+                )
+                if run is None:
+                    return None
+                identifier = run.id
+                chat_id, conversation_id = run.chat_id, run.conversation_id
+                if conversation_id is not None and (
+                    chat_id is None
+                    or not await try_lock_conversation(
+                        self.session,
+                        chat_id,
+                        conversation_id,
+                    )
+                ):
+                    await reservation.rollback()
+                    skipped.add(identifier)
+                    continue
+                run = await self.session.scalar(
+                    candidate.where(
+                        AgentRunRecord.id == identifier,
+                        AgentRunRecord.chat_id.is_not_distinct_from(chat_id),
+                        AgentRunRecord.conversation_id.is_not_distinct_from(
+                            conversation_id,
+                        ),
+                    )
+                    .with_for_update(key_share=True, skip_locked=True)
+                    .execution_options(populate_existing=True),
+                )
+                if run is None:
+                    await reservation.rollback()
+                    skipped.add(identifier)
+                    continue
+                if not await self.session.scalar(
+                    select(
+                        func.pg_try_advisory_xact_lock(
+                            func.hashtext(run.workspace_key),
+                        ),
+                    ),
+                ) or await self.session.scalar(
+                    select(
+                        exists().where(
+                            AgentRunAttemptRecord.agent_run_id == AgentRunRecord.id,
+                            AgentRunRecord.workspace_key == run.workspace_key,
+                            AgentRunRecord.conversation_id.is_not_distinct_from(
+                                run.conversation_id,
+                            ),
+                            AgentRunAttemptRecord.status == 'running',
+                        ),
+                    ),
+                ):
+                    await reservation.rollback()
+                    skipped.add(identifier)
+                    continue
+            break
 
-        run_executors = (await self._executors_for([run.id])).get(run.id, [])
+        choices = (await self._executor_choices_for([run.id])).get(run.id, {})
+        run_executors = list(choices.values())
         # NOTE: the run's own order wins over the runner's
         pinned = (
             await self.session.scalar(
-                select(AgentRunAttemptRecord.executor)
+                select(AgentRunAttemptRecord.executor_position)
                 .where(
                     AgentRunAttemptRecord.agent_run_id == run.id,
                     AgentRunAttemptRecord.status == 'waiting_for_input',
@@ -616,15 +834,51 @@ class RunRepository:
             if run.attempt_count
             else None
         )
-        executor = pinned or _first_due(
+        if pinned is not None:
+            position, target = pinned, choices[pinned]
+        else:
+            position, target = _first_due(
+                choices,
+                executors,
+                cooled,
+                now - run.not_before_at,
+                timedelta(seconds=run.claim_timeout_s),
+                checked,
+            )
+        executor = executor_selection(target).executor
+        if (
+            run.schedule_id is not None
+            and run.conversation_id is not None
+            and pinned is None
+        ):
+            events = EventRepository(self.session, self.guid, now)
+            trigger = await events.trigger_for_run(run.conversation_id, run.id)
+            if trigger is None:
+                trigger = (
+                    await events.append(
+                        run.conversation_id,
+                        [
+                            EventDraft(
+                                kind='trigger',
+                                author='system',
+                                agent_run_id=run.id,
+                                trigger_schedule_id=run.schedule_id,
+                                body={'text': run.prompt or '', 'source': 'trigger'},
+                            ),
+                        ],
+                    )
+                )[0]
+                run.input_through_seq = trigger.seq
+            payload = dict(run.payload) if isinstance(run.payload, dict) else {}
+            payload['first_seq'] = trigger.seq
+            run.payload = payload
+        run.payload = await self._resumed(
+            run,
             run_executors,
-            executors,
-            cooled,
-            now - run.not_before_at,
-            timedelta(seconds=run.claim_timeout_s),
+            executor,
+            now,
+            pinned is not None,
         )
-        if run.resumes and pinned is None:
-            run.payload = await self._resumed(run, run_executors)
         token = secrets.token_urlsafe(32)
         deadline = now + timedelta(seconds=run.timeout_s)
         run.status = 'running'
@@ -633,6 +887,7 @@ class RunRepository:
             id=self.guid.generate(),
             agent_run_id=run.id,
             number=run.attempt_count,
+            executor_position=position,
             runner=runner,
             executor=executor,
             status='running',
@@ -644,7 +899,7 @@ class RunRepository:
         self.session.add(attempt)
         await self.session.flush()
         return ClaimedAttempt(
-            attempt=_to_attempt(attempt),
+            attempt=_to_attempt(attempt, executor_selection(target).model),
             run=await self._hydrate_one(run),
             token=token,
         )
@@ -734,6 +989,31 @@ class RunRepository:
         retry_after: timedelta | None = None,
     ) -> tuple[Outcome, Run | None, Run | None] | None:
         """The outcome, the run if this report ended it, and the run if it changed."""
+        parent = (
+            await self.session.execute(
+                select(AgentRunRecord.chat_id, AgentRunRecord.conversation_id)
+                .join(
+                    AgentRunAttemptRecord,
+                    AgentRunAttemptRecord.agent_run_id == AgentRunRecord.id,
+                )
+                .where(
+                    AgentRunAttemptRecord.id == id,
+                    AgentRunAttemptRecord.token_hash == hash_token(token),
+                ),
+            )
+        ).one_or_none()
+        if (
+            parent is not None
+            and parent.chat_id is not None
+            and parent.conversation_id is not None
+        ):
+            await bind_conversation(
+                self.session,
+                self.guid,
+                parent.chat_id,
+                now,
+                conversation_id=parent.conversation_id,
+            )
         held = await self._held(id, token)
         if held is None:
             return None
@@ -797,8 +1077,65 @@ class RunRepository:
             record.output = output
             record.error = error
             record.finished_at = now
+        if status == 'waiting_for_input':
+            payload = dict(record.payload) if isinstance(record.payload, dict) else {}
+            payload['session_through_seq'] = record.input_through_seq or 0
+            record.payload = payload
         if ended:
+            if record.conversation_id is not None:
+                result_text = output.get('text') if isinstance(output, dict) else output
+                blobs = tuple(
+                    await self.session.scalars(
+                        select(_GRANT.c.blob_id)
+                        .where(
+                            _GRANT.c.owner == f'artifacts:{record.id}',
+                        )
+                        .order_by(_GRANT.c.blob_id),
+                    ),
+                )
+                await EventRepository(self.session, self.guid, now).append(
+                    record.conversation_id,
+                    [
+                        EventDraft(
+                            kind='run_result',
+                            author='agent',
+                            agent=record.agent,
+                            agent_run_id=record.id,
+                            trigger_schedule_id=record.schedule_id,
+                            blob_ids=blobs,
+                            body={
+                                'text': result_text
+                                if isinstance(result_text, str)
+                                else '',
+                                'status': record.status,
+                                'run_kind': record.kind,
+                                'attachments': [
+                                    {'purpose': 'artifact', 'position': index}
+                                    for index in range(len(blobs))
+                                ],
+                            },
+                        ),
+                    ],
+                )
             await self.wake('finished')
+        external = output.get('session') if isinstance(output, dict) else None
+        if (
+            record.kind == TURN
+            and record.status == 'succeeded'
+            and record.session_mode == 'shared'
+            and record.conversation_id is not None
+            and isinstance(external, str)
+            and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}', external)
+        ):
+            coverage = record.input_through_seq
+            if coverage is not None:
+                await EventSessionRepository(self.session, self.guid).write(
+                    record.conversation_id,
+                    record.agent,
+                    attempt.executor,
+                    external,
+                    coverage,
+                )
         await self.session.flush()
         outcome = Outcome(attempt=status, run=cast(RunStatus, record.status))
         run = await self._hydrate_one(record)
@@ -834,7 +1171,7 @@ class RunRepository:
                 ),
             )
             .where(AgentRunRecord.status == 'waiting_for_input')
-            .with_for_update(of=AgentRunRecord, skip_locked=True),
+            .with_for_update(key_share=True, of=AgentRunRecord, skip_locked=True),
         )
         for run, executor in waiting:
             item = await self._input(run, 'consume')
@@ -863,6 +1200,7 @@ class RunRepository:
                 prompt += ' Do not execute the action based on this message.'
             payload.update(
                 prompt=prompt,
+                continuation_input=prompt,
                 session=session_id,
                 sessions={executor: session_id},
                 interaction_id=str(item.id),
@@ -876,6 +1214,29 @@ class RunRepository:
             requeued.append(run)
             await self.wake('queued')
 
+    async def lock_conversations(self, now: datetime) -> None:
+        rows = (
+            await self.session.execute(
+                select(AgentRunRecord.chat_id, AgentRunRecord.conversation_id)
+                .where(
+                    AgentRunRecord.finished_at.is_(None),
+                    AgentRunRecord.chat_id.is_not(None),
+                    AgentRunRecord.conversation_id.is_not(None),
+                )
+                .distinct()
+                .order_by(AgentRunRecord.chat_id, AgentRunRecord.conversation_id),
+            )
+        ).all()
+        await lock_chats(self.session, [row.chat_id for row in rows])
+        for row in rows:
+            await bind_conversation(
+                self.session,
+                self.guid,
+                row.chat_id,
+                now,
+                conversation_id=row.conversation_id,
+            )
+
     async def sweep(self, now: datetime) -> tuple[list[Run], list[Run]]:
         """The runs the sweep ended, and those it queued again for another attempt."""
         ended = list[AgentRunRecord]()
@@ -888,7 +1249,7 @@ class RunRepository:
                 AgentRunAttemptRecord.status == 'running',
                 AgentRunAttemptRecord.deadline_at <= now,
             )
-            .with_for_update(skip_locked=True),
+            .with_for_update(key_share=True, skip_locked=True),
         )
         for attempt in overdue:
             run = await self._claimed_run(attempt.agent_run_id)
@@ -907,7 +1268,7 @@ class RunRepository:
                 AgentRunAttemptRecord.status == 'running',
                 AgentRunAttemptRecord.lease_until < now,
             )
-            .with_for_update(skip_locked=True),
+            .with_for_update(key_share=True, skip_locked=True),
         )
         for attempt in lapsed:
             run = await self._claimed_run(attempt.agent_run_id)
@@ -935,7 +1296,7 @@ class RunRepository:
                 AgentRunRecord.status == 'queued',
                 AgentRunRecord.expires_at <= now,
             )
-            .with_for_update(skip_locked=True),
+            .with_for_update(key_share=True, skip_locked=True),
         )
         for run in stale:
             run.status = 'failed'
@@ -956,8 +1317,8 @@ class RunRepository:
     async def unended_streams(self) -> list[tuple[UUID, str]]:
         """Each runner run that has not ended and has a chat to stream to, with that chat."""
         rows = await self.session.execute(
-            select(AgentRunRecord.id, _CONVERSATION.c.channel)
-            .join(_CONVERSATION, AgentRunRecord.conversation_id == _CONVERSATION.c.id)
+            select(AgentRunRecord.id, _CHAT.c.channel)
+            .join(_CHAT, AgentRunRecord.chat_id == _CHAT.c.id)
             .where(
                 AgentRunRecord.runtime_kind == 'runner',
                 AgentRunRecord.finished_at.is_(None),
@@ -996,7 +1357,7 @@ class RunRepository:
                     AgentRunRecord.finished_at.is_(None),
                     or_(and_(~triggered, cut_off), and_(triggered, abandoned)),
                 )
-                .with_for_update(skip_locked=True),
+                .with_for_update(key_share=True, skip_locked=True),
             ),
         )
         for record in records:
@@ -1027,44 +1388,204 @@ class RunRepository:
     async def _resumed(
         self,
         run: AgentRunRecord,
-        executors: Sequence[str],
+        executors: Sequence[ExecutorTarget],
+        selected: str,
+        now: datetime,
+        pinned: bool,
     ) -> JsonValue:
-        """The run's payload with the sessions its workspace's latest runs reported."""
-        sessions = dict[str, JsonValue]()
-        for executor in executors:
-            sessions[executor] = await self._last_session(run, executor)
         payload = dict(run.payload) if isinstance(run.payload, dict) else {}
-        payload['session'] = sessions.get(executors[0]) if executors else None
-        payload['sessions'] = sessions
-        return payload
-
-    async def _last_session(self, run: AgentRunRecord, executor: str) -> str | None:
-        """The session the workspace's latest attempt on `executor` reported, however it ended."""
-        output = await self.session.scalar(
-            select(AgentRunRecord.output)
-            .join(
-                AgentRunAttemptRecord,
-                AgentRunAttemptRecord.agent_run_id == AgentRunRecord.id,
-            )
-            .where(
-                AgentRunRecord.workspace_key == run.workspace_key,
-                AgentRunRecord.id != run.id,
-                AgentRunAttemptRecord.executor == executor,
-                AgentRunAttemptRecord.status != 'waiting_for_input',
-                # NOTE: a run's output is its last attempt's, so only that executor may resume it
-                AgentRunAttemptRecord.number == AgentRunRecord.attempt_count,
-                # NOTE: a failed or cut-off turn still left its work in the session
-                func.jsonb_typeof(type_coerce(AgentRunRecord.output, JSONB)['session'])
-                == 'string',
-            )
-            .order_by(
-                AgentRunAttemptRecord.started_at.desc(),
-                AgentRunAttemptRecord.id.desc(),
-            )
-            .limit(1),
+        sessions = dict[str, JsonValue]()
+        states = {}
+        if (
+            run.resumes
+            and run.conversation_id is not None
+            and run.session_mode == 'shared'
+        ):
+            for value in executors:
+                executor = executor_selection(value).executor
+                state = await EventSessionRepository(self.session, self.guid).read(
+                    run.conversation_id,
+                    run.agent,
+                    executor,
+                )
+                states[executor] = state
+                sessions[executor] = state.external_session_id if state else None
+        state = states.get(selected)
+        external = state.external_session_id if state else None
+        through = state.through_seq if state else 0
+        if pinned:
+            if not isinstance(payload.get('continuation_input'), str):
+                payload['continuation_input'] = payload.get('prompt', '')
+            candidate = payload.get('session')
+            external = candidate if isinstance(candidate, str) else None
+            cursor = payload.get('session_through_seq')
+            through = cursor if isinstance(cursor, int) else 0
+            sessions = dict[str, JsonValue]({selected: external})
+        if run.kind == TURN or run.resumes or pinned:
+            payload['sessions'] = sessions or {
+                executor_selection(value).executor: None for value in executors
+            }
+            payload['session'] = external
+        if run.conversation_id is None:
+            return payload
+        events = EventRepository(self.session, self.guid, now)
+        first = (
+            payload.get('first_seq')
+            if run.kind == TURN or run.schedule_id is not None
+            else None
         )
-        session = output.get('session') if isinstance(output, dict) else None
-        return session if isinstance(session, str) else None
+        first = first if isinstance(first, int) and first > 0 else None
+        answer = None
+        if pinned:
+            identifier = payload.get('interaction_id')
+            if isinstance(identifier, str):
+                answer = await events.for_interaction(
+                    run.conversation_id,
+                    UUID(identifier),
+                    'answer',
+                )
+                if answer is None:
+                    item = await self._input(run, 'read')
+                    if item is not None and item.account_id is not None:
+                        card = await events.for_interaction(
+                            run.conversation_id,
+                            item.id,
+                            'card',
+                        )
+                        answer = (
+                            await events.append(
+                                run.conversation_id,
+                                [
+                                    EventDraft(
+                                        kind='answer',
+                                        author='user',
+                                        account_id=item.account_id,
+                                        interaction_id=item.id,
+                                        agent_run_id=run.id,
+                                        reply_to_id=card.id if card else None,
+                                        body={'text': item.answer_text()},
+                                    ),
+                                ],
+                            )
+                        )[0]
+                if answer is not None:
+                    first = answer.seq
+                    run.input_through_seq = answer.seq
+        if first is None:
+            first = (
+                (run.input_through_seq + 1)
+                if run.input_through_seq is not None
+                else None
+            )
+        summary = payload.get('summary_seq') if run.kind == TURN else None
+        repository = ConversationRepository(self.session, self.guid, now)
+        snapshot = await repository.for_segment(
+            run.conversation_id,
+            first,
+            summary if isinstance(summary, int) else None,
+        )
+        if snapshot is None:
+            return payload
+        history = await repository.read_events(snapshot)
+        if run.input_through_seq is None:
+            run.input_through_seq = (
+                (first - 1) if first is not None else snapshot.last_seq
+            )
+        context = await repository.render_context(history)
+        if external is not None and (
+            through < 0
+            or through > snapshot.last_seq
+            or (first is not None and through >= first)
+        ):
+            external, through = None, 0
+            payload['session'] = None
+            payload['sessions'] = {selected: None}
+        context = replace(
+            context,
+            summary_seq=snapshot.summary_seq,
+            after_seq=through if external else 0,
+            resume=ResumeIdentity(run.agent, selected, external) if external else None,
+        )
+        items = render_events(history, context)
+        text = [item.text for item in items]
+        inputs = (
+            await events.between(run.conversation_id, first, run.input_through_seq)
+            if first is not None
+            and run.input_through_seq is not None
+            and first <= run.input_through_seq
+            else ()
+        )
+        if answer is not None and isinstance(answer.body, dict):
+            inputs = tuple(
+                item
+                if item.id != answer.id
+                else answer.model_copy(
+                    update={
+                        'body': dict(
+                            answer.body,
+                            text=payload.get(
+                                'continuation_input',
+                                payload.get('prompt', answer.body.get('text', '')),
+                            ),
+                        ),
+                    },
+                )
+                for item in inputs
+            )
+        inputs = await repository.with_run_kinds(inputs)
+        input_context = await repository.render_context(inputs)
+        input_events = tuple(
+            event.model_copy(
+                update={
+                    'kind': 'trigger'
+                    if event.author == 'system' and event.kind == 'message'
+                    else event.kind,
+                    'body': dict(event.body, media_kind='text'),
+                },
+            )
+            if isinstance(event.body, dict)
+            else event
+            for event in inputs
+        )
+        rendered_input = render_events(
+            input_events,
+            replace(input_context, resume=context.resume, apply_summary=False),
+        )
+        if rendered_input:
+            text.extend(item.text for item in rendered_input)
+            account = next(
+                (
+                    event.account_id
+                    for event in reversed(inputs)
+                    if event.author == 'user'
+                ),
+                None,
+            )
+            previous = (
+                rendered_input[-2].occurred_at
+                if len(rendered_input) > 1
+                else items[-1].occurred_at
+                if items
+                else None
+            )
+            text[-1] += '\n' + now_line(
+                now,
+                previous,
+                resolve_time_zone(
+                    input_context.time_zones.get(account) if account else None,
+                    localization_defaults(self.session.info)[1],
+                ).key,
+            )
+        else:
+            raw = (
+                payload.get('continuation_input', '')
+                if pinned
+                else payload.get('input', run.prompt or '')
+            )
+            if isinstance(raw, str) and raw:
+                text.append(raw)
+        payload['prompt'] = '\n\n'.join(text)
+        return payload
 
     async def holding(self, id: UUID, token: str) -> tuple[Attempt, Run] | None:
         """The running attempt this token holds, with its run."""
@@ -1083,9 +1604,16 @@ class RunRepository:
         run = await self.session.get(AgentRunRecord, attempt.agent_run_id)
         if run is None:
             raise RunError(f'run {attempt.agent_run_id} vanished under its attempt')
-        return _to_attempt(attempt), await self._hydrate_one(run)
+        hydrated = await self._hydrate_one(run)
+        choices = (await self._executor_choices_for([run.id])).get(run.id, {})
+        model = executor_selection(_attempt_target(attempt, choices)).model
+        return _to_attempt(attempt, model), hydrated
 
-    async def route(self, id: UUID, token: str) -> tuple[str, list[str]] | None:
+    async def route(
+        self,
+        id: UUID,
+        token: str,
+    ) -> tuple[ExecutorTarget, list[ExecutorTarget]] | None:
         """The executor this attempt runs on, and its run's executors in order."""
         attempt = await self.session.scalar(
             select(AgentRunAttemptRecord).where(
@@ -1095,8 +1623,41 @@ class RunRepository:
         )
         if attempt is None:
             return None
-        order = await self._executors_for([attempt.agent_run_id])
-        return attempt.executor, order.get(attempt.agent_run_id, [])
+        order = await self._executor_choices_for([attempt.agent_run_id])
+        choices = order.get(attempt.agent_run_id, {})
+        target = _attempt_target(attempt, choices)
+        return target, list(choices.values())
+
+    async def event_credential(
+        self,
+        token: str,
+        now: datetime,
+        *,
+        lock: bool = False,
+    ) -> Run | None:
+        query = (
+            select(AgentRunRecord)
+            .join(
+                AgentRunAttemptRecord,
+                AgentRunAttemptRecord.agent_run_id == AgentRunRecord.id,
+            )
+            .where(
+                AgentRunAttemptRecord.token_hash == hash_token(token),
+                AgentRunAttemptRecord.status == 'running',
+                AgentRunAttemptRecord.lease_until > now,
+                AgentRunAttemptRecord.deadline_at > now,
+                AgentRunRecord.status == 'running',
+                AgentRunRecord.conversation_id.is_not(None),
+                AgentRunRecord.agent != 'unknown',
+            )
+        )
+        if lock:
+            query = query.with_for_update(
+                key_share=True,
+                of=(AgentRunRecord, AgentRunAttemptRecord),
+            )
+        row = await self.session.scalar(query)
+        return None if row is None else await self._hydrate_one(row)
 
     async def running(self, token: str) -> Run | None:
         run = await self.session.scalar(
@@ -1124,14 +1685,18 @@ class RunRepository:
                 AgentRunAttemptRecord.id == id,
                 AgentRunAttemptRecord.token_hash == hash_token(token),
             )
-            .with_for_update(),
+            .with_for_update(key_share=True),
         )
         if attempt is None:
             return None
         return attempt, await self._claimed_run(attempt.agent_run_id)
 
     async def _claimed_run(self, id: UUID) -> AgentRunRecord:
-        run = await self.session.get(AgentRunRecord, id, with_for_update=True)
+        run = await self.session.get(
+            AgentRunRecord,
+            id,
+            with_for_update={'key_share': True},
+        )
         if run is None:
             raise RunError(f'run {id} vanished under its attempt')
         return run
@@ -1146,25 +1711,38 @@ class RunRepository:
         now: datetime,
     ) -> UUID:
         """A running API run for a turn this process answers now."""
-        conversation_id = await upsert_conversation(
+        chat_id = await upsert_conversation(
             self.session,
             self.guid,
             origin.channel,
             origin.chat,
             now,
         )
+        conversation = await bind_conversation(
+            self.session,
+            self.guid,
+            chat_id,
+            now,
+            conversation_id=origin.conversation_id,
+        )
         run_id = self.guid.generate()
         self.session.add(
             AgentRunRecord(
                 id=run_id,
-                conversation_id=conversation_id,
+                chat_id=chat_id,
+                conversation_id=conversation.id,
+                schedule_id=origin.trigger_schedule_id
+                if origin.interaction_id is None
+                else None,
+                interaction_id=origin.interaction_id,
+                parent_run_id=origin.run_id,
                 account_id=parse_guid(origin.account),
                 agent=origin.agent,
                 runtime_kind='api',
                 kind=TURN,
                 session_mode='shared',
                 status='running',
-                workspace_key=f'conv:{conversation_id}',
+                workspace_key=f'conv:{chat_id}',
                 prompt=prompt,
                 payload={},
                 origin_scope=origin.model_dump(mode='json'),
@@ -1191,7 +1769,7 @@ class RunRepository:
                     AgentRunSteerRecord.consumed_at.is_(None),
                 )
                 .order_by(AgentRunSteerRecord.created_at, AgentRunSteerRecord.id)
-                .with_for_update(skip_locked=True),
+                .with_for_update(key_share=True, skip_locked=True),
             ),
         )
         for record in records:
@@ -1212,7 +1790,11 @@ class RunRepository:
         error: str | None,
         now: datetime,
     ) -> None:
-        record = await self.session.get(AgentRunRecord, run, with_for_update=True)
+        record = await self.session.get(
+            AgentRunRecord,
+            run,
+            with_for_update={'key_share': True},
+        )
         if record is None or record.finished_at is not None:
             return
         if record.status != 'cancelled':

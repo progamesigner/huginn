@@ -1,6 +1,9 @@
+import json
 from collections.abc import Collection
 from datetime import datetime, timedelta
 
+from app.contracts.runs import ExecutorTarget
+from app.core.executors import executor_selection
 from lib.redis import RedisContract
 from lib.temporal import from_epoch, to_epoch
 
@@ -9,8 +12,10 @@ _PREFIX = 'huginn:executor:cooldown'
 _SLACK = timedelta(minutes=1)
 
 
-def _key(executor: str) -> str:
-    return f'{_PREFIX}:{executor}'
+def _key(executor: str, model: str | None = None) -> str:
+    if model is None:
+        return f'{_PREFIX}:{executor}'
+    return f'huginn:executor:model-cooldown:{json.dumps([executor, model])}'
 
 
 class ExecutorCooldowns:
@@ -21,11 +26,17 @@ class ExecutorCooldowns:
     def __init__(self, redis: RedisContract) -> None:
         self.redis = redis
 
-    async def cool(self, executor: str, until: datetime, now: datetime) -> None:
-        key = _key(executor)
+    async def cool(
+        self,
+        executor: str,
+        until: datetime,
+        now: datetime,
+        *,
+        model: str | None = None,
+    ) -> None:
+        key = _key(executor, model)
         async with self.redis.connect() as client:
             current = await client.get(key)
-            # NOTE: a shorter report never cuts short a longer cooldown
             if current is not None and int(current) >= to_epoch(until, unit='ms'):
                 return
             await client.set(
@@ -36,17 +47,37 @@ class ExecutorCooldowns:
 
     async def cooled(
         self,
-        executors: Collection[str],
+        executors: Collection[ExecutorTarget],
         now: datetime,
-    ) -> dict[str, datetime]:
+    ) -> dict[ExecutorTarget, datetime]:
         if not executors:
             return {}
-        names = sorted(executors)
+        # An empty model key represents an unset model; explicit model names cannot be empty.
+        targets = {value: executor_selection(value) for value in executors}
+        keys = list(
+            dict.fromkeys(
+                _key(target.executor, model)
+                for target in targets.values()
+                for model in (None, target.model or '')
+            ),
+        )
         async with self.redis.connect() as client:
-            values = await client.mget([_key(name) for name in names])
+            values = await client.mget(keys)
         found = {
-            name: from_epoch(int(value), unit='ms')
-            for name, value in zip(names, values, strict=True)
+            key: from_epoch(int(value), unit='ms')
+            for key, value in zip(keys, values, strict=True)
             if value is not None
         }
-        return {name: until for name, until in found.items() if until > now}
+        cooled = {}
+        for value, target in targets.items():
+            until = max(
+                (
+                    found[key]
+                    for model in (None, target.model or '')
+                    if (key := _key(target.executor, model)) in found
+                ),
+                default=now,
+            )
+            if until > now:
+                cooled[value] = until
+        return cooled

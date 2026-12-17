@@ -3,17 +3,29 @@ from typing import Annotated, Literal
 from urllib.parse import quote, unquote
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue
 
 from app.contracts.auth import ApiClient
 from app.contracts.channels import ATTACHMENT_LIMITS
-from app.contracts.runs import Executor
+from app.contracts.runs import Executor, ExecutorTarget, RunStreamContract
 from app.core.channels import conversation_channel, user_channel_prefix
 from app.core.dependencies import Authenticated, Provide
-from app.core.exceptions import UnauthorizedError
+from app.core.exceptions import InvalidRequestError, UnauthorizedError
+from app.core.executors import unique_executor_targets
+from app.core.schema import Collection
+from app.core.streaming import EventResponse, accepts_events, problem_stream
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import LinkedPrincipal
-from lib.router import Depends, Header, Query, Request, Response, Router
+from lib.observability import Logger
+from lib.router import (
+    Depends,
+    EventSourceResponse,
+    Header,
+    Query,
+    Request,
+    Response,
+    Router,
+)
 
 from .contracts import RunServiceContract
 from .entities import (
@@ -27,7 +39,6 @@ from .entities import (
     RunDetail,
     RunEvent,
     RunNotify,
-    RunPage,
     RunScope,
     RunSpec,
     RunStatus,
@@ -36,6 +47,7 @@ from .entities import (
     check_kind,
 )
 from .exceptions import ForbiddenRunsError, InvalidRunError, RunBlobTooLargeError
+from .streams import RunEvents, RunEventView
 
 router = Router()
 
@@ -50,7 +62,11 @@ class _Body(BaseModel):
 
 class CreateRunRequest(_Body):
     kind: Annotated[str, Field(min_length=1, max_length=64, pattern=r'^[a-z0-9._:-]+$')]
-    executors: Annotated[list[Executor], Field(min_length=1, max_length=8)]
+    executors: Annotated[
+        list[ExecutorTarget],
+        AfterValidator(unique_executor_targets),
+        Field(min_length=1, max_length=8),
+    ]
     # NOTE: how long each executor waits unclaimed before the next in order may claim
     claim_timeout_s: Annotated[int, Field(ge=1, le=3600)] = 45
     payload: Annotated[dict[str, JsonValue], Field()] = {}
@@ -82,7 +98,7 @@ class EventsRequest(_Body):
 
 
 class ClaimRequest(_Body):
-    executors: Annotated[list[str], Field(min_length=1)]
+    executors: Annotated[list[Executor], Field(min_length=1)]
     wait: Annotated[float, Field(ge=0, le=_MAX_WAIT)] = 0
 
 
@@ -94,6 +110,7 @@ class ResultRequest(_Body):
     retry_after: Annotated[int | None, Field(ge=0, le=7 * 86400)] = None
     # NOTE: rate_limited rests the executor for retry_after, so other runs skip it too
     reason: Annotated[FailureReason | None, Field()] = None
+    scope: Annotated[Literal['executor', 'model'], Field()] = 'executor'
 
 
 def _bearer(request: Request) -> str:
@@ -123,9 +140,13 @@ def _scope(client: Annotated[ApiClient, Depends(Authenticated())]) -> RunScope:
     prefix = user_channel_prefix(client.key) if client.asserted_user is None else None
     return RunScope(
         creator=f'http:{channel}',
-        executors=client.run_executors,
+        executors=None if client.run_executors == '*' else client.run_executors,
+        executor_models=dict(reversed(client.run_executor_models)),
         channel=channel,
         channel_prefix=prefix,
+        agents=client.agents,
+        bound_channel=None if client.messages is None else client.messages.channel,
+        bound_chat=None if client.messages is None else client.messages.chat,
     )
 
 
@@ -185,15 +206,16 @@ async def list_runs(
     status: Annotated[list[RunStatus] | None, Query()] = None,
     kind: Annotated[str | None, Query(max_length=64)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
-    cursor: Annotated[str | None, Query(max_length=64)] = None,
-) -> RunPage:
-    return await runs.list(
+    cursor: Annotated[str | None, Query(max_length=2048)] = None,
+) -> Collection[Run]:
+    page = await runs.list(
         scope,
         statuses=status or (),
         kind=kind,
         limit=limit,
         cursor=cursor,
     )
+    return Collection(data=list(page.runs), next_cursor=page.next_cursor)
 
 
 @router.get('/v1/runs/{run}')
@@ -211,7 +233,7 @@ async def cancel(run: UUID, scope: Caller, runs: Runs) -> Run:
     return await runs.cancel(scope, run)
 
 
-@router.post('/v1/runs/{run}/steer', status_code=201)
+@router.post('/v1/runs/{run}/steers', status_code=201)
 async def steer(
     run: UUID,
     body: SteerRequest,
@@ -327,4 +349,51 @@ async def report(
         if body.retry_after is None
         else timedelta(seconds=body.retry_after),
         reason=body.reason,
+        scope=body.scope,
     )
+
+
+@router.get(
+    '/v1/runs/{run}/events',
+    response_model=Collection[RunEventView],
+    responses={200: {'content': {'text/event-stream': {'schema': {'type': 'string'}}}}},
+)
+async def run_events(
+    run: UUID,
+    request: Request,
+    response: Response,
+    scope: Caller,
+    runs: Runs,
+    cursor: Annotated[str | None, Query(max_length=2048)] = None,
+    after: Annotated[str | None, Query(max_length=128)] = None,
+    last_event_id: Annotated[str | None, Header(max_length=128)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> Collection[RunEventView] | EventSourceResponse:
+    if sum(value is not None for value in (cursor, after, last_event_id)) > 1:
+        raise InvalidRequestError('Use only one run event cursor')
+    detail = await runs.get(scope, run)
+    stream = Provide(RunStreamContract)(request)
+    reader = RunEvents(stream)
+    position = cursor or after or last_event_id
+
+    async def refresh() -> Run:
+        return (await runs.get(scope, run)).run
+
+    response.headers['Cache-Control'] = 'no-store'
+    if accepts_events(request.headers.get('accept', '')):
+        current, snapshot = await reader.snapshot(
+            detail.run,
+            position,
+            100,
+            refresh=refresh,
+        )
+        return EventResponse(
+            problem_stream(
+                reader.follow(current, position, refresh=refresh, first=snapshot),
+                request,
+                Provide(Logger)(request),
+            ),
+            headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'},
+        )
+    page = await reader.page(detail.run, position, limit, refresh=refresh)
+    return page
