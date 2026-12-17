@@ -1,5 +1,7 @@
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
@@ -8,8 +10,9 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import MetaData, text
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.sql.schema import SchemaItem
 
 from app.core.records import AppRecord
 from tests.helpers.records import mapped_tables
@@ -56,12 +59,26 @@ select 'extension', extname from pg_extension
 """
 
 
+def _runtime_object(
+    obj: SchemaItem,
+    name: str | None,
+    kind: str,
+    reflected: bool,
+    compare_to: SchemaItem | None,
+) -> bool:
+    return not (kind == 'table' and name is not None and name.startswith('legacy_'))
+
+
 def _drift(connection: Connection) -> list[object]:
     # NOTE: alembic compares types by default but not server defaults, and this has to
     # catch both; it deliberately ignores its own version table
     context = MigrationContext.configure(
         connection,
-        opts={'version_table': _VERSION_TABLE, 'compare_server_default': True},
+        opts={
+            'version_table': _VERSION_TABLE,
+            'compare_server_default': True,
+            'include_object': _runtime_object,
+        },
     )
     return cast(list[object], compare_metadata(context, AppRecord.metadata))
 
@@ -79,6 +96,49 @@ def _migrate(connection: Connection, direction: str, revision: str) -> None:
 async def _drive(engine: AsyncEngine, direction: str, revision: str) -> None:
     async with engine.begin() as connection:
         await connection.run_sync(_migrate, direction, revision)
+
+
+_TEMPLATES = set[str]()
+
+
+def _db_url(database_url: str, name: str) -> str:
+    return (
+        make_url(database_url).set(database=name).render_as_string(hide_password=False)
+    )
+
+
+@asynccontextmanager
+async def _cloned_db(database_url: str, revision: str) -> AsyncGenerator[AsyncEngine]:
+    # Clone a cached migrated template DB instead of replaying every revision from base.
+    template = f'_tpl_{revision}'
+    clone = f'_mig_{uuid4().hex[:12]}'
+    admin = create_async_engine(database_url, isolation_level='AUTOCOMMIT')
+    try:
+        if template not in _TEMPLATES:
+            async with admin.connect() as conn:
+                await conn.execute(text(f'DROP DATABASE IF EXISTS "{template}"'))
+                await conn.execute(
+                    text(f'CREATE DATABASE "{template}" TEMPLATE template0'),
+                )
+            tpl_engine = create_async_engine(_db_url(database_url, template))
+            try:
+                await _drive(tpl_engine, 'up', revision)
+            finally:
+                await tpl_engine.dispose()
+            _TEMPLATES.add(template)
+        async with admin.connect() as conn:
+            await conn.execute(
+                text(f'CREATE DATABASE "{clone}" TEMPLATE "{template}"'),
+            )
+        engine = create_async_engine(_db_url(database_url, clone))
+        try:
+            yield engine
+        finally:
+            await engine.dispose()
+    finally:
+        async with admin.connect() as conn:
+            await conn.execute(text(f'DROP DATABASE IF EXISTS "{clone}" WITH (FORCE)'))
+        await admin.dispose()
 
 
 async def _drifted(engine: AsyncEngine) -> list[object]:
@@ -272,20 +332,20 @@ async def test_shared_history_migration_merges_agent_conversations_without_losin
                 {'turn': quick_turn, 'conversation': quick_conversation},
             )
 
-        await _drive(engine, 'up', 'default@head')
+        await _drive(engine, 'up', '9bfc8f1d6d51')
         async with engine.connect() as connection:
             conversations = (
                 await connection.execute(
                     text(
                         'select id, compact_version, summarized_through_turn_id '
-                        "from conversation where channel = 'telegram' and chat_id = '42'",
+                        "from conversations where channel = 'telegram' and chat_id = '42'",
                     ),
                 )
             ).all()
             turns = (
                 await connection.execute(
                     text(
-                        'select id, conversation_id, agent from conversation_turn '
+                        'select id, conversation_id, agent from turns '
                         'where conversation_id = :conversation order by id',
                     ),
                     {'conversation': quick_conversation},
@@ -382,7 +442,7 @@ async def test_v0_11_upgrades_a_v0_10_database_with_runs_and_grants_in_place(
             for statement in _V0_10_RUN:
                 await connection.execute(text(statement), ids)
 
-        await _drive(engine, 'up', 'default@head')
+        await _drive(engine, 'up', 'e5f6a7b8c905')
         async with engine.begin() as connection:
             assert (await connection.execute(text(_V0_10_COUNTS))).one() == (
                 1,
@@ -430,9 +490,17 @@ async def test_v0_11_upgrades_a_v0_10_database_with_runs_and_grants_in_place(
         # NOTE: revisions older than v0.10.0 know only their own run kinds, not 'dev'
         async with engine.begin() as connection:
             if await connection.scalar(text("select to_regclass('agent_run')")):
-                await connection.execute(
-                    text('truncate agent_run, blob, conversation cascade'),
-                )
+                if await connection.scalar(text("select to_regclass('chat')")):
+                    await connection.execute(
+                        text('truncate agent_run, blob, chat cascade'),
+                    )
+                    await connection.execute(
+                        text('update conversation_event_store_meta set dirty = false'),
+                    )
+                else:
+                    await connection.execute(
+                        text('truncate agent_run, blob, conversation cascade'),
+                    )
         await _drive(engine, 'down', 'default@base')
         await engine.dispose()
 
@@ -487,3 +555,30 @@ async def test_identity_migration_refuses_unsafe_handles_before_schema_changes(
     finally:
         await _drive(engine, 'down', 'default@base')
         await engine.dispose()
+
+
+@_integration
+async def test_event_log_downgrade_refuses_after_runtime_writes(
+    database_url: str,
+) -> None:
+    from sqlalchemy.exc import DBAPIError
+
+    async with _cloned_db(database_url, 'b8c9d0e1f208') as engine:
+        await _drive(engine, 'up', 'default@head')
+        # NOTE: the backfill itself must not count as a runtime write
+        await _drive(engine, 'down', 'b8c9d0e1f208')
+        await _drive(engine, 'up', 'default@head')
+        async with engine.begin() as connection:
+            await connection.execute(
+                text('UPDATE conversation SET last_seq = last_seq'),
+            )
+            assert await connection.scalar(
+                text('SELECT dirty FROM conversation_event_store_meta'),
+            )
+        with pytest.raises(DBAPIError, match='deliberately clear dirty'):
+            await _drive(engine, 'down', 'b8c9d0e1f208')
+        async with engine.begin() as connection:
+            await connection.execute(
+                text('UPDATE conversation_event_store_meta SET dirty = false'),
+            )
+        await _drive(engine, 'down', 'b8c9d0e1f208')

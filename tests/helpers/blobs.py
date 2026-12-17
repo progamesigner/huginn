@@ -68,6 +68,7 @@ class MemoryBlobs(BlobServiceContract):
         owner: str,
         *,
         filename: str | None = None,
+        transaction: AsyncSession | None = None,
     ) -> None:
         self.grants[id, owner] = filename or self.grants.get((id, owner))
 

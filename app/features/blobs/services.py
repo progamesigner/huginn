@@ -81,9 +81,17 @@ class BlobService(BlobServiceContract):
         owner: str,
         *,
         filename: str | None = None,
+        transaction: AsyncSession | None = None,
     ) -> None:
-        async with self.database.transaction() as transaction:
+        if transaction is not None:
             await BlobRepository(transaction, self.guid, self.clock).grant(
+                id,
+                owner,
+                filename=filename,
+            )
+            return
+        async with self.database.transaction() as granting:
+            await BlobRepository(granting, self.guid, self.clock).grant(
                 id,
                 owner,
                 filename=filename,

@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import Field, JsonValue
@@ -12,6 +12,11 @@ PUSHED_AGENT = 'push'
 
 
 class Conversation(AppEntity):
+    summary_seq: int | None = None
+    ended_at: datetime | None = None
+    event_conversation_id: UUID | None = None
+    cutoff_seq: int | None = None
+    last_seq: int = 0
     id: Annotated[UUID, Field()]
     channel: Annotated[str, Field()]
     chat_id: Annotated[str, Field()]
@@ -29,6 +34,8 @@ class Part(AppValue):
 
 
 class Turn(AppEntity):
+    seq: int = 0
+    boundary: bool = True
     id: Annotated[UUID, Field()]
     agent: Annotated[str, Field()]
     parts: Annotated[tuple[Part, ...], Field()] = ()
@@ -37,6 +44,7 @@ class Turn(AppEntity):
 
 
 class ConversationAnchor(AppEntity):
+    event_id: UUID | None = None
     id: Annotated[UUID, Field()]
     kind: Annotated[str, Field()]
     agent: Annotated[str | None, Field()] = None
@@ -44,6 +52,8 @@ class ConversationAnchor(AppEntity):
 
 
 class InteractionAnchor(AppValue):
+    delivery_status: Literal['pending', 'sent', 'failed'] = 'sent'
+    event_id: UUID | None = None
     id: UUID
     interaction_id: UUID
     conversation_id: UUID

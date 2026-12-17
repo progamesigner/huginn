@@ -84,8 +84,23 @@ def _source_root(package: str) -> Path:
     return Path(module.__file__).parent
 
 
+@cache
+def _py_files(root: Path) -> tuple[Path, ...]:
+    return tuple(sorted(root.rglob('*.py')))
+
+
+@cache
+def _read_source(path: Path) -> str:
+    return path.read_text(encoding='utf-8')
+
+
+@cache
+def _parse_source(source: str) -> ast.Module:
+    return ast.parse(source)
+
+
 def _source_dirs(package: str) -> set[Path]:
-    return {path.parent for path in _source_root(package).rglob('*.py')}
+    return {path.parent for path in _py_files(_source_root(package))}
 
 
 def _package_of(path: Path, root: Path, package: str) -> str:
@@ -93,7 +108,7 @@ def _package_of(path: Path, root: Path, package: str) -> str:
 
 
 def _import_targets(source: str, package: str) -> Iterator[str]:
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(_parse_source(source)):
         if isinstance(node, ast.Import):
             yield from (alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -178,7 +193,7 @@ def _cross_feature_violation(feature: str, target: str) -> str | None:
 
 def _init_reexport_only(source: str) -> bool:
     # NOTE: slice subpackages may re-export their public face; nothing else in __init__
-    for node in ast.parse(source).body:
+    for node in _parse_source(source).body:
         if isinstance(node, ast.ImportFrom) and node.level >= 1:
             continue
         if isinstance(node, ast.Assign) and any(
@@ -294,7 +309,7 @@ def _retyped_facts(
     if not forbidden:
         return
 
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(_parse_source(source)):
         if (
             isinstance(node, ast.Constant)
             # NOTE: isinstance(True, int) holds, so booleans would match any 0/1 fact
@@ -310,7 +325,7 @@ def _retyped_facts(
 # nothing about the app on either side of it, which leaves no room for an
 # implementation to hide here.
 def _implemented(source: str) -> Iterator[str]:
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(_parse_source(source)):
         if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             continue
 
@@ -353,18 +368,18 @@ def _annotated_assignments(source: str) -> Iterator[str]:
                 case _:
                     yield from visit(child, in_class=in_class)
 
-    yield from visit(ast.parse(source), in_class=False)
+    yield from visit(_parse_source(source), in_class=False)
 
 
 def _attribute_reads(source: str) -> Iterator[tuple[str, str]]:
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(_parse_source(source)):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             yield node.value.id, node.attr
 
 
 def _ext_modules() -> Iterator[str]:
     root = _exts_dir()
-    for path in sorted(root.rglob('*.py')):
+    for path in _py_files(root):
         stem = path.relative_to(root).with_suffix('')
         parts = stem.parts[:-1] if stem.name == '__init__' else stem.parts
         yield '.'.join((EXTS_PACKAGE, *parts))
@@ -462,8 +477,8 @@ def test_assignments_leave_types_to_inference() -> None:
     offenders = [
         f'{path}: {message}'
         for root in roots
-        for path in sorted(root.rglob('*.py'))
-        for message in _annotated_assignments(path.read_text(encoding='utf-8'))
+        for path in _py_files(root)
+        for message in _annotated_assignments(_read_source(path))
     ]
 
     assert not offenders, 'annotate the signature, not the assignment:\n' + '\n'.join(
@@ -487,8 +502,8 @@ def test_source_carries_no_suppression_comments() -> None:
     offenders = [
         f'{path}: {message}'
         for root in roots
-        for path in sorted(root.rglob('*.py'))
-        for message in _suppressions(path.read_text(encoding='utf-8'))
+        for path in _py_files(root)
+        for message in _suppressions(_read_source(path))
     ]
 
     assert not offenders, 'fix the code or configure the rule:\n' + '\n'.join(offenders)
@@ -527,7 +542,7 @@ def test_cross_feature_imports_follow_provider_dependencies() -> None:
     root = _features_dir()
     violations = []
 
-    for path in sorted(root.rglob('*.py')):
+    for path in _py_files(root):
         relative = path.relative_to(root)
         if len(relative.parts) < 2:
             continue
@@ -641,7 +656,7 @@ def test_providers_take_no_construction_arguments() -> None:
 
 
 def _contribution_calls(source: str) -> Iterator[int]:
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(_parse_source(source)):
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -656,7 +671,7 @@ def test_only_the_composition_root_contributes_to_a_registry() -> None:
     root = _source_root('app')
     violations = [
         f'{path.relative_to(root)}:{line}'
-        for path in sorted(root.rglob('*.py'))
+        for path in _py_files(root)
         if path.relative_to(root).parts[0] != 'providers'
         for line in _contribution_calls(path.read_text())
     ]
@@ -704,7 +719,7 @@ def test_feature_contracts_name_the_service_behind_them() -> None:
     names = [
         f'{path.relative_to(root)}: {node.name}'
         for path in sorted(root.rglob('contracts.py'))
-        for node in ast.parse(path.read_text()).body
+        for node in _parse_source(_read_source(path)).body
         if isinstance(node, ast.ClassDef)
         and node.name.endswith('Contract')
         and not node.name.endswith('ServiceContract')
@@ -714,7 +729,7 @@ def test_feature_contracts_name_the_service_behind_them() -> None:
 
 
 def _logger_lookups(source: str) -> Iterator[int]:
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(_parse_source(source)):
         if isinstance(node, ast.Call) and (
             (isinstance(node.func, ast.Attribute) and node.func.attr in _LOOKUPS)
             or (isinstance(node.func, ast.Name) and node.func.id in _LOOKUPS)
@@ -769,7 +784,7 @@ def test_exts_never_import_a_feature() -> None:
     root = _exts_dir()
     violations = [
         f'{path.relative_to(root)}: {target}'
-        for path in sorted(root.rglob('*.py'))
+        for path in _py_files(root)
         for target in _import_targets(
             path.read_text(),
             _package_of(path, root, EXTS_PACKAGE),
@@ -803,7 +818,7 @@ def test_contracts_never_reach_back_into_the_app() -> None:
     root = _contracts_dir()
     violations = [
         f'{path.relative_to(root)}: {message}'
-        for path in sorted(root.rglob('*.py'))
+        for path in _py_files(root)
         for message in _reaches_the_app(
             path.read_text(),
             _package_of(path, root, CONTRACTS_PACKAGE),
@@ -853,7 +868,7 @@ def test_feature_and_ext_files_avoid_banned_names() -> None:
     violations = [
         message
         for root in (_features_dir(), _exts_dir())
-        for path in sorted(root.rglob('*.py'))
+        for path in _py_files(root)
         if (message := _banned_name(path.relative_to(root)))
     ]
 
@@ -864,7 +879,7 @@ def test_features_reach_an_ext_only_from_a_repository() -> None:
     root = _features_dir()
     violations = []
 
-    for path in sorted(root.rglob('*.py')):
+    for path in _py_files(root):
         relative = path.relative_to(root)
         targets = _import_targets(
             path.read_text(),
@@ -883,7 +898,7 @@ def test_features_never_name_a_vendor_payload_type() -> None:
     root = _features_dir()
     violations = [
         f'{path.relative_to(root)}: {message}'
-        for path in sorted(root.rglob('*.py'))
+        for path in _py_files(root)
         for message in _vendor_types_reach(
             _import_targets(
                 path.read_text(),
@@ -981,7 +996,7 @@ def test_feature_files_do_not_retype_vendor_facts() -> None:
 
     violations = [
         f'{path.relative_to(root)}: {message}'
-        for path in sorted(root.rglob('*.py'))
+        for path in _py_files(root)
         for message in _retyped_facts(
             path.read_text(),
             _package_of(path, root, FEATURES_PACKAGE),
@@ -997,7 +1012,7 @@ def test_every_vendor_fact_is_read() -> None:
     reads = {
         read
         for root in (_features_dir(), _exts_dir())
-        for path in sorted(root.rglob('*.py'))
+        for path in _py_files(root)
         for read in _attribute_reads(path.read_text())
     }
     unread = [

@@ -21,7 +21,9 @@ def redis_url() -> Iterator[str]:
         pytest.skip('set HUGINN_REDIS_URL or add the testcontainers dev dependency')
 
     try:
-        container = RedisContainer(_IMAGE)
+        container = RedisContainer(_IMAGE).with_command(
+            'redis-server --save "" --appendonly no',
+        )
         with container:
             host = container.get_container_host_ip()
             port = container.get_exposed_port(6379)

@@ -24,7 +24,14 @@ def database_url() -> Iterator[str]:
         pytest.skip('set HUGINN_DATABASE_URL or add the testcontainers dev dependency')
 
     try:
-        container = PostgresContainer(_IMAGE, driver='asyncpg')
+        container = (
+            PostgresContainer(_IMAGE, driver='asyncpg')
+            .with_command(
+                '-c fsync=off -c synchronous_commit=off '
+                '-c full_page_writes=off -c max_connections=200',
+            )
+            .with_tmpfs_mount('/var/lib/postgresql', 'size=512m')
+        )
         with container:
             yield container.get_connection_url()
     except DockerException as error:

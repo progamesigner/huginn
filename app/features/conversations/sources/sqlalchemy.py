@@ -4,42 +4,30 @@ from uuid import UUID
 
 from pydantic import JsonValue
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
+    SmallInteger,
     UniqueConstraint,
-    column,
     func,
     text,
 )
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.records import AppRecord, TimestampRecordMixin
-from lib.database import Timestamp
+from lib.database import DatabaseDeclarativeBase, Timestamp
 
 _EMPTY_JSON = text("'{}'::jsonb")
 
 
 class ConversationRecord(TimestampRecordMixin, AppRecord):
-    __tablename__ = 'conversation'
-    __table_args__ = (
-        UniqueConstraint('channel', 'chat_id'),
-        # NOTE: conversation_turn is declared below and points back here
-        ForeignKeyConstraint(
-            ['summarized_through_turn_id'],
-            ['conversation_turn.id'],
-            ondelete='SET NULL',
-        ),
-        ForeignKeyConstraint(
-            ['reset_through_turn_id'],
-            ['conversation_turn.id'],
-            ondelete='SET NULL',
-        ),
-    )
+    __tablename__ = 'chat'
+    __table_args__ = (UniqueConstraint('channel', 'external_id'),)
 
     channel: Mapped[str]
-    chat_id: Mapped[str]
+    chat_id: Mapped[str] = cast('Mapped[str]', mapped_column('external_id'))
     paused_at: Mapped[
         Annotated[datetime | None, mapped_column(Timestamp(), default=None)]
     ]
@@ -50,209 +38,305 @@ class ConversationRecord(TimestampRecordMixin, AppRecord):
     reset_through_turn_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
 
 
-class TurnRecord(AppRecord):
-    __tablename__ = 'conversation_turn'
+class EventConversationRecord(AppRecord):
+    __tablename__ = 'conversation'
     __table_args__ = (
-        ForeignKeyConstraint(
-            ['account_id'],
-            ['identity_account.id'],
-            ondelete='SET NULL',
-        ),
-        ForeignKeyConstraint(
-            ['agent_run_id'],
-            ['agent_run.id'],
-            ondelete='SET NULL',
-        ),
-        Index('ix_conversation_turn_conversation_id', 'conversation_id', 'id'),
+        UniqueConstraint('chat_id', 'id'),
+        CheckConstraint('last_seq >= 0', name='last_seq_nonnegative'),
         Index(
-            'ix_conversation_turn_account_id',
-            'account_id',
-            postgresql_where=text('account_id IS NOT NULL'),
+            'uq_conversation_open',
+            'chat_id',
+            'thread_key',
+            unique=True,
+            postgresql_where=text('ended_at IS NULL'),
+        ),
+    )
+
+    chat_id: Mapped[
+        Annotated[UUID, mapped_column(ForeignKey('chat.id', ondelete='CASCADE'))]
+    ]
+    thread_key: Mapped[Annotated[str, mapped_column(server_default='')]]
+    agent: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    last_seq: Mapped[Annotated[int, mapped_column(BigInteger, server_default='0')]]
+    started_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
+    ended_at: Mapped[Annotated[datetime | None, mapped_column(default=None)]]
+
+
+class EventRecord(AppRecord):
+    __tablename__ = 'conversation_event'
+    __table_args__ = (
+        UniqueConstraint('conversation_id', 'seq'),
+        UniqueConstraint(
+            'conversation_id',
+            'id',
+            name='uq_conversation_event_reference',
+        ),
+        ForeignKeyConstraint(
+            ['conversation_id', 'reply_to_id'],
+            ['conversation_event.conversation_id', 'conversation_event.id'],
+            name='fk_conversation_event_reply',
+            ondelete='CASCADE',
+        ),
+        ForeignKeyConstraint(
+            ['conversation_id', 'target_id'],
+            ['conversation_event.conversation_id', 'conversation_event.id'],
+            name='fk_conversation_event_target',
+            ondelete='CASCADE',
+        ),
+        CheckConstraint(
+            "kind IN ('message', 'tool_call', 'tool_result', 'card', 'answer', 'reaction', "
+            "'revision', 'retraction', 'steer', 'trigger', 'run_result', 'notice', 'summary')",
+            name='kind_known',
+        ),
+        CheckConstraint(
+            "author IN ('user', 'agent', 'service', 'system')",
+            name='author_known',
+        ),
+        CheckConstraint(
+            "author != 'user' OR account_id IS NOT NULL OR actor_external_id IS NOT NULL OR legacy",
+            name='user_identity',
+        ),
+        CheckConstraint(
+            "author != 'agent' OR agent IS NOT NULL",
+            name='agent_identity',
+        ),
+        CheckConstraint(
+            "author != 'service' OR api_key IS NOT NULL",
+            name='service_identity',
+        ),
+        CheckConstraint(
+            "(account_id IS NULL OR author = 'user') AND (agent IS NULL OR author = 'agent') "
+            "AND (api_key IS NULL OR author = 'service')",
+            name='author_identity',
+        ),
+        CheckConstraint(
+            "kind NOT IN ('reaction', 'revision', 'retraction') OR target_id IS NOT NULL",
+            name='target_required',
+        ),
+        CheckConstraint('seq > 0', name='seq_positive'),
+        CheckConstraint(
+            'idempotency_key IS NULL OR api_key IS NOT NULL',
+            name='idempotency_identity',
         ),
         Index(
-            'ix_conversation_turn_agent_run_id',
+            'uq_conversation_event_idempotency',
+            'api_key',
+            'idempotency_key',
+            unique=True,
+            postgresql_where=text('idempotency_key IS NOT NULL'),
+        ),
+        Index(
+            'ix_conversation_event_interaction_id',
+            'interaction_id',
+            postgresql_where=text('interaction_id IS NOT NULL'),
+        ),
+        Index(
+            'ix_conversation_event_agent_run_id',
             'agent_run_id',
             postgresql_where=text('agent_run_id IS NOT NULL'),
         ),
+        Index(
+            'ix_conversation_event_target_id',
+            'target_id',
+            postgresql_where=text('target_id IS NOT NULL'),
+        ),
+        Index(
+            'ix_conversation_event_summary',
+            'conversation_id',
+            text('seq DESC'),
+            postgresql_where=text("kind = 'summary'"),
+        ),
+        Index('ix_conversation_event_occurred_at', 'occurred_at', 'id'),
     )
 
     conversation_id: Mapped[
         Annotated[
             UUID,
+            mapped_column(ForeignKey('conversation.id', ondelete='CASCADE')),
+        ]
+    ]
+    seq: Mapped[Annotated[int, mapped_column(BigInteger)]]
+    kind: Mapped[str]
+    author: Mapped[str]
+    account_id: Mapped[
+        Annotated[
+            UUID | None,
             mapped_column(
-                ForeignKey(ConversationRecord.id, ondelete='CASCADE'),
+                ForeignKey('identity_account.id', ondelete='SET NULL'),
+                default=None,
             ),
         ]
     ]
-    account_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
-    agent_run_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
-    agent: Mapped[str]
-    usage: Mapped[
+    actor_external_id: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    actor_name: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    agent: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    api_key: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    reply_to_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
+    target_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
+    agent_run_id: Mapped[
+        Annotated[
+            UUID | None,
+            mapped_column(
+                ForeignKey('agent_run.id', ondelete='SET NULL'),
+                default=None,
+            ),
+        ]
+    ]
+    interaction_id: Mapped[
+        Annotated[
+            UUID | None,
+            mapped_column(
+                ForeignKey('interaction.id', ondelete='SET NULL'),
+                default=None,
+            ),
+        ]
+    ]
+    trigger_schedule_id: Mapped[
+        Annotated[
+            UUID | None,
+            mapped_column(
+                ForeignKey('trigger_schedule.id', ondelete='SET NULL'),
+                default=None,
+            ),
+        ]
+    ]
+    body: Mapped[Annotated[JsonValue, mapped_column(nullable=False)]]
+    idempotency_key: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    idempotency_batch_size: Mapped[Annotated[int | None, mapped_column(default=None)]]
+    legacy: Mapped[Annotated[bool, mapped_column(server_default=text('false'))]]
+    occurred_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
+    created_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
+
+
+class EventBlobRecord(DatabaseDeclarativeBase):
+    __tablename__ = 'conversation_event_blob'
+    __table_args__ = (
+        CheckConstraint('position >= 0', name='position_nonnegative'),
+        Index('ix_conversation_event_blob_blob_id', 'blob_id'),
+    )
+
+    event_id: Mapped[
+        Annotated[
+            UUID,
+            mapped_column(
+                ForeignKey('conversation_event.id', ondelete='CASCADE'),
+                primary_key=True,
+            ),
+        ]
+    ]
+    position: Mapped[Annotated[int, mapped_column(primary_key=True)]]
+    blob_id: Mapped[
+        Annotated[UUID, mapped_column(ForeignKey('blob.id', ondelete='CASCADE'))]
+    ]
+
+
+class EventMessageRecord(AppRecord):
+    __tablename__ = 'conversation_event_message'
+    __table_args__ = (
+        UniqueConstraint('event_id', 'part'),
+        Index(
+            'uq_conversation_event_message_external',
+            'channel',
+            'external_chat_id',
+            'external_message_id',
+            unique=True,
+            postgresql_where=text('external_message_id IS NOT NULL'),
+        ),
+        CheckConstraint("direction IN ('in', 'out')", name='direction_known'),
+        CheckConstraint(
+            "status IN ('pending', 'sending', 'sent', 'failed', 'received')",
+            name='status_known',
+        ),
+        CheckConstraint('part >= 0', name='part_nonnegative'),
+        CheckConstraint('attempts >= 0', name='attempts_nonnegative'),
+        CheckConstraint('ambiguous_replays BETWEEN 0 AND 1', name='ambiguity_bounds'),
+        CheckConstraint(
+            "(status = 'sending') = (claim_token IS NOT NULL) "
+            "AND (status != 'sending' OR next_attempt_at IS NOT NULL)",
+            name='sending_lease',
+        ),
+        CheckConstraint(
+            "direction != 'in' OR (status = 'received' AND external_message_id IS NOT NULL)",
+            name='received_message',
+        ),
+        Index(
+            'ix_conversation_event_message_due',
+            'channel',
+            'next_attempt_at',
+            postgresql_where=text(
+                "direction = 'out' AND status IN ('pending', 'sending')",
+            ),
+        ),
+        Index('ix_conversation_event_message_chat', 'channel', 'external_chat_id'),
+        Index(
+            'ix_conversation_event_message_chat_active',
+            'channel',
+            'external_chat_id',
+            'status',
+            postgresql_where=text(
+                "direction = 'out' AND status IN ('pending', 'sending')",
+            ),
+        ),
+    )
+
+    event_id: Mapped[
+        Annotated[
+            UUID,
+            mapped_column(ForeignKey('conversation_event.id', ondelete='CASCADE')),
+        ]
+    ]
+    part: Mapped[Annotated[int, mapped_column(SmallInteger)]]
+    direction: Mapped[str]
+    channel: Mapped[str]
+    external_chat_id: Mapped[str]
+    external_message_id: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    status: Mapped[str]
+    claim_token: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
+    attempts: Mapped[Annotated[int, mapped_column(server_default='0')]]
+    ambiguous_replays: Mapped[
+        Annotated[int, mapped_column(SmallInteger, server_default='0')]
+    ]
+    delivery: Mapped[
         Annotated[JsonValue, mapped_column(nullable=False, server_default=_EMPTY_JSON)]
     ]
+    last_error: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    next_attempt_at: Mapped[Annotated[datetime | None, mapped_column(default=None)]]
+    sent_at: Mapped[Annotated[datetime | None, mapped_column(default=None)]]
     created_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
-    # NOTE: relationship() is typed Any, so the cast names the collection it maps
-    parts = cast(
-        'Mapped[list[PartRecord]]',
-        relationship(
-            'PartRecord',
-            order_by=lambda: PartRecord.seq,
-            cascade='all, delete-orphan',
-        ),
-    )
 
 
-_ROLES = ('assistant', 'system', 'tool', 'user')
-_KINDS = (
-    'audio',
-    'block',
-    'document',
-    'image',
-    'summary',
-    'text',
-    'tool_call',
-    'tool_result',
-    'video',
-)
-
-
-class PartRecord(AppRecord):
-    __tablename__ = 'conversation_part'
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ['blob_id'],
-            ['blob.id'],
-            ondelete='SET NULL',
-        ),
-        UniqueConstraint('turn_id', 'seq'),
-        CheckConstraint(column('role').in_(_ROLES), name='role_known'),
-        CheckConstraint(column('kind').in_(_KINDS), name='kind_known'),
-        Index(
-            'ix_conversation_part_blob_id',
-            'blob_id',
-            postgresql_where=text('blob_id IS NOT NULL'),
-        ),
-    )
-
-    turn_id: Mapped[
-        Annotated[
-            UUID,
-            mapped_column(
-                ForeignKey(TurnRecord.id, ondelete='CASCADE'),
-            ),
-        ]
-    ]
-    seq: Mapped[int]
-    role: Mapped[str]
-    kind: Mapped[str]
-    blob_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
-    payload: Mapped[Annotated[JsonValue, mapped_column(nullable=False)]]
-
-
-class ConversationSessionRecord(TimestampRecordMixin, AppRecord):
+class EventSessionRecord(AppRecord):
     __tablename__ = 'conversation_session'
     __table_args__ = (
-        UniqueConstraint('conversation_id', 'agent'),
-        Index('ix_conversation_session_conversation_id', 'conversation_id'),
+        UniqueConstraint(
+            'conversation_id',
+            'agent',
+            'executor',
+            postgresql_nulls_not_distinct=True,
+        ),
+        CheckConstraint(
+            'through_seq IS NULL OR through_seq >= 0',
+            name='through_seq_nonnegative',
+        ),
     )
 
     conversation_id: Mapped[
         Annotated[
             UUID,
-            mapped_column(
-                ForeignKey(ConversationRecord.id, ondelete='CASCADE'),
-            ),
+            mapped_column(ForeignKey('conversation.id', ondelete='CASCADE')),
         ]
     ]
     agent: Mapped[str]
     executor: Mapped[Annotated[str | None, mapped_column(default=None)]]
     external_session_id: Mapped[Annotated[str | None, mapped_column(default=None)]]
-    last_seen_turn_id: Mapped[
-        Annotated[
-            UUID | None,
-            mapped_column(
-                ForeignKey(TurnRecord.id, ondelete='SET NULL'),
-                default=None,
-            ),
-        ]
-    ]
+    through_seq: Mapped[Annotated[int | None, mapped_column(BigInteger, default=None)]]
 
 
-_ANCHOR_KINDS = (
-    'external_push',
-    'interaction',
-    'run_notify',
-    'run_progress',
-    'run_result',
-    'schedule_report',
-    'trigger_alert',
-    'turn_reply',
-)
+class EventStoreMetaRecord(AppRecord):
+    __tablename__ = 'conversation_event_store_meta'
+    __table_args__ = (CheckConstraint('singleton', name='singleton_true'),)
 
-
-class ConversationAnchorRecord(AppRecord):
-    __tablename__ = 'conversation_anchor'
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ['agent_run_id'],
-            ['agent_run.id'],
-            ondelete='SET NULL',
-        ),
-        ForeignKeyConstraint(
-            ['schedule_id'],
-            ['trigger_schedule.id'],
-            ondelete='SET NULL',
-        ),
-        ForeignKeyConstraint(
-            ['interaction_id'],
-            ['interaction.id'],
-            ondelete='SET NULL',
-        ),
-        UniqueConstraint('conversation_id', 'external_message_id'),
-        CheckConstraint(column('kind').in_(_ANCHOR_KINDS), name='kind_known'),
-        CheckConstraint(
-            'num_nonnulls(turn_id, agent_run_id, schedule_id, interaction_id) <= 1',
-            name='single_anchor_target',
-        ),
-        Index(
-            'ix_conversation_anchor_turn_id',
-            'turn_id',
-            postgresql_where=text('turn_id IS NOT NULL'),
-        ),
-        Index(
-            'ix_conversation_anchor_interaction_id',
-            'interaction_id',
-            postgresql_where=text('interaction_id IS NOT NULL'),
-        ),
-    )
-
-    conversation_id: Mapped[
-        Annotated[
-            UUID,
-            mapped_column(
-                ForeignKey(ConversationRecord.id, ondelete='CASCADE'),
-            ),
-        ]
+    singleton: Mapped[
+        Annotated[bool, mapped_column(unique=True, server_default=text('true'))]
     ]
-    external_message_id: Mapped[str]
-    kind: Mapped[str]
-    agent: Mapped[Annotated[str | None, mapped_column(default=None)]]
-    turn_id: Mapped[
-        Annotated[
-            UUID | None,
-            mapped_column(
-                ForeignKey(TurnRecord.id, ondelete='SET NULL'),
-                default=None,
-            ),
-        ]
-    ]
-    agent_run_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
-    schedule_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
-    interaction_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
-    context: Mapped[
-        Annotated[JsonValue, mapped_column(nullable=False, server_default=_EMPTY_JSON)]
-    ]
-    created_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
-    expires_at: Mapped[
-        Annotated[datetime | None, mapped_column(Timestamp(), default=None)]
-    ]
+    dirty: Mapped[Annotated[bool, mapped_column(server_default=text('false'))]]

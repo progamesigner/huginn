@@ -9,6 +9,9 @@ from .entities import ConversationAnchor, InteractionAnchor
 
 
 class ConversationServiceContract(ABC):
+    async def prepare(self, channel: str, chat: str, agent: str) -> None:
+        return None
+
     @abstractmethod
     async def compact(self, channel: str, chat: str) -> bool: ...
 
@@ -25,6 +28,7 @@ class ConversationAnchorServiceContract(ABC):
         external_message_id: str,
         kind: str,
         *,
+        event_id: UUID | None = None,
         agent: str | None = None,
         context: Mapping[str, JsonValue] | None = None,
     ) -> UUID: ...
@@ -67,6 +71,8 @@ class InteractionAnchorServiceContract(ABC):
         identifier: UUID,
         agent: str | None,
         context: Mapping[str, JsonValue],
+        *,
+        event_id: UUID | None = None,
     ) -> None: ...
 
     @abstractmethod

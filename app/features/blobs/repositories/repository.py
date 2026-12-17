@@ -161,11 +161,10 @@ class BlobRepository:
         if not references:
             raise BlobError('no blob reference source is registered; refusing to prune')
 
-        expired = frozenset(
-            await self.session.scalars(
-                select(BlobRecord.id).where(BlobRecord.expires_at < before),
-            ),
-        )
+        candidates = select(BlobRecord.id).where(BlobRecord.expires_at < before)
+        if not dry_run:
+            candidates = candidates.with_for_update(skip_locked=True)
+        expired = frozenset(await self.session.scalars(candidates))
         kept = frozenset[UUID]().union(
             *[
                 await reference.referenced(self.session, expired)

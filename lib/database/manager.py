@@ -20,13 +20,19 @@ class DatabaseManager(DatabaseContract):
     session_makers: dict[str | None, async_sessionmaker[AsyncSession]]
     urls: dict[str | None, str]
 
-    def __init__(self, urls: Mapping[str | None, str]) -> None:
+    def __init__(
+        self,
+        urls: Mapping[str | None, str],
+        *,
+        session_info: Mapping[str, object] | None = None,
+    ) -> None:
         if not urls or any(name == '' or not url for name, url in urls.items()):
             raise DatabaseError('database urls are required')
 
         self.engines = {}
         self.session_makers = {}
         self.urls = dict(urls)
+        self.session_info = dict(session_info or {})
 
     @asynccontextmanager
     @override
@@ -87,6 +93,7 @@ class DatabaseManager(DatabaseContract):
             self.session_makers[alias] = async_sessionmaker(
                 engine,
                 expire_on_commit=False,
+                info=self.session_info,
             )
 
         return self.session_makers[alias]

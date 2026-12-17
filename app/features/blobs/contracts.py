@@ -49,6 +49,7 @@ class BlobServiceContract(ABC):
         owner: str,
         *,
         filename: str | None = None,
+        transaction: AsyncSession | None = None,
     ) -> None: ...
 
     @abstractmethod

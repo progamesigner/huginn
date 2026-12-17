@@ -35,3 +35,18 @@ def test_sessions_come_from_the_contract_not_the_container() -> None:
     container = _container()
 
     assert not container.bound(AsyncSession)
+
+
+@pytest.mark.parametrize('configured', [False, True])
+def test_localization_defaults_do_not_require_a_config_binding_or_defaults_section(
+    configured: bool,
+) -> None:
+    from app.core.config.registry import HuginnConfig
+    from app.core.localization import localization_defaults
+
+    container = _container()
+    if configured:
+        container.bind(HuginnConfig, instance=HuginnConfig(sections={}))
+    manager = container.resolve(DatabaseContract)
+    assert isinstance(manager, DatabaseManager)
+    assert localization_defaults(manager.session_info) == ('en', 'UTC')
