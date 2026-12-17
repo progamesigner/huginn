@@ -1,16 +1,8 @@
-import json
-
 import httpx2
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.channels import (
-    ContentBlock,
-    MessageMutationTransientError,
-    MessageMutationUnavailableError,
-    MessageOptions,
-)
-from app.features.channels.telegram.repositories import TelegramNotifyRepository
+from app.features.channels.telegram.repositories import TelegramDeliveryRepository
 from tests.helpers.http import MockHTTP
 
 BASE = 'https://api.telegram.org/bottelegram-token'
@@ -18,170 +10,75 @@ TOKEN = SecretStr('telegram-token')
 
 
 @pytest.mark.parametrize(
-    ('method', 'description', 'unavailable'),
+    ('operation', 'method', 'description', 'accepted'),
     [
-        ('edit', 'Bad Request: message is not modified', False),
-        ('edit', "Bad Request: message can't be edited", True),
-        ('edit', 'Bad Request: message to edit not found', True),
-        ('delete', "Bad Request: message can't be deleted for everyone", True),
-        ('delete', 'Bad Request: message to delete not found', False),
-        ('set_actions', 'Bad Request: message is not modified', False),
-        ('set_actions', "Bad Request: message can't be edited", True),
+        ('edit', 'editMessageText', 'message is not modified', True),
+        ('edit', 'editMessageText', "message can't be edited", False),
+        ('delete', 'deleteMessage', 'message to delete not found', True),
+        ('delete', 'deleteMessage', "message can't be deleted", False),
+        ('actions', 'editMessageReplyMarkup', 'message is not modified', True),
     ],
 )
-async def test_telegram_mutation_rejections(
+async def test_deliverer_understands_idempotent_telegram_mutations(
     http: MockHTTP,
+    operation: str,
     method: str,
     description: str,
-    unavailable: bool,
+    accepted: bool,
 ) -> None:
-    endpoint = {
-        'edit': 'editMessageText',
-        'delete': 'deleteMessage',
-        'set_actions': 'editMessageReplyMarkup',
-    }[method]
-    route = http.post(f'{BASE}/{endpoint}').mock(
+    route = http.post(f'{BASE}/{method}').mock(
         return_value=httpx2.Response(
             400,
             json={'ok': False, 'description': description},
         ),
     )
-    repository = TelegramNotifyRepository(http.manager())
 
     async def invoke() -> None:
-        if method == 'edit':
-            await repository.edit(TOKEN, '123', '42', 'updated', MessageOptions())
-        elif method == 'delete':
-            await repository.delete(TOKEN, '123', '42')
-        else:
-            await repository.set_actions(TOKEN, '123', '42', ())
-
-    if unavailable:
-        with pytest.raises(MessageMutationUnavailableError):
-            await invoke()
-    else:
-        await invoke()
-    assert route.call_count == 1
-
-
-async def test_edit_renders_blocks_and_explicitly_removes_keyboard(
-    http: MockHTTP,
-) -> None:
-    route = http.post(f'{BASE}/editMessageText').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
-    )
-    await TelegramNotifyRepository(http.manager()).edit(
-        TOKEN,
-        '123',
-        '42',
-        '**Merged**',
-        MessageOptions(blocks=(ContentBlock(kind='callout', body='Handled'),)),
-    )
-    body = json.loads(route.calls.last.request.content)
-    assert 'Merged' in body['text']
-    assert 'Handled' in body['text']
-    assert body['reply_markup'] == {'inline_keyboard': []}
-    assert body['entities'][0]['type'] == 'bold'
-
-
-async def test_long_edit_is_refused_before_telegram(http: MockHTTP) -> None:
-    route = http.post(f'{BASE}/editMessageText').mock(return_value=httpx2.Response(200))
-    with pytest.raises(MessageMutationUnavailableError, match='4096'):
-        await TelegramNotifyRepository(http.manager()).edit(
+        await TelegramDeliveryRepository(http.manager()).send(
             TOKEN,
-            '123',
-            '42',
-            '🙂' * 2049,
-            MessageOptions(),
+            operation,
+            {'chat_id': '1', 'message_id': '2', 'text': 'updated'},
+            30,
         )
-    assert route.call_count == 0
 
-
-@pytest.mark.parametrize('status', [429, 500])
-@pytest.mark.parametrize('json_body', [True, False])
-async def test_transient_errors_are_retryable(
-    http: MockHTTP,
-    status: int,
-    json_body: bool,
-) -> None:
-    http.post(f'{BASE}/deleteMessage').mock(
-        return_value=(
-            httpx2.Response(status, json={'ok': False})
-            if json_body
-            else httpx2.Response(status, text='<html>Try later</html>')
-        ),
-    )
-    with pytest.raises(MessageMutationTransientError):
-        await TelegramNotifyRepository(http.manager()).delete(TOKEN, '123', '42')
-
-
-async def test_forbidden_message_has_clear_status(http: MockHTTP) -> None:
-    http.post(f'{BASE}/deleteMessage').mock(
-        return_value=httpx2.Response(
-            403,
-            json={'ok': False, 'description': 'Forbidden'},
-        ),
-    )
-    with pytest.raises(MessageMutationUnavailableError, match='missing access'):
-        await TelegramNotifyRepository(http.manager()).delete(TOKEN, '123', '42')
-
-
-@pytest.mark.parametrize('method', ['edit', 'delete', 'set_actions'])
-async def test_mutations_retry_rate_limits(http: MockHTTP, method: str) -> None:
-    endpoint = {
-        'edit': 'editMessageText',
-        'delete': 'deleteMessage',
-        'set_actions': 'editMessageReplyMarkup',
-    }[method]
-    route = http.post(f'{BASE}/{endpoint}').mock(
-        responses=[
-            httpx2.Response(429, json={'ok': False, 'parameters': {'retry_after': 0}}),
-            httpx2.Response(200, json={'ok': True, 'result': True}),
-        ],
-    )
-    repository = TelegramNotifyRepository(http.manager())
-    if method == 'edit':
-        await repository.edit(TOKEN, '123', '42', 'updated', MessageOptions())
-    elif method == 'delete':
-        await repository.delete(TOKEN, '123', '42')
-    else:
-        await repository.set_actions(TOKEN, '123', '42', ())
-    assert route.call_count == 2
-
-
-@pytest.mark.parametrize('method', ['edit', 'delete', 'set_actions'])
-async def test_long_rate_limit_returns_transient_without_sleep(
-    http: MockHTTP,
-    method: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from unittest.mock import AsyncMock
-
-    sleep = AsyncMock()
-    monkeypatch.setattr('app.exts.telegram.clients.asyncio.sleep', sleep)
-    endpoint = {
-        'edit': 'editMessageText',
-        'delete': 'deleteMessage',
-        'set_actions': 'editMessageReplyMarkup',
-    }[method]
-    route = http.post(f'{BASE}/{endpoint}').mock(
-        return_value=httpx2.Response(
-            429,
-            json={'ok': False, 'parameters': {'retry_after': 30}},
-        ),
-    )
-    repository = TelegramNotifyRepository(http.manager())
-
-    async def invoke() -> None:
-        if method == 'edit':
-            await repository.edit(TOKEN, '123', '42', 'updated', MessageOptions())
-        elif method == 'delete':
-            await repository.delete(TOKEN, '123', '42')
-        else:
-            await repository.set_actions(TOKEN, '123', '42', ())
-
-    with pytest.raises(MessageMutationTransientError, match='later retry') as caught:
+    if accepted:
         await invoke()
-    assert caught.value.retry_after == 30
-    sleep.assert_not_awaited()
+    else:
+        with pytest.raises(httpx2.HTTPStatusError):
+            await invoke()
     assert route.call_count == 1
+
+
+async def test_mutation_receipt_observes_a_short_real_deadline() -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from uuid import uuid4
+
+    from app.contracts.channels import MessageDeliveryUncertainError
+    from app.features.channels.telegram.notifier import OutboxNotifier
+
+    outbox = MagicMock()
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def pending(*args: object) -> None:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    outbox.receipt = AsyncMock(side_effect=pending)
+    with (
+        patch(
+            'app.features.channels.telegram.notifier._mutation_deadline',
+            side_effect=lambda seconds: asyncio.timeout(0.01),
+        ) as deadline,
+        pytest.raises(MessageDeliveryUncertainError),
+    ):
+        await asyncio.wait_for(
+            OutboxNotifier(MagicMock(), outbox)._mutation_receipt('telegram', uuid4()),
+            1,
+        )
+    deadline.assert_called_once_with(5)
+    assert entered.is_set()
+    assert cancelled.is_set()

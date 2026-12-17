@@ -11,7 +11,7 @@ from app.features.identities.contracts import (
     IdentityManagementServiceContract,
     IdentityResolutionServiceContract,
 )
-from app.features.identities.entities import LinkedPrincipal
+from app.features.identities.entities import IdentitySettingsPatch, LinkedPrincipal
 from lib.result import Err
 from lib.router import Depends, Router
 
@@ -34,8 +34,8 @@ class TargetRequest(AppRequest):
     target: str
 
 
-class DisplayNameRequest(AppRequest):
-    display_name: Annotated[str, Field(min_length=1, max_length=128)]
+class IdentitySettingsRequest(IdentitySettingsPatch, AppRequest):
+    model_config = ConfigDict(strict=True, extra='forbid', frozen=True)
 
 
 class IdentityResponse(AppResponse):
@@ -43,6 +43,8 @@ class IdentityResponse(AppResponse):
     handle: str | None = None
     account: str | None = None
     display_name: str | None = None
+    locale: str | None = None
+    time_zone: str | None = None
 
 
 class InviteResponse(AppResponse):
@@ -62,6 +64,8 @@ def describe(principal: LinkedPrincipal) -> IdentityResponse:
         handle=principal.handle,
         account=str(principal.user_id),
         display_name=principal.display_name,
+        locale=principal.locale,
+        time_zone=principal.time_zone,
     )
 
 
@@ -148,24 +152,22 @@ async def invite(
 
 
 @router.patch('/v1/identity')
-async def display_name(
-    ask: DisplayNameRequest,
+async def update_settings(
+    ask: IdentitySettingsRequest,
     client: Annotated[ApiClient, Depends(Authenticated())],
     management: Annotated[
         IdentityManagementServiceContract,
         Depends(Provide(IdentityManagementServiceContract)),
     ],
-    resolver: Annotated[
-        IdentityResolutionServiceContract,
-        Depends(Provide(IdentityResolutionServiceContract)),
-    ],
 ) -> IdentityResponse:
     external = asserted(client)
     try:
-        await management.display_name('http', client.key, external, ask.display_name)
+        principal = await management.update_settings(
+            'http',
+            client.key,
+            external,
+            **ask.model_dump(exclude_unset=True),
+        )
     except ValueError as error:
         raise InvalidRequestError(str(error)) from error
-    principal = await resolver.resolve('http', client.key, external)
-    if not isinstance(principal, LinkedPrincipal):
-        raise InvalidRequestError('identity is no longer linked')
     return describe(principal)

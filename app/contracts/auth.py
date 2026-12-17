@@ -33,8 +33,9 @@ class ApiClient:
     routing: ApiRouting | None = None
     denied_tools: frozenset[str] = field(default_factory=frozenset)
     asserted_user: str | None = None
-    # NOTE: None means the key may not touch runs; empty means it may only read them
-    run_executors: frozenset[str] | None = None
+    # None denies runs; '*' permits any configured runner; an empty set permits reads only.
+    run_executors: frozenset[str] | Literal['*'] | None = None
+    run_executor_models: tuple[tuple[str, str | None], ...] = ()
     messages: ApiMessageTarget | None = None
 
 

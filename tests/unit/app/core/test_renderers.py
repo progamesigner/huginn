@@ -1,5 +1,6 @@
 import httpx2
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.types import ASGIApp
 
@@ -8,6 +9,7 @@ from app.core.exceptions import AppError
 from app.core.middleware import RequestContextMiddleware
 from app.core.renderers import (
     render_app_error,
+    render_http_error,
     render_unexpected_error,
     render_validation_error,
 )
@@ -35,6 +37,7 @@ def app_with(router: Router) -> ASGIApp:
     manager = RouterManager(
         exception_handlers={
             AppError: render_app_error,
+            HTTPException: render_http_error,
             RequestValidationError: render_validation_error,
             Exception: render_unexpected_error,
         },
@@ -47,7 +50,7 @@ def app_with(router: Router) -> ASGIApp:
 async def test_app_error_becomes_envelope_response() -> None:
     class ExampleError(AppError):
         status = 418
-        code = Code.TURN_FAILED
+        code = Code.INVALID_REQUEST
 
     router = Router()
 
@@ -60,7 +63,16 @@ async def test_app_error_becomes_envelope_response() -> None:
     assert response.status_code == 418
     body = response.json()
     request_id = body.pop('request_id')
-    assert body == {'code': 5, 'error': 'TURN_FAILED', 'message': 'teapot'}
+    assert body == {
+        'type': 'urn:huginn:problem:invalid_request',
+        'title': "I'm a Teapot",
+        'status': 418,
+        'detail': 'teapot',
+        'instance': '/boom',
+        'code': 6,
+        'error': 'INVALID_REQUEST',
+    }
+    assert response.headers['content-type'] == 'application/problem+json'
     assert isinstance(request_id, str)
     assert request_id
 
@@ -114,7 +126,11 @@ async def test_unexpected_exception_becomes_generic_envelope() -> None:
     assert body == {
         'code': 0,
         'error': 'UNKNOWN_ERROR',
-        'message': 'internal server error',
+        'detail': 'internal server error',
+        'type': 'urn:huginn:problem:unknown_error',
+        'title': 'Internal Server Error',
+        'status': 500,
+        'instance': '/explode',
     }
     assert 'leaked secret' not in response.text
 
@@ -137,3 +153,22 @@ async def test_validation_error_alone_carries_details_without_the_input() -> Non
     assert body['error'] == 'INVALID_REQUEST'
     assert body['details'][0]['loc'] == ['body', 'count']
     assert 'secret-ish' not in response.text
+
+
+async def test_framework_errors_are_problems_and_keep_allow() -> None:
+    router = Router()
+
+    @router.post('/only-post')
+    async def post() -> None:
+        pass
+
+    app = app_with(router)
+    missing = await fetch(app, '/missing?token=secret')
+    assert missing.status_code == 404
+    assert missing.headers['content-type'] == 'application/problem+json'
+    assert missing.json()['instance'] == '/missing'
+    assert 'secret' not in missing.text
+    method = await fetch(app, '/only-post')
+    assert method.status_code == 405
+    assert method.headers['allow'] == 'POST'
+    assert method.json()['error'] == 'METHOD_NOT_ALLOWED'

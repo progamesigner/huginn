@@ -7,6 +7,7 @@ from app.contracts.runs import ScheduledTurnContract, WorkerToolsContract
 from app.core.config.limits import LIMITS
 from app.core.config.providers import PROVIDERS
 from app.core.config.registry import HuginnConfig, SectionSpec
+from app.core.localization import config_localization_defaults
 from app.core.providers.config import ConfigProvider
 from app.features.agents.config import build_sections as agent_sections
 from app.features.agents.contracts import (
@@ -228,6 +229,10 @@ class ChannelContributions(ProviderContract):
             lambda: container.resolve(ConversationServiceContract),
             lambda: container.resolve(CommandRegistry),
             lambda: container.resolve(IdentityManagementServiceContract),
+            defaults=lambda: config_localization_defaults(
+                container.resolve(HuginnConfig),
+            ),
+            clock=container.resolve(ClockContract),
             interactions=lambda: (
                 container.resolve(InteractionServiceContract)
                 if container.bound(InteractionServiceContract)

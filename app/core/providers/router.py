@@ -3,12 +3,14 @@ from contextlib import asynccontextmanager
 from typing import override
 
 from fastapi import FastAPI
+from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 
 from app.core.exceptions import AppError
 from app.core.middleware import RequestContextMiddleware
 from app.core.renderers import (
     render_app_error,
+    render_http_error,
     render_unexpected_error,
     render_validation_error,
 )
@@ -35,10 +37,11 @@ class RouterProvider(ProviderContract):
                 yield
 
         manager = RouterManager(
-            debug=develop,
+            debug=False,
             docs=develop,
             exception_handlers={
                 AppError: render_app_error,
+                HTTPException: render_http_error,
                 RequestValidationError: render_validation_error,
                 Exception: render_unexpected_error,
             },

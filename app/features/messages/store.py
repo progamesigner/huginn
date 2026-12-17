@@ -1,23 +1,17 @@
-import hashlib
-import json
-from abc import ABC, abstractmethod
-from dataclasses import dataclass
+import secrets
 from datetime import timedelta
 from pathlib import Path
-from typing import cast, override
+from typing import cast
 
+from app.contracts.runs import RunStreamSnapshot as Snapshot
 from lib.redis import RedisContract
-
-from .exceptions import IdempotencyConflictError
 
 _RESOURCES = Path(__file__).parent / 'resources'
 _PREFIX = 'huginn:turn'
-_INDEX = 'huginn:turns'
-_RECORD = 'huginn:idem'
-_PENDING = timedelta(seconds=120)
-_RETENTION = timedelta(seconds=300)
-_LEASE = timedelta(seconds=6)
-_CAPACITY = 128
+_INDEX = 'huginn:runs'
+_RETENTION = timedelta(hours=1)
+_LEASE = timedelta(seconds=180)
+_CAPACITY = 512
 
 
 def _script(name: str) -> str:
@@ -34,96 +28,7 @@ def _text(value: object) -> str:
     return value.decode() if isinstance(value, bytes) else str(value)
 
 
-# NOTE: an unset field and a pending one (empty) both mean there is no turn yet
-def _optional(value: object) -> str | None:
-    return None if value is None else _text(value) or None
-
-
-@dataclass(frozen=True)
-class Snapshot:
-    state: str
-    alive: bool
-    count: int
-    frames: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class Reservation:
-    claimed: bool
-    fingerprint: str | None = None
-    turn: str | None = None
-
-
-class ReplayStore(ABC):
-    lease: timedelta
-
-    @abstractmethod
-    async def open(
-        self,
-        identifier: str,
-        owner: str,
-        token: str,
-        key: str | None,
-    ) -> bool:
-        """Create a running turn; False when the store is at capacity."""
-
-    @abstractmethod
-    async def append(
-        self,
-        identifier: str,
-        token: str,
-        frame: str,
-        ending: str,
-    ) -> int:
-        """1 appended, 0 already ended, -1 the token no longer holds the turn."""
-
-    @abstractmethod
-    async def beat(
-        self,
-        identifier: str,
-        token: str,
-        lease: timedelta | None = None,
-    ) -> int:
-        """1 alive, 0 alive and cancellation requested, -1 the token lost the turn."""
-
-    @abstractmethod
-    async def read(
-        self,
-        identifier: str,
-        owner: str,
-        cursor: int,
-        limit: int,
-    ) -> Snapshot | None: ...
-
-    @abstractmethod
-    async def seal(self, identifier: str, ending: str, frame: str) -> bool: ...
-
-    @abstractmethod
-    async def cancel(self, identifier: str, owner: str) -> str | None:
-        """Ask the owner to stop; the turn's state, or None if it is not the caller's."""
-
-    @abstractmethod
-    async def reserve(
-        self,
-        owner: str,
-        key: str,
-        fingerprint: str,
-        identifier: str,
-    ) -> Reservation: ...
-
-    @abstractmethod
-    async def peek(self, owner: str, key: str) -> Reservation | None: ...
-
-    @abstractmethod
-    async def forget(self, owner: str, key: str, identifier: str) -> None: ...
-
-
-def record_name(owner: str, key: str) -> str:
-    digest = hashlib.sha256(json.dumps([owner, key]).encode()).hexdigest()
-    return f'{_RECORD}:{digest}'
-
-
-class RedisReplayStore(ReplayStore):
+class RedisReplayStore:
     def __init__(
         self,
         redis: RedisContract,
@@ -143,22 +48,16 @@ class RedisReplayStore(ReplayStore):
             for name in (
                 'append',
                 'beat',
-                'cancel',
-                'forget',
                 'open',
                 'read',
-                'reserve',
-                'seal',
             )
         }
 
-    @override
     async def open(
         self,
         identifier: str,
         owner: str,
         token: str,
-        key: str | None,
         *,
         keep: bool = False,
     ) -> bool:
@@ -172,16 +71,11 @@ class RedisReplayStore(ReplayStore):
             _milliseconds(self.retention),
             self.capacity,
             identifier,
-            '' if key is None else record_name(owner, key),
             '1' if keep else '',
+            secrets.token_hex(16),
         )
-        if opened == -1:
-            raise IdempotencyConflictError(
-                'This request no longer owns the Idempotency-Key',
-            )
         return bool(opened)
 
-    @override
     async def append(
         self,
         identifier: str,
@@ -202,7 +96,6 @@ class RedisReplayStore(ReplayStore):
             ),
         )
 
-    @override
     async def beat(
         self,
         identifier: str,
@@ -221,7 +114,6 @@ class RedisReplayStore(ReplayStore):
             ),
         )
 
-    @override
     async def read(
         self,
         identifier: str,
@@ -239,74 +131,14 @@ class RedisReplayStore(ReplayStore):
         if not found:
             return None
 
-        state, alive, count, frames = cast(list[object], found)
+        state, alive, count, frames, *epoch = cast(list[object], found)
         return Snapshot(
+            epoch=_text(epoch[0]) if epoch and epoch[0] else '',
             state=_text(state),
             alive=bool(alive),
             count=cast(int, count),
             frames=tuple(_text(frame) for frame in cast(list[object], frames)),
         )
-
-    @override
-    async def seal(self, identifier: str, ending: str, frame: str) -> bool:
-        sealed = await self._run(
-            'seal',
-            self._keys(identifier),
-            ending,
-            frame,
-            _milliseconds(self.retention),
-            identifier,
-        )
-        return bool(sealed)
-
-    @override
-    async def cancel(self, identifier: str, owner: str) -> str | None:
-        state = await self._run('cancel', [self._keys(identifier)[0]], owner)
-        return None if not state else _text(state)
-
-    @override
-    async def reserve(
-        self,
-        owner: str,
-        key: str,
-        fingerprint: str,
-        identifier: str,
-    ) -> Reservation:
-        found = cast(
-            list[object],
-            await self._run(
-                'reserve',
-                [record_name(owner, key)],
-                fingerprint,
-                _milliseconds(_PENDING),
-                identifier,
-            ),
-        )
-        if found[0]:
-            return Reservation(claimed=True)
-
-        return Reservation(
-            claimed=False,
-            fingerprint=_optional(found[1]),
-            turn=_optional(found[2]),
-        )
-
-    @override
-    async def peek(self, owner: str, key: str) -> Reservation | None:
-        async with self.redis.connect() as client:
-            fields = await client.hmget(record_name(owner, key), ['fp', 'turn'])
-        if fields[0] is None:
-            return None
-
-        return Reservation(
-            claimed=False,
-            fingerprint=_text(fields[0]),
-            turn=_optional(fields[1]),
-        )
-
-    @override
-    async def forget(self, owner: str, key: str, identifier: str) -> None:
-        await self._run('forget', [record_name(owner, key)], identifier)
 
     def _keys(self, identifier: str) -> list[str]:
         base = f'{_PREFIX}:{identifier}'

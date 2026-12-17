@@ -1,28 +1,162 @@
 [
   {
-    "operation": "cancel",
+    "operation": "cancellation",
+    "method": "PUT",
+    "path": "/v1/interactions/00000000-0000-0000-0000-000000000002/cancellation",
+    "body": {
+      "label": "已處理（自動）"
+    },
+    "response": {
+      "version": 1,
+      "event": {
+        "id": "00000000-0000-0000-0000-000000000063",
+        "conversation_id": "00000000-0000-0000-0000-000000000003",
+        "seq": 2,
+        "kind": "revision",
+        "author": "service",
+        "author_name": "service:web",
+        "occurred_at": "2026-01-01T00:00:00Z",
+        "created_at": "2026-01-01T00:00:00Z",
+        "target_id": "00000000-0000-0000-0000-000000000001",
+        "reply_to_id": null,
+        "run_id": null,
+        "interaction_id": "00000000-0000-0000-0000-000000000002",
+        "content": {
+          "text": "",
+          "actions_only": true
+        },
+        "attachments": []
+      },
+      "receipt": {
+        "anchor_id": "00000000-0000-0000-0000-000000000001",
+        "delivery_event_id": "00000000-0000-0000-0000-000000000063",
+        "delivery_status": "sent",
+        "external_message_id": "42",
+        "operation": "cancellation",
+        "status": "cancelled",
+        "detail": null,
+        "interaction_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "run": null
+    }
+  },
+  {
+    "operation": "revision",
     "method": "POST",
-    "path": "/v1/interactions/00000000-0000-0000-0000-000000000002/cancel",
-    "body": {"label": "已處理（自動）"},
-    "response": {"anchor_id": "00000000-0000-0000-0000-000000000001", "status": "cancelled", "detail": null, "interaction_id": "00000000-0000-0000-0000-000000000002"}
+    "path": "/v1/events/00000000-0000-0000-0000-000000000001/revisions",
+    "body": {
+      "text": "PR merged.",
+      "blocks": [],
+      "actions": []
+    },
+    "response": {
+      "version": 1,
+      "event": {
+        "id": "00000000-0000-0000-0000-000000000064",
+        "conversation_id": "00000000-0000-0000-0000-000000000003",
+        "seq": 3,
+        "kind": "revision",
+        "author": "service",
+        "author_name": "service:web",
+        "occurred_at": "2026-01-01T00:00:00Z",
+        "created_at": "2026-01-01T00:00:00Z",
+        "target_id": "00000000-0000-0000-0000-000000000001",
+        "reply_to_id": null,
+        "run_id": null,
+        "interaction_id": null,
+        "content": {
+          "text": "PR merged.",
+          "actions_only": false
+        },
+        "attachments": []
+      },
+      "receipt": {
+        "anchor_id": "00000000-0000-0000-0000-000000000001",
+        "delivery_event_id": "00000000-0000-0000-0000-000000000064",
+        "delivery_status": "sent",
+        "external_message_id": "42",
+        "operation": "revision",
+        "status": "updated",
+        "detail": null,
+        "interaction_id": null
+      },
+      "run": null
+    }
   },
   {
-    "operation": "edit",
-    "method": "PATCH",
-    "path": "/v1/messages/00000000-0000-0000-0000-000000000001",
-    "body": {"text": "PR merged.", "blocks": [], "actions": []},
-    "response": {"anchor_id": "00000000-0000-0000-0000-000000000001", "status": "updated", "detail": null, "interaction_id": null}
+    "operation": "retraction",
+    "method": "PUT",
+    "path": "/v1/events/00000000-0000-0000-0000-000000000001/retraction",
+    "response": {
+      "version": 1,
+      "event": {
+        "id": "00000000-0000-0000-0000-000000000065",
+        "conversation_id": "00000000-0000-0000-0000-000000000003",
+        "seq": 4,
+        "kind": "retraction",
+        "author": "service",
+        "author_name": "service:web",
+        "occurred_at": "2026-01-01T00:00:00Z",
+        "created_at": "2026-01-01T00:00:00Z",
+        "target_id": "00000000-0000-0000-0000-000000000001",
+        "reply_to_id": null,
+        "run_id": null,
+        "interaction_id": null,
+        "content": {
+          "text": "",
+          "actions_only": false
+        },
+        "attachments": []
+      },
+      "receipt": {
+        "anchor_id": "00000000-0000-0000-0000-000000000001",
+        "delivery_event_id": "00000000-0000-0000-0000-000000000065",
+        "delivery_status": "sent",
+        "external_message_id": "42",
+        "operation": "retraction",
+        "status": "deleted",
+        "detail": null,
+        "interaction_id": null
+      },
+      "run": null
+    }
   },
   {
-    "operation": "delete",
-    "method": "DELETE",
-    "path": "/v1/messages/00000000-0000-0000-0000-000000000001",
-    "response": {"anchor_id": "00000000-0000-0000-0000-000000000001", "status": "deleted", "detail": null, "interaction_id": null}
-  },
-  {
-    "operation": "delete",
-    "method": "DELETE",
-    "path": "/v1/messages/00000000-0000-0000-0000-000000000001",
-    "response": {"anchor_id": "00000000-0000-0000-0000-000000000001", "status": "unavailable", "detail": "Telegram cannot delete this message (48-hour limit, missing access, or unsupported message)", "interaction_id": null}
+    "operation": "retraction",
+    "method": "PUT",
+    "path": "/v1/events/00000000-0000-0000-0000-000000000001/retraction",
+    "response": {
+      "version": 1,
+      "event": {
+        "id": "00000000-0000-0000-0000-000000000066",
+        "conversation_id": "00000000-0000-0000-0000-000000000003",
+        "seq": 5,
+        "kind": "retraction",
+        "author": "service",
+        "author_name": "service:web",
+        "occurred_at": "2026-01-01T00:00:00Z",
+        "created_at": "2026-01-01T00:00:00Z",
+        "target_id": "00000000-0000-0000-0000-000000000001",
+        "reply_to_id": null,
+        "run_id": null,
+        "interaction_id": null,
+        "content": {
+          "text": "",
+          "actions_only": false
+        },
+        "attachments": []
+      },
+      "receipt": {
+        "anchor_id": "00000000-0000-0000-0000-000000000001",
+        "delivery_event_id": "00000000-0000-0000-0000-000000000066",
+        "delivery_status": "failed",
+        "external_message_id": null,
+        "operation": "retraction",
+        "status": "committed_delivery_failed",
+        "detail": null,
+        "interaction_id": null
+      },
+      "run": null
+    }
   }
 ]

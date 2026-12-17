@@ -126,5 +126,5 @@ async def test_the_unauthorized_message_says_nothing_about_the_token() -> None:
     missing = await fetch(build_app(auth), {})
     unknown = await fetch(build_app(auth), {'Authorization': 'Bearer wrong'})
 
-    assert missing.json()['message'] == unknown.json()['message']
+    assert missing.json()['detail'] == unknown.json()['detail']
     assert 'wrong' not in unknown.text

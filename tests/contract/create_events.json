@@ -1,0 +1,77 @@
+[
+  {
+    "text": "Journal is ready."
+  },
+  {
+    "text": "Journal is ready.",
+    "actions": [
+      {
+        "kind": "link",
+        "label": "Report",
+        "value": "https://example.com/report"
+      },
+      {
+        "kind": "link",
+        "label": "Source",
+        "value": "https://example.com/source"
+      },
+      {
+        "kind": "link",
+        "label": "Job",
+        "value": "https://example.com/job"
+      }
+    ],
+    "urgency": "silent",
+    "context": {
+      "source": "sleipnir/urd",
+      "job": "journal",
+      "report": "Agents/workspaces/reports/x.md"
+    }
+  },
+  {
+    "text": "Journal needs attention.",
+    "blocks": [
+      {
+        "kind": "callout",
+        "title": "Journal",
+        "body": "Check the report.",
+        "tone": "warning"
+      }
+    ]
+  },
+  {
+    "text": "**Journal is ready.** Read the [summary](https://example.com/summary).",
+    "blocks": [
+      {
+        "kind": "collapsible",
+        "title": "Build *status* _details_",
+        "body": "• **Build** passed with `uv run pytest`\n• Read the [report](https://example.com/report)"
+      },
+      {
+        "kind": "collapsible",
+        "title": "Next steps",
+        "body": "• Review `main`\n• Open the [source](https://example.com/source)"
+      }
+    ]
+  },
+  {
+    "text": "PR is ready for review.",
+    "actions": [
+      {
+        "kind": "decision",
+        "label": "Review",
+        "value": "review"
+      },
+      {
+        "kind": "link",
+        "label": "PR",
+        "value": "https://example.com/pull/42"
+      }
+    ],
+    "context": {
+      "source": "automation",
+      "pr": 42
+    },
+    "kind": "card"
+  }
+]

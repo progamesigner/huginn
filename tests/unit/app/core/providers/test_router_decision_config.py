@@ -29,7 +29,7 @@ providers:
     api_key: test
     models: [jev]
 defaults:
-  model: chat
+  model: llm/chat
 agents:
   a:
     description: A
@@ -41,18 +41,16 @@ api_keys:
     router:
       engine: decision
       fallback: a
-      allowed: [a]
-      model: jev
-      provider: jev
+      model: jev/jev
 """
 
 
 @pytest.mark.parametrize(
     ('old', 'new', 'error'),
     [
-        ('model: jev', 'model: missing', ProviderModelMismatchError),
-        ('      model: jev', '', MissingModelError),
-        ('provider: jev', 'provider: missing', UnknownProviderReferenceError),
+        ('model: jev/jev', 'model: jev/missing', ProviderModelMismatchError),
+        ('      model: jev/jev', '', MissingModelError),
+        ('model: jev/jev', 'model: missing/jev', UnknownProviderReferenceError),
     ],
 )
 def test_decision_model_must_resolve(
@@ -85,10 +83,10 @@ def test_channel_decision_config_uses_same_validation(tmp_path: Path) -> None:
     kind: telegram
     token: test
     secret_token: test
+    agents: [a]
     router:
       engine: decision
       fallback: a
-      allowed: [a]
 """,
     )
     container = app_with(make_settings(config_file=path)).build(HuginnProvider())
@@ -114,10 +112,7 @@ def test_decision_routing_caps_its_candidates(tmp_path: Path, extra: int) -> Non
         '  a:\n    description: A\n    instructions: A\n',
         agents,
     ).replace('agents: [a]', f'agents: [{", ".join(names)}]')
-    config = config.replace('fallback: a', 'fallback: agent0').replace(
-        'allowed: [a]',
-        f'allowed: [{", ".join(names)}]',
-    )
+    config = config.replace('fallback: a', 'fallback: agent0')
 
     if extra:
         with pytest.raises(TooManyRouterCandidatesError, match='at most 254'):
@@ -138,8 +133,8 @@ def test_decision_routing_reserves_the_no_agent_name(tmp_path: Path) -> None:
 
 def test_thresholds_are_kept_for_decision_routing(tmp_path: Path) -> None:
     config = _CONFIG.replace(
-        '      provider: jev\n',
-        '      provider: jev\n      min_confidence: 0.6\n      min_margin: 0.1\n',
+        '      model: jev/jev\n',
+        '      model: jev/jev\n      min_confidence: 0.6\n      min_margin: 0.1\n',
     )
 
     _resolve(tmp_path, config)
@@ -149,7 +144,7 @@ def test_thresholds_need_decision_routing(tmp_path: Path) -> None:
     config = _CONFIG.replace(
         '      engine: decision\n',
         '      min_confidence: 0.6\n',
-    ).replace('      model: jev\n      provider: jev\n', '')
+    ).replace('      model: jev/jev\n', '')
 
     with pytest.raises(RouterThresholdError, match='engine: decision'):
         _resolve(tmp_path, config)
@@ -157,8 +152,8 @@ def test_thresholds_need_decision_routing(tmp_path: Path) -> None:
 
 def test_a_threshold_is_a_probability(tmp_path: Path) -> None:
     config = _CONFIG.replace(
-        '      provider: jev\n',
-        '      provider: jev\n      min_confidence: 1.5\n',
+        '      model: jev/jev\n',
+        '      model: jev/jev\n      min_confidence: 1.5\n',
     )
 
     with pytest.raises(ValidationError, match='min_confidence'):
@@ -167,24 +162,24 @@ def test_a_threshold_is_a_probability(tmp_path: Path) -> None:
 
 def _shadowed(shadow: str) -> str:
     return _CONFIG.replace('      engine: decision\n', '').replace(
-        '      model: jev\n      provider: jev\n',
-        f'      model: chat\n      shadow:\n{shadow}',
+        '      model: jev/jev\n',
+        f'      model: llm/chat\n      shadow:\n{shadow}',
     )
 
 
 def test_an_llm_router_can_be_shadowed_by_a_decision_model(tmp_path: Path) -> None:
-    _resolve(tmp_path, _shadowed('        model: jev\n        provider: jev\n'))
+    _resolve(tmp_path, _shadowed('        model: jev/jev\n'))
 
 
 def test_the_shadow_model_must_resolve(tmp_path: Path) -> None:
     with pytest.raises(ProviderModelMismatchError, match=r'router\.shadow\.model'):
-        _resolve(tmp_path, _shadowed('        model: missing\n'))
+        _resolve(tmp_path, _shadowed('        model: jev/missing\n'))
 
 
 def test_a_decision_router_is_not_shadowed(tmp_path: Path) -> None:
     config = _CONFIG.replace(
-        '      provider: jev\n',
-        '      provider: jev\n      shadow:\n        model: jev\n',
+        '      model: jev/jev\n',
+        '      model: jev/jev\n      shadow:\n        model: jev/jev\n',
     )
 
     with pytest.raises(RouterShadowError, match='only an llm router'):

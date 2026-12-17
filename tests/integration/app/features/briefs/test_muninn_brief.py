@@ -172,7 +172,8 @@ async def _collect(
     return await memory.source.collect(
         AgentConfig(
             description='test',
-            brief=BriefConfig(enabled=True, writable=writable, source=server),
+            assets=('brief',),
+            brief=BriefConfig(writable=writable, source=server),
         ),
         _context().scope,
     )

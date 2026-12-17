@@ -11,6 +11,7 @@ from app.features.identities.providers import IdentityProvider
 from app.features.interactions.providers import InteractionProvider
 from app.features.mcp.providers import MCPProvider
 from app.features.messages.providers import MessageProvider
+from app.features.notices.catalog import load_catalogs
 from app.features.runs.providers import RunProvider
 from app.features.skills.providers import SkillsProvider
 from app.features.tools.providers import ToolProvider
@@ -74,4 +75,4 @@ class HuginnProvider(ProviderContract):
 
     @override
     def __call__(self, container: ContainerContract) -> None:
-        pass
+        load_catalogs()

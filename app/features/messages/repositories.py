@@ -5,8 +5,16 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .exceptions import IdempotencyInProgressError, IdempotencyMismatchError
-from .schemas import MutationResult, PushedMessage
+from lib.guid import GUIDManager
+
+from .event_schemas import EventReceipt
+from .exceptions import (
+    IdempotencyFailedError,
+    IdempotencyInProgressError,
+    IdempotencyMismatchError,
+)
+from .receipts import MessageReceipts
+from .schemas import PushedMessage
 from .sources.sqlalchemy import PushRecord
 
 
@@ -23,7 +31,7 @@ class PushRepository:
         key: str,
         fingerprint: str,
         now: datetime,
-    ) -> PushedMessage | MutationResult | None:
+    ) -> PushedMessage | EventReceipt | None:
         while True:
             inserted = await self.session.scalar(
                 insert(PushRecord)
@@ -51,27 +59,63 @@ class PushRepository:
             ).one_or_none()
             if record is not None:
                 break
+        receipt = await self._receipt(record, fingerprint)
+        record.receipt = receipt.model_dump(mode='json')
+        return receipt
+
+    async def lookup(
+        self,
+        api_key: str,
+        key: str,
+        fingerprint: str,
+    ) -> PushedMessage | EventReceipt | None:
+        record = await self.session.scalar(
+            select(PushRecord).where(
+                PushRecord.api_key == api_key,
+                PushRecord.idempotency_key == key,
+            ),
+        )
+        return None if record is None else await self._receipt(record, fingerprint)
+
+    async def _receipt(
+        self,
+        record: PushRecord,
+        fingerprint: str,
+    ) -> PushedMessage | EventReceipt:
         if record.request_hash != fingerprint:
             raise IdempotencyMismatchError(
                 'This Idempotency-Key was used with a different request',
+            )
+        if record.status == 'failed':
+            raise IdempotencyFailedError(
+                'The previous delivery failed; use a new Idempotency-Key',
             )
         if record.receipt is None:
             raise IdempotencyInProgressError(
                 'Delivery of this Idempotency-Key is still pending',
             )
-        return (
-            MutationResult.model_validate(record.receipt)
-            if isinstance(record.receipt, dict) and 'status' in record.receipt
+        receipt = (
+            EventReceipt.model_validate(record.receipt)
+            if isinstance(record.receipt, dict) and record.receipt.get('version') == 1
             else PushedMessage.model_validate(record.receipt)
         )
+        receipt = await MessageReceipts(GUIDManager()).refresh(
+            self.session,
+            receipt,
+        )
+        return receipt
 
     async def finish(
         self,
         api_key: str,
         key: str,
-        receipt: PushedMessage | MutationResult,
+        receipt: PushedMessage | EventReceipt,
         now: datetime,
     ) -> None:
+        receipt = await MessageReceipts(GUIDManager()).refresh(
+            self.session,
+            receipt,
+        )
         await self.session.execute(
             update(PushRecord)
             .where(

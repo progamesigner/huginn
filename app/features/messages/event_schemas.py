@@ -1,0 +1,114 @@
+from typing import Annotated, Literal, Self
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+
+from app.contracts.channels import ActionButton, ContentBlock, MessageUrgency
+from app.core.schema import AppResponse
+from app.features.interactions.entities import Choice, InteractionContent
+
+from .conversation_schemas import EventView, TargetRequest
+from .schemas import AttachmentInput, EditMessageRequest
+
+
+class EventTarget(TargetRequest):
+    conversation_id: UUID | None = None
+
+
+class CreateEvent(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+    kind: Literal['message', 'card'] = 'message'
+    target: EventTarget | None = None
+    text: Annotated[str, Field(max_length=8000)] = ''
+    respond: bool = False
+    agent: Annotated[str | None, Field(min_length=1)] = None
+    context: dict[str, JsonValue] = Field(default_factory=dict)
+    blocks: tuple[ContentBlock, ...] = ()
+    actions: tuple[ActionButton, ...] = ()
+    attachments: Annotated[tuple[AttachmentInput, ...], Field(max_length=10)] = ()
+    urgency: MessageUrgency = 'normal'
+    sensitive: bool = False
+    max_completion_tokens: Annotated[int | None, Field(gt=0)] = None
+
+    @model_validator(mode='after')
+    def valid(self) -> Self:
+        if not self.text and not self.attachments:
+            raise ValueError('An event requires content')
+        if self.kind == 'card' and (
+            self.respond
+            or self.attachments
+            or not any(action.kind == 'decision' for action in self.actions)
+        ):
+            raise ValueError(
+                'Cards require decision actions and cannot respond or carry attachments',
+            )
+        if self.kind == 'message' and any(
+            action.kind == 'decision' for action in self.actions
+        ):
+            raise ValueError('Decision actions require kind=card')
+        if self.kind == 'card':
+            InteractionContent(
+                kind='options',
+                prompt=self.text,
+                free_text=False,
+                choices=tuple(
+                    Choice(label=action.label, value=action.value)
+                    for action in self.actions
+                    if action.kind == 'decision'
+                ),
+            )
+        return self
+
+
+class Revision(EditMessageRequest):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    @model_validator(mode='after')
+    def valid_choices(self) -> Self:
+        choices = tuple(
+            Choice(label=action.label, value=action.value)
+            for action in self.actions or ()
+            if action.kind == 'decision'
+        )
+        if choices:
+            InteractionContent(
+                kind='options',
+                prompt=self.text or 'revision',
+                choices=choices,
+                free_text=False,
+            )
+        return self
+
+
+class Reaction(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+    emoji: Annotated[str, Field(min_length=1, max_length=32)]
+
+
+class RunLink(AppResponse):
+    id: UUID
+    url: str
+
+
+class DeliveryReceipt(AppResponse):
+    anchor_id: UUID
+    delivery_event_id: UUID
+    delivery_status: Literal['pending', 'sent', 'failed']
+    external_message_id: str | None = None
+    operation: Literal[
+        'message',
+        'revision',
+        'retraction',
+        'reaction',
+        'cancellation',
+    ] = 'message'
+    status: str | None = None
+    detail: str | None = None
+    interaction_id: UUID | None = None
+
+
+class EventReceipt(AppResponse):
+    version: Literal[1] = 1
+    event: EventView
+    receipt: DeliveryReceipt | None = None
+    run: RunLink | None = None

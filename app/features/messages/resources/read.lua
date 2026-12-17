@@ -12,4 +12,4 @@ if limit > 0 and tonumber(ARGV[2]) < count then
     frames = redis.call('lrange', KEYS[2], ARGV[2], tonumber(ARGV[2]) + limit - 1)
 end
 
-return {redis.call('hget', KEYS[1], 'state'), redis.call('exists', KEYS[3]), count, frames}
+return {redis.call('hget', KEYS[1], 'state'), redis.call('exists', KEYS[3]), count, frames, redis.call('hget', KEYS[1], 'epoch') or ''}

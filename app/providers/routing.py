@@ -6,7 +6,7 @@ from app.features.agents.entities import (
     RoutingPolicy,
     RoutingTarget,
     RoutingTargets,
-    SelectionPolicy,
+    selection_policy,
 )
 from app.features.agents.providers import RouterCommandProvider
 from app.features.auth.config import API_KEYS
@@ -22,16 +22,7 @@ def _targets(container: ContainerContract) -> RoutingTargets:
     }
     for name, key in config.section(API_KEYS).root.items():
         selection = (
-            None
-            if key.router is None
-            else SelectionPolicy(
-                fallback=key.router.fallback,
-                engine=key.router.engine,
-                model=key.router.model,
-                provider=key.router.provider,
-                allowed=frozenset(key.router.allowed),
-                history_turns=key.router.history_turns,
-            )
+            None if key.router is None else selection_policy(key.router, key.agents)
         )
         entries[f'api_keys.{name}'] = RoutingTarget(
             channel=name,

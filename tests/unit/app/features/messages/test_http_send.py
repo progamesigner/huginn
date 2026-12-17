@@ -1,6 +1,6 @@
 import json
-from unittest.mock import AsyncMock
-from uuid import UUID
+from unittest.mock import AsyncMock, MagicMock
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import SecretStr
@@ -17,15 +17,13 @@ from app.features.agents.config import (
 from app.features.auth.config import API_KEYS, ApiKeyConfig, ApiKeyConfigList
 from app.features.blobs.config import BLOBS, BlobsConfig
 from app.features.channels.config import TRANSCRIPTION, TranscriptionConfig
-from app.features.messages.handlers import disposition
+from app.features.messages.blobs import disposition
+from app.features.messages.event_reply import RunStreamReply
 from tests.helpers.blobs import MemoryBlobs
-
-from .test_native_chat import (
+from tests.helpers.http_api import (
     _CREDENTIAL,
-    StreamingTurns,
     api_key,
-    chat_client,
-    events,
+    blob_client,
     make_config,
 )
 
@@ -61,7 +59,7 @@ def two_keys() -> HuginnConfig:
                     ),
                 },
             ),
-            DEFAULTS.key: DefaultsConfig(model='gpt-5-mini'),
+            DEFAULTS.key: DefaultsConfig(model='openai/gpt-5-mini'),
             BLOBS.key: BlobsConfig(),
             TRANSCRIPTION.key: TranscriptionConfig(),
         },
@@ -75,28 +73,21 @@ def bearer(token: str = _CREDENTIAL) -> dict[str, str]:
 async def test_a_produced_file_is_announced_without_its_bytes() -> None:
     blobs = MemoryBlobs()
     artifact = await produced(blobs)
-    turns = StreamingTurns('here', artifacts=(artifact,))
-
-    async with chat_client(
-        make_config(api_key(agent='scout')),
-        turns,
-        blobs=blobs,
-    ) as client:
-        response = await client.post(
-            '/v1/chat',
-            headers=bearer(),
-            json={'message': 'x'},
-        )
-
-    named = events(response.text)
-    assert [name for name, _ in named] == [
-        'opened',
+    stream = MagicMock()
+    stream.append = AsyncMock(return_value=1)
+    reply = RunStreamReply(stream, uuid4(), 'web', blobs=blobs, grant_owner='web')
+    await reply.on_routed('scout')
+    await reply.on_text('here')
+    await reply.on_artifact(artifact)
+    await reply.finish()
+    frames = [call.args[2][0] for call in stream.append.call_args_list]
+    assert [frame.event for frame in frames] == [
         'routed',
         'delta',
         'attachment',
         'done',
     ]
-    assert json.loads(named[3][1]) == {
+    assert frames[2].data == {
         'blob': artifact.blob,
         'kind': 'image',
         'mime': 'image/png',
@@ -104,95 +95,41 @@ async def test_a_produced_file_is_announced_without_its_bytes() -> None:
         'url': f'/v1/blobs/{artifact.blob}',
         'name': 'chart.png',
     }
+    assert _CHART.decode(errors='replace') not in json.dumps(
+        [frame.model_dump() for frame in frames],
+    )
 
 
-@pytest.mark.parametrize(
-    ('path', 'stream'),
-    [
-        ('/v1/chat', True),
-        ('/openai/v1/chat/completions', True),
-        ('/openai/v1/chat/completions', False),
-        ('/anthropic/v1/messages', True),
-        ('/anthropic/v1/messages', False),
-    ],
-)
 async def test_a_failed_grant_replaces_the_link_with_a_notice(
     monkeypatch: pytest.MonkeyPatch,
-    path: str,
-    stream: bool,
 ) -> None:
     blobs = MemoryBlobs()
     artifact = await produced(blobs)
     grant = AsyncMock(side_effect=RuntimeError('grant failed'))
     monkeypatch.setattr(blobs, 'grant', grant)
-    turns = StreamingTurns('here', artifacts=(artifact,))
-    payload = (
-        {'message': 'x'}
-        if path == '/v1/chat'
-        else {'messages': [{'role': 'user', 'content': 'x'}], 'stream': stream}
-    )
-
-    async with chat_client(
-        make_config(api_key(agent='scout')),
-        turns,
-        blobs=blobs,
-    ) as client:
-        response = await client.post(path, headers=bearer(), json=payload)
-
-    assert response.status_code == 200
-    grant.assert_awaited_once_with(
-        UUID(artifact.blob),
-        'web',
-        filename='chart.png',
-    )
-    assert artifact.blob not in response.text
-    assert '/v1/blobs/' not in response.text
-    notice = '\n\nThe attachment could not be made available.'
-    if path == '/v1/chat':
-        named = events(response.text)
-        assert [name for name, _ in named] == [
-            'opened',
-            'routed',
-            'delta',
-            'delta',
-            'done',
-        ]
-        assert json.loads(named[3][1]) == {'text': notice}
-    elif path == '/openai/v1/chat/completions':
-        if stream:
-            chunks = [
-                json.loads(data)
-                for _, data in events(response.text)
-                if data and data != '[DONE]'
-            ]
-            text = ''.join(
-                chunk['choices'][0]['delta'].get('content', '') for chunk in chunks
-            )
-            assert events(response.text)[-1][1] == '[DONE]'
-        else:
-            text = response.json()['choices'][0]['message']['content']
-        assert text == 'here' + notice
-    else:
-        if stream:
-            named = events(response.text)
-            text = ''.join(
-                json.loads(data)['delta']['text']
-                for name, data in named
-                if name == 'content_block_delta'
-            )
-            assert named[-1][0] == 'message_stop'
-        else:
-            text = response.json()['content'][0]['text']
-        assert text == 'here' + notice
+    stream = MagicMock()
+    stream.append = AsyncMock(return_value=1)
+    reply = RunStreamReply(stream, uuid4(), 'web', blobs=blobs, grant_owner='web')
+    await reply.on_text('here')
+    await reply.on_artifact(artifact)
+    await reply.finish()
+    grant.assert_awaited_once_with(UUID(artifact.blob), 'web', filename='chart.png')
+    frames = [call.args[2][0] for call in stream.append.call_args_list]
+    assert [frame.event for frame in frames] == ['delta', 'notice', 'done']
+    assert frames[0].data == {'text': 'here'}
+    assert frames[1].data == {'code': 'attachment_unavailable', 'params': {}}
+    assert artifact.blob not in json.dumps([frame.model_dump() for frame in frames])
 
 
 async def test_the_announced_url_serves_the_bytes_to_the_same_key() -> None:
     blobs = MemoryBlobs()
     artifact = await produced(blobs)
-    turns = StreamingTurns('here', artifacts=(artifact,))
+    stream = MagicMock()
+    stream.append = AsyncMock(return_value=1)
+    reply = RunStreamReply(stream, uuid4(), 'web', blobs=blobs, grant_owner='web')
+    await reply.on_artifact(artifact)
 
-    async with chat_client(two_keys(), turns, blobs=blobs) as client:
-        await client.post('/v1/chat', headers=bearer(), json={'message': 'x'})
+    async with blob_client(two_keys(), blobs=blobs) as client:
         fetched = await client.get(f'/v1/blobs/{artifact.blob}', headers=bearer())
         stranger = await client.get(
             f'/v1/blobs/{artifact.blob}',
@@ -214,9 +151,8 @@ async def test_a_blob_nobody_granted_or_a_malformed_id_is_not_found() -> None:
     blobs = MemoryBlobs()
     artifact = await produced(blobs)
 
-    async with chat_client(
+    async with blob_client(
         make_config(api_key(agent='scout')),
-        StreamingTurns(),
         blobs=blobs,
     ) as client:
         ungranted = await client.get(f'/v1/blobs/{artifact.blob}', headers=bearer())
@@ -246,62 +182,3 @@ def test_a_nameless_or_unicode_file_name_still_downloads() -> None:
     assert disposition('報表.xlsx') == (
         'attachment; filename="download.xlsx"; filename*=UTF-8\'\'%E5%A0%B1%E8%A1%A8.xlsx'
     )
-
-
-async def test_an_openai_stream_links_the_file_after_the_answer() -> None:
-    blobs = MemoryBlobs()
-    artifact = await produced(blobs, name='chart [v2].png')
-    turns = StreamingTurns('here', artifacts=(artifact,))
-
-    async with chat_client(
-        make_config(api_key(agent='scout')),
-        turns,
-        blobs=blobs,
-    ) as client:
-        streamed = await client.post(
-            '/openai/v1/chat/completions',
-            headers=bearer(),
-            json={'messages': [{'role': 'user', 'content': 'x'}], 'stream': True},
-        )
-        whole = await client.post(
-            '/openai/v1/chat/completions',
-            headers=bearer(),
-            json={'messages': [{'role': 'user', 'content': 'x'}]},
-        )
-
-    link = f'\n\n[chart (v2).png](/v1/blobs/{artifact.blob})'
-    chunks = [
-        json.loads(data)
-        for _, data in events(streamed.text)
-        if data and data != '[DONE]'
-    ]
-    text = ''.join(chunk['choices'][0]['delta'].get('content', '') for chunk in chunks)
-    assert text == 'here' + link
-    assert 'attachment' not in streamed.text.split('data:')[0]
-    assert whole.json()['choices'][0]['message']['content'] == 'here' + link
-
-
-async def test_an_anthropic_answer_links_the_file_after_the_answer() -> None:
-    blobs = MemoryBlobs()
-    artifact = await produced(blobs)
-    turns = StreamingTurns('here', artifacts=(artifact,))
-
-    async with chat_client(
-        make_config(api_key(agent='scout')),
-        turns,
-        blobs=blobs,
-    ) as client:
-        streamed = await client.post(
-            '/anthropic/v1/messages',
-            headers=bearer(),
-            json={'messages': [{'role': 'user', 'content': 'x'}], 'stream': True},
-        )
-
-    named = events(streamed.text)
-    assert 'attachment' not in [name for name, _ in named]
-    deltas = [
-        json.loads(data)['delta']['text']
-        for name, data in named
-        if name == 'content_block_delta'
-    ]
-    assert ''.join(deltas) == f'here\n\n[chart.png](/v1/blobs/{artifact.blob})'

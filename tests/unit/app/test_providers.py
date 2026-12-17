@@ -85,11 +85,12 @@ def test_endpoint_provider_mounts_every_route() -> None:
     )
 
     assert {
-        '/anthropic/v1/messages',
         '/healthz',
-        '/openai/v1/chat/completions',
         '/readyz',
-        '/v1/chat',
+        '/v1/events',
+        '/v1/conversations',
+        '/v1/interactions',
+        '/v1/schedules',
         '/webhooks/telegram',
     } <= paths(container)
 

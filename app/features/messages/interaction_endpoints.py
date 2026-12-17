@@ -6,9 +6,12 @@ from app.core.dependencies import Authenticated, Provide
 from app.features.interactions.entities import Interaction, ResponseInput
 from lib.router import Depends, Header, Query, Response, Router
 
-from .endpoints import Lifecycle, MutationKey
+from .event_auth import EventPrincipal
+from .event_endpoints import Key as MutationKey
+from .event_schemas import EventReceipt
+from .events import EventHTTP
 from .interactions import CreateInteraction, InteractionHTTP
-from .schemas import CancelInteractionRequest, MutationResult
+from .schemas import CancelInteractionRequest
 
 router = Router()
 
@@ -44,7 +47,7 @@ async def get(
     return await interactions.get(identifier, client, wait)
 
 
-@router.post('/v1/interactions/{identifier}/respond')
+@router.put('/v1/interactions/{identifier}/answer')
 async def respond(
     identifier: UUID,
     body: ResponseInput,
@@ -54,18 +57,22 @@ async def respond(
     return await interactions.respond(identifier, body, client)
 
 
-@router.post('/v1/interactions/{identifier}/cancel')
+@router.put('/v1/interactions/{identifier}/cancellation')
 async def cancel(
     identifier: UUID,
     client: Caller,
-    lifecycle: Lifecycle,
+    response: Response,
+    events: Annotated[EventHTTP, Depends(Provide(EventHTTP))],
     body: CancelInteractionRequest | None = None,
     idempotency_key: MutationKey = None,
-) -> MutationResult:
-    return await lifecycle.mutate(
-        identifier,
-        client,
-        'cancel',
-        body or CancelInteractionRequest(),
-        idempotency_key,
-    )
+) -> EventReceipt:
+    response.headers['Cache-Control'] = 'no-store'
+    return (
+        await events.mutate(
+            identifier,
+            EventPrincipal(client),
+            'cancellation',
+            label=body.label if body else None,
+            key=idempotency_key,
+        )
+    )[0]

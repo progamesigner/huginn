@@ -1,7 +1,6 @@
 from typing import override
 
 from app.features.channels.providers import ChannelEndpointProvider
-from app.features.conversations.providers import ConversationEndpointProvider
 from app.features.messages.providers import MessageEndpointProvider
 from app.features.probes.providers import ProbesEndpointProvider
 from app.features.runs.providers import RunEndpointProvider
@@ -14,7 +13,6 @@ from .telegram import TelegramEndpointProvider
 class HuginnEndpointProvider(ProviderContract):
     dependencies = (
         ChannelEndpointProvider,
-        ConversationEndpointProvider,
         RunEndpointProvider,
         MessageEndpointProvider,
         ProbesEndpointProvider,

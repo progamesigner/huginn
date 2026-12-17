@@ -1,10 +1,7 @@
 from app.core.codespaces import Code
-from app.core.exceptions import AppError
+from app.core.exceptions import AppError, ForbiddenAgentError, ForbiddenTargetError
 
-
-class ForbiddenAgentError(AppError):
-    status = 403
-    code = Code.FORBIDDEN_AGENT
+__all__ = ('ForbiddenAgentError', 'ForbiddenTargetError')
 
 
 class ConversationBusyError(AppError):
@@ -37,31 +34,6 @@ class BlobNotFoundError(AppError):
     code = Code.BLOB_NOT_FOUND
 
 
-class TurnFailedError(AppError):
-    status = 500
-    code = Code.TURN_FAILED
-
-
-class TurnNotFoundError(AppError):
-    status = 404
-    code = Code.TURN_NOT_FOUND
-
-
-class ReplayCapacityError(AppError):
-    status = 503
-    code = Code.REPLAY_CAPACITY
-
-
-class IdempotencyConflictError(AppError):
-    status = 409
-    code = Code.IDEMPOTENCY_CONFLICT
-
-
-class ForbiddenTargetError(AppError):
-    status = 403
-    code = Code.FORBIDDEN_TARGET
-
-
 class IdempotencyMismatchError(AppError):
     status = 422
     code = Code.IDEMPOTENCY_MISMATCH
@@ -80,3 +52,8 @@ class MessageNotFoundError(AppError):
 class MessageMutationBusyError(AppError):
     status = 503
     code = Code.MESSAGE_MUTATION_BUSY
+
+
+class IdempotencyFailedError(AppError):
+    status = 409
+    code = Code.IDEMPOTENCY_FAILED
