@@ -16,9 +16,14 @@ from tests.helpers.settings import app_with, make_settings
 
 _URL = 'postgresql+asyncpg://user:pass@localhost/huginn'
 
-_COMPACTION_OVERLAY = """
+_COMPACTION_OVERLAY = """providers:
+  openai:
+    adapter: openai
+    api_key: test
+    models: [gpt-5-mini]
+
 defaults:
-  model: gpt-5-mini
+  model: openai/gpt-5-mini
 compaction:
   summary_prompt: Summarize the discussion in one terse sentence.
 agents:

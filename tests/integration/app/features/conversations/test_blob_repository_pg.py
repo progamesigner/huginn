@@ -19,6 +19,7 @@ from app.features.conversations.sources.sqlalchemy import (
 )
 from lib.guid import GUIDManager
 from lib.temporal import ClockManager
+from tests.helpers.conversation_events import seed_events
 
 pytestmark = pytest.mark.integration
 
@@ -123,7 +124,8 @@ async def test_a_deleted_conversation_leaves_its_blobs_behind(
 ) -> None:
     conversation = await _conversations(session).get_or_create('telegram', '5')
     blob = await _blobs(session).store('image/jpeg', _PHOTO, kind='image')
-    await _conversations(session).append_turn(
+    await seed_events(
+        _conversations(session),
         conversation,
         'scout',
         [Part(role='user', kind='image', payload={'blob': str(blob.id)})],
@@ -147,7 +149,8 @@ async def test_prune_keeps_expired_blobs_that_a_part_still_references(
     extracted = await blobs.store('text/markdown', b'text', kind='document', ttl=day)
     orphan = await blobs.store('image/jpeg', _PHOTO, kind='image', ttl=day)
     conversation = await _conversations(session).get_or_create('telegram', '6')
-    await _conversations(session).append_turn(
+    await seed_events(
+        _conversations(session),
         conversation,
         'scout',
         [

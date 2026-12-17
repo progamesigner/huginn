@@ -1,19 +1,33 @@
-from collections.abc import AsyncGenerator, AsyncIterator, Collection, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime
 from typing import override
 from uuid import UUID
 
 from pydantic import JsonValue
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import ReplyArtifact
+from app.contracts.notices import Notice
+from app.contracts.runs import LocalRunsContract, RunOrigin
 from app.core.config.registry import HuginnConfig
+from app.core.history import header, resolve_time_zone
+from app.core.localization import config_localization_defaults
 from app.features.agents.config import (
     AGENTS,
     DEFAULTS,
     load_instructions,
-    resolve_selection,
+    resolve_agent_selection,
 )
 from app.features.agents.contracts import TranscriptServiceContract
 from app.features.agents.entities import (
@@ -21,30 +35,61 @@ from app.features.agents.entities import (
     RoutingContext,
     RoutingHistory,
     RoutingTurn,
+    TranscriptExecution,
+    TranscriptOutput,
     TurnPrompt,
+    TurnRequest,
 )
 from app.features.blobs.config import BLOBS, RetentionConfig
 from app.features.blobs.contracts import BlobReferenceSource, BlobServiceContract
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
-from lib.llm import LLMContract, Message, ModelRef
+from lib.llm import LLMContract, Message, ModelRef, ToolCallSegment, ToolResultSegment
 from lib.observability import Logger
 from lib.temporal import ClockContract
 
-from .compaction import (
-    CompactionService,
-    SummaryOutput,
-    replay_messages,
-    summary_message,
-)
+from .compaction import CompactionService, ConversationCompactor
 from .config import COMPACTION
 from .contracts import (
     ConversationAnchorServiceContract,
     ConversationServiceContract,
 )
 from .entities import Conversation, ConversationAnchor, Part, Turn
+from .events import Event, EventDraft
+from .outbox import OutboxService
+from .rendering import author_name, render_events
 from .repositories import ConversationRepository
 from .repositories.anchors import AnchorRepository
+from .repositories.bindings import bind_conversation
+from .repositories.delivery import DeliveryRepository
+from .sources.sqlalchemy import (
+    EventConversationRecord,
+    EventRecord,
+)
+from .tool_events import tool_drafts
+
+
+def _compactor(
+    database: DatabaseContract,
+    guid: GUIDContract,
+    clock: ClockContract,
+    llm: LLMContract,
+    config: HuginnConfig,
+    agent: str,
+    logger: Logger,
+) -> ConversationCompactor:
+    configured = config.section(AGENTS).root[agent]
+    return ConversationCompactor(
+        database,
+        guid,
+        clock,
+        CompactionService(
+            llm,
+            instructions=load_instructions(configured),
+            instruction=config.section(COMPACTION).summary_prompt,
+            logger=logger,
+        ),
+    )
 
 
 def routing_turn(turn: Turn) -> RoutingTurn:
@@ -90,6 +135,26 @@ def _artifact(artifact: ReplyArtifact) -> Part:
     )
 
 
+def _draft(part: Part, **values: object) -> EventDraft:
+    body = dict(part.payload)
+    body.pop('actor', None)
+    blobs = []
+    attachments = list[JsonValue]()
+    for purpose, key in (('original', 'blob'), ('extracted', 'extracted_blob')):
+        value = body.pop(key, None)
+        if isinstance(value, str):
+            identifier = UUID(value)
+            if identifier not in blobs:
+                blobs.append(identifier)
+            attachments.append(
+                {'purpose': purpose, 'position': blobs.index(identifier)},
+            )
+    if attachments:
+        body['attachments'] = attachments
+    body['media_kind'] = part.kind
+    return EventDraft.model_validate(dict(values, body=body, blob_ids=tuple(blobs)))
+
+
 class ConversationTranscript:
     blobs: BlobServiceContract
     conversation: Conversation
@@ -112,47 +177,9 @@ class ConversationTranscript:
         self.transaction = transaction
 
     async def history(self) -> tuple[Message, ...]:
-        payload = await self.repository.load_current_summary(self.conversation)
-        turns = await self.repository.load_turns_since_summary(self.conversation)
-        summary = (
-            None
-            if payload is None
-            else SummaryOutput.model_validate(payload, strict=False)
-        )
-
-        return (
-            *(() if summary is None else (summary_message(summary),)),
-            *replay_messages(turns),
-        )
-
-    async def record(
-        self,
-        agent: str,
-        prompts: Sequence[TurnPrompt],
-        answer: str,
-        artifacts: Sequence[ReplyArtifact] = (),
-    ) -> None:
-        parts = []
-        for prompt in prompts:
-            if prompt.text:
-                payload = {'text': prompt.text, 'actor': prompt.actor}
-                if prompt.original_text is not None:
-                    payload['display_text'] = prompt.original_text
-                parts.append(
-                    Part(
-                        role='user',
-                        kind=_TEXT,
-                        payload=payload,
-                    ),
-                )
-            for attachment in prompt.attachments:
-                parts.append(await self._media(attachment, prompt.actor))
-
-        if answer:
-            parts.append(Part(role='assistant', kind=_TEXT, payload={'text': answer}))
-        parts.extend(_artifact(artifact) for artifact in artifacts)
-
-        await self.repository.append_turn(self.conversation, agent, parts)
+        events = await self.repository.read_events(self.conversation)
+        context = await self.repository.render_context(events)
+        return tuple(item.message() for item in render_events(events, context))
 
     async def _media(self, attachment: PromptAttachment, actor: str) -> Part:
         blob = await self.blobs.store(
@@ -219,38 +246,59 @@ class ConversationControl(ConversationServiceContract):
 
     @override
     async def compact(self, channel: str, chat: str) -> bool:
-        async with self.database.transaction() as session:
+        async with self.database.session() as session:
             repository = ConversationRepository(session, self.guid, self.clock)
             conversation = await repository.find_by_chat(channel, chat)
             if conversation is None:
                 return False
             agent = await repository.latest_agent(conversation)
-            configured = (
-                None if agent is None else self.config.section(AGENTS).root.get(agent)
+        if agent is None or agent not in self.config.section(AGENTS).root:
+            self.logger.warning(
+                'Conversation %s has no configured latest agent %r',
+                conversation.id,
+                agent,
             )
-            if configured is None:
-                self.logger.warning(
-                    'Conversation %s has no configured latest agent %r',
-                    conversation.id,
-                    agent,
-                )
-                return False
-
-            ref = resolve_selection(
-                configured.provider,
-                configured.model,
-                self.config.section(DEFAULTS),
-            )
-            service = CompactionService(
-                self.llm,
-                repository,
-                instructions=load_instructions(configured),
-                instruction=self.config.section(COMPACTION).summary_prompt,
-                logger=self.logger,
-            )
-            result = await service.force(conversation, ref)
-
+            return False
+        ref = resolve_agent_selection(
+            self.config.section(AGENTS).root[agent],
+            self.config.section(DEFAULTS),
+        )
+        result = await _compactor(
+            self.database,
+            self.guid,
+            self.clock,
+            self.llm,
+            self.config,
+            agent,
+            self.logger,
+        ).prepare(conversation, ref, force=True)
         return result.compacted
+
+    @override
+    async def prepare(self, channel: str, chat: str, agent: str) -> None:
+        try:
+            async with self.database.session() as session:
+                conversation = await ConversationRepository(
+                    session,
+                    self.guid,
+                    self.clock,
+                ).find_by_chat(channel, chat)
+            if conversation is not None:
+                ref = resolve_agent_selection(
+                    self.config.section(AGENTS).root[agent],
+                    self.config.section(DEFAULTS),
+                )
+                await _compactor(
+                    self.database,
+                    self.guid,
+                    self.clock,
+                    self.llm,
+                    self.config,
+                    agent,
+                    self.logger,
+                ).prepare(conversation, ref)
+        except Exception:
+            self.logger.exception('Could not compact scheduled conversation %s', chat)
 
     @override
     async def reset(self, channel: str, chat: str) -> bool:
@@ -347,12 +395,18 @@ class ConversationTranscriptStore(TranscriptServiceContract):
         channel: str,
         chat: str,
         limit: int,
+        *,
+        conversation_id: UUID | None = None,
     ) -> tuple[tuple[RoutingTurn, ...], str | None]:
         if limit <= 0:
             return (), None
         async with self.database.session() as session:
             repository = self._repository(session)
-            conversation = await repository.find_by_chat(channel, chat)
+            conversation = (
+                await repository.for_segment(conversation_id)
+                if conversation_id is not None
+                else await repository.find_by_chat(channel, chat)
+            )
             if conversation is None:
                 return (), None
             turns = await repository.load_routing_turns(conversation, limit)
@@ -371,42 +425,671 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                 return frozenset()
             return await repository.load_document_blob_ids(conversation)
 
-    @override
-    async def record(
+    async def _prepare_start(
         self,
-        channel: str,
-        chat: str,
+        session: AsyncSession,
+        request: TurnRequest,
+        origin: RunOrigin,
+    ) -> tuple[
+        ConversationRepository,
+        Conversation,
+        EventConversationRecord,
+        dict[UUID, Event],
+    ]:
+        repository = self._repository(session)
+        chat = await repository.get_or_create(request.channel, request.chat)
+        identifiers = tuple(
+            dict.fromkeys(
+                prompt.interaction_id
+                for prompt in request.prompts
+                if prompt.interaction_id is not None
+            ),
+        )
+        bound = request.conversation_id
+        for identifier in identifiers:
+            owner = await session.scalar(
+                text('SELECT conversation_id FROM interaction WHERE id = :id'),
+                {'id': identifier},
+            )
+            if owner is None or (bound is not None and bound != owner):
+                raise ValueError('Batch inputs must belong to the same conversation')
+            bound = owner
+        if request.parent_run_id is not None:
+            previous = await session.scalar(
+                text(
+                    'SELECT conversation_id FROM agent_run WHERE parent_run_id = :parent AND chat_id = :chat ORDER BY created_at, id LIMIT 1',
+                ),
+                {'parent': request.parent_run_id, 'chat': chat.id},
+            )
+            if previous is not None:
+                bound = previous
+        segment = await bind_conversation(
+            session,
+            self.guid,
+            chat.id,
+            self.clock.now(),
+            conversation_id=bound,
+            parent_run_id=(request.agent_run_id or origin.run_id)
+            if bound is None
+            else None,
+        )
+        inputs = {}
+        if identifiers:
+            for row in await session.scalars(
+                select(EventRecord)
+                .where(
+                    EventRecord.kind == 'answer',
+                    EventRecord.interaction_id.in_(identifiers),
+                )
+                .order_by(EventRecord.seq),
+            ):
+                if row.interaction_id is not None:
+                    inputs.setdefault(row.interaction_id, Event.model_validate(row))
+        logical = request.parent_run_id or request.agent_run_id
+        if logical is not None and any(
+            prompt.source is not None for prompt in request.prompts
+        ):
+            parents = (
+                [logical]
+                if request.parent_run_id is None
+                else list(
+                    await session.scalars(
+                        text(
+                            'SELECT id FROM agent_run WHERE parent_run_id = :parent AND chat_id = :chat',
+                        ),
+                        {'parent': logical, 'chat': chat.id},
+                    ),
+                )
+            )
+            previous = await session.scalar(
+                select(EventRecord)
+                .where(
+                    EventRecord.kind == 'trigger',
+                    EventRecord.conversation_id == segment.id,
+                    EventRecord.agent_run_id.in_(parents),
+                )
+                .order_by(EventRecord.seq)
+                .limit(1),
+            )
+            if previous is not None:
+                inputs[logical] = Event.model_validate(previous)
+        if request.input_events:
+            rows = list(
+                await session.scalars(
+                    select(EventRecord).where(
+                        EventRecord.id.in_(request.input_events),
+                        EventRecord.conversation_id == segment.id,
+                        EventRecord.agent_run_id == request.agent_run_id,
+                    ),
+                ),
+            )
+            if len(rows) != len(request.input_events):
+                raise ValueError(
+                    'Input events must belong to this run and conversation',
+                )
+            inputs.update({row.id: Event.model_validate(row) for row in rows})
+        return repository, chat, segment, inputs
+
+    def _start_snapshot(
+        self,
+        chat: Conversation,
+        segment: EventConversationRecord,
+        inputs: Mapping[UUID, Event],
+    ) -> Conversation:
+        return chat.model_copy(
+            update={
+                'event_conversation_id': segment.id,
+                'cutoff_seq': min(
+                    (answer.seq for answer in inputs.values()),
+                    default=segment.last_seq + 1,
+                ),
+            },
+        )
+
+    @override
+    async def start(
+        self,
+        request: TurnRequest,
         agent: str,
-        prompts: Sequence[TurnPrompt],
+        *,
+        origin: RunOrigin,
+        timeout_s: int,
+        runs: LocalRunsContract | None = None,
+        session: AsyncSession | None = None,
+        route: Callable[[RoutingContext], Awaitable[tuple[RunOrigin, int]]]
+        | None = None,
+    ) -> TranscriptExecution:
+        if session is not None:
+            if route is not None:
+                raise ValueError('Routing must finish before transaction acceptance')
+            prepared = await self._prepare_start(session, request, origin)
+            return await self._start_locked(
+                session,
+                request,
+                origin,
+                timeout_s,
+                runs,
+                *prepared,
+            )
+        if route is None:
+            async with self.database.transaction() as transaction:
+                prepared = await self._prepare_start(transaction, request, origin)
+                return await self._start_locked(
+                    transaction,
+                    request,
+                    origin,
+                    timeout_s,
+                    runs,
+                    *prepared,
+                )
+        while True:
+            async with self.database.transaction() as transaction:
+                repository, chat, segment, inputs = await self._prepare_start(
+                    transaction,
+                    request,
+                    origin,
+                )
+                snapshot = self._start_snapshot(chat, segment, inputs)
+                version = (segment.id, segment.last_seq)
+                selection = request.policy.selection
+                turns, summary = (), None
+                if (
+                    request.policy.agent is None
+                    and selection is not None
+                    and selection.history_limit
+                ):
+                    turns = tuple(
+                        routing_turn(turn)
+                        for turn in await repository.load_routing_turns(
+                            snapshot,
+                            selection.history_limit,
+                        )
+                    )
+                    payload = await repository.load_current_summary(snapshot)
+                    summary = payload.get('summary') if payload else None
+                context = RoutingContext(
+                    current=request.prompts,
+                    turns=turns,
+                    summary=summary if isinstance(summary, str) else None,
+                )
+            origin, timeout_s = await route(context)
+            async with self.database.transaction() as transaction:
+                prepared = await self._prepare_start(transaction, request, origin)
+                if (prepared[2].id, prepared[2].last_seq) != version:
+                    continue
+                return await self._start_locked(
+                    transaction,
+                    request,
+                    origin,
+                    timeout_s,
+                    runs,
+                    *prepared,
+                )
+
+    async def _start_locked(
+        self,
+        session: AsyncSession,
+        request: TurnRequest,
+        origin: RunOrigin,
+        timeout_s: int,
+        runs: LocalRunsContract | None,
+        repository: ConversationRepository,
+        chat: Conversation,
+        segment: EventConversationRecord,
+        inputs: Mapping[UUID, Event],
+    ) -> TranscriptExecution:
+        interaction_ids = tuple(
+            dict.fromkeys(
+                prompt.interaction_id
+                for prompt in request.prompts
+                if prompt.interaction_id is not None
+            ),
+        )
+        for identifier in interaction_ids:
+            state = await session.scalar(
+                text('SELECT status FROM interaction WHERE id = :id FOR NO KEY UPDATE'),
+                {'id': identifier},
+            )
+            if state == 'resolved':
+                await session.execute(
+                    text(
+                        "UPDATE interaction SET status = 'consumed', consumed_at = :now, updated_at = :now WHERE id = :id",
+                    ),
+                    {'id': identifier, 'now': self.clock.now()},
+                )
+                await session.execute(
+                    text("SELECT pg_notify('huginn_interactions', :id)"),
+                    {'id': str(identifier)},
+                )
+            elif state != 'consumed' or identifier not in inputs:
+                raise ValueError('Interaction must be resolved before execution starts')
+            else:
+                status = await session.scalar(
+                    text(
+                        'SELECT status FROM agent_run WHERE interaction_id = :id ORDER BY created_at DESC, id DESC LIMIT 1',
+                    ),
+                    {'id': identifier},
+                )
+                if status != 'failed':
+                    raise ValueError('Interaction execution has already started')
+        run_id = request.agent_run_id or origin.run_id
+        if runs is not None:
+            run_id = await runs.start(
+                origin.model_copy(
+                    update={
+                        'conversation_id': segment.id,
+                        'trigger_schedule_id': request.trigger_schedule_id,
+                        'interaction_id': interaction_ids[0]
+                        if interaction_ids
+                        else None,
+                        'run_id': request.parent_run_id or origin.run_id,
+                    },
+                ),
+                '\n\n'.join(prompt.text for prompt in request.prompts),
+                source='chat',
+                timeout_s=timeout_s,
+                session=session,
+            )
+        transcript = ConversationTranscript(
+            session,
+            repository,
+            self.blobs,
+            chat,
+            self.config.section(BLOBS).retention,
+        )
+        drafts = []
+        roots = list[Event | int | None]()
+        interaction_roots = dict[UUID, Event | int | None]()
+        seen = set[UUID]()
+        trigger_input = request.parent_run_id or request.agent_run_id
+        for prompt in request.prompts:
+            if prompt.event_id is not None:
+                if prompt.event_id not in inputs:
+                    raise ValueError('Input event was not accepted in this run')
+                roots.append(inputs[prompt.event_id])
+                continue
+            if (
+                prompt.source is not None
+                and trigger_input is not None
+                and trigger_input in inputs
+            ):
+                roots.append(inputs[trigger_input])
+                continue
+            if prompt.interaction_id is not None:
+                if prompt.interaction_id in inputs or prompt.interaction_id in seen:
+                    roots.append(
+                        inputs.get(prompt.interaction_id)
+                        or interaction_roots.get(prompt.interaction_id),
+                    )
+                    continue
+                seen.add(prompt.interaction_id)
+            position = len(drafts)
+            reply_to = None
+            if prompt.interaction_id is not None:
+                reply_to = await session.scalar(
+                    select(EventRecord.id)
+                    .where(
+                        EventRecord.interaction_id == prompt.interaction_id,
+                        EventRecord.kind == 'card',
+                    )
+                    .limit(1),
+                )
+            external_reply = None
+            if prompt.reply_to is not None and reply_to is None:
+                mapping = await DeliveryRepository(session, self.guid).lookup(
+                    request.channel,
+                    request.chat,
+                    prompt.reply_to,
+                )
+                if mapping is not None:
+                    target = await session.get(EventRecord, mapping.event_id)
+                    if target is not None and target.conversation_id == segment.id:
+                        reply_to = target.id
+                    else:
+                        reply_to = None
+                        external_reply = prompt.reply_to
+                else:
+                    external_reply = prompt.reply_to
+            identity = {
+                'author': 'user',
+                'account_id': UUID(prompt.account) if prompt.account else None,
+                'actor_external_id': None
+                if prompt.account
+                else prompt.actor or f'{request.channel}:{request.chat}',
+                'actor_name': prompt.display_name,
+            }
+            trigger = prompt.source is not None
+            if trigger and prompt.interaction_id is None:
+                identity = {'author': 'system'}
+            common = dict(
+                identity,
+                agent_run_id=run_id,
+                interaction_id=prompt.interaction_id,
+                trigger_schedule_id=request.trigger_schedule_id,
+                reply_to_id=reply_to,
+            )
+            if prompt.text or prompt.interaction_id is not None or trigger:
+                body = {'text': prompt.text}
+                if external_reply is not None:
+                    body['external_reply'] = {
+                        'channel': request.channel,
+                        'chat': request.chat,
+                        'message_id': external_reply,
+                    }
+                if prompt.source is not None:
+                    body['source'] = prompt.source
+                if prompt.original_text is not None:
+                    body['display_text'] = prompt.original_text
+                drafts.append(
+                    EventDraft.model_validate(
+                        dict(
+                            common,
+                            kind='answer'
+                            if prompt.interaction_id is not None
+                            else 'trigger'
+                            if trigger
+                            else 'message',
+                            body=body,
+                        ),
+                    ),
+                )
+            for attachment in prompt.attachments:
+                part = await transcript._media(attachment, prompt.actor)
+                drafts.append(_draft(part, **common))
+            root = position if len(drafts) > position else None
+            roots.append(root)
+            if prompt.interaction_id is not None:
+                interaction_roots[prompt.interaction_id] = root
+        events = await repository.events.append(segment.id, drafts)
+        first_seq = min(
+            [answer.seq for answer in inputs.values()]
+            + [event.seq for event in events],
+            default=segment.last_seq + 1,
+        )
+        reused = []
+        if inputs:
+            reused = list(
+                await session.scalars(
+                    select(EventRecord.seq).where(
+                        EventRecord.conversation_id == segment.id,
+                        EventRecord.author.in_(('user', 'system')),
+                        EventRecord.kind.in_(('message', 'answer', 'trigger')),
+                        EventRecord.interaction_id.in_(interaction_ids)
+                        | EventRecord.agent_run_id.in_(
+                            [
+                                event.agent_run_id
+                                for event in inputs.values()
+                                if event.kind == 'trigger'
+                                and event.agent_run_id is not None
+                            ],
+                        ),
+                    ),
+                ),
+            )
+        last_input_seq = max(
+            [
+                *(event.seq for event in inputs.values()),
+                *reused,
+                *(event.seq for event in events),
+            ],
+            default=0,
+        )
+        if run_id is not None:
+            await session.execute(
+                text(
+                    'UPDATE agent_run SET input_through_seq = :seq WHERE id = :run AND conversation_id = :conversation',
+                ),
+                {'seq': last_input_seq, 'run': run_id, 'conversation': segment.id},
+            )
+        snapshot = chat.model_copy(
+            update={'event_conversation_id': segment.id, 'cutoff_seq': first_seq},
+        )
+        transcript.conversation = snapshot
+        prior_events = await repository.read_events(snapshot)
+        prior = render_events(
+            prior_events,
+            await repository.render_context(prior_events),
+        )
+        history = tuple(item.message() for item in prior)
+        resolved_roots = tuple(
+            events[root] if isinstance(root, int) else root for root in roots
+        )
+        for prompt, event in zip(request.prompts, resolved_roots, strict=True):
+            if prompt.message_id is not None and event is not None:
+                await DeliveryRepository(session, self.guid).received(
+                    event.id,
+                    prompt.message_id,
+                )
+        input_events = tuple(event for event in resolved_roots if event is not None)
+        batch = await repository.with_run_kinds(
+            await repository.events.between(segment.id, first_seq, last_input_seq),
+        )
+        context = await repository.render_context(batch)
+        own_seqs = {
+            *(event.seq for event in events),
+            *(event.seq for event in inputs.values()),
+        }
+        root_indices = {
+            event.seq: index
+            for index, event in enumerate(resolved_roots)
+            if event is not None
+        }
+        input_order = list[int | Message]()
+        ordered_times = []
+        pending = []
+        for event in (*batch, None):
+            if event is None or event.seq in root_indices:
+                rendered = render_events(pending, replace(context, apply_summary=False))
+                input_order.extend(item.message() for item in rendered)
+                ordered_times.extend(item.occurred_at for item in rendered)
+                pending.clear()
+                if event is not None:
+                    index = root_indices[event.seq]
+                    input_order.append(index)
+                    if request.prompts[index].visible:
+                        ordered_times.append(event.occurred_at)
+            elif event.seq not in own_seqs:
+                pending.append(
+                    event.model_copy(
+                        update={
+                            'kind': 'trigger'
+                            if event.author == 'system' and event.kind == 'message'
+                            else event.kind,
+                            'body': dict(event.body, media_kind='text'),
+                        },
+                    )
+                    if isinstance(event.body, dict)
+                    else event,
+                )
+        input_headers = []
+        for prompt, own in zip(request.prompts, resolved_roots, strict=True):
+            input_headers.append(
+                header(own.occurred_at, author_name(own, context))
+                if own
+                else header(
+                    self.clock.now(),
+                    'system'
+                    if prompt.source is not None
+                    else prompt.display_name or prompt.actor or 'unknown',
+                ),
+            )
+        account = next(
+            (
+                event.account_id
+                for event in reversed(input_events)
+                if event.author == 'user'
+            ),
+            None,
+        )
+        documents = await repository.load_document_blob_ids(snapshot)
+        return TranscriptExecution(
+            conversation_id=segment.id,
+            first_seq=first_seq,
+            last_input_seq=last_input_seq,
+            run_id=run_id,
+            trigger_schedule_id=request.trigger_schedule_id,
+            interaction_id=interaction_ids[0] if interaction_ids else None,
+            history=history,
+            input_headers=tuple(input_headers),
+            input_order=tuple(input_order),
+            time_zone=resolve_time_zone(
+                context.time_zones.get(account) if account is not None else None,
+                config_localization_defaults(self.config)[1],
+            ).key,
+            previous_at=ordered_times[-2]
+            if len(ordered_times) > 1
+            else prior[-1].occurred_at
+            if prior
+            else None,
+            document_blobs=documents,
+        )
+
+    @override
+    async def output(
+        self,
+        execution: TranscriptExecution,
+        agent: str,
         answer: str,
         artifacts: Sequence[ReplyArtifact] = (),
-    ) -> None:
-        async with self._open(channel, chat) as transcript:
-            await transcript.record(agent, prompts, answer, artifacts)
+        *,
+        complete: bool = True,
+    ) -> TranscriptOutput:
+        drafts = []
+        common = {
+            'author': 'agent',
+            'agent': agent,
+            'agent_run_id': execution.run_id,
+            'interaction_id': execution.interaction_id,
+            'trigger_schedule_id': execution.trigger_schedule_id,
+        }
+        if answer or complete:
+            drafts.append(
+                EventDraft.model_validate(
+                    dict(
+                        common,
+                        body={
+                            'text': answer,
+                            'complete': complete,
+                            'answering': execution.answering,
+                        },
+                    ),
+                ),
+            )
+        for artifact in artifacts:
+            part = _artifact(artifact)
+            part = part.model_copy(
+                update={'payload': dict(part.payload, answering=execution.answering)},
+            )
+            drafts.append(_draft(part, **common))
+        async with self.database.transaction() as session:
+            input_event = await session.scalar(
+                select(EventRecord.id).where(
+                    EventRecord.conversation_id == execution.conversation_id,
+                    EventRecord.seq == execution.first_seq,
+                ),
+            )
+            drafts = [
+                draft.model_copy(update={'reply_to_id': input_event})
+                for draft in drafts
+            ]
+            events = await self._repository(session).events.append(
+                execution.conversation_id,
+                drafts,
+            )
+            has_text = bool(answer or complete)
+            return TranscriptOutput(
+                text=events[0].id if has_text else None,
+                artifacts=tuple(event.id for event in events[int(has_text) :]),
+            )
 
     @override
-    async def maintain(
+    async def notice(self, request: TurnRequest, notice: Notice) -> None:
+        execution = request.execution
+        prompt = request.prompts[-1] if request.prompts else None
+        unique = len({(item.account, item.actor) for item in request.prompts}) == 1
+        await OutboxService(self.database, self.guid, self.clock).publish(
+            request.channel,
+            request.chat,
+            notice,
+            conversation_id=execution.conversation_id
+            if execution
+            else request.conversation_id,
+            run_id=execution.run_id if execution else request.agent_run_id,
+            first_seq=execution.first_seq if execution else None,
+            non_replay=notice.code.startswith('command.'),
+            recipient={
+                'account': prompt.account if prompt and unique else None,
+                'language_code': prompt.language_code if prompt and unique else None,
+            },
+        )
+
+    @override
+    async def tool_events(
+        self,
+        execution: TranscriptExecution,
+        agent: str,
+        calls: tuple[ToolCallSegment, ...],
+        results: tuple[ToolResultSegment, ...] | None,
+        artifacts: Sequence[Sequence[ReplyArtifact]],
+    ) -> None:
+        drafts = tool_drafts(execution, agent, calls, results, artifacts)
+        async with self.database.transaction() as session:
+            await self._repository(session).events.append(
+                execution.conversation_id,
+                drafts,
+            )
+
+    @override
+    async def delivered(
         self,
         channel: str,
         chat: str,
+        event_id: UUID,
         agent: str,
-        ref: ModelRef,
+        messages: Sequence[str],
     ) -> None:
         async with self.database.transaction() as session:
-            repository = self._repository(session)
-            conversation = await repository.get_or_create(channel, chat)
-            configured = self.config.section(AGENTS).root[agent]
-            service = CompactionService(
-                self.llm,
-                repository,
-                instructions=load_instructions(configured),
-                instruction=self.config.section(COMPACTION).summary_prompt,
-                logger=self.logger,
-            )
-            result = await service.maybe_compact(conversation, ref)
+            for message in messages:
+                await AnchorRepository(session, self.guid, self.clock).record(
+                    channel,
+                    chat,
+                    message,
+                    'turn_reply',
+                    self.clock.now(),
+                    event_id=event_id,
+                    agent=agent,
+                )
 
-        if result.compacted:
-            self.logger.info('Compacted conversation %s', conversation.id)
+    @override
+    async def prepare(
+        self,
+        execution: TranscriptExecution,
+        agent: str,
+        ref: ModelRef,
+    ) -> TranscriptExecution:
+        async with self.database.session() as session:
+            conversation = await self._repository(session).for_segment(
+                execution.conversation_id,
+                execution.first_seq,
+                execution.summary_seq,
+            )
+        if conversation is None:
+            return execution
+        prepared = await _compactor(
+            self.database,
+            self.guid,
+            self.clock,
+            self.llm,
+            self.config,
+            agent,
+            self.logger,
+        ).prepare(conversation, ref)
+        return execution.model_copy(
+            update={
+                'history': prepared.messages(),
+                'summary_seq': prepared.conversation.summary_seq,
+            },
+        )
 
     @asynccontextmanager
     async def _open(
@@ -467,16 +1150,18 @@ class ConversationAnchorService(ConversationAnchorServiceContract):
         external_message_id: str,
         kind: str,
         *,
+        event_id: UUID | None = None,
         agent: str | None = None,
         context: Mapping[str, JsonValue] | None = None,
     ) -> UUID:
         async with self.database.transaction() as session:
-            return await AnchorRepository(session, self.guid).record(
+            return await AnchorRepository(session, self.guid, self.clock).record(
                 channel,
                 chat,
                 external_message_id,
                 kind,
                 self.clock.now(),
+                event_id=event_id,
                 agent=agent,
                 context=context,
             )
@@ -489,7 +1174,7 @@ class ConversationAnchorService(ConversationAnchorServiceContract):
         external_message_id: str,
     ) -> ConversationAnchor | None:
         async with self.database.session() as session:
-            return await AnchorRepository(session, self.guid).lookup(
+            return await AnchorRepository(session, self.guid, self.clock).lookup(
                 channel,
                 chat,
                 external_message_id,
@@ -505,7 +1190,7 @@ class ConversationAnchorService(ConversationAnchorServiceContract):
         context: Mapping[str, JsonValue],
     ) -> tuple[str, ...]:
         async with self.database.session() as session:
-            return await AnchorRepository(session, self.guid).messages(
+            return await AnchorRepository(session, self.guid, self.clock).messages(
                 channel,
                 chat,
                 kind,

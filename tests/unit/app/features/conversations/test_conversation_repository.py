@@ -107,7 +107,7 @@ class FakeConversationRepository:
         latest = max(summary_turns, key=lambda turn: turn.id)
         return latest.parts[0].payload
 
-    async def apply_compaction(
+    async def append_summary(
         self,
         conversation: Conversation,
         summary_payload: Mapping[str, JsonValue],
@@ -116,7 +116,7 @@ class FakeConversationRepository:
     ) -> Conversation | None:
         if not turns_folded:
             raise NoTurnsToCompactError(
-                'apply_compaction requires at least one folded turn',
+                'append_summary requires at least one folded turn',
             )
 
         if self.force_cas_conflict or conversation.compact_version != expected_version:

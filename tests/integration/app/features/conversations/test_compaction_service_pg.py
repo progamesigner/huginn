@@ -1,344 +1,457 @@
 import asyncio
+from collections.abc import AsyncIterator
 from typing import override
-from uuid import UUID
+from uuid import uuid4
 
 import pytest
-import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy import delete, select, text
 
-from app.features.conversations.compaction import CompactionService, SummaryOutput
-from app.features.conversations.entities import Conversation, Part, Turn
-from app.features.conversations.repositories import ConversationRepository
-from app.features.conversations.sources.sqlalchemy import ConversationRecord
-from lib.guid import GUIDManager
-from lib.llm import (
-    CompletionChunk,
-    FinishChunk,
-    LLMClient,
-    LLMContract,
-    ModelRef,
-    ProviderConfig,
-    TextChunk,
-    TextSegment,
+from app.features.conversations.compaction import (
+    CompactionService,
+    ConversationCompactor,
 )
+from app.features.conversations.entities import Conversation
+from app.features.conversations.events import EventDraft
+from app.features.conversations.repositories import ConversationRepository
+from app.features.conversations.sources.sqlalchemy import (
+    ConversationRecord,
+    EventRecord,
+)
+from lib.database import DatabaseManager
+from lib.guid import GUIDManager
+from lib.llm import CompletionChunk, CompletionRequest, ModelRef, TextChunk
 from lib.temporal import ClockManager
 from tests.helpers.logging import make_logger
+from tests.helpers.records import mapped_tables
 from tests.unit.app.features.agents.test_agent_runner import FakeLLM
+from tests.unit.app.features.conversations.test_compaction_service import (
+    FakeLLMContract,
+)
 
-pytestmark = pytest.mark.integration
-
-
-class FakeLLMContract(LLMContract):
-    client: LLMClient | None
-
-    def __init__(self, client: LLMClient | None) -> None:
-        self.client = client
-
-    @override
-    def client_for(self, ref: ModelRef) -> LLMClient | None:
-        return self.client
-
-    @override
-    def provider_for(self, ref: ModelRef) -> ProviderConfig | None:
-        return None
+pytestmark = [pytest.mark.integration, pytest.mark.usefixtures('_migrated')]
 
 
-def _repository(session: AsyncSession) -> ConversationRepository:
-    return ConversationRepository(session, GUIDManager(), ClockManager())
-
-
-def _summary_chunks(text: str) -> list[CompletionChunk]:
-    return [TextChunk(text=text), FinishChunk(reason='stop')]
-
-
-async def _summary_turn_id(
-    repository: ConversationRepository,
-    conversation: Conversation,
-) -> UUID | None:
-    turns = await repository.load_recent_turns(conversation, limit=100)
-    for turn in turns:
-        if turn.parts and turn.parts[0].kind == 'summary':
-            return turn.id
-    return None
-
-
-async def test_compact_end_to_end_against_real_postgres(session: AsyncSession) -> None:
-    repository = _repository(session)
-    conversation = await repository.get_or_create('telegram', 'compact-1')
-    keep_turns = 4
-    turns = [
-        await repository.append_turn(
-            conversation,
-            'scout',
-            [Part(role='user', kind='text', payload={'text': f'turn {index}'})],
-        )
-        for index in range(keep_turns * 2 + 3)
-    ]
-    llm_client = FakeLLM(
-        [
-            _summary_chunks(
-                '{"summary": "recap", "key_facts": ["fact"], "open_items": []}',
-            ),
-        ],
-    )
-    service = CompactionService(
-        FakeLLMContract(llm_client),
-        repository,
-        keep_turns=keep_turns,
-        logger=make_logger(),
-    )
-
-    result = await service.maybe_compact(conversation, ModelRef(model='test-model'))
-
-    assert result.compacted is True
-    assert result.conversation.compact_version == 1
-    boundary_index = len(turns) - keep_turns - 1
-    assert result.conversation.summarized_through_turn_id == turns[boundary_index].id
-
-    payload = await repository.load_current_summary(result.conversation)
-    assert payload is not None
-    validated = SummaryOutput.model_validate(payload, strict=False)
-    assert validated.summary == 'recap'
-    assert validated.key_facts == ('fact',)
-
-    remaining = await repository.load_turns_since_summary(result.conversation)
-    assert [turn.id for turn in remaining] == [
-        turn.id for turn in turns[boundary_index + 1 :]
-    ]
-
-
-async def test_compact_leaves_database_untouched_when_llm_output_is_not_json(
-    session: AsyncSession,
-) -> None:
-    repository = _repository(session)
-    conversation = await repository.get_or_create('telegram', 'compact-2')
-    turns = [
-        await repository.append_turn(
-            conversation,
-            'scout',
-            [Part(role='user', kind='text', payload={'text': f'turn {index}'})],
-        )
-        for index in range(5)
-    ]
-    llm_client = FakeLLM(
-        [
-            [TextChunk(text='not json at all'), FinishChunk(reason='stop')],
-            [TextChunk(text='still not json'), FinishChunk(reason='stop')],
-        ],
-    )
-    service = CompactionService(
-        FakeLLMContract(llm_client),
-        repository,
-        keep_turns=1,
-        max_retries=1,
-        logger=make_logger(),
-    )
-
-    result = await service.maybe_compact(conversation, ModelRef(model='test-model'))
-
-    assert result.compacted is False
-    assert result.conversation.compact_version == 0
-    assert result.conversation.summarized_through_turn_id is None
-    assert await repository.load_current_summary(conversation) is None
-
-    remaining = await repository.load_turns_since_summary(conversation)
-    assert [turn.id for turn in remaining] == [turn.id for turn in turns]
-    recent = await repository.load_recent_turns(conversation, limit=10)
-    assert [turn.id for turn in recent] == [turn.id for turn in turns]
-
-
-async def test_second_compaction_folds_prior_summary_turn(
-    session: AsyncSession,
-) -> None:
-    repository = _repository(session)
-    conversation = await repository.get_or_create('telegram', 'compact-3')
-
-    for index in range(3):
-        await repository.append_turn(
-            conversation,
-            'scout',
-            [Part(role='user', kind='text', payload={'text': f'first {index}'})],
-        )
-    first_llm = FakeLLM(
-        [
-            _summary_chunks(
-                '{"summary": "first recap", "key_facts": ["fact-a"],'
-                ' "open_items": ["todo-a"]}',
-            ),
-        ],
-    )
-    first_service = CompactionService(
-        FakeLLMContract(first_llm),
-        repository,
-        keep_turns=1,
-        logger=make_logger(),
-    )
-    first_result = await first_service.maybe_compact(
-        conversation,
-        ModelRef(model='test-model'),
-    )
-    assert first_result.compacted is True
-    conversation = first_result.conversation
-    first_summary_id = await _summary_turn_id(repository, conversation)
-    assert first_summary_id is not None
-
-    for index in range(3):
-        await repository.append_turn(
-            conversation,
-            'scout',
-            [Part(role='user', kind='text', payload={'text': f'second {index}'})],
-        )
-    second_llm = FakeLLM(
-        [
-            _summary_chunks(
-                '{"summary": "combined recap",'
-                ' "key_facts": ["fact-a", "fact-b"], "open_items": []}',
-            ),
-        ],
-    )
-    second_service = CompactionService(
-        FakeLLMContract(second_llm),
-        repository,
-        keep_turns=1,
-        logger=make_logger(),
-    )
-
-    second_result = await second_service.maybe_compact(
-        conversation,
-        ModelRef(model='test-model'),
-    )
-
-    assert second_result.compacted is True
-    assert len(second_llm.requests) == 1
-    messages = second_llm.requests[0].messages
-    # NOTE: the narrative recap opens history (messages[1], right after system) exactly
-    # like a normal turn would replay it; the richer key_facts/open_items detail needed
-    # to write a new summary lives in the trailing fold instruction instead
-    opening = messages[1].segments[0]
-    assert isinstance(opening, TextSegment)
-    assert 'first recap' in opening.text
-
-    closing = messages[-1].segments[0]
-    assert isinstance(closing, TextSegment)
-    assert 'fact-a' in closing.text
-    assert 'todo-a' in closing.text
-
-    remaining = await repository.load_turns_since_summary(second_result.conversation)
-    assert len(remaining) == 1
-
-    # the boundary moved past both the first summary turn and the newly folded
-    # real turns, but turns are append-only: the first summary turn is still
-    # directly queryable, just no longer part of the active window
-    all_recent = await repository.load_recent_turns(
-        second_result.conversation,
-        limit=50,
-    )
-    assert first_summary_id in [turn.id for turn in all_recent]
-
-
-async def test_concurrent_compact_yields_exactly_one_winner(database_url: str) -> None:
-    engine_setup = create_async_engine(database_url)
-    session_setup = AsyncSession(engine_setup)
-    try:
-        setup_repository = _repository(session_setup)
-        conversation = await setup_repository.get_or_create(
-            'telegram',
-            'compact-race',
-        )
-        turns = tuple(
+async def seed(database: DatabaseManager) -> Conversation:
+    mapped_tables()
+    async with database.transaction() as session:
+        repo = ConversationRepository(session, GUIDManager(), ClockManager())
+        conversation = await repo.get_or_create('compact-before-call', uuid4().hex)
+        assert conversation.event_conversation_id is not None
+        await repo.events.append(
+            conversation.event_conversation_id,
             [
-                await setup_repository.append_turn(
-                    conversation,
-                    'scout',
-                    [Part(role='user', kind='text', payload={'text': f'turn {index}'})],
+                EventDraft(
+                    author='user',
+                    actor_external_id='user',
+                    body={'text': f'input {n}'},
                 )
-                for index in range(5)
+                for n in range(4)
             ],
         )
-        await session_setup.commit()
-    finally:
-        await session_setup.close()
-        await engine_setup.dispose()
+        return conversation
 
-    engine_a = create_async_engine(database_url)
-    engine_b = create_async_engine(database_url)
-    session_a = AsyncSession(engine_a)
-    session_b = AsyncSession(engine_b)
+
+async def cleanup(database: DatabaseManager, identifier: object) -> None:
+    async with database.transaction() as session:
+        await session.execute(
+            delete(ConversationRecord).where(ConversationRecord.id == identifier),
+        )
+    await database.dispose()
+
+
+async def test_pre_call_compaction_releases_locks_and_excludes_inflight_inputs(
+    database_url: str,
+) -> None:
+    database, guid, clock = (
+        DatabaseManager({None: database_url}),
+        GUIDManager(),
+        ClockManager(),
+    )
+    original = await seed(database)
+    snapshot = original.model_copy(update={'cutoff_seq': 4})
+
+    class AppendingSummary(FakeLLM):
+        @override
+        async def stream(
+            self,
+            request: CompletionRequest,
+        ) -> AsyncIterator[CompletionChunk]:
+            async with database.transaction() as session:
+                await session.execute(text("SET LOCAL lock_timeout = '500ms'"))
+                await session.scalar(
+                    select(ConversationRecord.id)
+                    .where(ConversationRecord.id == original.id)
+                    .with_for_update(key_share=True, nowait=True),
+                )
+                repo = ConversationRepository(session, guid, clock)
+                assert original.event_conversation_id is not None
+                await repo.events.append(
+                    original.event_conversation_id,
+                    [
+                        EventDraft(
+                            author='service',
+                            api_key='push',
+                            body={'text': 'inflight'},
+                        ),
+                    ],
+                )
+            yield TextChunk(text='{"summary":"timestamped recap"}')
 
     try:
-        repository_a = _repository(session_a)
-        repository_b = _repository(session_b)
-        conversation_a = await repository_a.get_or_create(
-            'telegram',
-            'compact-race',
+        compactor = ConversationCompactor(
+            database,
+            guid,
+            clock,
+            CompactionService(
+                FakeLLMContract(AppendingSummary([])),
+                keep_turns=1,
+                token_threshold=0,
+                logger=make_logger(),
+            ),
         )
-        conversation_b = await repository_b.get_or_create(
-            'telegram',
-            'compact-race',
-        )
-        assert conversation_a.compact_version == 0
-        assert conversation_b.compact_version == 0
-
-        async def race(
-            service: CompactionService,
-            conversation: Conversation,
-            turns_to_fold: tuple[Turn, ...],
-            session: AsyncSession,
-        ) -> bool:
-            result = await service.compact(
-                conversation,
-                None,
-                turns_to_fold,
-                ModelRef(model='test-model'),
+        result = await compactor.prepare(snapshot, ModelRef(model='test'))
+        assert result.compacted
+        assert result.conversation.cutoff_seq == 4
+        assert result.conversation.summary_seq == 6
+        rendered = str(result.messages())
+        assert 'input 2' in rendered
+        assert 'input 3' not in rendered
+        assert 'inflight' not in rendered
+        async with database.session() as session:
+            summary = await session.scalar(
+                select(EventRecord).where(
+                    EventRecord.conversation_id == original.event_conversation_id,
+                    EventRecord.kind == 'summary',
+                ),
             )
-            # NOTE: commit inside the racing coroutine itself, not after gather() —
-            # the loser's UPDATE blocks on the winner's row lock at the database
-            # level; if neither side committed until after both coroutines
-            # returned, that would deadlock (the loser would wait forever for a
-            # commit that never comes until it itself returns).
-            await session.commit()
-            return result.compacted
-
-        service_a = CompactionService(
-            FakeLLMContract(FakeLLM([_summary_chunks('{"summary": "race a"}')])),
-            repository_a,
-            logger=make_logger(),
-        )
-        service_b = CompactionService(
-            FakeLLMContract(FakeLLM([_summary_chunks('{"summary": "race b"}')])),
-            repository_b,
-            logger=make_logger(),
-        )
-
-        outcomes = await asyncio.gather(
-            race(service_a, conversation_a, turns[:-1], session_a),
-            race(service_b, conversation_b, turns[:-1], session_b),
-        )
-
-        assert sorted(outcomes) == [False, True]
+            assert summary is not None
+            assert isinstance(summary.body, dict)
+            assert summary.body['through_seq'] == 2
+            assert 'covered' in summary.body
     finally:
-        await session_a.close()
-        await session_b.close()
-        await engine_a.dispose()
-        await engine_b.dispose()
+        await cleanup(database, original.id)
 
-    engine_verify = create_async_engine(database_url)
-    session_verify = AsyncSession(engine_verify)
+
+async def test_summary_in_progress_cannot_change_a_reset_segment(
+    database_url: str,
+) -> None:
+    database, guid, clock = (
+        DatabaseManager({None: database_url}),
+        GUIDManager(),
+        ClockManager(),
+    )
+    original = await seed(database)
+
+    class ResettingSummary(FakeLLM):
+        @override
+        async def stream(
+            self,
+            request: CompletionRequest,
+        ) -> AsyncIterator[CompletionChunk]:
+            async with database.transaction() as session:
+                repo = ConversationRepository(session, guid, clock)
+                assert await repo.reset(original, original.compact_version) is not None
+            yield TextChunk(text='{"summary":"stale"}')
+
     try:
-        repository_verify = _repository(session_verify)
-        final = await repository_verify.get_or_create(
-            'telegram',
-            'compact-race',
-        )
-        assert final.compact_version == 1
-
-        recent = await repository_verify.load_recent_turns(final, limit=50)
-        summary_turns = [turn for turn in recent if turn.parts[0].kind == 'summary']
-        assert len(summary_turns) == 1
+        result = await ConversationCompactor(
+            database,
+            guid,
+            clock,
+            CompactionService(
+                FakeLLMContract(ResettingSummary([])),
+                keep_turns=1,
+                token_threshold=0,
+                logger=make_logger(),
+            ),
+        ).prepare(original, ModelRef(model='test'))
+        assert not result.compacted
+        async with database.session() as session:
+            repo = ConversationRepository(session, guid, clock)
+            fresh = await repo.find_by_chat(original.channel, original.chat_id)
+            assert fresh is not None
+            assert fresh.event_conversation_id != original.event_conversation_id
+            assert await repo.read_events(fresh) == ()
     finally:
-        await session_verify.execute(
-            sa.delete(ConversationRecord).where(ConversationRecord.id == final.id),
+        await cleanup(database, original.id)
+
+
+async def test_concurrent_compaction_has_one_winner_and_reuses_the_committed_summary(
+    database_url: str,
+) -> None:
+    database, guid, clock = (
+        DatabaseManager({None: database_url}),
+        GUIDManager(),
+        ClockManager(),
+    )
+    original = await seed(database)
+    ready = asyncio.Event()
+    arrivals = []
+
+    class RacingSummary(FakeLLM):
+        @override
+        async def stream(
+            self,
+            request: CompletionRequest,
+        ) -> AsyncIterator[CompletionChunk]:
+            arrivals.append(True)
+            if len(arrivals) == 2:
+                ready.set()
+            await ready.wait()
+            yield TextChunk(text='{"summary":"winner"}')
+
+    try:
+        compactor = ConversationCompactor(
+            database,
+            guid,
+            clock,
+            CompactionService(
+                FakeLLMContract(RacingSummary([])),
+                keep_turns=1,
+                token_threshold=0,
+                logger=make_logger(),
+            ),
         )
-        await session_verify.commit()
-        await session_verify.close()
-        await engine_verify.dispose()
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    compactor.prepare(original, ModelRef(model='test'))
+                    for _ in range(2)
+                ),
+            ),
+            10,
+        )
+        assert sorted(result.compacted for result in results) == [False, True]
+        async with database.session() as session:
+            rows = list(
+                await session.scalars(
+                    select(EventRecord).where(
+                        EventRecord.conversation_id == original.event_conversation_id,
+                        EventRecord.kind == 'summary',
+                    ),
+                ),
+            )
+            assert len(rows) == 1
+        assert len(arrivals) == 2
+    finally:
+        ready.set()
+        await cleanup(database, original.id)
+
+
+async def test_executor_schedule_compacts_before_run_creation_and_claim_only_renders(
+    database_url: str,
+) -> None:
+    from datetime import timedelta
+    from unittest.mock import AsyncMock, MagicMock
+
+    from pydantic import SecretStr
+
+    from app.core.config.registry import HuginnConfig
+    from app.features.runs.config import RUNNERS, RunnerConfig, RunnerConfigList
+    from app.features.runs.repositories import RunRepository
+    from app.features.runs.schedules import ScheduleService
+    from app.features.runs.sources.sqlalchemy import (
+        AgentRunRecord,
+        TriggerScheduleRecord,
+    )
+
+    database, guid, clock = (
+        DatabaseManager({None: database_url}),
+        GUIDManager(),
+        ClockManager(),
+    )
+    original = await seed(database)
+    runner = uuid4().hex
+    executor, schedule_id = f'{runner}/codex/main', uuid4()
+
+    class BeforeCreation(FakeLLM):
+        @override
+        async def stream(
+            self,
+            request: CompletionRequest,
+        ) -> AsyncIterator[CompletionChunk]:
+            self.requests.append(request)
+            async with database.transaction() as session:
+                assert (
+                    await session.scalar(
+                        select(AgentRunRecord.id).where(
+                            AgentRunRecord.schedule_id == schedule_id,
+                        ),
+                    )
+                    is None
+                )
+                await session.scalar(
+                    select(ConversationRecord.id)
+                    .where(ConversationRecord.id == original.id)
+                    .with_for_update(key_share=True, nowait=True),
+                )
+            yield TextChunk(text='{"summary":"before scheduled run"}')
+
+    client = BeforeCreation([])
+    compactor = ConversationCompactor(
+        database,
+        guid,
+        clock,
+        CompactionService(
+            FakeLLMContract(client),
+            keep_turns=1,
+            token_threshold=0,
+            logger=make_logger(),
+        ),
+    )
+
+    async def prepare(channel: str, chat: str, agent: str) -> None:
+        assert (channel, chat, agent) == (original.channel, original.chat_id, 'scout')
+        await compactor.prepare(original, ModelRef(model='test'))
+
+    control = MagicMock()
+    control.prepare = AsyncMock(side_effect=prepare)
+    now = clock.now()
+    try:
+        async with database.transaction() as session:
+            session.add(
+                TriggerScheduleRecord(
+                    id=schedule_id,
+                    chat_id=original.id,
+                    agent='scout',
+                    rrule='FREQ=DAILY;COUNT=1',
+                    time_zone='UTC',
+                    dtstart_at=now,
+                    next_run_at=now,
+                    executor=executor,
+                    kind='turn',
+                    prompt='scheduled work',
+                    timeout_s=60,
+                    max_attempts=1,
+                    run_count=0,
+                    status='active',
+                    created_at=now,
+                    updated_at=now,
+                ),
+            )
+        config = HuginnConfig(
+            {
+                RUNNERS.key: RunnerConfigList(
+                    {runner: RunnerConfig(token=SecretStr('test'))},
+                ),
+            },
+        )
+        await ScheduleService(
+            database,
+            guid,
+            clock,
+            config,
+            compaction=lambda: control,
+        ).dispatch()
+        assert len(client.requests) == 1
+        async with database.transaction() as session:
+            claimed = await RunRepository(session, guid).claim(
+                runner,
+                (executor,),
+                clock.now(),
+                timedelta(seconds=30),
+            )
+            assert claimed is not None
+            assert isinstance(claimed.run.payload, dict)
+            prompt = str(claimed.run.payload['prompt'])
+            assert 'before scheduled run' in prompt
+            assert 'input 3' in prompt
+            assert 'scheduled work' in prompt
+            assert 'input 0' not in prompt
+        assert len(client.requests) == 1
+    finally:
+        await cleanup(database, original.id)
+
+
+async def test_old_cutoff_compaction_cannot_regress_newer_global_coverage(
+    database_url: str,
+) -> None:
+    database, guid, clock = (
+        DatabaseManager({None: database_url}),
+        GUIDManager(),
+        ClockManager(),
+    )
+    original = await seed(database)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class OldCutoff(FakeLLM):
+        @override
+        async def stream(
+            self,
+            request: CompletionRequest,
+        ) -> AsyncIterator[CompletionChunk]:
+            self.requests.append(request)
+            entered.set()
+            await release.wait()
+            yield TextChunk(text='{"summary":"old prefix"}')
+
+    old_client = OldCutoff([])
+    old = ConversationCompactor(
+        database,
+        guid,
+        clock,
+        CompactionService(
+            FakeLLMContract(old_client),
+            keep_turns=1,
+            token_threshold=0,
+            logger=make_logger(),
+        ),
+    )
+    task = asyncio.create_task(
+        old.prepare(
+            original.model_copy(update={'cutoff_seq': 4}),
+            ModelRef(model='test'),
+        ),
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        async with database.transaction() as session:
+            assert original.event_conversation_id is not None
+            await ConversationRepository(session, guid, clock).events.append(
+                original.event_conversation_id,
+                [
+                    EventDraft(
+                        author='service',
+                        api_key='push',
+                        body={'text': 'new tail'},
+                    ),
+                ],
+            )
+        new = ConversationCompactor(
+            database,
+            guid,
+            clock,
+            CompactionService(
+                FakeLLMContract(FakeLLM([[TextChunk(text='{"summary":"complete"}')]])),
+                keep_turns=0,
+                token_threshold=0,
+                logger=make_logger(),
+            ),
+        )
+        result = await new.prepare(original, ModelRef(model='test'))
+        assert result.compacted
+        release.set()
+        old_result = await asyncio.wait_for(task, 5)
+        assert not old_result.compacted
+        assert old_result.conversation.cutoff_seq == 4
+        assert 'complete' not in str(old_result.messages())
+        assert 'new tail' not in str(old_result.messages())
+        assert len(old_client.requests) == 1
+        async with database.session() as session:
+            summaries = list(
+                await session.scalars(
+                    select(EventRecord)
+                    .where(
+                        EventRecord.conversation_id == original.event_conversation_id,
+                        EventRecord.kind == 'summary',
+                    )
+                    .order_by(EventRecord.seq),
+                ),
+            )
+            assert len(summaries) == 1
+            assert isinstance(summaries[0].body, dict)
+            assert summaries[0].body['through_seq'] == 5
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await cleanup(database, original.id)

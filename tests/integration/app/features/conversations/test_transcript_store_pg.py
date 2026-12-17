@@ -1,33 +1,44 @@
-from collections.abc import Sequence
-from datetime import timedelta
-from hashlib import sha256
+import json
+from collections.abc import AsyncIterator, Sequence
 from typing import override
-from uuid import UUID
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import column, delete, func, select, table, update
 
 from app.contracts.channels import ReplyArtifact
+from app.contracts.runs import RunOrigin
 from app.core.config.registry import HuginnConfig
-from app.features.agents.entities import PromptAttachment, TurnPrompt
-from app.features.blobs.config import BlobsConfig, RetentionConfig
+from app.features.agents.entities import (
+    PromptAttachment,
+    RoutingContext,
+    RoutingPolicy,
+    TranscriptExecution,
+    TurnPrompt,
+    TurnRequest,
+)
+from app.features.blobs.config import BlobsConfig
 from app.features.blobs.contracts import BlobServiceContract
-from app.features.blobs.entities import Blob, BlobGrant, BlobKind
-from app.features.blobs.repositories import BlobRepository
 from app.features.blobs.services import BlobService
 from app.features.blobs.sources.sqlalchemy import BlobRecord
 from app.features.conversations.config import CompactionConfig
-from app.features.conversations.entities import Conversation, Part
+from app.features.conversations.events import EventDraft
 from app.features.conversations.repositories import ConversationRepository
 from app.features.conversations.services import (
-    ConversationTranscript,
     ConversationTranscriptStore,
 )
+from app.features.conversations.sources.sqlalchemy import (
+    ConversationRecord,
+    EventBlobRecord,
+    EventRecord,
+)
+from app.features.identities.sources.sqlalchemy import UserRecord
+from app.features.runs.locals import LocalRuns
+from app.features.runs.sources.sqlalchemy import AgentRunRecord
 from lib.database import DatabaseContract, DatabaseManager
 from lib.guid import GUIDManager
 from lib.llm import (
-    ImageSegment,
     LLMClient,
     LLMContract,
     Message,
@@ -38,7 +49,7 @@ from lib.llm import (
 from lib.temporal import ClockManager
 from tests.helpers.logging import make_logger
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.usefixtures('_migrated')]
 
 _PHOTO = b'\xff\xd8\xff\xe0 not really a jpeg'
 _VOICE = b'OggS not really an ogg'
@@ -56,6 +67,30 @@ def _chart(blob: str) -> ReplyArtifact:
     )
 
 
+_CHAT = '42'
+
+
+@pytest.fixture(autouse=True)
+async def isolated_chat(
+    database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[None]:
+    monkeypatch.setitem(globals(), '_CHAT', uuid4().hex)
+    yield
+    database = DatabaseManager({None: database_url})
+    try:
+        async with database.transaction() as session:
+            await session.execute(
+                delete(ConversationRecord).where(
+                    ConversationRecord.channel == 'support_bot',
+                    ConversationRecord.chat_id == _CHAT,
+                ),
+            )
+            await session.execute(delete(UserRecord).where(UserRecord.handle == _CHAT))
+    finally:
+        await database.dispose()
+
+
 class NoModels(LLMContract):
     @override
     def client_for(self, ref: ModelRef) -> LLMClient | None:
@@ -64,155 +99,6 @@ class NoModels(LLMContract):
     @override
     def provider_for(self, ref: ModelRef) -> ProviderConfig | None:
         return None
-
-
-class SessionBlobs(BlobServiceContract):
-    reads: BlobRepository
-
-    # NOTE: reads go through the test's own session, which sees its uncommitted rows
-    def __init__(self, session: AsyncSession) -> None:
-        self.reads = BlobRepository(session, GUIDManager(), ClockManager())
-
-    @override
-    async def store(
-        self,
-        transaction: AsyncSession,
-        mime: str,
-        data: bytes,
-        *,
-        kind: BlobKind,
-        filename: str | None = None,
-        ttl: timedelta | None = None,
-    ) -> Blob:
-        return await BlobRepository(transaction, GUIDManager(), ClockManager()).store(
-            mime,
-            data,
-            kind=kind,
-            filename=filename,
-            ttl=ttl,
-        )
-
-    @override
-    async def save(
-        self,
-        mime: str,
-        data: bytes,
-        *,
-        kind: BlobKind,
-        filename: str | None = None,
-        ttl: timedelta | None = None,
-    ) -> Blob:
-        raise NotImplementedError
-
-    @override
-    async def grant(
-        self,
-        id: UUID,
-        owner: str,
-        *,
-        filename: str | None = None,
-    ) -> None:
-        raise NotImplementedError
-
-    @override
-    async def granted(self, id: UUID, owner: str) -> BlobGrant | None:
-        raise NotImplementedError
-
-    @override
-    async def granted_to(self, owner: str) -> tuple[BlobGrant, ...]:
-        raise NotImplementedError
-
-    @override
-    async def load(self, id: UUID) -> Blob | None:
-        return await self.reads.load(id)
-
-    @override
-    async def head(self, id: UUID) -> Blob | None:
-        return await self.reads.head(id)
-
-
-class FlakyBlobs(BlobServiceContract):
-    stored: int
-
-    def __init__(self) -> None:
-        self.stored = 0
-
-    @override
-    async def store(
-        self,
-        transaction: AsyncSession,
-        mime: str,
-        data: bytes,
-        *,
-        kind: BlobKind,
-        filename: str | None = None,
-        ttl: timedelta | None = None,
-    ) -> Blob:
-        self.stored += 1
-        if self.stored > 1:
-            raise RuntimeError('blob store is down')
-
-        return await BlobRepository(transaction, GUIDManager(), ClockManager()).store(
-            mime,
-            data,
-            kind=kind,
-            filename=filename,
-            ttl=ttl,
-        )
-
-    @override
-    async def save(
-        self,
-        mime: str,
-        data: bytes,
-        *,
-        kind: BlobKind,
-        filename: str | None = None,
-        ttl: timedelta | None = None,
-    ) -> Blob:
-        raise NotImplementedError
-
-    @override
-    async def grant(
-        self,
-        id: UUID,
-        owner: str,
-        *,
-        filename: str | None = None,
-    ) -> None:
-        raise NotImplementedError
-
-    @override
-    async def granted(self, id: UUID, owner: str) -> BlobGrant | None:
-        raise NotImplementedError
-
-    @override
-    async def granted_to(self, owner: str) -> tuple[BlobGrant, ...]:
-        raise NotImplementedError
-
-    @override
-    async def load(self, id: UUID) -> Blob | None:
-        raise NotImplementedError
-
-    @override
-    async def head(self, id: UUID) -> Blob | None:
-        raise NotImplementedError
-
-
-async def _blob(session: AsyncSession, id_: str) -> bytes:
-    query = select(BlobRecord).where(BlobRecord.id == UUID(id_))
-
-    data = (await session.execute(query)).scalar_one().data
-    assert data is not None
-    return data
-
-
-def _blobs(session: AsyncSession) -> SessionBlobs:
-    return SessionBlobs(session)
-
-
-def _repository(session: AsyncSession) -> ConversationRepository:
-    return ConversationRepository(session, GUIDManager(), ClockManager())
 
 
 def _store(database: DatabaseContract) -> ConversationTranscriptStore:
@@ -226,19 +112,6 @@ def _store(database: DatabaseContract) -> ConversationTranscriptStore:
         ),
         BlobService(database, GUIDManager(), ClockManager()),
         logger=make_logger(),
-    )
-
-
-def _transcript(
-    session: AsyncSession,
-    conversation: Conversation,
-) -> ConversationTranscript:
-    return ConversationTranscript(
-        session,
-        _repository(session),
-        _blobs(session),
-        conversation,
-        RetentionConfig(),
     )
 
 
@@ -260,421 +133,1390 @@ def _photo(
     )
 
 
+def _history_body(text: str) -> str:
+    body = text.split('\n', 1)[1]
+    if body.startswith('[external content:'):
+        value = json.loads(body.splitlines()[1])
+        assert isinstance(value, str)
+        return value
+    return body
+
+
 def _texts(messages: Sequence[Message]) -> list[tuple[str, str]]:
     return [
-        (message.role, segment.text)
+        (message.role, _history_body(segment.text))
         for message in messages
         for segment in message.segments
         if isinstance(segment, TextSegment)
     ]
 
 
-async def test_a_recorded_turn_reads_back_as_the_next_turns_history(
-    session: AsyncSession,
+def _request(*prompts: TurnPrompt) -> TurnRequest:
+    return TurnRequest(
+        channel='support_bot',
+        chat=_CHAT,
+        policy=RoutingPolicy(agent='scout'),
+        prompts=tuple(prompts),
+    )
+
+
+async def _assert_retry_session_coverage(
+    database: DatabaseContract,
+    execution: TranscriptExecution,
+    channel: str,
+    chat: str,
+    expected: tuple[str, ...] = (),
 ) -> None:
-    repository = _repository(session)
-    conversation = await repository.get_or_create('support_bot', '4242')
-    transcript = _transcript(session, conversation)
+    from datetime import timedelta
 
-    await transcript.record('scout', [_prompt('first'), _prompt('second')], 'answer')
+    from app.features.conversations.repositories.sessions import EventSessionRepository
+    from app.features.conversations.sources.sqlalchemy import EventSessionRecord
+    from app.features.runs.entities import RunSpec
+    from app.features.runs.repositories import RunRepository
 
-    assert _texts(await transcript.history()) == [
-        ('user', 'first'),
-        ('user', 'second'),
-        ('assistant', 'answer'),
-    ]
-
-
-async def test_an_empty_answer_records_only_what_the_user_said(
-    session: AsyncSession,
-) -> None:
-    repository = _repository(session)
-    conversation = await repository.get_or_create('support_bot', '1')
-    transcript = _transcript(session, conversation)
-
-    await transcript.record('scout', [_prompt('hello')], '')
-
-    assert _texts(await transcript.history()) == [('user', 'hello')]
-
-
-async def test_history_opens_with_the_summary_and_omits_folded_turns(
-    session: AsyncSession,
-) -> None:
-    repository = _repository(session)
-    conversation = await repository.get_or_create('support_bot', '2')
-    transcript = _transcript(session, conversation)
-    await transcript.record('scout', [_prompt('ancient')], 'forgotten')
-    folded = await repository.load_turns_since_summary(conversation)
-    updated = await repository.apply_compaction(
-        conversation,
-        summary_payload={'summary': 'they discussed the ancients'},
-        turns_folded=folded,
-        expected_version=conversation.compact_version,
-    )
-
-    assert updated is not None
-    after = _transcript(session, updated)
-    await after.record('scout', [_prompt('recent')], 'fresh')
-
-    # NOTE: the summary stands in for everything before the boundary, so the folded turn
-    # must not come back as well -- that would send the model the same content twice
-    assert _texts(await after.history()) == [
-        ('user', 'Summary of the conversation so far: they discussed the ancients'),
-        ('user', 'recent'),
-        ('assistant', 'fresh'),
-    ]
-
-
-async def test_tool_traffic_is_kept_but_never_replayed(session: AsyncSession) -> None:
-    repository = _repository(session)
-    conversation = await repository.get_or_create('support_bot', '3')
-    await repository.append_turn(
-        conversation,
-        'scout',
-        [
-            Part(role='user', kind='text', payload={'text': 'search it'}),
-            Part(role='assistant', kind='tool_call', payload={'name': 'websearch'}),
-            Part(role='tool', kind='tool_result', payload={'text': 'raw hits'}),
-            Part(role='assistant', kind='text', payload={'text': 'here you go'}),
-        ],
-    )
-
-    assert _texts(await _transcript(session, conversation).history()) == [
-        ('user', 'search it'),
-        ('assistant', 'here you go'),
-    ]
-
-
-async def test_an_attached_photo_is_stored_as_a_blob_and_a_media_part(
-    session: AsyncSession,
-) -> None:
-    repository = _repository(session)
-    conversation = await repository.get_or_create('support_bot', '5')
-
-    await _transcript(session, conversation).record(
-        'scout',
-        [TurnPrompt(text='what is this?', actor='user:1', attachments=(_photo(),))],
-        'a duck',
-    )
-
-    turn = (await repository.load_recent_turns(conversation, limit=1))[0]
-    text, media, answer = turn.parts
-    assert (text.role, text.kind) == ('user', 'text')
-    assert (media.role, media.kind) == ('user', 'image')
-    assert (answer.role, answer.kind) == ('assistant', 'text')
-
-    payload = dict(media.payload)
-    stored = payload.pop('blob')
-    # NOTE: the payload carries the reference and the digest, never the bytes -- that is
-    # what keeps compaction and the token estimate off a base64 blob
-    assert payload == {
-        'text': '[image: image/jpeg 8x8]',
-        'actor': 'user:1',
-        'sha256': sha256(_PHOTO).hexdigest(),
-        'mime': 'image/jpeg',
-        'size': len(_PHOTO),
-        'reference': 'file-1',
-        'unique': 'unique-1',
-        'extracted_blob': None,
-    }
-    assert await _blob(session, str(stored)) == _PHOTO
-
-
-async def test_an_inbound_blob_expires_after_the_configured_retention(
-    session: AsyncSession,
-) -> None:
-    repository = _repository(session)
-    conversation = await repository.get_or_create('support_bot', '6')
-    transcript = ConversationTranscript(
-        session,
-        repository,
-        _blobs(session),
-        conversation,
-        RetentionConfig(inbound=timedelta(days=7)),
-    )
-    before = ClockManager().now()
-
-    await transcript.record(
-        'scout',
-        [TurnPrompt(text='keep this', actor='user:1', attachments=(_photo(),))],
-        'kept',
-    )
-
-    record = (await session.execute(select(BlobRecord))).scalar_one()
-    assert record.expires_at is not None
-    assert before + timedelta(days=7) <= record.expires_at
-    assert record.expires_at <= ClockManager().now() + timedelta(days=7)
-
-
-async def test_extracted_text_expires_while_the_inbound_original_is_kept(
-    session: AsyncSession,
-) -> None:
-    repository = _repository(session)
-    conversation = await repository.get_or_create('support_bot', '7')
-    document = PromptAttachment(
-        kind='document',
-        mime='application/pdf',
-        reference='file-2',
-        unique='unique-2',
-        data=b'%PDF not really a pdf',
-        hint='[document: application/pdf]',
-        document_text='the extracted words',
-    )
-
-    await _transcript(session, conversation).record(
-        'scout',
-        [TurnPrompt(text='read this', actor='user:1', attachments=(document,))],
-        'read',
-    )
-
-    part = (await repository.load_recent_turns(conversation, limit=1))[0].parts[1]
-    original = await _blobs(session).head(UUID(str(part.payload['blob'])))
-    extracted = await _blobs(session).head(UUID(str(part.payload['extracted_blob'])))
-    assert original is not None
-    assert extracted is not None
-    assert original.expires_at is None
-    assert extracted.expires_at is not None
+    guid, clock, runner = GUIDManager(), ClockManager(), uuid4().hex
+    executor = f'{runner}/codex/main'
+    assert execution.run_id is not None
+    assert execution.last_input_seq > 0
+    async with database.transaction() as session:
+        parent = await session.get(AgentRunRecord, execution.run_id)
+        assert parent is not None
+        assert parent.input_through_seq == execution.last_input_seq
+        await EventSessionRepository(session, guid).write(
+            execution.conversation_id,
+            'scout',
+            executor,
+            'old-session',
+            execution.first_seq - 1,
+        )
+        repository = RunRepository(session, guid)
+        child, _ = await repository.create(
+            RunSpec(
+                kind='turn',
+                executors=(executor,),
+                payload={'prompt': 'retry', 'first_seq': execution.first_seq},
+                resumes=True,
+                origin=(channel, chat),
+                origin_scope=RunOrigin(
+                    agent='scout',
+                    actor='test',
+                    channel=channel,
+                    chat=chat,
+                    run_id=execution.run_id,
+                    conversation_id=execution.conversation_id,
+                ),
+            ),
+            'test',
+            None,
+            clock.now(),
+        )
+        claimed = await repository.claim(
+            runner,
+            (executor,),
+            clock.now(),
+            timedelta(seconds=30),
+        )
+        assert claimed is not None
+        assert claimed.run.id == child.id
+        if expected:
+            assert isinstance(claimed.run.payload, dict)
+            prompt = str(claimed.run.payload['prompt'])
+            positions = [prompt.index(text) for text in expected]
+            assert positions == sorted(positions)
+            assert 'legacy duplicate' not in prompt
+        await repository.report(
+            claimed.attempt.id,
+            claimed.token,
+            'succeeded',
+            clock.now(),
+            output={'session': 'new-session', 'text': 'done'},
+        )
+        row = await session.scalar(
+            select(EventSessionRecord).where(
+                EventSessionRecord.conversation_id == execution.conversation_id,
+                EventSessionRecord.executor == executor,
+            ),
+        )
+        assert row is not None
+        assert row.through_seq == execution.last_input_seq
+        assert row.external_session_id == 'new-session'
+        if expected:
+            events = await ConversationRepository(session, guid, clock).events.append(
+                execution.conversation_id,
+                [
+                    EventDraft(
+                        author='service',
+                        api_key='push',
+                        body={'text': 'follow-up push'},
+                    ),
+                    EventDraft(
+                        author='user',
+                        actor_external_id='test',
+                        body={'text': 'next input'},
+                    ),
+                ],
+            )
+            following, _ = await repository.create(
+                RunSpec(
+                    kind='turn',
+                    executors=(executor,),
+                    payload={'first_seq': events[-1].seq},
+                    resumes=True,
+                    origin=(channel, chat),
+                    origin_scope=RunOrigin(
+                        agent='scout',
+                        actor='test',
+                        channel=channel,
+                        chat=chat,
+                    ),
+                ),
+                'test',
+                None,
+                clock.now(),
+            )
+            await session.execute(
+                update(AgentRunRecord)
+                .where(AgentRunRecord.id == following.id)
+                .values(input_through_seq=events[-1].seq),
+            )
+            resumed = await repository.claim(
+                runner,
+                (executor,),
+                clock.now(),
+                timedelta(seconds=30),
+            )
+            assert resumed is not None
+            assert isinstance(resumed.run.payload, dict)
+            assert resumed.run.payload['session'] == 'new-session'
+            text = str(resumed.run.payload['prompt'])
+            assert 'follow-up push' in text
+            assert 'next input' in text
+            assert all(part not in text for part in expected)
+            await repository.report(
+                resumed.attempt.id,
+                resumed.token,
+                'succeeded',
+                clock.now(),
+                output={'session': 'new-session'},
+            )
 
 
-async def test_a_stored_photo_replays_as_its_placeholder(
-    session: AsyncSession,
-) -> None:
-    repository = _repository(session)
-    conversation = await repository.get_or_create('support_bot', '6')
-    transcript = _transcript(session, conversation)
-    await transcript.record(
-        'scout',
-        [TurnPrompt(text='', actor='user:1', attachments=(_photo(),))],
-        'a duck',
-    )
-
-    history = await transcript.history()
-
-    # NOTE: the bytes are kept but never replayed -- a later round costs the placeholder,
-    # not a second upload of the same image
-    assert _texts(history) == [
-        ('user', '[image: image/jpeg 8x8]'),
-        ('assistant', 'a duck'),
-    ]
-    assert not any(
-        isinstance(segment, ImageSegment)
-        for message in history
-        for segment in message.segments
-    )
-
-
-async def test_a_transcribed_voice_note_is_stored_as_what_it_said(
-    session: AsyncSession,
-) -> None:
-    repository = _repository(session)
-    conversation = await repository.get_or_create('support_bot', '7')
-    transcript = _transcript(session, conversation)
-    voice = PromptAttachment(
-        kind='audio',
-        mime='audio/ogg',
-        reference='file-2',
-        unique='unique-2',
-        data=_VOICE,
-        hint='[audio: audio/ogg 12s]',
-        transcript='remind me at six',
-    )
-
-    await transcript.record(
-        'scout',
-        [TurnPrompt(text='', actor='user:1', attachments=(voice,))],
-        'ok',
-    )
-
-    turn = (await repository.load_recent_turns(conversation, limit=1))[0]
-    # NOTE: the words are what a later round replays, and the ogg stays in its blob
-    assert turn.parts[0].kind == 'audio'
-    assert turn.parts[0].payload['text'] == 'remind me at six'
-    assert _texts(await transcript.history()) == [
-        ('user', 'remind me at six'),
-        ('assistant', 'ok'),
-    ]
-
-
-@pytest.mark.usefixtures('_migrated')
-async def test_recording_a_round_commits_it_on_its_own(database_url: str) -> None:
-    database = DatabaseManager({None: database_url})
-    store = _store(database)
-    try:
-        await store.record('support_bot', '7777', 'scout', [_prompt('hello')], 'answer')
-
-        # NOTE: a separate call is a separate session, so seeing the turn back proves the
-        # record committed rather than merely flushed
-        assert _texts(await store.history('support_bot', '7777')) == [
-            ('user', 'hello'),
-            ('assistant', 'answer'),
-        ]
-    finally:
-        await database.dispose()
-
-
-@pytest.mark.usefixtures('_migrated')
-async def test_history_and_agent_stamps_are_shared_across_routed_agents(
+async def test_start_commits_input_and_run_before_output_and_cuts_off_history(
     database_url: str,
 ) -> None:
     database = DatabaseManager({None: database_url})
-    store = _store(database)
     try:
-        await store.record('support_bot', 'mixed', 'quick', [_prompt('first')], 'one')
-        await store.record('support_bot', 'mixed', 'deep', [_prompt('second')], 'two')
-
-        assert _texts(await store.history('support_bot', 'mixed')) == [
-            ('user', 'first'),
-            ('assistant', 'one'),
-            ('user', 'second'),
-            ('assistant', 'two'),
-        ]
-        async with database.session() as session:
-            repository = _repository(session)
-            conversation = await repository.find_by_chat('support_bot', 'mixed')
-            assert conversation is not None
-            turns = await repository.load_recent_turns(conversation, limit=10)
-            assert [turn.agent for turn in turns] == ['quick', 'deep']
-    finally:
-        await database.dispose()
-
-
-# NOTE: the store used to hold one transaction across the whole turn, so a turn that
-# failed after answering rolled its own round away and the next turn had no memory of it
-@pytest.mark.usefixtures('_migrated')
-async def test_a_recorded_round_survives_a_later_failure(database_url: str) -> None:
-    database = DatabaseManager({None: database_url})
-    store = _store(database)
-    try:
-        await store.record(
-            'support_bot',
-            '8888',
+        store = _store(database)
+        runs = LocalRuns(database, GUIDManager(), ClockManager())
+        origin = RunOrigin(
+            agent='scout',
+            actor='user:1',
+            channel='support_bot',
+            chat=_CHAT,
+        )
+        first = await store.start(
+            _request(_prompt('input')),
             'scout',
-            [_prompt('hello')],
-            'partial',
+            origin=origin,
+            timeout_s=60,
+            runs=runs,
         )
+        assert first.history == ()
+        assert first.first_seq == 1
+        recent, _ = await store.recent_turns('support_bot', _CHAT, 10)
+        assert recent[0].agent == 'scout'
+        assert recent[0].answer == ''
+        async with database.transaction() as session:
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(AgentRunRecord)
+                    .where(AgentRunRecord.conversation_id == first.conversation_id),
+                )
+                == 1
+            )
+            repository = ConversationRepository(session, GUIDManager(), ClockManager())
+            await repository.events.append(
+                first.conversation_id,
+                [EventDraft(author='service', api_key='key', body={'text': 'push'})],
+            )
+        await store.output(first, 'scout', 'answer')
+        second = await store.start(
+            _request(_prompt('next')),
+            'scout',
+            origin=origin,
+            timeout_s=60,
+            runs=runs,
+        )
+        assert _texts(second.history) == [
+            ('user', 'input'),
+            ('assistant', '[Pushed by key]\npush'),
+            ('assistant', 'answer'),
+        ]
+        assert second.first_seq == 4
+        assert _texts(first.history) == []
+        legacy_turns = table('legacy_conversation_turn', column('conversation_id'))
+        async with database.session() as session:
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(legacy_turns)
+                    .join(
+                        ConversationRecord,
+                        legacy_turns.c.conversation_id == ConversationRecord.id,
+                    )
+                    .where(ConversationRecord.chat_id == _CHAT),
+                )
+                == 0
+            )
+    finally:
+        await database.dispose()
 
-        with pytest.raises(RuntimeError):
-            raise RuntimeError('the turn died after answering')
 
-        assert _texts(await store.history('support_bot', '8888')) == [
-            ('user', 'hello'),
-            ('assistant', 'partial'),
+async def test_failed_input_start_rolls_back_run_blobs_and_events(
+    database_url: str,
+) -> None:
+    database = DatabaseManager({None: database_url})
+    try:
+        store = _store(database)
+        store.blobs = AsyncMock(spec=BlobServiceContract)
+        store.blobs.store.side_effect = RuntimeError('blob unavailable')
+        origin = RunOrigin(
+            agent='scout',
+            actor='user:1',
+            channel='support_bot',
+            chat=_CHAT,
+        )
+        async with database.session() as session:
+            before = {
+                table: await session.scalar(select(func.count()).select_from(table))
+                for table in (AgentRunRecord, EventRecord, BlobRecord)
+            }
+        with pytest.raises(RuntimeError, match='blob unavailable'):
+            await store.start(
+                _request(
+                    TurnPrompt(text='input', actor='user:1', attachments=(_photo(),)),
+                ),
+                'scout',
+                origin=origin,
+                timeout_s=60,
+                runs=LocalRuns(database, GUIDManager(), ClockManager()),
+            )
+        async with database.session() as session:
+            for table in (AgentRunRecord, EventRecord, BlobRecord):
+                assert (
+                    await session.scalar(select(func.count()).select_from(table))
+                    == before[table]
+                )
+    finally:
+        await database.dispose()
+
+
+async def test_media_and_extracted_document_blobs_have_fk_references(
+    database_url: str,
+) -> None:
+    database = DatabaseManager({None: database_url})
+    try:
+        store = _store(database)
+        prompt = TurnPrompt(
+            text='',
+            actor='telegram:42',
+            attachments=(
+                _photo(),
+                PromptAttachment(
+                    kind='document',
+                    mime='application/pdf',
+                    reference='pdf',
+                    unique='pdf',
+                    data=b'%PDF',
+                    hint='document',
+                    document_text='extracted text',
+                ),
+            ),
+        )
+        started = await store.start(
+            _request(prompt),
+            'scout',
+            origin=RunOrigin(
+                agent='scout',
+                actor='telegram:42',
+                channel='support_bot',
+                chat=_CHAT,
+            ),
+            timeout_s=60,
+        )
+        assert started.history == ()
+        async with database.session() as session:
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(EventBlobRecord)
+                    .join(EventRecord, EventBlobRecord.event_id == EventRecord.id)
+                    .where(EventRecord.conversation_id == started.conversation_id),
+                )
+                == 3
+            )
+            events = list(
+                await session.scalars(
+                    select(EventRecord)
+                    .where(EventRecord.conversation_id == started.conversation_id)
+                    .order_by(EventRecord.seq),
+                ),
+            )
+            assert all(
+                isinstance(event.body, dict)
+                and 'blob' not in event.body
+                and 'extracted_blob' not in event.body
+                for event in events
+            )
+        assert len(await store.document_blobs('support_bot', _CHAT)) == 1
+        assert _texts(await store.history('support_bot', _CHAT)) == [
+            ('user', '[image: image/jpeg 8x8]'),
         ]
     finally:
         await database.dispose()
 
 
-# NOTE: splitting the round's transaction in two must not make either half leaky -- the
-# first photo is stored before the second one fails, and has to disappear with it
-@pytest.mark.usefixtures('_migrated')
-async def test_a_record_that_raises_partway_commits_nothing(database_url: str) -> None:
+async def test_late_output_stays_in_the_segment_where_execution_started(
+    database_url: str,
+) -> None:
     database = DatabaseManager({None: database_url})
-    store = ConversationTranscriptStore(
-        database,
-        GUIDManager(),
-        ClockManager(),
-        NoModels(),
-        HuginnConfig(
-            sections={'blobs': BlobsConfig(), 'compaction': CompactionConfig()},
-        ),
-        FlakyBlobs(),
-        logger=make_logger(),
-    )
-    prompt = TurnPrompt(
-        text='look',
-        actor='user:1',
-        attachments=(_photo(), _photo(data=b'\xff\xd8\xff\xe0 another jpeg')),
-    )
     try:
-        with pytest.raises(RuntimeError, match='blob store'):
-            await store.record('support_bot', '9999', 'scout', [prompt], 'answer')
-
+        store = _store(database)
+        origin = RunOrigin(
+            agent='scout',
+            actor='user:1',
+            channel='support_bot',
+            chat=_CHAT,
+        )
+        started = await store.start(
+            _request(_prompt('old')),
+            'scout',
+            origin=origin,
+            timeout_s=60,
+            runs=LocalRuns(database, GUIDManager(), ClockManager()),
+        )
+        async with database.transaction() as session:
+            repository = ConversationRepository(session, GUIDManager(), ClockManager())
+            chat = await repository.get_or_create('support_bot', _CHAT)
+            assert await repository.reset(chat, chat.compact_version) is not None
+        await store.output(started, 'scout', 'late')
+        assert await store.history('support_bot', _CHAT) == ()
         async with database.session() as session:
-            assert (await session.execute(select(BlobRecord))).scalars().all() == []
-
-        assert await store.history('support_bot', '9999') == ()
+            rows = list(
+                await session.scalars(
+                    select(EventRecord)
+                    .where(EventRecord.conversation_id == started.conversation_id)
+                    .order_by(EventRecord.seq),
+                ),
+            )
+            assert [
+                event.body['text'] for event in rows if isinstance(event.body, dict)
+            ] == ['old', 'late']
     finally:
         await database.dispose()
 
 
-async def test_a_produced_artifact_is_named_by_an_assistant_part_without_its_bytes(
-    session: AsyncSession,
+@pytest.mark.parametrize('agent', [None, 'scout'])
+async def test_card_answer_waits_for_execution_and_uses_the_start_cutoff(
+    database_url: str,
+    agent: str | None,
 ) -> None:
-    repository = _repository(session)
-    conversation = await repository.get_or_create('support_bot', '8')
-    stored = await _blobs(session).store(
-        session,
-        'image/png',
-        _CHART,
-        kind='image',
-        filename='chart.png',
-    )
-    artifact = _chart(str(stored.id))
+    import asyncio
+    from uuid import uuid4
 
-    await _transcript(session, conversation).record(
-        'scout',
-        [_prompt('draw it')],
-        'here it is',
-        [artifact],
-    )
+    from app.contracts.runs import ScheduledTurnContract
+    from app.features.conversations.interaction_anchors import InteractionAnchorService
+    from app.features.identities.sources.sqlalchemy import UserRecord
+    from app.features.interactions.entities import InteractionSpec, ResponseInput
+    from app.features.interactions.services import InteractionService
 
-    turn = (await repository.load_recent_turns(conversation, limit=1))[0]
-    _, answer, produced = turn.parts
-    assert (answer.role, answer.kind) == ('assistant', 'text')
-    assert (produced.role, produced.kind) == ('assistant', 'image')
-    assert dict(produced.payload) == {
-        'text': '[generated image: chart.png]',
-        'blob': str(stored.id),
-        'mime': 'image/png',
-        'size': len(_CHART),
-        'name': 'chart.png',
-    }
-
-
-async def test_a_produced_artifact_replays_as_its_placeholder(
-    session: AsyncSession,
-) -> None:
-    repository = _repository(session)
-    conversation = await repository.get_or_create('support_bot', '9')
-    transcript = _transcript(session, conversation)
-    stored = await _blobs(session).store(session, 'image/png', _CHART, kind='image')
-
-    await transcript.record(
-        'scout',
-        [_prompt('draw it')],
-        'here it is',
-        [_chart(str(stored.id))],
-    )
-
-    history = await transcript.history()
-    assert _texts(history) == [
-        ('user', 'draw it'),
-        ('assistant', 'here it is'),
-        ('assistant', '[generated image: chart.png]'),
-    ]
-    assert not any(
-        isinstance(segment, ImageSegment)
-        for message in history
-        for segment in message.segments
-    )
-
-
-@pytest.mark.usefixtures('_migrated')
-async def test_saving_a_blob_commits_it_on_its_own(database_url: str) -> None:
     database = DatabaseManager({None: database_url})
-    blobs = BlobService(database, GUIDManager(), ClockManager())
+    guid, clock = GUIDManager(), ClockManager()
+    turns = AsyncMock(spec=ScheduledTurnContract)
+    turns.accepts = lambda _: True
+    service = InteractionService(
+        lambda: database,
+        guid,
+        clock,
+        lambda: None,
+        logger=make_logger(),
+        anchors=InteractionAnchorService(guid, clock),
+        turns=lambda: turns,
+    )
+    account = uuid4()
+    store = _store(database)
     try:
-        saved = await blobs.save(
-            'image/png',
-            _CHART + b' saved alone',
-            kind='image',
-            filename='chart.png',
-            ttl=timedelta(days=1),
+        async with database.transaction() as session:
+            session.add(
+                UserRecord(
+                    id=account,
+                    handle=_CHAT,
+                    display_name='Person',
+                    created_at=clock.now(),
+                    updated_at=clock.now(),
+                ),
+            )
+        card, _ = await service.create(
+            'support_bot',
+            _CHAT,
+            InteractionSpec(
+                kind='ask_user',
+                prompt='Continue?',
+                api_key='key',
+                agent=agent,
+                chat_turn=agent is None,
+            ),
         )
+        resolved = await service.resolve(
+            card.id,
+            account,
+            ResponseInput(text='yes'),
+            channel='support_bot',
+            chat=_CHAT,
+        )
+        async with database.session() as session:
+            rows = list(
+                await session.scalars(
+                    select(EventRecord)
+                    .where(EventRecord.conversation_id == card.conversation_id)
+                    .order_by(EventRecord.seq),
+                ),
+            )
+            assert [row.kind for row in rows] == ['card', 'revision']
+            assert isinstance(rows[1].body, dict)
+            assert rows[1].body['non_replay'] is True
+            card_event = rows[0].id
+        executions = []
+        if agent is not None:
+            turns.run.return_value = False
+            await service.continue_turn(resolved, None)
+            await asyncio.gather(*service._tasks)
+            resolved = await service.get(card.id)
+            assert resolved.status == 'resolved'
+            async with database.session() as session:
+                assert (
+                    await session.scalar(
+                        select(func.count())
+                        .select_from(EventRecord)
+                        .where(
+                            EventRecord.kind == 'answer',
+                            EventRecord.conversation_id == card.conversation_id,
+                        ),
+                    )
+                    == 0
+                )
+        async with database.transaction() as session:
+            repository = ConversationRepository(session, guid, clock)
+            assert card.conversation_id is not None
+            await repository.events.append(
+                card.conversation_id,
+                [
+                    EventDraft(
+                        author='agent',
+                        agent='scout',
+                        body={'text': 'A finished while waiting'},
+                    ),
+                ],
+            )
 
-        loaded = await blobs.load(saved.id)
-        assert loaded is not None
-        assert loaded.data == _CHART + b' saved alone'
-        assert loaded.expires_at is not None
+        async def execute() -> None:
+            origin = RunOrigin(
+                agent='scout',
+                actor='telegram:42',
+                channel='support_bot',
+                chat=_CHAT,
+                account=str(account),
+            )
+            execution = await store.start(
+                _request(
+                    TurnPrompt(
+                        text='yes',
+                        actor='telegram:42',
+                        account=str(account),
+                        interaction_id=card.id,
+                    ),
+                ).model_copy(update={'conversation_id': card.conversation_id}),
+                'scout',
+                origin=origin,
+                timeout_s=60,
+                runs=LocalRuns(database, guid, clock),
+            )
+            executions.append(execution)
+
+        if agent is not None:
+
+            async def resume(*args: object, **kwargs: object) -> bool:
+                await execute()
+                return True
+
+            turns.run.side_effect = resume
+            await service.continue_turn(resolved, None)
+            await asyncio.gather(*service._tasks)
+        else:
+            await execute()
+        assert _texts(executions[0].history)[-1] == (
+            'assistant',
+            'A finished while waiting',
+        )
+        async with database.session() as session:
+            answers = list(
+                await session.scalars(
+                    select(EventRecord).where(
+                        EventRecord.author == 'user',
+                        EventRecord.conversation_id == card.conversation_id,
+                    ),
+                ),
+            )
+            assert len(answers) == 1
+            assert answers[0].kind == 'answer'
+            assert answers[0].interaction_id == card.id
+            assert answers[0].reply_to_id == card_event
+            assert executions[0].first_seq == answers[0].seq
+    finally:
+        await service.dispose()
+        await database.dispose()
+
+
+@pytest.mark.parametrize('cancelled', [False, True])
+async def test_queued_answer_is_not_consumed_before_start_and_failed_start_reuses_it(
+    database_url: str,
+    cancelled: bool,
+) -> None:
+    import asyncio
+
+    from app.contracts.runs import ScheduledTurnContract
+    from app.features.conversations.interaction_anchors import InteractionAnchorService
+    from app.features.interactions.entities import InteractionSpec, ResponseInput
+    from app.features.interactions.services import InteractionService
+    from tests.helpers.conversation_events import start_card
+
+    database = DatabaseManager({None: database_url})
+    guid, clock, account = GUIDManager(), ClockManager(), uuid4()
+    turns = AsyncMock(spec=ScheduledTurnContract)
+    turns.accepts = lambda _: True
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def wait(*args: object) -> bool:
+        entered.set()
+        await release.wait()
+        return False
+
+    turns.run.side_effect = wait
+    service = InteractionService(
+        lambda: database,
+        guid,
+        clock,
+        lambda: None,
+        logger=make_logger(),
+        anchors=InteractionAnchorService(guid, clock),
+        turns=lambda: turns,
+    )
+    try:
+        async with database.transaction() as session:
+            session.add(
+                UserRecord(
+                    id=account,
+                    handle=_CHAT,
+                    display_name='Person',
+                    created_at=clock.now(),
+                    updated_at=clock.now(),
+                ),
+            )
+        card, _ = await service.create(
+            'support_bot',
+            _CHAT,
+            InteractionSpec(kind='ask_user', prompt='Continue?', agent='scout'),
+        )
+        resolved = await service.resolve(
+            card.id,
+            account,
+            ResponseInput(text='yes'),
+            channel='support_bot',
+            chat=_CHAT,
+        )
+        await service.continue_turn(resolved, None)
+        await entered.wait()
+        assert (await service.get(card.id)).status == 'resolved'
+        async with database.session() as session:
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(EventRecord)
+                    .where(
+                        EventRecord.kind == 'answer',
+                        EventRecord.interaction_id == card.id,
+                    ),
+                )
+                == 0
+            )
+        await service.dispose()
+        assert (await service.get(card.id)).status == 'resolved'
+        first = await start_card(database, resolved, account)
+        consumed = await service.get(card.id)
+        assert consumed.status == 'consumed'
+        assert first.run_id is not None
+        if cancelled:
+            from app.features.runs.entities import ADMIN
+            from app.features.runs.repositories import RunRepository
+
+            async with database.transaction() as session:
+                await RunRepository(session, guid).cancel(
+                    ADMIN,
+                    first.run_id,
+                    clock.now(),
+                )
+        await LocalRuns(database, guid, clock).finish(
+            first.run_id,
+            'cancelled' if cancelled else 'failed',
+            'model failed after start',
+        )
+        await service._restore(consumed)
+        assert (await service.get(card.id)).status == 'consumed'
+        if cancelled:
+            from datetime import timedelta
+
+            from app.features.interactions.sources.sqlalchemy import InteractionRecord
+
+            async with database.transaction() as session:
+                await session.execute(
+                    update(InteractionRecord)
+                    .where(InteractionRecord.id == card.id)
+                    .values(resolved_at=clock.now() - timedelta(minutes=6)),
+                )
+            for _ in range(3):
+                await service.sweep()
+            assert turns.run.await_count == 1
+            with pytest.raises(ValueError, match='already started'):
+                await start_card(database, consumed, account)
+            async with database.session() as session:
+                assert (
+                    await session.scalar(
+                        select(func.count())
+                        .select_from(AgentRunRecord)
+                        .where(AgentRunRecord.interaction_id == card.id),
+                    )
+                    == 1
+                )
+            async with database.transaction() as session:
+                await session.execute(
+                    delete(AgentRunRecord).where(AgentRunRecord.id == first.run_id),
+                )
+            with pytest.raises(ValueError, match='already started'):
+                await start_card(database, consumed, account)
+            return
+        async with database.transaction() as session:
+            await ConversationRepository(session, guid, clock).events.append(
+                first.conversation_id,
+                [
+                    EventDraft(
+                        author='user',
+                        account_id=account,
+                        interaction_id=card.id,
+                        agent_run_id=first.run_id,
+                        body={'text': '[reused document]', 'media_kind': 'document'},
+                    ),
+                ],
+            )
+        async with database.transaction() as session:
+            await ConversationRepository(session, guid, clock).events.append(
+                first.conversation_id,
+                [
+                    EventDraft(
+                        author='service',
+                        api_key='push',
+                        body={'text': 'interleaved push'},
+                    ),
+                    EventDraft(
+                        author='agent',
+                        agent='sage',
+                        body={'text': 'other output'},
+                    ),
+                ],
+            )
+        async with database.transaction() as session:
+            await ConversationRepository(session, guid, clock).events.append(
+                first.conversation_id,
+                [
+                    EventDraft(
+                        kind='run_result',
+                        author='agent',
+                        agent='scout',
+                        agent_run_id=first.run_id,
+                        body={'text': 'legacy duplicate'},
+                    ),
+                ],
+            )
+        store = _store(database)
+        second = await store.start(
+            _request(
+                TurnPrompt(
+                    text=consumed.answer_text(),
+                    actor='telegram:42',
+                    account=str(account),
+                    interaction_id=consumed.id,
+                ),
+                _prompt('coalesced input'),
+            ),
+            'scout',
+            origin=RunOrigin(
+                agent='scout',
+                actor='telegram:42',
+                channel='support_bot',
+                chat=_CHAT,
+                account=str(account),
+            ),
+            timeout_s=60,
+            runs=LocalRuns(database, guid, clock),
+        )
+        assert second.run_id != first.run_id
+        assert second.first_seq == first.first_seq
+        assert second.last_input_seq > first.last_input_seq
+        from app.features.agents.entities import TurnInput
+        from app.features.agents.services import _build_messages
+        from lib.llm import ModelCapabilities
+
+        rendered = list(
+            _build_messages(
+                TurnInput(
+                    instructions='',
+                    prompts=(
+                        TurnPrompt(text=consumed.answer_text(), actor='telegram:42'),
+                        _prompt('coalesced input'),
+                    ),
+                    input_order=second.input_order,
+                    input_headers=second.input_headers,
+                    prior_turns=second.history,
+                    model='test',
+                    now=clock.now(),
+                    channel='support_bot',
+                    capabilities=ModelCapabilities(),
+                ),
+                logger=make_logger(),
+            ),
+        )
+        text = '\n'.join(
+            segment.text
+            for message in rendered
+            for segment in message.segments
+            if isinstance(segment, TextSegment)
+        )
+        expected = (
+            consumed.answer_text(),
+            '[reused document]',
+            'interleaved push',
+            'other output',
+            'coalesced input',
+        )
+        positions = [text.index(part) for part in expected]
+        assert positions == sorted(positions)
+        assert 'legacy duplicate' not in text
+        await _assert_retry_session_coverage(
+            database,
+            second,
+            'support_bot',
+            _CHAT,
+            expected,
+        )
+        async with database.session() as session:
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(EventRecord)
+                    .where(
+                        EventRecord.kind == 'answer',
+                        EventRecord.interaction_id == card.id,
+                    ),
+                )
+                == 1
+            )
+    finally:
+        release.set()
+        await service.dispose()
+        await database.dispose()
+
+
+async def test_router_retries_when_output_commits_while_it_is_waiting(
+    database_url: str,
+) -> None:
+    database = DatabaseManager({None: database_url})
+    guid, clock = GUIDManager(), ClockManager()
+    origin = RunOrigin(
+        agent='scout',
+        actor='telegram:42',
+        channel='support_bot',
+        chat=_CHAT,
+    )
+    from app.features.agents.entities import SelectionPolicy
+
+    contexts = []
+    try:
+        async with database.transaction() as session:
+            repo = ConversationRepository(session, guid, clock)
+            chat = await repo.get_or_create('support_bot', _CHAT)
+            assert chat.event_conversation_id is not None
+            conversation_id = chat.event_conversation_id
+            await repo.events.append(
+                conversation_id,
+                [
+                    EventDraft(
+                        author='user',
+                        actor_external_id='42',
+                        body={'text': 'old input'},
+                    ),
+                    EventDraft(author='agent', agent='scout', body={'text': 'before'}),
+                ],
+            )
+
+        async def route(context: RoutingContext) -> tuple[RunOrigin, int]:
+            contexts.append(context)
+            if len(contexts) == 1:
+                async with database.transaction() as session:
+                    await ConversationRepository(session, guid, clock).events.append(
+                        conversation_id,
+                        [
+                            EventDraft(
+                                author='agent',
+                                agent='scout',
+                                body={'text': 'late output'},
+                            ),
+                        ],
+                    )
+            return origin, 60
+
+        request = _request(_prompt('next')).model_copy(
+            update={
+                'policy': RoutingPolicy(
+                    selection=SelectionPolicy(fallback='scout', history_turns=2),
+                ),
+            },
+        )
+        execution = await _store(database).start(
+            request,
+            'scout',
+            origin=origin,
+            timeout_s=60,
+            runs=LocalRuns(database, guid, clock),
+            route=route,
+        )
+        assert len(contexts) == 2
+        assert contexts[0].turns[-1].answer.endswith('agent:scout:\nbefore')
+        assert 'agent:scout:\nbefore\n' in contexts[1].turns[-1].answer
+        assert contexts[1].turns[-1].answer.endswith('agent:scout:\nlate output')
+        assert _texts(execution.history)[-1] == ('assistant', 'late output')
+        assert execution.first_seq == 4
+        async with database.session() as session:
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(EventRecord)
+                    .where(
+                        EventRecord.conversation_id == conversation_id,
+                        EventRecord.author == 'user',
+                    ),
+                )
+                == 2
+            )
+    finally:
+        await database.dispose()
+
+
+@pytest.mark.parametrize('choice', [0, 1])
+async def test_proposal_approve_and_reject_are_agent_card_and_nonreplayed_answer(
+    database_url: str,
+    choice: int,
+) -> None:
+    from app.contracts.channels import ChannelNotifierContract, SentMessage
+    from app.features.conversations.interaction_anchors import InteractionAnchorService
+    from app.features.interactions.entities import ActionProposal, ResponseInput
+    from app.features.interactions.services import InteractionService
+
+    database = DatabaseManager({None: database_url})
+    guid, clock, account = GUIDManager(), ClockManager(), uuid4()
+    notifier = AsyncMock(spec=ChannelNotifierContract)
+    notifier.notify.return_value = SentMessage(external_id=uuid4().hex)
+    service = InteractionService(
+        lambda: database,
+        guid,
+        clock,
+        lambda: notifier,
+        logger=make_logger(),
+        anchors=InteractionAnchorService(guid, clock),
+    )
+    try:
+        async with database.transaction() as session:
+            session.add(
+                UserRecord(
+                    id=account,
+                    handle=_CHAT,
+                    display_name='Person',
+                    created_at=clock.now(),
+                    updated_at=clock.now(),
+                ),
+            )
+        card, _ = await service.create(
+            'support_bot',
+            _CHAT,
+            ActionProposal(
+                account=account,
+                author_agent='worker',
+                prompt='Approve?',
+                payload={'operation': 'test'},
+            ),
+        )
+        assert (await service.get(card.id)).agent is None
+        await service.resolve(
+            card.id,
+            account,
+            ResponseInput(index=choice),
+            channel='support_bot',
+            chat=_CHAT,
+            via='button',
+        )
+        async with database.session() as session:
+            rows = list(
+                await session.scalars(
+                    select(EventRecord)
+                    .where(EventRecord.interaction_id == card.id)
+                    .order_by(EventRecord.seq),
+                ),
+            )
+            assert [row.kind for row in rows] == ['card', 'answer']
+            assert rows[0].author == 'agent'
+            assert rows[0].agent == 'worker'
+            assert rows[1].reply_to_id == rows[0].id
+        assert await _store(database).history('support_bot', _CHAT) == ()
+    finally:
+        await service.dispose()
+        await database.dispose()
+
+
+async def test_delivery_anchor_and_user_history_point_to_the_execution(
+    database_url: str,
+) -> None:
+    from app.contracts.auth import ApiClient, ApiMessageTarget
+    from app.features.conversations.interaction_anchors import InteractionAnchorService
+    from app.features.conversations.repositories.anchors import AnchorRepository
+    from app.features.messages.conversation_http import ConversationHTTP
+
+    database = DatabaseManager({None: database_url})
+    guid, clock = GUIDManager(), ClockManager()
+    store = _store(database)
+    try:
+        execution = await store.start(
+            _request(_prompt('question')),
+            'scout',
+            origin=RunOrigin(
+                agent='scout',
+                actor='telegram:42',
+                channel='support_bot',
+                chat=_CHAT,
+            ),
+            timeout_s=60,
+            runs=LocalRuns(database, guid, clock),
+        )
+        async with database.session() as session:
+            reader = ConversationHTTP(
+                session,
+                guid,
+                clock,
+                HuginnConfig(sections={}),
+                ApiClient(
+                    key='transcript-reader',
+                    agents=frozenset({'scout'}),
+                    messages=ApiMessageTarget(channel='support_bot', chat=_CHAT),
+                ),
+                InteractionAnchorService(guid, clock),
+            )
+            assert (
+                await reader.get(execution.conversation_id)
+            ).id == execution.conversation_id
+            run = await session.get(AgentRunRecord, execution.run_id)
+            assert run is not None
+            assert run.agent == 'scout'
+            history = await reader.events(execution.conversation_id, 50)
+            assert history.data[0].run_id == execution.run_id
+            assert history.data[0].author == 'user'
+        output = await store.output(execution, 'scout', 'answer')
+        event_id = output.text
+        assert event_id is not None
+        await store.delivered(
+            'support_bot',
+            _CHAT,
+            event_id,
+            'scout',
+            ('telegram-output',),
+        )
+        async with database.session() as session:
+            anchor = await AnchorRepository(session, guid).lookup(
+                'support_bot',
+                _CHAT,
+                'telegram-output',
+                clock.now(),
+            )
+            assert anchor is not None
+            assert anchor.event_id == event_id
+            reader.session = session
+            history = await reader.events(execution.conversation_id, 50)
+            assert history.data[0].run_id == execution.run_id
+            assert history.data[-1].author_name == 'scout'
+            assert history.data[-1].id == event_id
+        async with database.transaction() as session:
+            await session.execute(
+                delete(AgentRunRecord).where(AgentRunRecord.id == execution.run_id),
+            )
+        async with database.session() as session:
+            reader.session = session
+            history = await reader.events(execution.conversation_id, 50)
+            assert history.data[0].run_id is None
+            assert history.data[-1].author_name == 'scout'
+            await session.execute(delete(EventRecord).where(EventRecord.id == event_id))
+            listing = await reader.listing(None, None, 50, None)
+            segment = next(
+                item for item in listing.data if item.id == execution.conversation_id
+            )
+            assert segment.agent is None
+            assert segment.preview == 'question'
+    finally:
+        await database.dispose()
+
+
+@pytest.mark.parametrize('isolated', [False, True])
+async def test_native_trigger_retry_keeps_one_input_and_original_child_binding(
+    database_url: str,
+    isolated: bool,
+) -> None:
+    database = DatabaseManager({None: database_url})
+    guid, clock = GUIDManager(), ClockManager()
+    channel = f'trigger:{uuid4().hex}' if isolated else 'support_bot'
+    try:
+        runs = LocalRuns(database, guid, clock)
+        parent = await runs.start(
+            RunOrigin(
+                agent='scout',
+                actor='trigger:review',
+                channel='support_bot',
+                chat=_CHAT,
+            ),
+            'input',
+            source='trigger',
+            timeout_s=60,
+        )
+        request = TurnRequest(
+            channel=channel,
+            chat=_CHAT,
+            policy=RoutingPolicy(agent='scout'),
+            agent_run_id=parent if not isolated else None,
+            parent_run_id=parent if isolated else None,
+            prompts=(
+                TurnPrompt(
+                    text='trigger input',
+                    actor='trigger:review',
+                    source='trigger',
+                ),
+            ),
+        )
+        origin = RunOrigin(
+            agent='scout',
+            actor='trigger:review',
+            channel=channel,
+            chat=_CHAT,
+        )
+        first = await _store(database).start(
+            request,
+            'scout',
+            origin=origin,
+            timeout_s=60,
+            runs=runs if isolated else None,
+        )
+        assert first.run_id is not None
+        if isolated:
+            await runs.finish(first.run_id, 'failed', 'execution failed')
+        second = await _store(database).start(
+            request,
+            'scout',
+            origin=origin,
+            timeout_s=60,
+            runs=runs if isolated else None,
+        )
+        assert second.first_seq == first.first_seq
+        assert second.conversation_id == first.conversation_id
+        assert second.last_input_seq == first.last_input_seq
+        await _assert_retry_session_coverage(database, second, channel, _CHAT)
+        async with database.session() as session:
+            events = list(
+                await session.scalars(
+                    select(EventRecord).where(
+                        EventRecord.conversation_id == first.conversation_id,
+                        EventRecord.kind == 'trigger',
+                    ),
+                ),
+            )
+            assert len(events) == 1
+            if isolated:
+                child = await session.get(AgentRunRecord, second.run_id)
+                assert child is not None
+                assert child.parent_run_id == parent
+    finally:
+        if isolated:
+            async with database.transaction() as session:
+                await session.execute(
+                    delete(ConversationRecord).where(
+                        ConversationRecord.channel == channel,
+                        ConversationRecord.chat_id == _CHAT,
+                    ),
+                )
+        await database.dispose()
+
+
+@pytest.mark.parametrize('isolated', [False, True])
+async def test_trigger_recovers_committed_output_and_anchors_delivery_without_regenerating(
+    database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    isolated: bool,
+) -> None:
+    from datetime import datetime, timedelta
+
+    from pydantic import SecretStr
+
+    from app.contracts.channels import (
+        ChannelNotifierContract,
+        ChannelReplyContract,
+        MessageOptions,
+        SentMessage,
+    )
+    from app.features.agents.contracts import TurnServiceContract
+    from app.features.conversations.repositories.anchors import AnchorRepository
+    from app.features.triggers.config import GitHubTriggerConfig
+    from app.features.triggers.repositories.deliveries import DeliveryRepository
+    from app.features.triggers.services import TriggerWorker
+    from tests.helpers.clock import FakeClock
+
+    database = DatabaseManager({None: database_url})
+    guid, clock, run_id = GUIDManager(), FakeClock(), uuid4()
+    name = f'recovery-{_CHAT}'
+    runs = LocalRuns(database, guid, clock)
+    store = _store(database)
+    turns = AsyncMock(spec=TurnServiceContract)
+    notifier = AsyncMock(spec=ChannelNotifierContract)
+    notifier.notify.return_value = SentMessage(external_id='recovered-answer')
+    saved = []
+
+    async def model(request: TurnRequest, reply: ChannelReplyContract) -> None:
+        execution = await store.start(
+            request,
+            'scout',
+            origin=RunOrigin(
+                agent='scout',
+                actor=f'trigger:{name}',
+                channel=request.channel,
+                chat=request.chat,
+            ),
+            timeout_s=60,
+            runs=runs if isolated else None,
+        )
+        saved.append(await store.output(execution, 'scout', 'one durable answer'))
+        await reply.on_text('one durable answer')
+        await reply.finish()
+
+    turns.handle.side_effect = model
+    worker = TriggerWorker(
+        lambda: False,
+        lambda: database,
+        lambda: turns,
+        lambda: notifier,
+        lambda: runs,
+        clock,
+        make_logger(),
+        watch=0.01,
+    )
+    original = DeliveryRepository.record_answer
+    fail = True
+
+    async def checkpoint(
+        repository: DeliveryRepository,
+        id: UUID,
+        answer: str,
+        due: datetime,
+        now: datetime,
+    ) -> None:
+        nonlocal fail
+        if fail:
+            fail = False
+            raise RuntimeError('checkpoint failed after output committed')
+        await original(repository, id, answer, due, now)
+
+    monkeypatch.setattr(DeliveryRepository, 'record_answer', checkpoint)
+    try:
+        async with database.transaction() as session:
+            await DeliveryRepository(session).accept(
+                run_id,
+                name,
+                uuid4(),
+                'digest',
+                GitHubTriggerConfig(
+                    kind='github',
+                    secret=SecretStr('test'),
+                    repository='test/repo',
+                    agent='scout',
+                    channel='support_bot',
+                    chat=_CHAT,
+                    session='per_delivery' if isolated else 'shared',
+                ),
+                'trigger input',
+                clock.now(),
+            )
+        assert await worker.process()
+        assert turns.handle.await_count == 1
+        assert len(saved) == 1
+        clock.advance(timedelta(seconds=31))
+        assert await worker.process()
+        assert turns.handle.await_count == 1
+        assert await worker.process()
+        notifier.notify.assert_awaited_once_with(
+            'support_bot',
+            _CHAT,
+            'one durable answer',
+            options=MessageOptions(urgency='normal'),
+            event_id=notifier.notify.call_args.kwargs['event_id'],
+        )
+        assert notifier.notify.call_args.kwargs['event_id'] is not None
+        async with database.session() as session:
+            completed = list(
+                await session.scalars(
+                    select(EventRecord).where(
+                        EventRecord.author == 'agent',
+                        EventRecord.body['complete'].as_boolean().is_(True),
+                        EventRecord.id == saved[0].text,
+                    ),
+                ),
+            )
+            assert len(completed) == 1
+            anchor = await AnchorRepository(session, guid).lookup(
+                'support_bot',
+                _CHAT,
+                'recovered-answer',
+                clock.now(),
+            )
+            assert anchor is not None
+            result = await session.get(EventRecord, anchor.event_id)
+            assert result is not None
+            assert result.id == notifier.notify.call_args.kwargs['event_id']
+            assert result.kind == ('run_result' if isolated else 'message')
+            if not isolated:
+                assert result.id == saved[0].text
+            assert result.agent_run_id == run_id
+            assert isinstance(result.body, dict)
+            assert result.body['text'] == 'one durable answer'
+            run = await session.get(AgentRunRecord, run_id)
+            assert run is not None
+            assert run.status == 'succeeded'
+    finally:
+        await worker.dispose()
+        async with database.transaction() as session:
+            await session.execute(
+                delete(ConversationRecord).where(
+                    ConversationRecord.channel == f'trigger:{name}',
+                ),
+            )
+        await database.dispose()
+
+
+async def test_text_image_and_document_anchors_resolve_to_their_own_saved_events(
+    database_url: str,
+) -> None:
+
+    from app.contracts.channels import InboundMessage
+    from app.features.agents.services import TurnHandler
+    from app.features.channels.telegram.gateways import BufferedReply
+    from app.features.conversations.delivery_worker import DeliveryWorker
+    from app.features.conversations.repositories.anchors import AnchorRepository
+
+    database = DatabaseManager(
+        {None: database_url},
+        session_info={'outbox_delivery': lambda _: True},
+    )
+    store = _store(database)
+    guid, clock = GUIDManager(), ClockManager()
+    try:
+        request = _request(_prompt('draw and export'))
+        execution = await store.start(
+            request,
+            'scout',
+            origin=RunOrigin(
+                agent='scout',
+                actor='telegram:42',
+                channel='support_bot',
+                chat=_CHAT,
+            ),
+            timeout_s=60,
+        )
+        image = await store.blobs.save('image/png', _CHART, kind='image')
+        document = await store.blobs.save(
+            'application/pdf',
+            b'%PDF test',
+            kind='document',
+        )
+        artifacts = (
+            _chart(str(image.id)),
+            ReplyArtifact(
+                blob=str(document.id),
+                kind='document',
+                mime='application/pdf',
+                size=9,
+                data=b'%PDF test',
+            ),
+        )
+        reply = BufferedReply(
+            AsyncMock(),
+            InboundMessage(
+                channel='support_bot',
+                chat=_CHAT,
+                id='input',
+                event='input',
+                kind='message',
+                text='draw and export',
+            ),
+        )
+        await reply.on_text('answer')
+        for artifact in artifacts:
+            await reply.on_artifact(artifact)
+        handler = object.__new__(TurnHandler)
+        handler.store = store
+        await handler._complete(
+            request.model_copy(update={'execution': execution}),
+            reply,
+            'scout',
+            'answer',
+            artifacts,
+        )
+        external = iter(('77', '78', '79'))
+
+        async def send(delivery: object) -> str:
+            return next(external)
+
+        worker = DeliveryWorker(database, guid, 'support_bot', send)
+        for _ in range(3):
+            assert await worker.deliver_once()
+        assert not await worker.deliver_once()
+        async with database.session() as session:
+            identifiers, bodies = set(), []
+            for message in ('77', '78', '79'):
+                anchor = await AnchorRepository(session, guid).lookup(
+                    'support_bot',
+                    _CHAT,
+                    message,
+                    clock.now(),
+                )
+                assert anchor is not None
+                row = await session.get(EventRecord, anchor.event_id)
+                assert row is not None
+                assert isinstance(row.body, dict)
+                identifiers.add(row.id)
+                bodies.append(row.body)
+            assert len(identifiers) == 3
+            assert bodies[0]['text'] == 'answer'
+            assert bodies[1]['media_kind'] == 'image'
+            assert bodies[2]['media_kind'] == 'document'
     finally:
         await database.dispose()
