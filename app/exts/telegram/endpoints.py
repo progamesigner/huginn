@@ -14,7 +14,9 @@ from app.contracts.channels import (
     InboundCommand,
     InboundMessage,
 )
+from app.core.codespaces import Code
 from app.core.dependencies import Provide
+from app.core.renderers import problem_response
 from lib.observability import Logger
 from lib.router import Depends, Header, Request, Response, Router
 
@@ -141,6 +143,7 @@ def _message(channel: str, update: Update, *, logger: Logger) -> InboundMessage 
         attachments=tuple(_attachments(message, logger=logger)),
         command=_command(message),
         user=None if message.from_ is None else str(message.from_.id),
+        language_code=message.from_.language_code if message.from_ else None,
         reply_to=None if replied is None else str(replied.message_id),
         reply_text=(
             None if replied is None else (replied.text or replied.caption or None)
@@ -187,6 +190,7 @@ def _pressed(
         if command is None
         else None,
         user=str(query.from_.id),
+        language_code=query.from_.language_code,
         callback_query_id=query.id,
         decision_label=next(
             (
@@ -222,7 +226,12 @@ async def telegram_webhook(
     body = await request.body()
     channel = None if secret is None else resolver.resolve(_KIND, secret)
     if channel is None:
-        return Response(status_code=WEBHOOK.reject_status)
+        return problem_response(
+            request,
+            WEBHOOK.reject_status,
+            Code.UNAUTHORIZED,
+            'Invalid webhook secret',
+        )
 
     logger.info(
         'Received telegram webhook for %s: %d bytes sha256 %s',

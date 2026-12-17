@@ -241,7 +241,7 @@ async def test_a_stalled_chat_does_not_block_another_chat() -> None:
             return await super().resolve(provider, realm, external_user_id)
 
     sync, menus, _, _ = service()
-    sync.identities = Stalling()
+    sync._identities = Stalling()
     first = asyncio.create_task(sync.synchronize(channel(), message('1')))
     await asyncio.sleep(0)
     async with asyncio.timeout(1):
@@ -287,7 +287,7 @@ async def test_queued_run_gets_its_own_time_limit(
     assert menus.calls[-1] == ('set', '1', None, (('help', 'Help'),))
 
 
-async def test_disabling_commands_withdraws_a_published_menu_once() -> None:
+async def test_disabling_personal_commands_keeps_the_builtin_menu() -> None:
     sync, menus, _, commands = service()
     sync.schedule(channel(), message())
     await sync.drain()
@@ -295,10 +295,10 @@ async def test_disabling_commands_withdraws_a_published_menu_once() -> None:
     sync.schedule(channel(), message())
     sync.schedule(channel(), message('2'))
     await sync.drain()
-    assert menus.calls[-1] == ('delete', '1', None, ())
+    assert menus.calls[-1] == ('set', '2', None, (('help', 'Help'),))
     sync.schedule(channel(), message())
     await sync.dispose()
-    assert [call[0] for call in menus.calls] == ['set', 'delete']
+    assert [call[0] for call in menus.calls] == ['set', 'set', 'set']
 
 
 async def test_a_failed_lookup_keeps_the_published_menu() -> None:
@@ -319,3 +319,105 @@ async def test_a_failed_lookup_keeps_the_published_menu() -> None:
     await sync.synchronize(channel(), message())
     assert [call[0] for call in menus.calls] == ['set']
     assert not sync.fingerprints
+
+
+async def test_builtin_menu_is_published_without_personal_commands() -> None:
+    sync, menus, _, _ = service()
+    sync.commands = None
+    sync.schedule(channel(), message())
+    await sync.drain()
+    assert menus.calls[-1][0] == 'set'
+    assert menus.calls[-1][2] is None
+
+
+@pytest.mark.parametrize('locale', ['zh-TW', 'zh-CN', 'en', 'ja', 'ko'])
+async def test_builtin_descriptions_follow_account_locale(locale: str) -> None:
+    from unittest.mock import AsyncMock
+
+    from app.features.notices.rendering import render_text
+
+    sync, menus, identities, _ = service()
+    principal = await identities.resolve('telegram', 'bot', '1')
+    assert isinstance(principal, LinkedPrincipal)
+    sync.identities.resolve = AsyncMock(
+        return_value=principal.model_copy(update={'locale': locale}),
+    )
+    sync.builtins = CommandRegistry(
+        (Command('help', 'unused', help_handler, description_code='menu.help'),),
+    )
+    await sync.synchronize(channel(), message())
+    assert menus.calls[-1][3][0] == ('help', render_text('menu.help', {}, locale))
+
+
+async def test_queued_anonymous_menu_uses_latest_language_after_inflight_publish() -> (
+    None
+):
+    from app.features.notices.rendering import render_text
+
+    sync, menus, identities, _ = service()
+    identities.linked = False
+    sync.commands = None
+    sync.builtins = CommandRegistry(
+        (Command('help', 'unused', help_handler, description_code='menu.help'),),
+    )
+    menus.release.clear()
+    sync.schedule(channel(), message().model_copy(update={'language_code': 'en'}))
+    await menus.started.wait()
+    sync.schedule(channel(), message().model_copy(update={'language_code': 'ja'}))
+    sync.schedule(channel(), message().model_copy(update={'language_code': 'ko'}))
+    menus.release.set()
+    await sync.drain()
+    assert menus.calls[-1][3] == (('help', render_text('menu.help', {}, 'ko')),)
+    assert len(menus.calls) == 2
+    assert not sync.pending
+
+
+async def test_refresh_account_only_schedules_its_linked_private_telegram_chats() -> (
+    None
+):
+    from unittest.mock import AsyncMock
+
+    from app.core.config.registry import HuginnConfig
+    from app.features.channels.config import ChannelConfigList
+    from app.features.identities.entities import ExternalIdentity
+
+    sync, menus, _, _ = service()
+    account = UUID(int=1)
+    sync.config = HuginnConfig(
+        sections={'channels': ChannelConfigList({'bot': channel()})},
+    )
+    sync.identities.list_external = AsyncMock(
+        return_value=(
+            ExternalIdentity(
+                id=UUID(int=3),
+                user_id=account,
+                provider='telegram',
+                realm='bot',
+                external_user_id='1',
+            ),
+            ExternalIdentity(
+                id=UUID(int=4),
+                user_id=account,
+                provider='http',
+                realm='bot',
+                external_user_id='2',
+            ),
+        ),
+    )
+    await sync.refresh_account(account)
+    await sync.drain()
+    sync.identities.list_external.assert_awaited_once_with(account)
+    assert [item[1:3] for item in menus.calls] == [('1', None)]
+
+
+async def test_refresh_account_without_channels_section_skips_identity_lookup() -> None:
+    from unittest.mock import AsyncMock
+
+    from app.core.config.registry import HuginnConfig
+
+    sync, menus, _, _ = service()
+    sync.config = HuginnConfig(sections={})
+    sync.identities.list_external = AsyncMock()
+    await sync.refresh_account(UUID(int=1))
+    sync.identities.list_external.assert_not_awaited()
+    assert menus.calls == []

@@ -1,9 +1,16 @@
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
+from typing import override
 
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
-from app.contracts.channels import InboundCommand, InboundMessage
+from app.contracts.channels import (
+    CommandPrivacyContract,
+    InboundCommand,
+    InboundMessage,
+)
+from app.contracts.notices import Notice
+from app.features.notices.providers import render_text
 
 from .exceptions import (
     DuplicateChannelKindError,
@@ -11,7 +18,26 @@ from .exceptions import (
     UnknownChannelKindError,
 )
 
-type CommandHandler = Callable[[InboundCommand, InboundMessage], Awaitable[str]]
+
+@dataclass(frozen=True)
+class CommandHelp:
+    builtins: tuple[str, ...]
+    scoped: tuple[tuple[str, str], ...] = ()
+    hint: bool = False
+
+    def metadata(self) -> dict[str, JsonValue]:
+        return {
+            'builtins': list(self.builtins),
+            'scoped': [list(item) for item in self.scoped],
+            'hint': self.hint,
+        }
+
+
+type CommandReply = Notice | CommandHelp | str
+type CommandHandler = Callable[
+    [InboundCommand, InboundMessage],
+    Awaitable[CommandReply],
+]
 
 
 @dataclass(frozen=True)
@@ -19,18 +45,27 @@ class Command:
     name: str
     description: str
     handler: CommandHandler
+    description_code: str | None = None
+    sensitive: bool = False
+
+    def describe(self, locale: str) -> str:
+        return (
+            render_text(self.description_code, {}, locale)
+            if self.description_code
+            else self.description
+        )
 
 
-def _unknown(name: str, known: tuple[str, ...]) -> str:
+def _unknown(name: str, known: tuple[str, ...]) -> Notice:
     if not known:
-        return f'/{name} is not a command I know.'
+        return Notice(code='command.unknown', params={'name': name})
+    return Notice(
+        code='command.unknown_with_choices',
+        params={'name': name, 'choices': ', '.join('/' + item for item in known)},
+    )
 
-    available = ', '.join(f'/{command}' for command in known)
 
-    return f'/{name} is not a command I know. Available: {available}.'
-
-
-class CommandRegistry:
+class CommandRegistry(CommandPrivacyContract):
     commands: dict[str, Command]
 
     def __init__(self, commands: Iterable[Command] = ()) -> None:
@@ -43,7 +78,20 @@ class CommandRegistry:
 
             self.commands[command.name] = command
 
-    async def dispatch(self, command: InboundCommand, message: InboundMessage) -> str:
+    @override
+    def sensitive_input(self, text: str) -> bool:
+        head = text.lstrip().split(maxsplit=1)
+        if not head or not head[0].startswith('/'):
+            return False
+        name = head[0][1:].partition('@')[0].lower()
+        command = self.commands.get(name)
+        return command is not None and command.sensitive
+
+    async def dispatch(
+        self,
+        command: InboundCommand,
+        message: InboundMessage,
+    ) -> CommandReply:
         registered = self.commands.get(command.name)
         if registered is None:
             return _unknown(command.name, self.names())

@@ -8,6 +8,7 @@ from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AGENTS
 from app.features.agents.contracts import CommandInfo, ScopedCommandsServiceContract
 from app.features.agents.entities import RoutingPolicy, TurnRequest, TurnScope
+from app.features.agents.exceptions import ScopedCommandError
 from app.features.assets.config import AssetsConfig
 from app.features.assets.contracts import AssetsServiceContract
 from app.features.assets.entities import AssetMeta
@@ -79,10 +80,13 @@ class ScopedCommands(ScopedCommandsServiceContract):
         conflicts = set[str]()
         for name in sorted(self._agents(request.policy)):
             agent = configured.get(name)
-            if agent is None or not agent.commands.enabled:
+            if agent is None or 'commands' not in agent.assets:
                 continue
             source = agent.commands.source or 'default'
-            binding = self.settings.binding(source, command_scope(request, name))
+            binding = self.settings.binding(
+                source,
+                command_scope(request, name).model_copy(update={'vars': agent.vars}),
+            )
             if binding is None:
                 continue
             for meta in await self.assets.inventory(source, 'command', binding):
@@ -141,7 +145,7 @@ class ScopedCommands(ScopedCommandsServiceContract):
     def enabled(self, policy: RoutingPolicy) -> bool:
         configured = self.config.section(AGENTS).root
         return any(
-            (agent := configured.get(name)) is not None and agent.commands.enabled
+            (agent := configured.get(name)) is not None and 'commands' in agent.assets
             for name in self._agents(policy)
         )
 
@@ -180,18 +184,14 @@ class ScopedCommands(ScopedCommandsServiceContract):
                 command = (await self._available(single)).get(name)
             except Exception as error:
                 self.logger.warning('Could not list personal commands for /%s', name)
-                raise ValueError(
-                    'personal commands are temporarily unavailable; try again shortly',
-                ) from error
+                raise ScopedCommandError('command.inventory_unavailable') from error
             if command is None:
                 # Leading-slash text is ordinary input unless it names a command;
                 # channels with a command syntax report unknown names themselves.
                 expanded.append(prompt)
                 continue
             if mixed:
-                raise ValueError(
-                    'command batch mixes identity scopes; send commands separately',
-                )
+                raise ScopedCommandError('command.scope_mixed')
             asset = await self.assets.load(
                 command.meta.source,
                 'command',
@@ -199,18 +199,16 @@ class ScopedCommands(ScopedCommandsServiceContract):
                 command.binding,
             )
             if asset is None:
-                raise ValueError(f'command /{name} no longer exists')
+                raise ScopedCommandError('command.not_found', name=name)
             description = asset.meta.frontmatter.get('description')
             if not isinstance(description, str) or not description.strip():
-                raise ValueError(
-                    f'command /{name} metadata is invalid; refresh the inventory',
-                )
+                raise ScopedCommandError('command.metadata_invalid', name=name)
             selected = self._target(asset.meta, command.agents)
             if selected is False:
-                raise ValueError(f'command /{name} names an unauthorized agent')
+                raise ScopedCommandError('command.agent_unauthorized', name=name)
             if isinstance(selected, str):
                 if target is not None and target != selected:
-                    raise ValueError('commands in this batch select different agents')
+                    raise ScopedCommandError('command.agents_mixed')
                 target = selected
                 allowed &= {selected}
             else:
@@ -233,12 +231,12 @@ class ScopedCommands(ScopedCommandsServiceContract):
         if not changed:
             return request
         if not allowed or (target is not None and target not in allowed):
-            raise ValueError('commands in this batch have no common authorized agent')
+            raise ScopedCommandError('command.no_common_agent')
         selection = request.policy.selection
         if selection is not None:
             candidates = allowed & (selection.allowed or allowed)
             if not candidates:
-                raise ValueError('command is unavailable to this router')
+                raise ScopedCommandError('command.router_unavailable')
             selection = selection.model_copy(
                 update={
                     'allowed': candidates,
@@ -249,7 +247,7 @@ class ScopedCommands(ScopedCommandsServiceContract):
             )
         fixed = target or request.policy.agent
         if fixed is not None and fixed not in allowed:
-            raise ValueError('command is unavailable to the selected agent')
+            raise ScopedCommandError('command.agent_unavailable')
         return request.model_copy(
             update={
                 'prompts': tuple(expanded),

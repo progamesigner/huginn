@@ -116,7 +116,7 @@ def _describe_channels(config: HuginnConfig) -> list[str]:
         f'{name} ({channel.kind}, agent={channel.agent})'
         if channel.agent is not None
         else (
-            f'{name} ({channel.kind}, router, {len(channel.router.allowed)} candidates)'
+            f'{name} ({channel.kind}, router, {len(channel.agents)} candidates)'
             if channel.router is not None
             else f'{name} ({channel.kind})'
         )
@@ -150,7 +150,9 @@ def _validate_transcription(config: HuginnConfig) -> None:
 def routing_policy(channel: ChannelConfig) -> RoutingPolicy:
     return RoutingPolicy(
         agent=channel.agent,
-        selection=None if channel.router is None else selection_policy(channel.router),
+        selection=None
+        if channel.router is None
+        else selection_policy(channel.router, channel.agents),
         allowed=frozenset(channel.agents),
     )
 
@@ -227,33 +229,25 @@ def _validate_channels(config: HuginnConfig, registry: ChannelRegistry) -> None:
 
         if channel.router is not None:
             router = f'{base}.router'
-            if not channel.router.allowed:
+            if not channel.agents:
                 raise IncompleteChannelRoutingError(
-                    f'{router}.allowed: at least one candidate is required',
-                )
-            _validate_agent_names(agents, channel.router.allowed, f'{router}.allowed')
-            if channel.agents and not set(channel.router.allowed).issubset(
-                channel.agents,
-            ):
-                raise UnknownAgentReferenceError(
-                    f'{router}.allowed: candidates must be in {base}.agents',
+                    f'{base}.agents: at least one candidate is required',
                 )
             _validate_agent_reference(
                 agents,
                 f'{router}.fallback',
                 channel.router.fallback,
             )
-            if channel.router.fallback not in channel.router.allowed:
+            if channel.router.fallback not in channel.agents:
                 raise UnknownAgentReferenceError(
-                    f'{router}.fallback: {channel.router.fallback!r} is not in {router}.allowed',
+                    f'{router}.fallback: {channel.router.fallback!r} is not in {base}.agents',
                 )
             validate_router_selection(
                 config,
                 router,
                 engine=channel.router.engine,
-                provider=channel.router.provider,
                 model=channel.router.model,
-                allowed=channel.router.allowed,
+                allowed=channel.agents,
                 thresholds=channel.router.has_thresholds,
                 shadow=channel.router.shadow,
             )

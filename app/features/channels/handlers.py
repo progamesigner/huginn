@@ -1,55 +1,33 @@
 from collections.abc import Callable, Iterator
 
+from pydantic import ValidationError
+
 from app.contracts.channels import InboundCommand, InboundMessage
+from app.contracts.notices import Notice, NoticeParam
+from app.core.history import resolve_time_zone
+from app.core.localization import resolve_locale
 from app.features.conversations.contracts import ConversationServiceContract
 from app.features.identities.contracts import (
     IdentityLinkingServiceContract,
     IdentityManagementServiceContract,
     IdentityResolutionServiceContract,
 )
-from app.features.identities.entities import AnonymousPrincipal, LinkedPrincipal
+from app.features.identities.entities import IdentitySettingsPatch, LinkedPrincipal
+from app.features.identities.exceptions import IdentitySettingsError
 from app.features.interactions.contracts import InteractionServiceContract
+from app.features.notices.providers import render_text
 from lib.result import Err
+from lib.temporal import ClockContract, ClockManager
 
-from .registry import Command, CommandRegistry
+from .registry import Command, CommandHelp, CommandRegistry
 
 type ControlFactory = Callable[[], ConversationServiceContract]
 type LinkerFactory = Callable[[], IdentityLinkingServiceContract]
 type RegistryFactory = Callable[[], CommandRegistry]
 type ResolverFactory = Callable[[], IdentityResolutionServiceContract]
 
-_LINK_PREFIX = 'link_'
-
-_CANCEL = 'Stop the work going on here; add a run id to stop only that run.'
-_COMPACT = 'Summarise this chat now to free up context.'
-_HELP = 'List the commands I understand.'
-_IDENTITY = 'Show which account this chat is linked to.'
-_NEW = 'Start over: forget what we have said so far.'
-_REGISTER = 'Link this chat to your account with a one-time code.'
-_START = 'Say hello and explain how to get started.'
-
-_ANONYMOUS = (
-    'This chat is not linked to an account yet.'
-    ' Send /register with the code you were given.'
-)
-_COMPACTED = 'Summarised. I kept the gist and dropped the detail.'
-_FRESH = 'Starting over. I have forgotten what we said before this.'
-_MISSING_CODE = 'Send the code along with it, like /register ABCD-EFGH-1234.'
-_NOTHING_HELD = 'There is nothing here for me to forget yet.'
-_NOTHING_TO_FOLD = 'There is nothing worth summarising yet.'
-_UNIDENTIFIED = 'Telegram did not tell me who sent that, so I cannot link this chat.'
-_WELCOME = (
-    'Hello. Send me a message and I will answer.'
-    ' Use /help to see what else I understand.'
-)
-
 
 class CommandHandlers:
-    conversations: ControlFactory
-    identities: ResolverFactory
-    linking: LinkerFactory
-    registry: RegistryFactory
-
     def __init__(
         self,
         identities: ResolverFactory,
@@ -59,6 +37,8 @@ class CommandHandlers:
         management: Callable[[], IdentityManagementServiceContract] | None = None,
         *,
         interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
+        defaults: Callable[[], tuple[str, str]] = lambda: ('en', 'UTC'),
+        clock: ClockContract | None = None,
     ) -> None:
         self.interactions = interactions
         self.conversations = conversations
@@ -66,80 +46,103 @@ class CommandHandlers:
         self.linking = linking
         self.registry = registry
         self.management = management
+        self.defaults = defaults
+        self.clock = clock or ClockManager()
 
     def commands(self) -> Iterator[Command]:
-        yield Command('cancel', _CANCEL, self.cancel)
-        yield Command('compact', _COMPACT, self.compact)
-        yield Command('help', _HELP, self.help)
-        yield Command('new', _NEW, self.new)
-        yield Command('iam', 'Claim your invited handle.', self.iam)
-        yield Command('invite', 'Link your account to another channel.', self.invite)
-        yield Command('displayname', 'Update your display name.', self.display_name)
-        yield Command('identity', _IDENTITY, self.identity)
-        yield Command('register', _REGISTER, self.register)
-        yield Command('start', _START, self.start)
+        for name, handler in (
+            ('cancel', self.cancel),
+            ('compact', self.compact),
+            ('help', self.help),
+            ('new', self.new),
+            ('iam', self.iam),
+            ('invite', self.invite),
+            ('displayname', self.display_name),
+            ('identity', self.identity),
+            ('register', self.register),
+            ('start', self.start),
+            ('language', self.language),
+            ('timezone', self.timezone),
+        ):
+            code = 'menu.' + name
+            yield Command(
+                name,
+                render_text(code, {}, 'en'),
+                handler,
+                description_code=code,
+                sensitive=name in ('invite', 'register', 'iam'),
+            )
 
-    async def cancel(self, command: InboundCommand, message: InboundMessage) -> str:
-        # NOTE: a channel with runs stops them before commands are read; this one has none
-        return 'Nothing is running here.'
+    async def cancel(self, command: InboundCommand, message: InboundMessage) -> Notice:
+        return Notice(code='command.nothing_running')
 
-    async def compact(self, command: InboundCommand, message: InboundMessage) -> str:
+    async def compact(self, command: InboundCommand, message: InboundMessage) -> Notice:
         folded = await self.conversations().compact(message.channel, message.chat)
+        return Notice(code='command.compacted' if folded else 'command.nothing_to_fold')
 
-        return _COMPACTED if folded else _NOTHING_TO_FOLD
-
-    async def help(self, command: InboundCommand, message: InboundMessage) -> str:
-        lines = (
-            f'/{registered.name} — {registered.description}'
-            for registered in self.registry().listing()
+    async def help(
+        self,
+        command: InboundCommand,
+        message: InboundMessage,
+    ) -> CommandHelp:
+        return CommandHelp(
+            builtins=tuple(
+                item.name for item in self.registry().listing() if item.description_code
+            ),
+            scoped=tuple(
+                (item.name, item.description)
+                for item in self.registry().listing()
+                if not item.description_code
+            ),
         )
 
-        return '\n'.join(('Here is what I understand:', *lines))
-
-    async def identity(self, command: InboundCommand, message: InboundMessage) -> str:
+    async def identity(
+        self,
+        command: InboundCommand,
+        message: InboundMessage,
+    ) -> Notice:
         if not message.private:
-            return 'Manage your identity in a private chat.'
+            return Notice(code='command.private_identity')
         if message.user is None:
-            return _UNIDENTIFIED
-
+            return Notice(code='command.unidentified')
         principal = await self.identities().resolve(
             message.kind,
             message.channel,
             message.user,
         )
-        match principal:
-            case LinkedPrincipal(user_id=user_id):
-                return f'This chat is linked to account {user_id}.'
-            case AnonymousPrincipal():
-                return _ANONYMOUS
+        if isinstance(principal, LinkedPrincipal):
+            return Notice(
+                code='command.linked',
+                params={'account': str(principal.user_id)},
+            )
+        return Notice(code='command.anonymous')
 
-    async def new(self, command: InboundCommand, message: InboundMessage) -> str:
+    async def new(self, command: InboundCommand, message: InboundMessage) -> Notice:
         if (interactions := self.interactions()) is not None:
             await interactions.cancel(message.channel, message.chat)
         reset = await self.conversations().reset(message.channel, message.chat)
+        return Notice(code='command.fresh' if reset else 'command.nothing_held')
 
-        return _FRESH if reset else _NOTHING_HELD
-
-    async def register(self, command: InboundCommand, message: InboundMessage) -> str:
+    async def register(
+        self,
+        command: InboundCommand,
+        message: InboundMessage,
+    ) -> Notice:
         if not command.args:
-            return _MISSING_CODE
-
+            return Notice(code='command.missing_code')
         return await self._link(command.args, message)
 
-    async def start(self, command: InboundCommand, message: InboundMessage) -> str:
-        if command.args.startswith('register_'):
-            return await self._link(command.args.removeprefix('register_'), message)
-        if command.args.startswith(_LINK_PREFIX):
-            return await self._link(command.args.removeprefix(_LINK_PREFIX), message)
+    async def start(self, command: InboundCommand, message: InboundMessage) -> Notice:
+        for prefix in ('register_', 'link_'):
+            if command.args.startswith(prefix):
+                return await self._link(command.args.removeprefix(prefix), message)
+        return Notice(code='command.welcome')
 
-        return _WELCOME
-
-    async def _link(self, credential: str, message: InboundMessage) -> str:
+    async def _link(self, credential: str, message: InboundMessage) -> Notice:
         if not message.private:
-            return 'Manage your identity in a private chat.'
+            return Notice(code='command.private_identity')
         if message.user is None:
-            return _UNIDENTIFIED
-
+            return Notice(code='command.unidentified')
         if self.management is not None:
             registered = await self.management().register(
                 credential,
@@ -148,11 +151,13 @@ class CommandHandlers:
                 message.user,
             )
             if isinstance(registered, Err):
-                return str(registered.error)
+                return Notice(code='command.invalid_invite')
             if registered.value is None:
-                return 'Invite accepted. Send /iam <handle> to finish registration.'
-            return f'Done. This chat is linked to account {registered.value.user_id}.'
-
+                return Notice(code='command.invite_accepted')
+            return Notice(
+                code='command.link_done',
+                params={'account': str(registered.value.user_id)},
+            )
         linked = await self.linking().link(
             credential,
             message.kind,
@@ -160,24 +165,29 @@ class CommandHandlers:
             message.user,
         )
         if isinstance(linked, Err):
-            return str(linked.error)
+            return Notice(code='command.invalid_invite')
+        return Notice(
+            code='command.link_done',
+            params={'account': str(linked.value.user_id)},
+        )
 
-        return f'Done. This chat is linked to account {linked.value.user_id}.'
-
-    async def iam(self, command: InboundCommand, message: InboundMessage) -> str:
+    async def iam(self, command: InboundCommand, message: InboundMessage) -> Notice:
         if not message.private:
-            return 'Manage your identity in a private chat.'
+            return Notice(code='command.private_identity')
         if message.user is None:
-            return _UNIDENTIFIED
+            return Notice(code='command.unidentified')
         principal = await self.identities().resolve(
             message.kind,
             message.channel,
             message.user,
         )
         if isinstance(principal, LinkedPrincipal):
-            return f'You are {principal.handle} ({principal.user_id}).'
+            return Notice(
+                code='command.identity_self',
+                params={'handle': principal.handle, 'account': str(principal.user_id)},
+            )
         if not command.args or self.management is None:
-            return 'Send /register <code>, then /iam <handle>.'
+            return Notice(code='command.registration_usage')
         result = await self.management().claim(
             message.kind,
             message.channel,
@@ -185,16 +195,20 @@ class CommandHandlers:
             command.args,
         )
         if isinstance(result, Err):
-            return str(result.error)
-        return f'Registered as {result.value.handle}.'
+            return Notice(
+                code='command.invalid_handle'
+                if result.error.reason in {'name_conflict', 'handle_mismatch'}
+                else 'command.invalid_invite',
+            )
+        return Notice(code='command.registered', params={'handle': result.value.handle})
 
-    async def invite(self, command: InboundCommand, message: InboundMessage) -> str:
+    async def invite(self, command: InboundCommand, message: InboundMessage) -> Notice:
         if not message.private:
-            return 'Manage your identity in a private chat.'
+            return Notice(code='command.private_identity')
         if message.user is None:
-            return _UNIDENTIFIED
+            return Notice(code='command.unidentified')
         if not command.args or self.management is None:
-            return 'Send /invite <channel name or http:application>.'
+            return Notice(code='command.invite_usage')
         try:
             issued = await self.management().invite(
                 message.kind,
@@ -202,21 +216,28 @@ class CommandHandlers:
                 message.user,
                 command.args,
             )
-        except ValueError as error:
-            return str(error)
-        return f'On {command.args}, send /register {issued.short_code}. Expires at {issued.expires_at.isoformat()}.'
+        except ValueError:
+            return Notice(code='command.invalid_target')
+        return Notice(
+            code='command.invite_issued',
+            params={
+                'target': command.args,
+                'code': issued.short_code,
+                'expires_at': issued.expires_at.isoformat(),
+            },
+        )
 
     async def display_name(
         self,
         command: InboundCommand,
         message: InboundMessage,
-    ) -> str:
+    ) -> Notice:
         if not message.private:
-            return 'Manage your identity in a private chat.'
+            return Notice(code='command.private_identity')
         if message.user is None:
-            return _UNIDENTIFIED
+            return Notice(code='command.unidentified')
         if self.management is None:
-            return 'Identity management is unavailable.'
+            return Notice(code='command.identity_unavailable')
         try:
             await self.management().display_name(
                 message.kind,
@@ -224,6 +245,85 @@ class CommandHandlers:
                 message.user,
                 command.args,
             )
-        except ValueError as error:
-            return str(error)
-        return 'Display name updated.'
+        except IdentitySettingsError as error:
+            return Notice(
+                code='command.anonymous'
+                if error.reason == 'unlinked'
+                else 'command.invalid_display_name',
+            )
+        except ValueError:
+            return Notice(code='command.invalid_display_name')
+        return Notice(code='command.display_name_updated')
+
+    async def language(
+        self,
+        command: InboundCommand,
+        message: InboundMessage,
+    ) -> Notice:
+        return await self._setting('language', 'locale', command, message)
+
+    async def timezone(
+        self,
+        command: InboundCommand,
+        message: InboundMessage,
+    ) -> Notice:
+        return await self._setting('timezone', 'time_zone', command, message)
+
+    async def _setting(
+        self,
+        name: str,
+        key: str,
+        command: InboundCommand,
+        message: InboundMessage,
+    ) -> Notice:
+        if command.args and not message.private:
+            return Notice(code='command.private_identity')
+        principal = (
+            await self.identities().resolve(message.kind, message.channel, message.user)
+            if message.user
+            else None
+        )
+        linked = principal if isinstance(principal, LinkedPrincipal) else None
+        if command.args:
+            if message.user is None:
+                return Notice(code='command.unidentified')
+            if linked is None:
+                return Notice(code='command.anonymous')
+            if self.management is None:
+                return Notice(code='command.identity_unavailable')
+            try:
+                patch = IdentitySettingsPatch.model_validate(
+                    {key: command.args.strip()},
+                )
+                linked = await self.management().update_settings(
+                    message.kind,
+                    message.channel,
+                    message.user,
+                    **patch.model_dump(exclude_unset=True),
+                )
+            except (ValidationError, IdentitySettingsError) as error:
+                if (
+                    isinstance(error, IdentitySettingsError)
+                    and error.reason == 'unlinked'
+                ):
+                    return Notice(code='command.anonymous')
+                return Notice(code=f'command.{name}_invalid')
+        defaults = self.defaults()
+        locale = resolve_locale(
+            linked.locale if linked else None,
+            message.language_code,
+            defaults[0],
+        )
+        zone = resolve_time_zone(linked.time_zone if linked else None, defaults[1]).key
+        params = dict[str, NoticeParam](
+            {'locale': locale} if key == 'locale' else {'time_zone': zone},
+        )
+        if command.args:
+            if key == 'time_zone':
+                params['now'] = self.clock.now().isoformat()
+            return Notice(code=f'command.{name}_updated', params=params)
+        override = linked is not None and getattr(linked, key) is not None
+        return Notice(
+            code=f'command.{name}_status' + ('_override' if override else ''),
+            params=params,
+        )

@@ -1,7 +1,6 @@
 from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import timedelta
 from itertools import accumulate
 from typing import Annotated, Literal
 
@@ -25,10 +24,7 @@ class WebhookSpec:
 
 @dataclass(frozen=True)
 class MessageSpec:
-    edit_interval: timedelta
     length_limit: int
-    # NOTE: telegram drops a draft preview about 30 seconds after its last update
-    draft_refresh: timedelta
 
 
 @dataclass(frozen=True)
@@ -50,7 +46,6 @@ type Upload = Literal['audio', 'document', 'photo', 'video', 'voice']
 @dataclass(frozen=True)
 class TypingSpec:
     action: str
-    refresh_interval: timedelta
 
 
 WEBHOOK = WebhookSpec(
@@ -61,8 +56,6 @@ WEBHOOK = WebhookSpec(
 )
 MESSAGE = MessageSpec(
     length_limit=4096,
-    edit_interval=timedelta(seconds=1.1),
-    draft_refresh=timedelta(seconds=20),
 )
 MEDIA = MediaSpec(
     photo_mime='image/jpeg',
@@ -73,7 +66,7 @@ UPLOAD = UploadSpec(
     photo_limit=10 * 1024 * 1024,
     photo_mimes=frozenset({'image/jpeg', 'image/png', 'image/webp'}),
 )
-TYPING = TypingSpec(action='typing', refresh_interval=timedelta(seconds=4))
+TYPING = TypingSpec(action='typing')
 
 
 class User(TelegramValue):
@@ -81,6 +74,7 @@ class User(TelegramValue):
     is_bot: Annotated[bool, Field()]
     first_name: Annotated[str, Field()]
     username: Annotated[str | None, Field()] = None
+    language_code: str | None = None
 
 
 class Chat(TelegramValue):
@@ -191,11 +185,6 @@ class WebhookInfo(TelegramValue):
     last_error_date: Annotated[int | None, Field()] = None
     last_error_message: Annotated[str | None, Field()] = None
     max_connections: Annotated[int | None, Field()] = None
-
-
-class ReactionTypeEmoji(TelegramValue):
-    type: Annotated[Literal['emoji'], Field()] = 'emoji'
-    emoji: Annotated[str, Field()]
 
 
 class TelegramResponse(TelegramValue):

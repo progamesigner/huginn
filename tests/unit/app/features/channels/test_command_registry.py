@@ -1,6 +1,7 @@
 import pytest
 
 from app.contracts.channels import InboundCommand, InboundMessage
+from app.contracts.notices import Notice
 from app.features.channels.exceptions import DuplicateCommandError
 from app.features.channels.registry import Command, CommandRegistry
 
@@ -42,13 +43,16 @@ async def test_a_command_nobody_registered_answers_with_what_is_available() -> N
 
     # NOTE: the reply is the whole point of dispatching an unknown command -- silence
     # here is the same gap as an unanswered photo, an ack with nothing behind it
-    assert answer == '/reboot is not a command I know. Available: /help, /new.'
+    assert answer == Notice(
+        code='command.unknown_with_choices',
+        params={'name': 'reboot', 'choices': '/help, /new'},
+    )
 
 
 async def test_an_empty_registry_still_answers_without_naming_nothing() -> None:
     answer = await registry().dispatch(command('help'), inbound())
 
-    assert answer == '/help is not a command I know.'
+    assert answer == Notice(code='command.unknown', params={'name': 'help'})
 
 
 def test_names_are_reported_in_a_stable_order() -> None:

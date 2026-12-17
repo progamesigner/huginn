@@ -3,6 +3,7 @@ from collections.abc import Awaitable, Callable, Iterator, Sequence
 from typing import Annotated
 
 from app.core.config.registry import HuginnConfig
+from app.core.localization import config_localization_defaults
 from app.features.channels.config import CHANNELS
 from app.features.channels.exceptions import MissingWebhookURLError
 from app.features.channels.registry import CommandRegistry
@@ -98,7 +99,12 @@ def set_my_commands(
 ) -> None:
     async def publish() -> None:
         menu = [
-            (command.name, command.description)
+            (
+                command.name,
+                command.describe(
+                    config_localization_defaults(resolve(HuginnConfig))[0],
+                ),
+            )
             for command in resolve(CommandRegistry).listing()
         ]
         repository = TelegramMenuRepository(resolve(HTTPClientContract))

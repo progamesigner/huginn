@@ -1,5 +1,4 @@
 from dataclasses import fields
-from datetime import timedelta
 
 import pytest
 from pydantic import ValidationError
@@ -74,7 +73,6 @@ def test_webhook_spec_pins_the_vendor_wire_contract() -> None:
 
 def test_message_spec_pins_the_vendor_limits() -> None:
     assert MESSAGE.length_limit == 4096
-    assert MESSAGE.edit_interval == timedelta(seconds=1.1)
 
 
 def test_media_spec_pins_the_vendor_mimes() -> None:
@@ -84,10 +82,6 @@ def test_media_spec_pins_the_vendor_mimes() -> None:
 
 def test_typing_spec_pins_the_vendor_limits() -> None:
     assert TYPING.action == 'typing'
-    # NOTE: telegram expires the status after about five seconds, so a refresh at or
-    # over that would leave the chat blinking between typing and idle
-    assert TYPING.refresh_interval == timedelta(seconds=4)
-    assert TYPING.refresh_interval < timedelta(seconds=5)
 
 
 def test_render_maps_markdown_to_plain_text_and_entities() -> None:

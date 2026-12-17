@@ -14,6 +14,7 @@ from app.core.config.registry import HuginnConfig
 from app.features.channels.config import ChannelConfigList
 from app.features.channels.telegram.actor import TelegramChatActor
 from app.features.channels.telegram.config import TelegramChannelConfig
+from app.features.channels.telegram.outbox import TelegramOutbox
 from bin.server import build
 from lib.http import HTTPClientContract
 from lib.mcp import MCPClientContract
@@ -21,6 +22,7 @@ from lib.redis import RedisContract
 from lib.router import RouterContract
 from tests.helpers.http import MockHTTP
 from tests.helpers.logging import recording
+from tests.helpers.outbox import memory_outbox
 from tests.unit.app.exts.telegram.test_endpoints import press
 
 _BASE_URL = 'https://api.telegram.org/botbot-token'
@@ -132,6 +134,7 @@ async def webhook_client(
     with (
         application.use(HuginnConfig, config),
         application.use(HTTPClientContract, http.manager()),
+        application.use(TelegramOutbox, memory_outbox(http)),
         application.use(MCPClientContract, MagicMock(spec=MCPClientContract)),
         application.use(RedisContract, redis),
         application.use(TelegramChatActor, actor),
@@ -393,6 +396,8 @@ async def test_button_press_answers_callback_and_starts_a_turn(
     assert answered.call_count == 1
     assert actor.calls == ['43']
     assert edited.called == (data != '/cancel run')
+    if edited.called:
+        assert 'huginn:chosen' in edited.calls[0].request.content.decode()
 
 
 @pytest.mark.parametrize('has_message', [False, True])

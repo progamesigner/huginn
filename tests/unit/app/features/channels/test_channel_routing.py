@@ -46,10 +46,10 @@ def test_routing_policy_carries_authorization_and_pinned_agent() -> None:
 def testrouting_policy_maps_the_channel_router_onto_a_selection() -> None:
     channel = ChannelConfig(
         kind='telegram',
+        agents=('scout', 'concierge'),
         router=RouterConfig(
             fallback='concierge',
-            allowed=('scout', 'concierge'),
-            model='gpt-5-mini',
+            model='openai/gpt-5-mini',
         ),
     )
 

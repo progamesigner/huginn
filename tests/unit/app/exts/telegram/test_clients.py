@@ -4,15 +4,8 @@ import httpx2
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.channels import (
-    ActionButton,
-    ContentBlock,
-    MessageOptions,
-    ReplyArtifact,
-)
-from app.exts.telegram.clients import TelegramClient, retry_after, webhook_url
+from app.exts.telegram.clients import TelegramClient, webhook_url
 from app.exts.telegram.exceptions import MediaTooLargeError, MediaUnavailableError
-from app.exts.telegram.types import MessageEntity, Upload
 from tests.helpers.http import MockHTTP
 
 _BASE_URL = 'https://api.telegram.org/bottelegram-token'
@@ -32,78 +25,6 @@ def make_client(http: MockHTTP) -> TelegramClient:
     )
 
 
-async def test_send_message(http: MockHTTP) -> None:
-    route = http.post(f'{_BASE_URL}/sendMessage').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-    )
-
-    message = await make_client(http).send_message(123, 'hello')
-
-    assert json.loads(route.calls.last.request.content) == {
-        'chat_id': 123,
-        'text': 'hello',
-    }
-    assert message.message_id == 7
-
-
-async def test_edit_message_text(http: MockHTTP) -> None:
-    route = http.post(f'{_BASE_URL}/editMessageText').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-    )
-
-    message = await make_client(http).edit_message_text(123, 7, 'updated')
-
-    assert json.loads(route.calls.last.request.content) == {
-        'chat_id': 123,
-        'message_id': 7,
-        'text': 'updated',
-    }
-    assert message.message_id == 7
-
-
-async def test_send_message_carries_the_entities_it_was_given(http: MockHTTP) -> None:
-    route = http.post(f'{_BASE_URL}/sendMessage').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-    )
-    entities = (
-        MessageEntity(type='bold', offset=0, length=5),
-        MessageEntity(type='text_link', offset=6, length=5, url='https://a'),
-    )
-
-    await make_client(http).send_message(123, 'hello there', entities)
-
-    assert json.loads(route.calls.last.request.content) == {
-        'chat_id': 123,
-        'text': 'hello there',
-        # NOTE: telegram rejects an entity carrying a field its type does not use, so the
-        # optional ones only appear where they were set
-        'entities': [
-            {'type': 'bold', 'offset': 0, 'length': 5},
-            {'type': 'text_link', 'offset': 6, 'length': 5, 'url': 'https://a'},
-        ],
-    }
-
-
-async def test_edit_message_text_carries_the_entities_it_was_given(
-    http: MockHTTP,
-) -> None:
-    route = http.post(f'{_BASE_URL}/editMessageText').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-    )
-    entities = (MessageEntity(type='pre', offset=0, length=7, language='python'),)
-
-    await make_client(http).edit_message_text(123, 7, 'x = 1\ny', entities)
-
-    assert json.loads(route.calls.last.request.content) == {
-        'chat_id': 123,
-        'message_id': 7,
-        'text': 'x = 1\ny',
-        'entities': [
-            {'type': 'pre', 'offset': 0, 'length': 7, 'language': 'python'},
-        ],
-    }
-
-
 async def test_send_chat_action(http: MockHTTP) -> None:
     route = http.post(f'{_BASE_URL}/sendChatAction').mock(
         return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
@@ -116,44 +37,6 @@ async def test_send_chat_action(http: MockHTTP) -> None:
         'action': 'typing',
     }
     assert result is True
-
-
-async def test_set_message_reaction(http: MockHTTP) -> None:
-    route = http.post(f'{_BASE_URL}/setMessageReaction').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
-    )
-
-    result = await make_client(http).set_message_reaction(123, 7, '👀')
-
-    assert json.loads(route.calls.last.request.content) == {
-        'chat_id': 123,
-        'message_id': 7,
-        'reaction': [{'type': 'emoji', 'emoji': '👀'}],
-    }
-    assert result is True
-
-
-async def test_edit_reply_markup_replaces_or_removes_the_buttons(
-    http: MockHTTP,
-) -> None:
-    route = http.post(f'{_BASE_URL}/editMessageReplyMarkup').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
-    )
-    client = make_client(http)
-    link = ActionButton(label='PR', kind='link', value='https://example.com/pr/1')
-
-    await client.edit_reply_markup(123, 7, (link,))
-    await client.edit_reply_markup(123, 7, ())
-
-    first, second = (json.loads(call.request.content) for call in route.calls)
-    assert first == {
-        'chat_id': 123,
-        'message_id': 7,
-        'reply_markup': {
-            'inline_keyboard': [[{'text': 'PR', 'url': 'https://example.com/pr/1'}]],
-        },
-    }
-    assert second == {'chat_id': 123, 'message_id': 7}
 
 
 async def test_get_file(http: MockHTTP) -> None:
@@ -269,7 +152,7 @@ async def test_retries_rate_limit_after_retry_after(
         sleeps.append(delay)
 
     monkeypatch.setattr('app.exts.telegram.clients.asyncio.sleep', record_sleep)
-    route = http.post(f'{_BASE_URL}/sendMessage').mock(
+    route = http.post(f'{_BASE_URL}/sendChatAction').mock(
         responses=[
             httpx2.Response(
                 429,
@@ -279,11 +162,11 @@ async def test_retries_rate_limit_after_retry_after(
                     'parameters': {'retry_after': 3},
                 },
             ),
-            httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
+            httpx2.Response(200, json={'ok': True, 'result': True}),
         ],
     )
 
-    await make_client(http).send_message(123, 'hello')
+    await make_client(http).send_chat_action(123, 'typing')
 
     assert route.call_count == 2
     assert sleeps == [3.0]
@@ -297,12 +180,12 @@ async def test_retries_server_errors_then_raises(
         pass
 
     monkeypatch.setattr('app.exts.telegram.clients.asyncio.sleep', no_sleep)
-    route = http.post(f'{_BASE_URL}/sendMessage').mock(
+    route = http.post(f'{_BASE_URL}/sendChatAction').mock(
         return_value=httpx2.Response(503),
     )
 
     with pytest.raises(httpx2.HTTPStatusError):
-        await make_client(http).send_message(123, 'hello')
+        await make_client(http).send_chat_action(123, 'typing')
 
     assert route.call_count == 3
 
@@ -433,113 +316,16 @@ async def test_set_my_commands_sends_the_menu_in_the_order_it_was_given(
     assert result is True
 
 
-async def test_send_file_uploads_the_bytes_as_multipart(http: MockHTTP) -> None:
-    route = http.post(f'{_BASE_URL}/sendPhoto').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-    )
-
-    message = await make_client(http).send_file(
-        123,
-        'photo',
-        'chart.png',
-        b'\x89PNG bytes',
-        'image/png',
-    )
-
-    request = route.calls.last.request
-    body = request.content
-    assert request.headers['content-type'].startswith('multipart/form-data')
-    assert b'name="chat_id"\r\n\r\n123' in body
-    assert b'name="photo"; filename="chart.png"' in body
-    assert b'Content-Type: image/png' in body
-    assert b'\x89PNG bytes' in body
-    assert message.message_id == 7
-
-
-async def test_send_artifact_sends_a_file_it_may_and_refuses_one_too_large(
-    http: MockHTTP,
-) -> None:
-    route = http.post(f'{_BASE_URL}/sendPhoto').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-    )
-    chart = ReplyArtifact(
-        blob='b1',
-        kind='image',
-        mime='image/png',
-        size=3,
-        data=b'png',
-        name='chart.png',
-    )
-    client = make_client(http)
-
-    assert await client.send_artifact(123, chart)
-    assert b'filename="chart.png"' in route.calls.last.request.content
-
-    huge = chart.model_copy(update={'size': 1 << 40})
-    assert not await client.send_artifact(123, huge)
-    assert route.call_count == 1
-
-
-@pytest.mark.parametrize(
-    ('upload', 'method'),
-    [
-        ('audio', 'sendAudio'),
-        ('document', 'sendDocument'),
-        ('photo', 'sendPhoto'),
-        ('video', 'sendVideo'),
-        ('voice', 'sendVoice'),
-    ],
-)
-async def test_send_file_picks_the_method_of_its_upload(
-    http: MockHTTP,
-    upload: Upload,
-    method: str,
-) -> None:
-    route = http.post(f'{_BASE_URL}/{method}').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-    )
-
-    await make_client(http).send_file(123, upload, 'file', b'bytes', 'text/plain')
-
-    assert f'name="{upload}"'.encode() in route.calls.last.request.content
-
-
-async def test_send_file_shares_the_rate_limit_retry(
-    http: MockHTTP,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    sleeps = []
-
-    async def record_sleep(delay: float) -> None:
-        sleeps.append(delay)
-
-    monkeypatch.setattr('app.exts.telegram.clients.asyncio.sleep', record_sleep)
-    route = http.post(f'{_BASE_URL}/sendDocument').mock(
-        responses=[
-            httpx2.Response(
-                429,
-                json={'ok': False, 'parameters': {'retry_after': 2}},
-            ),
-            httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-        ],
-    )
-
-    await make_client(http).send_file(123, 'document', 'a.csv', b'a,b', 'text/csv')
-
-    assert route.call_count == 2
-    assert sleeps == [2.0]
-
-
 async def test_http_errors_do_not_name_the_bot_token(http: MockHTTP) -> None:
-    http.post(f'{_BASE_URL}/sendMessage').mock(
+    http.post(f'{_BASE_URL}/sendChatAction').mock(
         return_value=httpx2.Response(401),
     )
 
     with pytest.raises(httpx2.HTTPStatusError) as raised:
-        await make_client(http).send_message(123, 'hello')
+        await make_client(http).send_chat_action(123, 'typing')
 
     assert raised.value.response.status_code == 401
-    assert str(raised.value) == 'telegram answered 401 to sendMessage'
+    assert str(raised.value) == 'telegram answered 401 to sendChatAction'
     assert raised.value.__cause__ is None
     assert raised.value.__suppress_context__
 
@@ -568,271 +354,3 @@ async def test_personal_menu_scope_and_language_payload(http: MockHTTP) -> None:
         'scope': scope,
         'language_code': 'zh',
     }
-
-
-async def test_send_message_draft_streams_a_preview(http: MockHTTP) -> None:
-    route = http.post(f'{_BASE_URL}/sendMessageDraft').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
-    )
-
-    result = await make_client(http).send_message_draft(
-        123,
-        4,
-        'hello',
-        [MessageEntity(type='bold', offset=0, length=5)],
-    )
-
-    assert result is True
-    assert json.loads(route.calls.last.request.content) == {
-        'chat_id': 123,
-        'draft_id': 4,
-        'text': 'hello',
-        'entities': [{'type': 'bold', 'offset': 0, 'length': 5}],
-    }
-
-
-async def test_a_single_attempt_surfaces_the_rate_limit_instead_of_waiting(
-    http: MockHTTP,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def no_sleep(delay: float) -> None:
-        raise AssertionError('a single attempt must not wait')
-
-    monkeypatch.setattr('app.exts.telegram.clients.asyncio.sleep', no_sleep)
-    route = http.post(f'{_BASE_URL}/editMessageText').mock(
-        return_value=httpx2.Response(
-            429,
-            json={'ok': False, 'error_code': 429, 'parameters': {'retry_after': 7}},
-        ),
-    )
-
-    with pytest.raises(httpx2.HTTPStatusError) as caught:
-        await make_client(http).edit_message_text(123, 7, 'hello', attempts=1)
-
-    assert route.call_count == 1
-    assert retry_after(caught.value) == 7.0
-
-
-def test_retry_after_ignores_errors_that_are_not_rate_limits() -> None:
-    request = httpx2.Request('POST', f'{_BASE_URL}/sendMessage')
-    response = httpx2.Response(400, json={'ok': False}, request=request)
-
-    error = httpx2.HTTPStatusError('bad', request=request, response=response)
-
-    assert retry_after(error) is None
-
-
-async def test_send_long_message_renders_markdown_as_entities(http: MockHTTP) -> None:
-    route = http.post(f'{_BASE_URL}/sendMessage').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-    )
-
-    await make_client(http).send_long_message(123, '**done** with `x`')
-
-    assert json.loads(route.calls.last.request.content) == {
-        'chat_id': 123,
-        'text': 'done with x',
-        'entities': [
-            {'type': 'bold', 'offset': 0, 'length': 4},
-            {'type': 'code', 'offset': 10, 'length': 1},
-        ],
-    }
-
-
-async def test_send_long_message_sends_plain_text_when_telegram_rejects_the_entities(
-    http: MockHTTP,
-) -> None:
-    route = http.post(f'{_BASE_URL}/sendMessage').mock(
-        responses=[
-            httpx2.Response(400, json={'ok': False, 'description': 'bad entities'}),
-            httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-        ],
-    )
-
-    await make_client(http).send_long_message(123, '**done**')
-
-    assert json.loads(route.calls.last.request.content) == {
-        'chat_id': 123,
-        'text': 'done',
-    }
-
-
-async def test_send_long_message_splits_at_the_limit_keeping_each_part_formatted(
-    http: MockHTTP,
-) -> None:
-    route = http.post(f'{_BASE_URL}/sendMessage').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-    )
-    filler = 'a' * 4095
-
-    await make_client(http).send_long_message(123, f'{filler}\n\n**tail**')
-
-    payloads = [json.loads(call.request.content) for call in route.calls]
-    assert [payload['text'] for payload in payloads] == [filler, 'tail']
-    assert payloads[1]['entities'] == [{'type': 'bold', 'offset': 0, 'length': 4}]
-
-
-async def test_partial_delivery_failure_is_distinguished(http: MockHTTP) -> None:
-    from app.exts.telegram.exceptions import PartialMessageError
-
-    http.post(f'{_BASE_URL}/sendMessage').mock(
-        responses=[
-            httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-            httpx2.Response(403, json={'ok': False, 'description': 'forbidden'}),
-        ],
-    )
-    with pytest.raises(PartialMessageError):
-        await make_client(http).send_long_message(123, 'x' * 5000)
-
-
-async def test_blocks_render_main_and_body_markdown_with_literal_titles(
-    http: MockHTTP,
-) -> None:
-    route = http.post(f'{_BASE_URL}/sendMessage').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-    )
-    options = MessageOptions(
-        blocks=(
-            ContentBlock(
-                kind='collapsible',
-                title='🌍 *literal* _title_',
-                body='• **bold** and `code`\n• [link](https://example.com)',
-            ),
-            ContentBlock(kind='collapsible', title='Second', body='**tail**'),
-        ),
-    )
-
-    await make_client(http).send_long_message(
-        123,
-        '**Main** [source](https://example.com/main)',
-        options,
-    )
-
-    payload = json.loads(route.calls.last.request.content)
-    text = payload['text']
-    assert text.startswith('Main source\n\n🌍 *literal* _title_\n')
-    assert text.endswith('Second\ntail')
-    assert '**' not in text
-    assert '`' not in text
-    assert '• bold and code' in text
-    assert 'parse_mode' not in payload
-    entities = payload['entities']
-    assert {entity['type'] for entity in entities} == {
-        'bold',
-        'code',
-        'text_link',
-        'expandable_blockquote',
-    }
-    utf16 = text.encode('utf-16-le')
-    spans = [
-        (
-            entity['type'],
-            utf16[
-                entity['offset'] * 2 : (entity['offset'] + entity['length']) * 2
-            ].decode('utf-16-le'),
-        )
-        for entity in entities
-    ]
-    assert ('bold', '🌍 *literal* _title_') in spans
-    assert ('bold', 'bold') in spans
-    assert ('bold', 'Main') in spans
-    assert ('code', 'code') in spans
-    quotes = [span for kind, span in spans if kind == 'expandable_blockquote']
-    assert quotes == ['🌍 *literal* _title_\n• bold and code\n• link', 'Second\ntail']
-    assert [entity['url'] for entity in entities if entity['type'] == 'text_link'] == [
-        'https://example.com/main',
-        'https://example.com',
-    ]
-
-
-async def test_blocks_fall_back_to_plain_text_when_entities_are_rejected(
-    http: MockHTTP,
-) -> None:
-    route = http.post(f'{_BASE_URL}/sendMessage').mock(
-        responses=[
-            httpx2.Response(400, json={'ok': False, 'description': 'bad entities'}),
-            httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-        ],
-    )
-
-    await make_client(http).send_long_message(
-        123,
-        '**Main**',
-        MessageOptions(
-            blocks=(
-                ContentBlock(
-                    kind='collapsible',
-                    title='*Title*',
-                    body='**body** `code`',
-                ),
-            ),
-        ),
-    )
-
-    assert route.call_count == 2
-    assert json.loads(route.calls.last.request.content) == {
-        'chat_id': 123,
-        'text': 'Main\n\n*Title*\nbody code',
-    }
-
-
-async def test_blocks_alone_are_sent(http: MockHTTP) -> None:
-    route = http.post(f'{_BASE_URL}/sendMessage').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-    )
-
-    await make_client(http).send_long_message(
-        123,
-        '',
-        MessageOptions(blocks=(ContentBlock(kind='collapsible', body='**body**'),)),
-    )
-
-    payload = json.loads(route.calls.last.request.content)
-    assert payload['text'] == 'body'
-    assert {entity['type'] for entity in payload['entities']} == {
-        'bold',
-        'expandable_blockquote',
-    }
-
-
-async def test_long_blocks_keep_content_and_delivery_options(http: MockHTTP) -> None:
-    route = http.post(f'{_BASE_URL}/sendMessage').mock(
-        return_value=httpx2.Response(200, json={'ok': True, 'result': _MESSAGE}),
-    )
-    await make_client(http).send_long_message(
-        123,
-        'm' * 4000,
-        MessageOptions(
-            blocks=(
-                ContentBlock(
-                    kind='collapsible',
-                    title='Logs',
-                    body='**' + 'b' * 200 + '**',
-                ),
-            ),
-            actions=(
-                ActionButton(kind='link', label='Open', value='https://example.com'),
-            ),
-            urgency='silent',
-            sensitive=True,
-            reply_to='99',
-        ),
-    )
-
-    payloads = [json.loads(call.request.content) for call in route.calls]
-    assert [payload['text'] for payload in payloads] == [
-        'm' * 4000,
-        'Logs\n' + 'b' * 200,
-    ]
-    assert all(
-        payload['disable_notification'] and payload['protect_content']
-        for payload in payloads
-    )
-    assert payloads[0]['reply_parameters'] == {'message_id': 99}
-    assert 'reply_markup' not in payloads[0]
-    assert 'reply_parameters' not in payloads[1]
-    assert 'reply_markup' in payloads[1]
-    assert any(
-        entity['type'] == 'expandable_blockquote' and entity['length'] == 205
-        for entity in payloads[1]['entities']
-    )

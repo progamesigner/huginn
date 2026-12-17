@@ -14,12 +14,14 @@ from app.exts.telegram.gateways import TelegramGatewayFactory
 from app.features.channels.config import ChannelConfigList
 from app.features.channels.telegram.actor import TelegramChatActor
 from app.features.channels.telegram.config import TelegramChannelConfig
+from app.features.channels.telegram.gateways import OutboxGateway
 from app.features.channels.telegram.service import TelegramMessageHandler
 from lib.concurrency import TaskSupervisor
 from lib.redis import RedisContract
 from tests.helpers.clock import FakeClock
 from tests.helpers.http import MockHTTP, Route
 from tests.helpers.logging import make_logger
+from tests.helpers.outbox import memory_outbox
 
 _BASE_URL = 'https://api.telegram.org/botbot-token'
 _CHANNEL = 'support_bot'
@@ -90,14 +92,18 @@ def make_handler(
     actor: TelegramChatActor,
     supervisor: TaskSupervisor,
 ) -> TelegramMessageHandler:
+    gateways = TelegramGatewayFactory(http.manager(), FakeClock(), logger=make_logger())
+    from unittest.mock import MagicMock
+
+    factory = MagicMock()
+    factory.gateway.side_effect = lambda token: OutboxGateway(
+        gateways.gateway(token),
+        memory_outbox(http),
+    )
     return TelegramMessageHandler(
         config=make_config(),
         redis=make_redis(),
-        gateways=TelegramGatewayFactory(
-            http.manager(),
-            FakeClock(),
-            logger=make_logger(),
-        ),
+        gateways=factory,
         clock=FakeClock(),
         actor=actor,
         supervisor=supervisor,
@@ -156,7 +162,10 @@ async def test_a_crashed_turn_replies_once_without_reacting(http: MockHTTP) -> N
     assert not reactions.called
     assert report.call_count == 1
     body = json.loads(report.calls.last.request.content)
-    assert body['reply_parameters'] == {'message_id': 7}
+    assert body['reply_parameters'] == {
+        'message_id': '7',
+        'allow_sending_without_reply': True,
+    }
     assert 'llm stream died' not in body['text']
 
 

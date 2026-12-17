@@ -8,7 +8,3 @@ class MediaTooLargeError(TelegramError):
 
 class MediaUnavailableError(TelegramError):
     pass
-
-
-class PartialMessageError(TelegramError):
-    pass

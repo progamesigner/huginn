@@ -139,7 +139,6 @@ def test_channel_summary_describes_pinned_and_router_channels() -> None:
                         agents=('scout', 'concierge'),
                         router=RouterConfig(
                             fallback='concierge',
-                            allowed=('scout', 'concierge'),
                         ),
                     ),
                 },

@@ -10,6 +10,7 @@ from app.contracts.channels import (
 )
 
 TELEGRAM_CAPABILITIES = ChannelCapabilities(
+    outbox_delivery=True,
     inline_buttons=True,
     url_buttons=True,
     copy_buttons=True,

@@ -7,9 +7,11 @@ from app.contracts.channels import (
     ToolPhase,
     TurnEnding,
 )
+from app.contracts.notices import Notice
+from app.core.channels import ReplyDelivery
 
 
-class RecordingReply(ChannelReplyContract):
+class RecordingReply(ReplyDelivery, ChannelReplyContract):
     abandoned: bool
     artifacts: list[ReplyArtifact]
     endings: list[TurnEnding]
@@ -25,6 +27,7 @@ class RecordingReply(ChannelReplyContract):
         self.endings = []
         self.finished = False
         self.fragments = []
+        self.notices = list[Notice]()
         self.routed = []
         self.runs = []
         self.tools = []
@@ -52,6 +55,10 @@ class RecordingReply(ChannelReplyContract):
     @override
     async def on_run(self, run: UUID) -> None:
         self.runs.append(run)
+
+    @override
+    async def on_notice(self, notice: Notice) -> None:
+        self.notices.append(notice)
 
     @override
     async def on_text(self, fragment: str) -> None:

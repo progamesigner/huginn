@@ -1,32 +1,16 @@
 from collections.abc import Sequence
-from http import HTTPStatus
 
-import httpx2
-from pydantic import SecretStr
+from pydantic import JsonValue, SecretStr
 
 from app.contracts.channels import (
-    ActionButton,
-    MessageDeliveryUncertainError,
-    MessageMutationUnavailableError,
-    MessageNotSentError,
-    MessageOptions,
     ReplyArtifact,
-    SentMessage,
 )
 from app.exts.telegram.clients import TelegramClient, webhook_url
+from app.exts.telegram.delivery import TelegramDeliveryTransport, send_typing
 from lib.http import HTTPClientContract
 from lib.temporal import from_epoch
 
 from .entities import WebhookStatus
-
-
-def _definitely_unsent(error: Exception) -> bool:
-    if isinstance(error, httpx2.HTTPStatusError):
-        return 400 <= error.response.status_code < 500
-    return isinstance(
-        error,
-        httpx2.ConnectError | httpx2.ConnectTimeout | httpx2.PoolTimeout,
-    )
 
 
 class TelegramMenuRepository:
@@ -98,99 +82,25 @@ class TelegramWebhookRepository:
         return await client.delete_webhook(drop_pending_updates=drop_pending_updates)
 
 
-class TelegramNotifyRepository:
-    http: HTTPClientContract
-
+class TelegramDeliveryRepository:
     def __init__(self, http: HTTPClientContract) -> None:
         self.http = http
 
     async def send(
         self,
         token: SecretStr,
-        chat: str,
-        text: str,
-        options: MessageOptions | None = None,
-    ) -> SentMessage | None:
+        operation: str,
+        payload: dict[str, JsonValue],
+        request_timeout_s: float,
+        artifact: ReplyArtifact | None = None,
+    ) -> str | None:
         client = TelegramClient(http=self.http, bot_token=token)
-        try:
-            sent = await client.send_long_message(chat, text, options=options)
-        except Exception as error:
-            if _definitely_unsent(error):
-                raise MessageNotSentError(
-                    'Telegram did not accept the message',
-                ) from error
-            raise MessageDeliveryUncertainError(
-                'Telegram delivery is uncertain',
-            ) from error
-        return None if sent is None else SentMessage(external_id=str(sent.message_id))
+        return await TelegramDeliveryTransport(client).send(
+            operation,
+            payload,
+            request_timeout_s=request_timeout_s,
+            artifact=artifact,
+        )
 
-    async def react(
-        self,
-        token: SecretStr,
-        chat: str,
-        message_id: str,
-        emoji: str,
-    ) -> None:
-        client = TelegramClient(http=self.http, bot_token=token)
-        await client.set_message_reaction(chat, message_id, emoji)
-
-    async def send_file(
-        self,
-        token: SecretStr,
-        chat: str,
-        artifact: ReplyArtifact,
-    ) -> bool:
-        client = TelegramClient(http=self.http, bot_token=token)
-        return await client.send_artifact(chat, artifact)
-
-    async def set_actions(
-        self,
-        token: SecretStr,
-        chat: str,
-        message_id: str,
-        actions: tuple[ActionButton, ...],
-    ) -> None:
-        client = TelegramClient(http=self.http, bot_token=token)
-        try:
-            await client.edit_reply_markup(chat, message_id, actions)
-        except httpx2.HTTPStatusError as error:
-            _mutation_error(error, deleting=False)
-
-    async def edit(
-        self,
-        token: SecretStr,
-        chat: str,
-        message_id: str,
-        text: str,
-        options: MessageOptions,
-    ) -> None:
-        client = TelegramClient(http=self.http, bot_token=token)
-        try:
-            await client.replace_message(chat, message_id, text, options)
-        except httpx2.HTTPStatusError as error:
-            _mutation_error(error, deleting=False)
-
-    async def delete(self, token: SecretStr, chat: str, message_id: str) -> None:
-        client = TelegramClient(http=self.http, bot_token=token)
-        try:
-            await client.delete_message(chat, message_id)
-        except httpx2.HTTPStatusError as error:
-            _mutation_error(error, deleting=True)
-
-
-def _mutation_error(error: httpx2.HTTPStatusError, *, deleting: bool) -> None:
-    if error.response.status_code not in {HTTPStatus.BAD_REQUEST, HTTPStatus.FORBIDDEN}:
-        raise error
-    try:
-        description = str(error.response.json().get('description', '')).lower()
-    except ValueError:
-        description = ''
-    if 'message is not modified' in description:
-        return
-    if deleting and 'message to delete not found' in description:
-        return
-    raise MessageMutationUnavailableError(
-        'Telegram cannot delete this message (48-hour limit, missing access, or unsupported message)'
-        if deleting
-        else 'Telegram cannot edit this message (too old, missing, invalid content, or missing access)',
-    ) from error
+    async def typing(self, token: SecretStr, chat: str) -> None:
+        await send_typing(TelegramClient(http=self.http, bot_token=token), chat)

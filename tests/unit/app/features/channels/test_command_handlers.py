@@ -2,6 +2,7 @@ from typing import override
 from uuid import UUID
 
 from app.contracts.channels import InboundCommand, InboundMessage
+from app.contracts.notices import Notice
 from app.features.channels.handlers import CommandHandlers
 from app.features.channels.registry import CommandRegistry
 from app.features.conversations.contracts import ConversationServiceContract
@@ -15,6 +16,7 @@ from app.features.identities.entities import (
     Principal,
 )
 from app.features.identities.exceptions import InvalidIdentityLinkError
+from app.features.notices.rendering import render_notice
 from lib.result import Err, Ok, Result
 
 _LINKED = UUID('00000000-0000-7000-8000-000000000001')
@@ -143,22 +145,8 @@ async def test_help_lists_every_registered_command_with_its_description() -> Non
 
     answer = await handlers.help(command('help'), inbound())
 
-    # NOTE: the description is the user-facing documentation of the command, the same
-    # text the telegram menu will carry, so /help has to read the registry rather than
-    # a second list that drifts from it
-    assert answer.splitlines() == [
-        'Here is what I understand:',
-        '/cancel — Stop the work going on here; add a run id to stop only that run.',
-        '/compact — Summarise this chat now to free up context.',
-        '/displayname — Update your display name.',
-        '/help — List the commands I understand.',
-        '/iam — Claim your invited handle.',
-        '/identity — Show which account this chat is linked to.',
-        '/invite — Link your account to another channel.',
-        '/new — Start over: forget what we have said so far.',
-        '/register — Link this chat to your account with a one-time code.',
-        '/start — Say hello and explain how to get started.',
-    ]
+    assert answer.builtins == tuple(item.name for item in handlers.registry().listing())
+    assert answer.scoped == ()
 
 
 async def test_start_greets_when_it_carries_no_deep_link() -> None:
@@ -166,8 +154,8 @@ async def test_start_greets_when_it_carries_no_deep_link() -> None:
 
     answer = await handlers.start(command('start'), inbound())
 
-    assert 'Hello' in answer
-    assert '/help' in answer
+    assert 'Hello' in render_notice(answer, 'en')
+    assert '/help' in render_notice(answer, 'en')
 
 
 async def test_start_completes_the_deep_link_it_was_opened_with() -> None:
@@ -179,7 +167,7 @@ async def test_start_completes_the_deep_link_it_was_opened_with() -> None:
     # NOTE: telegram delivers t.me/bot?start=link_<token> as '/start link_<token>', so
     # the prefix is telegram's envelope and the credential is what is left
     assert linking.calls == [('TOKEN123', 'telegram', 'support_bot', '77')]
-    assert str(_LINKED) in answer
+    assert str(_LINKED) in render_notice(answer, 'en')
 
 
 async def test_register_links_with_the_code_it_was_given() -> None:
@@ -189,7 +177,7 @@ async def test_register_links_with_the_code_it_was_given() -> None:
     answer = await handlers.register(command('register', 'ABCD-EFGH-1234'), inbound())
 
     assert linking.calls == [('ABCD-EFGH-1234', 'telegram', 'support_bot', '77')]
-    assert str(_LINKED) in answer
+    assert str(_LINKED) in render_notice(answer, 'en')
 
 
 async def test_register_without_a_code_says_how_to_use_it() -> None:
@@ -199,7 +187,7 @@ async def test_register_without_a_code_says_how_to_use_it() -> None:
     answer = await handlers.register(command('register'), inbound())
 
     assert linking.calls == []
-    assert '/register' in answer
+    assert '/register' in render_notice(answer, 'en')
 
 
 async def test_a_refused_code_answers_with_what_the_service_said() -> None:
@@ -209,7 +197,7 @@ async def test_a_refused_code_answers_with_what_the_service_said() -> None:
 
     # NOTE: the service already words this for a person; rewording it here would mean
     # two sentences to keep in step
-    assert answer == str(InvalidIdentityLinkError('unknown_token'))
+    assert answer == Notice(code='command.invalid_invite')
 
 
 async def test_identity_reports_the_account_of_a_linked_chat() -> None:
@@ -219,7 +207,7 @@ async def test_identity_reports_the_account_of_a_linked_chat() -> None:
     answer = await handlers.identity(command('identity'), inbound())
 
     assert identities.calls == [('telegram', 'support_bot', '77')]
-    assert str(_LINKED) in answer
+    assert str(_LINKED) in render_notice(answer, 'en')
 
 
 async def test_identity_tells_an_unlinked_chat_how_to_link() -> None:
@@ -227,7 +215,7 @@ async def test_identity_tells_an_unlinked_chat_how_to_link() -> None:
 
     answer = await handlers.identity(command('identity'), inbound())
 
-    assert '/register' in answer
+    assert '/register' in render_notice(answer, 'en')
 
 
 async def test_a_sender_telegram_did_not_name_cannot_be_linked() -> None:
@@ -237,7 +225,7 @@ async def test_a_sender_telegram_did_not_name_cannot_be_linked() -> None:
     answer = await handlers.register(command('register', 'ABC'), inbound(user=None))
 
     assert linking.calls == []
-    assert 'cannot link' in answer
+    assert 'cannot link' in render_notice(answer, 'en')
 
 
 async def test_the_provider_of_a_link_is_the_vendor_the_message_named() -> None:
@@ -261,7 +249,7 @@ async def test_new_resets_every_conversation_of_the_chat() -> None:
     # NOTE: a chat can hold one conversation per agent, and the user means this chat --
     # so the command names the chat and the count comes back from conversations
     assert control.resets == [('support_bot', '4242')]
-    assert 'forgotten' in answer
+    assert answer == Notice(code='command.fresh')
 
 
 async def test_new_says_so_when_there_was_nothing_to_forget() -> None:
@@ -269,7 +257,7 @@ async def test_new_says_so_when_there_was_nothing_to_forget() -> None:
 
     answer = await handlers.new(command('new'), inbound())
 
-    assert 'nothing' in answer
+    assert 'nothing' in render_notice(answer, 'en')
 
 
 async def test_compact_folds_every_conversation_of_the_chat() -> None:
@@ -279,7 +267,7 @@ async def test_compact_folds_every_conversation_of_the_chat() -> None:
     answer = await handlers.compact(command('compact'), inbound())
 
     assert control.compactions == [('support_bot', '4242')]
-    assert 'Summarised' in answer
+    assert 'Summarised' in render_notice(answer, 'en')
 
 
 async def test_compact_says_so_when_there_was_nothing_to_fold() -> None:
@@ -287,7 +275,7 @@ async def test_compact_says_so_when_there_was_nothing_to_fold() -> None:
 
     answer = await handlers.compact(command('compact'), inbound())
 
-    assert 'nothing' in answer
+    assert 'nothing' in render_notice(answer, 'en')
 
 
 async def test_identity_commands_refuse_group_chats_before_resolving_or_linking() -> (
@@ -298,7 +286,7 @@ async def test_identity_commands_refuse_group_chats_before_resolving_or_linking(
     group = inbound().model_copy(update={'private': False})
     for name in ('identity', 'iam', 'invite', 'register', 'display_name'):
         answer = await getattr(handlers, name)(command(name, 'a-code'), group)
-        assert 'private chat' in answer
+        assert 'private chat' in render_notice(answer, 'en')
     assert identities.calls == []
     assert linking.calls == []
 
@@ -324,7 +312,7 @@ async def test_registration_flows_through_invitation_management() -> None:
     handlers, _ = make_handlers(identities=identities)
     handlers.management = lambda: management
     registered = await handlers.start(command('start', 'register_CODE'), inbound())
-    assert '/iam' in registered
+    assert '/iam' in render_notice(registered, 'en')
     assert identities.calls == []
     management.register.assert_awaited_once_with(
         'CODE',
@@ -333,7 +321,7 @@ async def test_registration_flows_through_invitation_management() -> None:
         '77',
     )
     claimed = await handlers.iam(command('iam', 'fictional'), inbound())
-    assert 'fictional' in claimed
+    assert 'fictional' in render_notice(claimed, 'en')
     management.claim.assert_awaited_once_with(
         'telegram',
         'support_bot',

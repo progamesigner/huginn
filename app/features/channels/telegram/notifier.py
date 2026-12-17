@@ -1,10 +1,13 @@
+import asyncio
 from typing import override
+from uuid import UUID
 
 from app.contracts.channels import (
     ActionButton,
     ChannelCapabilities,
     ChannelCapabilitiesContract,
     ChannelNotifierContract,
+    MessageDeliveryUncertainError,
     MessageOptions,
     ReplyArtifact,
     SentMessage,
@@ -13,10 +16,11 @@ from app.core.config.exceptions import ConfigError
 from app.core.config.registry import HuginnConfig
 from app.core.rendering import TELEGRAM_CAPABILITIES
 from app.features.channels.config import CHANNELS
-from app.features.channels.exceptions import ChannelError
 
 from .config import TelegramChannelConfig
-from .repositories import TelegramNotifyRepository
+from .outbox import TelegramOutbox
+
+_mutation_deadline = asyncio.timeout
 
 
 class TelegramCapabilities(ChannelCapabilitiesContract):
@@ -36,17 +40,12 @@ class TelegramCapabilities(ChannelCapabilitiesContract):
         )
 
 
-class TelegramNotifier(ChannelNotifierContract):
-    config: HuginnConfig
-    repository: TelegramNotifyRepository
+class OutboxNotifier(ChannelNotifierContract):
+    durable = True
 
-    def __init__(
-        self,
-        config: HuginnConfig,
-        repository: TelegramNotifyRepository,
-    ) -> None:
+    def __init__(self, config: HuginnConfig, outbox: TelegramOutbox) -> None:
         self.config = config
-        self.repository = repository
+        self.outbox = outbox
 
     @override
     async def notify(
@@ -55,57 +54,16 @@ class TelegramNotifier(ChannelNotifierContract):
         chat: str,
         text: str,
         options: MessageOptions | None = None,
+        *,
+        event_id: UUID | None = None,
     ) -> SentMessage | None:
-        configured = self.config.section(CHANNELS).root.get(channel)
-        if not isinstance(configured, TelegramChannelConfig):
-            raise ChannelError(
-                f'channel {channel!r} is not a configured telegram channel',
-            )
-        return await self.repository.send(configured.token, chat, text, options=options)
-
-    @override
-    async def react(
-        self,
-        channel: str,
-        chat: str,
-        message_id: str,
-        emoji: str,
-    ) -> None:
-        configured = self.config.section(CHANNELS).root.get(channel)
-        if not isinstance(configured, TelegramChannelConfig):
-            raise ChannelError(
-                f'channel {channel!r} is not a configured telegram channel',
-            )
-        await self.repository.react(configured.token, chat, message_id, emoji)
-
-    @override
-    async def send_artifact(
-        self,
-        channel: str,
-        chat: str,
-        artifact: ReplyArtifact,
-    ) -> bool:
-        configured = self.config.section(CHANNELS).root.get(channel)
-        if not isinstance(configured, TelegramChannelConfig):
-            raise ChannelError(
-                f'channel {channel!r} is not a configured telegram channel',
-            )
-        return await self.repository.send_file(configured.token, chat, artifact)
-
-    @override
-    async def set_actions(
-        self,
-        channel: str,
-        chat: str,
-        message_id: str,
-        actions: tuple[ActionButton, ...],
-    ) -> None:
-        configured = self.config.section(CHANNELS).root.get(channel)
-        if not isinstance(configured, TelegramChannelConfig):
-            raise ChannelError(
-                f'channel {channel!r} is not a configured telegram channel',
-            )
-        await self.repository.set_actions(configured.token, chat, message_id, actions)
+        event = event_id or await self.outbox.service().publish(
+            channel,
+            chat,
+            text,
+            options,
+        )
+        return await self.outbox.receipt(channel, event)
 
     @override
     async def edit(
@@ -115,19 +73,89 @@ class TelegramNotifier(ChannelNotifierContract):
         message_id: str,
         text: str,
         options: MessageOptions,
+        *,
+        event_id: UUID | None = None,
     ) -> None:
-        configured = self.config.section(CHANNELS).root.get(channel)
-        if not isinstance(configured, TelegramChannelConfig):
-            raise ChannelError(
-                f'channel {channel!r} is not a configured telegram channel',
-            )
-        await self.repository.edit(configured.token, chat, message_id, text, options)
+        event_id = event_id or await self.outbox.service().mutate(
+            channel,
+            chat,
+            message_id,
+            'revision',
+            text=text,
+            options=options,
+        )
+        await self._mutation_receipt(channel, event_id)
 
     @override
-    async def delete(self, channel: str, chat: str, message_id: str) -> None:
-        configured = self.config.section(CHANNELS).root.get(channel)
-        if not isinstance(configured, TelegramChannelConfig):
-            raise ChannelError(
-                f'channel {channel!r} is not a configured telegram channel',
-            )
-        await self.repository.delete(configured.token, chat, message_id)
+    async def delete(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        *,
+        event_id: UUID | None = None,
+    ) -> None:
+        event_id = event_id or await self.outbox.service().mutate(
+            channel,
+            chat,
+            message_id,
+            'retraction',
+        )
+        await self._mutation_receipt(channel, event_id)
+
+    @override
+    async def react(self, channel: str, chat: str, message_id: str, emoji: str) -> None:
+        event_id = await self.outbox.service().mutate(
+            channel,
+            chat,
+            message_id,
+            'reaction',
+            emoji=emoji,
+        )
+
+        await self.outbox.receipt(channel, event_id)
+
+    @override
+    async def set_actions(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        actions: tuple[ActionButton, ...],
+        *,
+        event_id: UUID | None = None,
+    ) -> None:
+        event_id = event_id or await self.outbox.service().mutate(
+            channel,
+            chat,
+            message_id,
+            'revision',
+            options=MessageOptions(actions=actions),
+            actions_only=True,
+        )
+
+        await self._mutation_receipt(channel, event_id)
+
+    async def _mutation_receipt(self, channel: str, event_id: UUID) -> None:
+        try:
+            async with _mutation_deadline(5):
+                await self.outbox.receipt(channel, event_id)
+        except TimeoutError as error:
+            raise MessageDeliveryUncertainError(
+                'Change committed; delivery is pending',
+            ) from error
+
+    @override
+    async def send_artifact(
+        self,
+        channel: str,
+        chat: str,
+        artifact: ReplyArtifact,
+    ) -> bool:
+        event = await self.outbox.service().publish(
+            channel,
+            chat,
+            '',
+            artifact=artifact,
+        )
+        return await self.outbox.receipt(channel, event) is not None

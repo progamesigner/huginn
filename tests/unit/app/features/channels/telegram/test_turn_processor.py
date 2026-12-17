@@ -11,6 +11,7 @@ from app.contracts.channels import (
     InboundCommand,
     InboundMessage,
 )
+from app.contracts.notices import Notice
 from app.features.agents.contracts import (
     CommandInfo,
     ScopedCommandsServiceContract,
@@ -434,7 +435,7 @@ async def test_an_unsupported_document_is_declined_without_fetching(
     )
 
     assert gateway.fetched == []
-    assert gateway.replies[0].fragments == ['I cannot read that file type.']
+    assert [item.code for item in gateway.replies[0].notices] == ['input_unsupported']
 
 
 async def test_an_oversized_document_is_declined_without_fetching() -> None:
@@ -447,7 +448,7 @@ async def test_an_oversized_document_is_declined_without_fetching() -> None:
     )
 
     assert gateway.fetched == []
-    assert gateway.replies[0].fragments == ['That file is too large for me to read.']
+    assert [item.code for item in gateway.replies[0].notices] == ['input_too_large']
 
 
 async def test_a_voice_note_is_named_by_its_duration() -> None:
@@ -531,9 +532,7 @@ async def test_a_voice_only_round_says_it_could_not_read_the_voice(
     # NOTE: the generic refusal names voice as something we read, so a round that was
     # only voice has to be told what actually went wrong with it
     assert turns.requests == []
-    assert gateway.replies[0].fragments == [
-        'I could not read that voice message; please send it as text.',
-    ]
+    assert [item.code for item in gateway.replies[0].notices] == ['voice_unreadable']
     assert gateway.replies[0].finished
 
 
@@ -568,9 +567,7 @@ async def test_a_round_with_nothing_readable_says_so_instead_of_going_quiet() ->
     # NOTE: a document or a sticker used to leave the ack reaction sitting on a message
     # that was never going to be answered -- no answer and no failure either
     assert turns.requests == []
-    assert gateway.replies[0].fragments == [
-        'I can only read text, photos, voice messages and supported documents.',
-    ]
+    assert [item.code for item in gateway.replies[0].notices] == ['media_unreadable']
     assert gateway.replies[0].finished
     assert gateway.abandoned == []
 
@@ -628,8 +625,11 @@ async def test_a_command_nobody_registered_is_reported_to_the_user() -> None:
     )
 
     assert turns.requests == []
-    assert gateway.replies[0].fragments == [
-        '/reboot is not a command I know. Available: /new.',
+    assert gateway.replies[0].notices == [
+        Notice(
+            code='command.unknown_with_choices',
+            params={'name': 'reboot', 'choices': '/new'},
+        ),
     ]
 
 
@@ -776,8 +776,11 @@ async def test_only_a_listed_personal_command_enters_the_turn_pipeline(
     if reaches_turn:
         assert turns.requests[0].prompts[0].text == f'/{name} draft'
     else:
-        assert gateway.replies[0].fragments == [
-            f'/{name} is not a command I know. Available: /new.',
+        assert gateway.replies[0].notices == [
+            Notice(
+                code='command.unknown_with_choices',
+                params={'name': name, 'choices': '/new'},
+            ),
         ]
     assert scoped.listed == (1 if enabled else 0)
 

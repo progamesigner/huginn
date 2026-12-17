@@ -63,6 +63,7 @@ class Anchors(ConversationAnchorServiceContract):
         external_message_id: str,
         kind: str,
         *,
+        event_id: UUID | None = None,
         agent: str | None = None,
         context: Mapping[str, JsonValue] | None = None,
     ) -> UUID:
@@ -120,11 +121,15 @@ async def test_cancel_stops_the_chats_runs_and_says_so() -> None:
 
     assert await _processor(gateway, runs).control(channel(), commanded(1, 'cancel'))
     assert runs.cancelled == [('support_bot', '4242', None)]
-    assert gateway.replies[0].fragments == ['Cancelled 1 run.']
+    assert [item.code for item in gateway.replies[0].notices] == [
+        'command.run_cancelled',
+    ]
 
     idle = Runs(running=False)
     assert await _processor(gateway, idle).control(channel(), commanded(2, 'cancel'))
-    assert gateway.replies[1].fragments == ['Nothing is running here.']
+    assert [item.code for item in gateway.replies[1].notices] == [
+        'command.nothing_running',
+    ]
 
 
 async def test_the_cancel_button_stops_only_the_run_it_was_posted_for() -> None:
@@ -135,7 +140,9 @@ async def test_the_cancel_button_stops_only_the_run_it_was_posted_for() -> None:
 
     assert await _processor(gateway, runs).control(channel(), pressed)
     assert runs.cancelled == [('support_bot', '4242', _RUN)]
-    assert gateway.replies[0].fragments == ['Cancelled 1 run.']
+    assert [item.code for item in gateway.replies[0].notices] == [
+        'command.run_cancelled',
+    ]
 
 
 async def test_a_cancel_naming_no_run_stops_nothing() -> None:
@@ -146,7 +153,7 @@ async def test_a_cancel_naming_no_run_stops_nothing() -> None:
 
     assert await _processor(gateway, runs).control(channel(), typo)
     assert runs.cancelled == []
-    assert gateway.replies[0].fragments[0].startswith('That is not a run id.')
+    assert gateway.replies[0].notices[0].code == 'command.invalid_run_id'
 
 
 async def test_a_reply_to_the_progress_message_steers_its_run() -> None:
@@ -157,7 +164,7 @@ async def test_a_reply_to_the_progress_message_steers_its_run() -> None:
     assert runs.steered == [('support_bot', '4242', _RUN, 'use the v2 API')]
     # NOTE: the steer remembers who in the chat gave it
     assert runs.accounts == [_LINKED]
-    assert gateway.replies[0].fragments == ['Passed on to the run.']
+    assert [item.code for item in gateway.replies[0].notices] == ['command.steered']
 
 
 async def test_other_messages_wait_their_turn() -> None:

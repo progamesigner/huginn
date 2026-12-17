@@ -10,14 +10,18 @@ from app.contracts.channels import (
     ChannelMessageHandlerContract,
     InboundMessage,
 )
+from app.contracts.notices import Notice
 from app.core.config.registry import HuginnConfig
 from app.core.exceptions import AppError
+from app.core.history import resolve_time_zone
+from app.core.localization import config_localization_defaults, resolve_locale
 from app.features.channels.config import CHANNELS
 from app.features.identities.contracts import IdentityResolutionServiceContract
-from app.features.identities.entities import LinkedPrincipal
+from app.features.identities.entities import LinkedPrincipal, Principal
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.entities import ResponseInput
 from app.features.interactions.exceptions import InteractionRefusedError
+from app.features.notices.providers import render_text
 from lib.concurrency import TaskSupervisorContract
 from lib.observability import Logger
 from lib.redis import RedisContract
@@ -25,6 +29,7 @@ from lib.temporal import ClockContract, Timer
 
 from .actor import TelegramChatActor
 from .config import TelegramChannelConfig
+from .menus import TelegramMenuService
 
 _DEDUPE_TTL = 6 * 60 * 60
 
@@ -48,11 +53,13 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
         supervisor: TaskSupervisorContract,
         *,
         logger: Logger,
+        menus: TelegramMenuService | None = None,
         identities: Callable[[], IdentityResolutionServiceContract | None] = lambda: (
             None
         ),
         interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
     ) -> None:
+        self.menus = menus
         self.identities = identities
         self.interactions = interactions
         self.logger = logger.bind(component='telegram')
@@ -89,6 +96,9 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             self.logger.error('No telegram channel named %s', message.channel)
             return
 
+        if self.menus is not None:
+            self.menus.schedule(channel, message)
+
         if message.callback_query_id is not None and message.interaction_id is None:
             await self._acknowledge(self.gateway(channel), message, timer)
 
@@ -100,7 +110,7 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
                 await self._answer_press(
                     self.gateway(channel),
                     message,
-                    'Already received',
+                    Notice(code='callback.duplicate'),
                     False,
                 )
             self.logger.info(
@@ -122,15 +132,33 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
         self,
         gateway: ChannelGatewayContract,
         message: InboundMessage,
-        text: str,
+        notice: Notice,
         refused: bool,
+        principal: Principal | None = None,
     ) -> None:
         if message.callback_query_id is None:
             return
         try:
+            identities = self.identities()
+            if principal is None and identities and message.user:
+                principal = await identities.resolve(
+                    message.kind,
+                    message.channel,
+                    message.user,
+                )
+            default_locale, default_zone = config_localization_defaults(self.config)
+            locale = resolve_locale(
+                principal.locale if isinstance(principal, LinkedPrincipal) else None,
+                message.language_code,
+                default_locale,
+            )
+            zone = resolve_time_zone(
+                principal.time_zone if isinstance(principal, LinkedPrincipal) else None,
+                default_zone,
+            ).key
             await gateway.answer_callback(
                 message.callback_query_id,
-                text=text,
+                text=render_text(notice.code, notice.params, locale, zone),
                 show_alert=refused,
             )
         except Exception:
@@ -141,6 +169,7 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
         gateway: ChannelGatewayContract,
         message: InboundMessage,
     ) -> bool:
+        principal = None
         try:
             service, identities = self.interactions(), self.identities()
             if service is None or identities is None:
@@ -158,6 +187,13 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             account = (
                 principal.user_id if isinstance(principal, LinkedPrincipal) else None
             )
+            if identities and message.user and message.language_code:
+                await identities.observe_language(
+                    message.kind,
+                    message.channel,
+                    message.user,
+                    message.language_code,
+                )
             interaction = await service.resolve(
                 message.interaction_id,
                 account,
@@ -167,13 +203,38 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
                 via='button',
             )
         except AppError as error:
-            await self._answer_press(gateway, message, error.message, True)
+            await self._answer_press(
+                gateway,
+                message,
+                Notice(
+                    code='callback.'
+                    + (
+                        error.reason
+                        if isinstance(error, InteractionRefusedError)
+                        else 'refused'
+                    ),
+                ),
+                True,
+                principal,
+            )
             return False
         except Exception:
             self.logger.exception('Could not resolve interaction press')
-            await self._answer_press(gateway, message, 'Could not record answer', True)
+            await self._answer_press(
+                gateway,
+                message,
+                Notice(code='callback.failed'),
+                True,
+                principal,
+            )
             return False
-        await self._answer_press(gateway, message, 'Answered', False)
+        await self._answer_press(
+            gateway,
+            message,
+            Notice(code='callback.answered'),
+            False,
+            principal,
+        )
         return interaction.agent is not None or interaction.chat_turn
 
     async def _abandon(

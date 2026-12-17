@@ -1,6 +1,6 @@
 from typing import override
 
-from app.contracts.channels import ChannelResolverContract
+from app.contracts.channels import ChannelResolverContract, CommandPrivacyContract
 from app.core.config.registry import HuginnConfig
 from app.core.providers.config import ConfigProvider
 from app.core.providers.http import HTTPClientProvider
@@ -50,6 +50,11 @@ class ChannelRegistryProvider(ProviderContract):
         container.bind(
             CommandRegistry,
             factory=lambda c: CommandRegistry(c.collect(Command)),
+            shared=True,
+        )
+        container.bind(
+            CommandPrivacyContract,
+            factory=lambda c: c.resolve(CommandRegistry),
             shared=True,
         )
 

@@ -1,6 +1,7 @@
 import json
 from typing import override
 from unittest.mock import MagicMock
+from uuid import UUID
 
 import pytest
 
@@ -41,6 +42,8 @@ class _StubNotifier(ChannelNotifierContract):
         chat: str,
         text: str,
         options: MessageOptions | None = None,
+        *,
+        event_id: UUID | None = None,
     ) -> SentMessage | None:
         self.sent.append((channel, chat, text, options))
         return SentMessage(external_id='999')
@@ -73,11 +76,20 @@ class _StubNotifier(ChannelNotifierContract):
         message_id: str,
         text: str,
         options: MessageOptions,
+        *,
+        event_id: UUID | None = None,
     ) -> None:
         raise NotImplementedError
 
     @override
-    async def delete(self, channel: str, chat: str, message_id: str) -> None:
+    async def delete(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        *,
+        event_id: UUID | None = None,
+    ) -> None:
         raise NotImplementedError
 
     @override
@@ -87,6 +99,8 @@ class _StubNotifier(ChannelNotifierContract):
         chat: str,
         message_id: str,
         actions: tuple[ActionButton, ...],
+        *,
+        event_id: UUID | None = None,
     ) -> None:
         self.edits.append((channel, chat, message_id, actions))
 

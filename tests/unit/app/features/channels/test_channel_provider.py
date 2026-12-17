@@ -19,9 +19,11 @@ async def test_the_channel_provider_registers_the_command_set() -> None:
         'iam',
         'identity',
         'invite',
+        'language',
         'new',
         'register',
         'start',
+        'timezone',
     )
     assert all(command.description for command in registry.listing())
 

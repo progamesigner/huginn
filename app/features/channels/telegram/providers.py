@@ -8,7 +8,7 @@ from app.contracts.channels import (
     ChannelNotifierContract,
     ChatExclusiveContract,
 )
-from app.contracts.runs import RunControlContract
+from app.contracts.runs import RunControlContract, RunDeliveryContract
 from app.core.config.registry import HuginnConfig
 from app.core.providers.command import CommandProvider
 from app.core.providers.config import ConfigProvider
@@ -20,17 +20,23 @@ from app.features.agents.contracts import (
     TurnServiceContract,
 )
 from app.features.agents.providers import TurnProvider
+from app.features.blobs.contracts import BlobServiceContract
 from app.features.channels.contracts import TranscriptionServiceContract
 from app.features.channels.registry import CommandRegistry
 from app.features.conversations.contracts import ConversationAnchorServiceContract
-from app.features.conversations.providers import ConversationProvider
-from app.features.identities.contracts import IdentityResolutionServiceContract
+from app.features.conversations.providers import ConversationProvider, OutboxService
+from app.features.identities.contracts import (
+    IdentityMenuRefreshServiceContract,
+    IdentityResolutionServiceContract,
+)
 from app.features.identities.providers import IdentityProvider
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.providers import InteractionProvider
 from lib.command import CommandContract
 from lib.concurrency import TaskSupervisor, TaskSupervisorContract
 from lib.container import ContainerContract, ProviderContract
+from lib.database import DatabaseContract
+from lib.guid import GUIDContract
 from lib.http import HTTPClientContract
 from lib.observability import Logger
 from lib.redis import RedisContract
@@ -38,8 +44,9 @@ from lib.temporal import ClockContract
 
 from .actor import TelegramChatActor
 from .menus import TelegramMenuService
-from .notifier import TelegramCapabilities, TelegramNotifier
-from .repositories import TelegramNotifyRepository
+from .notifier import OutboxNotifier, TelegramCapabilities
+from .outbox import TelegramOutbox
+from .repositories import TelegramDeliveryRepository
 from .service import TelegramMessageHandler
 from .turns import TelegramTurnProcessor
 
@@ -69,9 +76,7 @@ def _turns(container: ContainerContract) -> TelegramTurnProcessor:
         scoped_commands=container.resolve(ScopedCommandsServiceContract)
         if container.bound(ScopedCommandsServiceContract)
         else None,
-        menus=container.resolve(TelegramMenuService)
-        if container.bound(ScopedCommandsServiceContract)
-        else None,
+        menus=container.resolve(TelegramMenuService),
         anchors=lambda: (
             container.resolve(ConversationAnchorServiceContract)
             if container.bound(ConversationAnchorServiceContract)
@@ -97,6 +102,7 @@ def _handler(container: ContainerContract) -> TelegramMessageHandler:
         gateways=container.resolve(ChannelGatewayFactoryContract),
         clock=container.resolve(ClockContract),
         actor=container.resolve(TelegramChatActor),
+        menus=container.resolve(TelegramMenuService),
         supervisor=container.resolve(TaskSupervisorContract),
         logger=container.resolve(Logger),
         identities=lambda: container.resolve(IdentityResolutionServiceContract),
@@ -133,12 +139,20 @@ class TelegramProvider(ProviderContract):
         container.bind(
             TelegramMenuService,
             factory=lambda c: TelegramMenuService(
-                c.resolve(ScopedCommandsServiceContract),
+                c.resolve(ScopedCommandsServiceContract)
+                if c.bound(ScopedCommandsServiceContract)
+                else None,
                 c.resolve(CommandRegistry),
-                c.resolve(IdentityResolutionServiceContract),
+                lambda: c.resolve(IdentityResolutionServiceContract),
                 c.resolve(ChannelGatewayFactoryContract),
                 logger=c.resolve(Logger),
+                config=c.resolve(HuginnConfig),
             ),
+            shared=True,
+        )
+        container.bind(
+            IdentityMenuRefreshServiceContract,
+            factory=lambda c: c.resolve(TelegramMenuService),
             shared=True,
         )
         container.bind(TelegramTurnProcessor, factory=_turns)
@@ -156,10 +170,29 @@ class TelegramProvider(ProviderContract):
             shared=True,
         )
         container.bind(
+            TelegramOutbox,
+            factory=lambda c: TelegramOutbox(
+                lambda: c.resolve(HuginnConfig),
+                lambda: c.resolve(DatabaseContract),
+                c.resolve(GUIDContract),
+                lambda: c.resolve(BlobServiceContract),
+                lambda: c.resolve(OutboxService),
+                TelegramDeliveryRepository(c.resolve(HTTPClientContract)),
+                clock=c.resolve(ClockContract),
+                runs=lambda: (
+                    c.resolve(RunDeliveryContract)
+                    if c.bound(RunDeliveryContract)
+                    else None
+                ),
+            ),
+            shared=True,
+            eager=True,
+        )
+        container.bind(
             ChannelNotifierContract,
-            factory=lambda c: TelegramNotifier(
+            factory=lambda c: OutboxNotifier(
                 c.resolve(HuginnConfig),
-                TelegramNotifyRepository(c.resolve(HTTPClientContract)),
+                c.resolve(TelegramOutbox),
             ),
             shared=True,
         )

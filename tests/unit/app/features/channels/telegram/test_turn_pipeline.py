@@ -17,6 +17,7 @@ from app.features.agents.contracts import TurnServiceContract
 from app.features.agents.entities import TurnRequest
 from app.features.channels.config import ChannelConfigList, TranscriptionConfig
 from app.features.channels.telegram.config import TelegramChannelConfig
+from app.features.channels.telegram.outbox import TelegramOutbox
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import AnonymousPrincipal, Principal
 from bin.server import build
@@ -26,6 +27,7 @@ from lib.redis import RedisContract
 from lib.router import RouterContract
 from tests.helpers.http import MockHTTP
 from tests.helpers.logging import recording
+from tests.helpers.outbox import memory_outbox
 from tests.helpers.redis import FakeClient
 
 _BASE_URL = 'https://api.telegram.org/botbot-token'
@@ -37,7 +39,7 @@ _HEADER = 'X-Telegram-Bot-Api-Secret-Token'
 _PATH = '/webhooks/telegram'
 _MILESTONES = (
     'Received telegram webhook',
-    'Sent the first draft',
+    'Queued the reply',
     'Finished the reply',
 )
 
@@ -58,9 +60,9 @@ class StreamingTurns(TurnServiceContract):
     ) -> None:
         self.requests.append(request)
         try:
-            # NOTE: routing must reuse the typing task started before input preparation.
+            # NOTE: typing starts only after execution begins.
             await reply.on_routed('scout')
-            # NOTE: yield as a model's network call would, so the draft writer can run.
+            # NOTE: yield as a model network call would.
             await asyncio.sleep(0)
             await reply.on_text('the ')
             await reply.on_text('answer')
@@ -201,6 +203,7 @@ async def pipeline(
     with (
         application.use(HuginnConfig, make_config()),
         application.use(HTTPClientContract, http.manager()),
+        application.use(TelegramOutbox, memory_outbox(http)),
         application.use(MCPClientContract, MagicMock(spec=MCPClientContract)),
         application.use(RedisContract, make_redis()),
         application.use(TurnServiceContract, turns),
@@ -220,9 +223,7 @@ async def pipeline(
 async def test_a_webhook_message_reaches_the_agent_turn_and_answers_in_chat(
     http: MockHTTP,
 ) -> None:
-    # NOTE: everything between the webhook and the vendor is real here -- dedupe,
-    # claim, the owner loop, the turn processor, routing policy and the streaming reply.
-    # Only the model turn itself and the principal lookup are doubles.
+    # NOTE: persistence is in memory here; PG covers the durable outbox transaction.
     draft = http.post(f'{_BASE_URL}/sendMessageDraft').mock(
         return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
     )
@@ -243,15 +244,11 @@ async def test_a_webhook_message_reaches_the_agent_turn_and_answers_in_chat(
         async with asyncio.timeout(1):
             await turns.done.wait()
 
-    # NOTE: the update comes from a private chat, so the reply streams through draft
-    # previews and lands as a single message instead of one that is edited in place
-    assert all(
-        json.loads(call.request.content)['chat_id'] == str(_CHAT_ID)
-        for call in draft.calls
-    )
+    assert not draft.called
     assert json.loads(send.calls.last.request.content) == {
         'chat_id': str(_CHAT_ID),
         'text': 'the answer',
+        'reply_parameters': {'message_id': '1234', 'allow_sending_without_reply': True},
     }
     assert send.call_count == 1
     assert not edit.called
@@ -364,7 +361,8 @@ async def test_a_voice_note_with_no_transcription_configured_is_answered_anyway(
     assert turns.requests == []
     assert json.loads(sent.calls.last.request.content) == {
         'chat_id': str(_CHAT_ID),
-        'text': 'I could not read that voice message; please send it as text.',
+        'text': '[System] I could not read that voice message. Please send text.',
+        'reply_parameters': {'message_id': '9', 'allow_sending_without_reply': True},
     }
 
 

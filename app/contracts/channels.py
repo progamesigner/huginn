@@ -1,11 +1,13 @@
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Sequence
 from types import MappingProxyType
 from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, SecretStr
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.contracts.notices import Notice
 
 DECISION_DONE = 'huginn:chosen'
 
@@ -42,7 +44,15 @@ class SentMessage(BaseModel):
     external_id: str
 
 
+class DeliveredMessage(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+
+    external_id: str
+    artifact_index: int | None = None
+
+
 class ChannelCapabilities(BaseModel):
+    outbox_delivery: bool = False
     model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
 
     inline_buttons: bool = False
@@ -155,6 +165,7 @@ class InboundMessage(BaseModel):
     attachments: tuple[InboundAttachment, ...] = ()
     command: InboundCommand | None = None
     user: str | None = None
+    language_code: str | None = None
     private: bool = False
     reply_to: str | None = None
     reply_text: str | None = None
@@ -173,6 +184,21 @@ class ChannelMessageHandlerContract(ABC):
 
 
 class ChannelReplyContract(ABC):
+    @abstractmethod
+    async def bind_events(self, events: tuple[UUID, ...]) -> bool: ...
+
+    @abstractmethod
+    async def close(self) -> None: ...
+
+    @abstractmethod
+    def messages(self) -> tuple[str, ...]: ...
+
+    @abstractmethod
+    async def bind_delivery(
+        self,
+        callback: Callable[[Sequence[DeliveredMessage]], Awaitable[None]],
+    ) -> None: ...
+
     @abstractmethod
     async def start(self) -> None:
         """The channel accepted the turn, before preparing its input."""
@@ -193,6 +219,9 @@ class ChannelReplyContract(ABC):
     @abstractmethod
     async def on_run(self, run: UUID) -> None:
         """The turn is this run, which its reader may steer or cancel by id."""
+
+    @abstractmethod
+    async def on_notice(self, notice: Notice) -> None: ...
 
     @abstractmethod
     async def on_text(self, fragment: str) -> None: ...
@@ -257,6 +286,8 @@ class ChannelMenuContract(ABC):
 
 
 class ChannelNotifierContract(ABC):
+    durable: bool = False
+
     @abstractmethod
     async def edit(
         self,
@@ -265,10 +296,19 @@ class ChannelNotifierContract(ABC):
         message_id: str,
         text: str,
         options: MessageOptions,
+        *,
+        event_id: UUID | None = None,
     ) -> None: ...
 
     @abstractmethod
-    async def delete(self, channel: str, chat: str, message_id: str) -> None: ...
+    async def delete(
+        self,
+        channel: str,
+        chat: str,
+        message_id: str,
+        *,
+        event_id: UUID | None = None,
+    ) -> None: ...
 
     @abstractmethod
     async def notify(
@@ -277,6 +317,8 @@ class ChannelNotifierContract(ABC):
         chat: str,
         text: str,
         options: MessageOptions | None = None,
+        *,
+        event_id: UUID | None = None,
     ) -> SentMessage | None: ...
 
     @abstractmethod
@@ -304,6 +346,8 @@ class ChannelNotifierContract(ABC):
         chat: str,
         message_id: str,
         actions: tuple[ActionButton, ...],
+        *,
+        event_id: UUID | None = None,
     ) -> None:
         """Replace the buttons under a sent message; no actions removes them all."""
 
@@ -324,7 +368,11 @@ class MessageMutationUnavailableError(Exception):
     pass
 
 
-@dataclass
-class MessageMutationTransientError(Exception):
-    message: str
-    retry_after: float = 1
+class DeliveryReceiptContract(ABC):
+    @abstractmethod
+    async def settled(self, session: AsyncSession, event: UUID) -> None: ...
+
+
+class CommandPrivacyContract(ABC):
+    @abstractmethod
+    def sensitive_input(self, text: str) -> bool: ...

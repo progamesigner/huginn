@@ -10,6 +10,7 @@ from app.contracts.channels import (
     InboundCommand,
     InboundMessage,
 )
+from app.contracts.notices import Notice
 from app.contracts.runs import ANCHOR, RunControlContract
 from app.features.agents.contracts import (
     ScopedCommandsServiceContract,
@@ -25,31 +26,32 @@ from app.features.channels.config import routing_policy
 from app.features.channels.contracts import TranscriptionServiceContract
 from app.features.channels.documents import attachment_hint, read_document
 from app.features.channels.exceptions import TranscriptionUnavailableError
-from app.features.channels.registry import CommandRegistry
+from app.features.channels.registry import CommandHelp, CommandRegistry
 from app.features.conversations.contracts import ConversationAnchorServiceContract
 from app.features.conversations.entities import ConversationAnchor
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import LinkedPrincipal, Principal
 from app.features.interactions.contracts import InteractionServiceContract
-from app.features.interactions.exceptions import InteractionRefusedError
+from app.features.notices.providers import render_help
 from lib.documents import SUPPORTED_MIMES
 from lib.guid import parse_guid
 from lib.observability import Logger
 
 from .config import TelegramChannelConfig
+from .gateways import BufferedReply
 from .menus import TelegramMenuService
 
 type GatewayFactory = Callable[[TelegramChannelConfig], ChannelGatewayContract]
 
 _UNATTRIBUTED = ''
-_UNHEARD = 'I could not read that voice message; please send it as text.'
-_UNREADABLE = 'I can only read text, photos, voice messages and supported documents.'
-_TOO_LARGE = 'That file is too large for me to read.'
-_UNSUPPORTED = 'I cannot read that file type.'
-_NOT_A_RUN = 'That is not a run id. Send /cancel alone to stop every run here.'
+_UNHEARD = Notice(code='voice_unreadable')
+_UNREADABLE = Notice(code='media_unreadable')
+_TOO_LARGE = Notice(code='input_too_large')
+_UNSUPPORTED = Notice(code='input_unsupported')
+_NOT_A_RUN = Notice(code='command.invalid_run_id')
 
 
-def _decline_note(messages: tuple[InboundMessage, ...]) -> str:
+def _decline_note(messages: tuple[InboundMessage, ...]) -> Notice:
     attachments = tuple(
         attachment for message in messages for attachment in message.attachments
     )
@@ -189,6 +191,8 @@ class TelegramTurnProcessor:
         except Exception:
             self.logger.exception('Turn failed for chat %s', said[-1].chat)
             await self._abandon(gateway, reply, said)
+        finally:
+            await reply.close()
 
     async def control(
         self,
@@ -210,9 +214,11 @@ class TelegramTurnProcessor:
             await self._say(
                 channel,
                 message,
-                f'Cancelled {count} run{"" if count == 1 else "s"}.'
+                Notice(code='command.run_cancelled')
+                if count == 1
+                else Notice(code='command.runs_cancelled', params={'count': count})
                 if count
-                else 'Nothing is running here.',
+                else Notice(code='command.nothing_running'),
             )
             return True
         if message.command is not None or message.reply_to is None or not message.text:
@@ -234,17 +240,23 @@ class TelegramTurnProcessor:
             account,
         ):
             return False
-        await self._say(channel, message, 'Passed on to the run.')
+        await self._say(channel, message, Notice(code='command.steered'))
         return True
 
     async def _say(
         self,
         channel: TelegramChannelConfig,
         message: InboundMessage,
-        text: str,
+        text: str | Notice,
     ) -> None:
         reply = self.gateway(channel).reply(message)
-        await reply.on_text(text)
+        if isinstance(text, Notice):
+            if isinstance(reply, BufferedReply):
+                await reply.emit(text)
+            else:
+                await reply.on_notice(text)
+        else:
+            await reply.on_text(text)
         await reply.finish()
 
     async def _scoped(
@@ -311,11 +323,19 @@ class TelegramTurnProcessor:
         if message.user is None:
             return None
 
-        return await self.identities.resolve(
+        principal = await self.identities.resolve(
             message.kind,
             message.channel,
             message.user,
         )
+        if isinstance(principal, LinkedPrincipal) and message.language_code:
+            await self.identities.observe_language(
+                message.kind,
+                message.channel,
+                message.user,
+                message.language_code,
+            )
+        return principal
 
     async def _attachments(
         self,
@@ -403,15 +423,19 @@ class TelegramTurnProcessor:
                     prompts=(_prompt('', (), principal),),
                 )
                 listing = await self.scoped_commands.inventory(request)
-                answer = '\n'.join(
-                    (
-                        'Here is what I understand:',
-                        *(
-                            f'/{item.name} — {item.description}'
-                            for item in (*self.commands.listing(), *listing)
-                        ),
-                        'Some commands may require /help instead of appearing in the Telegram menu.',
+                answer = CommandHelp(
+                    builtins=tuple(
+                        item.name
+                        for item in self.commands.listing()
+                        if item.description_code
                     ),
+                    scoped=tuple(
+                        (item.name, item.description)
+                        for item in self.commands.listing()
+                        if not item.description_code
+                    )
+                    + tuple((item.name, item.description) for item in listing),
+                    hint=True,
                 )
             else:
                 answer = await self.commands.dispatch(command, message)
@@ -425,7 +449,23 @@ class TelegramTurnProcessor:
             return
 
         reply = gateway.reply(message)
-        await reply.on_text(answer)
+        if isinstance(answer, CommandHelp):
+            if isinstance(reply, BufferedReply):
+                await reply.emit(
+                    Notice(code='command.help_heading'),
+                    help_menu=answer.metadata(),
+                )
+            else:
+                await reply.on_text(
+                    render_help(answer.builtins, answer.scoped, 'en', hint=answer.hint),
+                )
+        elif isinstance(answer, Notice):
+            if isinstance(reply, BufferedReply):
+                await reply.emit(answer)
+            else:
+                await reply.on_notice(answer)
+        else:
+            await reply.on_text(answer)
         await reply.finish()
 
     async def _decline(
@@ -434,7 +474,11 @@ class TelegramTurnProcessor:
         messages: tuple[InboundMessage, ...],
     ) -> None:
         self.logger.info('Nothing readable in the round for chat %s', messages[-1].chat)
-        await reply.on_text(_decline_note(messages))
+        notice = _decline_note(messages)
+        if isinstance(reply, BufferedReply):
+            await reply.emit(notice)
+        else:
+            await reply.on_notice(notice)
         await reply.finish()
 
     async def _transcript(
@@ -506,6 +550,7 @@ class TelegramTurnProcessor:
                     + (' ' + message.command.args if message.command.args else '')
                 )
             interaction = None
+            answer_id = None
             interactions = self.interactions()
             if interactions is not None and message.command is None:
                 if message.interaction_id is not None:
@@ -531,22 +576,18 @@ class TelegramTurnProcessor:
                             'Could not match an interaction answer',
                             exc_info=True,
                         )
+                if interaction is not None and interaction.status != 'resolved':
+                    continue
                 if interaction is not None and interaction.agent is None:
                     # NOTE: GET readers already see the answer; only pushed ones reach the chat
                     if not interaction.chat_turn:
                         continue
+                    answer_id = interaction.id
                     if message.interaction_id is not None:
                         body = interaction.answer_text()
                     interaction = None
                 if interaction is not None:
-                    try:
-                        await interactions.consume(interaction)
-                    except InteractionRefusedError:
-                        self.logger.info(
-                            'Skipping answer %s; its continuation already ran',
-                            interaction.id,
-                        )
-                        continue
+                    answer_id = interaction.id
                     body = interaction.answer_text()
                     routed_agent = interaction.agent
                     answered_interaction = True
@@ -568,7 +609,12 @@ class TelegramTurnProcessor:
                     body = f'[Replied message: {message.reply_text}]\n{body}'
             prompts.append(
                 _prompt(body, attachments, actors[key]).model_copy(
-                    update={'message_id': message.id},
+                    update={
+                        'message_id': message.id,
+                        'language_code': message.language_code,
+                        'interaction_id': answer_id,
+                        'reply_to': message.reply_to,
+                    },
                 ),
             )
 

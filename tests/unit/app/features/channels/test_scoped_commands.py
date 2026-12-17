@@ -89,8 +89,8 @@ def resolver(memory: Templates, *, alternate: bool = False) -> ScopedCommands:
                 name: {
                     'description': name,
                     'instructions': name,
+                    'assets': ['commands'],
                     'commands': {
-                        'enabled': True,
                         'source': 'two' if name == 'reviewer' and alternate else 'one',
                     },
                 }
@@ -152,7 +152,7 @@ async def test_slash_text_that_names_no_command_stays_ordinary_input() -> None:
     agents = commands.config.section(AGENTS).root
     for name, agent in list(agents.items()):
         agents[name] = agent.model_copy(
-            update={'commands': agent.commands.model_copy(update={'enabled': False})},
+            update={'assets': ()},
         )
     assert not commands.enabled(request().policy)
     assert await commands.resolve(request()) == request()
@@ -207,7 +207,7 @@ async def test_mixed_batch_does_not_lend_personal_scope_to_another_sender() -> N
         update={'prompts': (*request().prompts, TurnPrompt(text='hello', actor='bob'))},
     )
     assert not await commands.inventory(mixed)
-    with pytest.raises(ValueError, match='mixes'):
+    with pytest.raises(ValueError, match=r'command\.scope_mixed'):
         await commands.resolve(mixed)
 
 
@@ -258,5 +258,5 @@ async def test_an_unavailable_inventory_is_answered_rather_than_failing_the_turn
         ) -> str:
             raise RuntimeError('memory service down')
 
-    with pytest.raises(ValueError, match='temporarily unavailable'):
+    with pytest.raises(ValueError, match=r'command\.inventory_unavailable'):
         await resolver(Down()).resolve(request())

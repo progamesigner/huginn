@@ -3,20 +3,27 @@ import hashlib
 import json
 import re
 from collections import OrderedDict
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from typing import override
+from uuid import UUID
 
 from app.contracts.channels import (
     ChannelGatewayFactoryContract,
     ChannelMenuContract,
     InboundMessage,
 )
+from app.core.config.registry import HuginnConfig
+from app.core.localization import config_localization_defaults, resolve_locale
 from app.features.agents.contracts import ScopedCommandsServiceContract
 from app.features.agents.entities import TurnPrompt, TurnRequest
-from app.features.channels.config import routing_policy
+from app.features.channels.config import CHANNELS, routing_policy
 from app.features.channels.registry import CommandRegistry
-from app.features.identities.contracts import IdentityResolutionServiceContract
+from app.features.identities.contracts import (
+    IdentityMenuRefreshServiceContract,
+    IdentityResolutionServiceContract,
+)
 from app.features.identities.entities import LinkedPrincipal
 from lib.concurrency import TaskSupervisor
 from lib.observability import Logger
@@ -30,28 +37,38 @@ _DRAIN_GRACE = timedelta(seconds=5)
 type MenuKey = tuple[str, str, str | None]
 
 
-class TelegramMenuService:
+class TelegramMenuService(IdentityMenuRefreshServiceContract):
     def __init__(
         self,
-        commands: ScopedCommandsServiceContract,
+        commands: ScopedCommandsServiceContract | None,
         builtins: CommandRegistry,
-        identities: IdentityResolutionServiceContract,
+        identities: IdentityResolutionServiceContract
+        | Callable[[], IdentityResolutionServiceContract],
         gateways: ChannelGatewayFactoryContract,
         *,
         logger: Logger,
+        config: HuginnConfig | None = None,
     ) -> None:
         self.commands = commands
+        self.config = config
         self.builtins = builtins
-        self.identities = identities
+        self._identities = identities
         self.gateways = gateways
         self.logger = logger.bind(component='telegram-menu')
         self.locks = dict[MenuKey, tuple[asyncio.Lock, int]]()
         self.fingerprints = OrderedDict[MenuKey, str]()
         self.tasks = TaskSupervisor(logger=self.logger, grace=_DRAIN_GRACE)
-        # Keys with a synchronization still waiting for its turn; that queued
-        # run resolves identity afresh, so another request adds nothing.
-        self.pending = set[MenuKey]()
+        self.pending = dict[
+            MenuKey,
+            tuple[TelegramChannelConfig, InboundMessage, ChannelMenuContract],
+        ]()
         self.backoff = 0.5
+
+    @property
+    def identities(self) -> IdentityResolutionServiceContract:
+        if isinstance(self._identities, IdentityResolutionServiceContract):
+            return self._identities
+        return self._identities()
 
     def schedule(
         self,
@@ -60,21 +77,47 @@ class TelegramMenuService:
     ) -> None:
         # A menu is a convenience: it never delays or fails the conversation.
         target = self._target(channel, message)
-        if target is None or target[1] in self.pending:
+        if target is None:
             return
         gateway, key = target
-        if not self.commands.enabled(routing_policy(channel)):
-            # Withdraw a personal menu this process published before commands
-            # were disabled; menus published before a restart are not tracked.
-            if self.fingerprints.pop(key, None) is not None:
-                self.pending.add(key)
-                self.tasks.spawn(self._withdraw(gateway, key))
+        queued = key in self.pending
+        self.pending[key] = (channel, message, gateway)
+        if not queued:
+            self.tasks.spawn(self._bounded(key))
+
+    @override
+    async def refresh_account(self, account: UUID) -> None:
+        if self.config is None or CHANNELS.key not in self.config.sections:
             return
-        self.pending.add(key)
-        self.tasks.spawn(self._bounded(channel, message, gateway, key))
+        configured = self.config.section(CHANNELS).root
+        for link in await self.identities.list_external(account):
+            channel = configured.get(link.realm)
+            if link.provider != 'telegram' or not isinstance(
+                channel,
+                TelegramChannelConfig,
+            ):
+                continue
+            if not link.external_user_id.isdecimal() or int(link.external_user_id) <= 0:
+                continue
+            language = link.profile.get('language_code')
+            self.schedule(
+                channel,
+                InboundMessage(
+                    channel=link.realm,
+                    chat=link.external_user_id,
+                    user=link.external_user_id,
+                    kind='telegram',
+                    event='menu-refresh',
+                    id='menu-refresh',
+                    text='',
+                    private=True,
+                    language_code=language if isinstance(language, str) else None,
+                ),
+            )
 
     async def dispose(self) -> None:
         await self.tasks.dispose()
+        self.pending.clear()
 
     async def drain(self) -> None:
         await self.tasks.drain()
@@ -93,28 +136,12 @@ class TelegramMenuService:
         bot = hashlib.sha256(channel.token.get_secret_value().encode()).hexdigest()
         return gateway, (bot, message.chat, member)
 
-    async def _withdraw(self, gateway: ChannelMenuContract, key: MenuKey) -> None:
+    async def _bounded(self, key: MenuKey) -> None:
         async with self._serial(key):
-            self.pending.discard(key)
-            try:
-                async with asyncio.timeout(_SYNC_TIMEOUT):
-                    await gateway.delete_commands(key[1], key[2])
-            except Exception:
-                self.logger.warning(
-                    'Could not withdraw the personal menu',
-                    exc_info=True,
-                )
-
-    async def _bounded(
-        self,
-        channel: TelegramChannelConfig,
-        message: InboundMessage,
-        gateway: ChannelMenuContract,
-        key: MenuKey,
-    ) -> None:
-        async with self._serial(key):
-            self.pending.discard(key)
-            # The limit starts once this run holds the menu, not while queued.
+            latest = self.pending.pop(key, None)
+            if latest is None:
+                return
+            channel, message, gateway = latest
             try:
                 async with asyncio.timeout(_SYNC_TIMEOUT):
                     await self._publish(channel, message, gateway, key)
@@ -194,9 +221,25 @@ class TelegramMenuService:
                     policy=routing_policy(channel),
                     prompts=(prompt,),
                 )
-                scoped = await self.commands.inventory(request)
+                scoped = (
+                    await self.commands.inventory(request)
+                    if self.commands is not None
+                    and self.commands.enabled(request.policy)
+                    else ()
+                )
+                defaults = (
+                    config_localization_defaults(self.config)
+                    if self.config
+                    else ('en', 'UTC')
+                )
+                locale = resolve_locale(
+                    linked.locale if linked else None,
+                    message.language_code,
+                    defaults[0],
+                )
                 listing = [
-                    (item.name, item.description) for item in self.builtins.listing()
+                    (item.name, item.describe(locale))
+                    for item in self.builtins.listing()
                 ] + [(item.name, item.description) for item in scoped]
                 publishable = []
                 for name, description in listing:
@@ -214,7 +257,7 @@ class TelegramMenuService:
                 menu = tuple(publishable[:100])
                 fingerprint = hashlib.sha256(
                     json.dumps(
-                        (prompt.account, prompt.memory_scope, menu),
+                        (prompt.account, prompt.memory_scope, locale, menu),
                     ).encode(),
                 ).hexdigest()
                 if self.fingerprints.get(key) == fingerprint:
