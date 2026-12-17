@@ -53,7 +53,7 @@ def test_export_evaluate_review_and_report(tmp_path: Path) -> None:
             'agents': AgentConfigList.model_validate(
                 {'a': {'description': 'A'}, 'b': {'description': 'B'}},
             ),
-            'defaults': DefaultsConfig(model='chat'),
+            'defaults': DefaultsConfig(model='llm/chat'),
             'providers': ProviderConfigList.model_validate(
                 {
                     'llm': {
@@ -89,7 +89,12 @@ def test_export_evaluate_review_and_report(tmp_path: Path) -> None:
         ),
     )
     container.bind(TranscriptServiceContract, instance=DatasetStore())
-    router = Router({}, FakeLLM(), DefaultsConfig(model='chat'), logger=make_logger())
+    router = Router(
+        {},
+        FakeLLM(),
+        DefaultsConfig(model='llm/chat'),
+        logger=make_logger(),
+    )
     router.decide = AsyncMock(return_value=RoutingDecision('a'))
     container.bind(Router, instance=router)
     commands = container.resolve(CommandContract)
@@ -124,7 +129,7 @@ def test_export_evaluate_review_and_report(tmp_path: Path) -> None:
             '--router',
             'channels.test',
             '--decision-model',
-            'jev',
+            'jev/jev',
             '--out',
             str(results),
         ],

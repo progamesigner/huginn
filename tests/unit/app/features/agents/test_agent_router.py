@@ -81,7 +81,9 @@ def _agents() -> dict[str, AgentConfig]:
 
 
 def _defaults(model: str | None = None, provider: str | None = None) -> DefaultsConfig:
-    return DefaultsConfig(model=model, provider=provider)
+    return DefaultsConfig(
+        model=None if model is None else f'{provider or "openai"}/{model}',
+    )
 
 
 def _selection(

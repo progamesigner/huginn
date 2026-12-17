@@ -15,6 +15,7 @@ from pydantic import HttpUrl, JsonValue, ValidationError
 
 from app.core.config.exceptions import ConfigError
 from app.core.config.loader import load_config
+from app.core.config.providers import PROVIDERS
 from app.core.config.registry import SectionRegistry
 from app.features.agents.config import AGENTS, AgentConfig
 from app.features.agents.contracts import HookRegistry, ToolSourceRegistry
@@ -130,7 +131,7 @@ def agent(*hooks: str) -> AgentConfig:
     return AgentConfig(
         description='scout',
         instructions='be helpful',
-        model='scout-model',
+        use=('openai/scout-model',),
         hooks=hooks,
     )
 
@@ -405,7 +406,7 @@ def test_shell_environment_allowlist_loads_from_yaml(tmp_path: Path) -> None:
         '  custom: {kind: shell, command: [uptime], inherit_env: [TZ]}\n',
     )
     hooks = (
-        load_config(path, SectionRegistry((AGENTS, HOOKS, MCP_SERVERS)))
+        load_config(path, SectionRegistry((AGENTS, HOOKS, MCP_SERVERS, PROVIDERS)))
         .section(HOOKS)
         .root
     )
@@ -480,15 +481,16 @@ def test_mcp_invalid_payloads_fail(raw: str) -> None:
 def test_config_validates_references_and_disjoint_arguments(tmp_path: Path) -> None:
     path = tmp_path / 'config.yaml'
     path.write_text(
-        'agents: {scout: {description: x, instructions: y, hooks: [missing]}}',
+        'providers: {test: {adapter: openai, api_key: test}}\n'
+        'agents: {scout: {description: x, instructions: y, use: [test/test], hooks: [missing]}}',
     )
     with pytest.raises(ConfigError, match=r'agents\.scout\.hooks'):
-        load_config(path, SectionRegistry((AGENTS, HOOKS, MCP_SERVERS)))
+        load_config(path, SectionRegistry((AGENTS, HOOKS, MCP_SERVERS, PROVIDERS)))
     path.write_text(
         'agents: {}\nhooks: {context: {kind: mcp, server: absent, tool: load}}',
     )
     with pytest.raises(ConfigError, match=r'hooks\.context\.server'):
-        load_config(path, SectionRegistry((AGENTS, HOOKS, MCP_SERVERS)))
+        load_config(path, SectionRegistry((AGENTS, HOOKS, MCP_SERVERS, PROVIDERS)))
     with pytest.raises(ValidationError, match='overlap'):
         MCPHookConfig(
             server='memory',
@@ -545,7 +547,7 @@ def test_root_wiring_reuses_hook_source_across_collections(tmp_path: Path) -> No
 
     path = tmp_path / 'config.yaml'
     path.write_text(
-        'agents: {scout: {description: x, instructions: y, model: test, hooks: [notice]}}\nhooks: {notice: {kind: shell, command: [uptime]}}',
+        'providers: {test: {adapter: openai, api_key: test, models: [test]}}\nagents: {scout: {description: x, instructions: y, use: [test/test], hooks: [notice]}}\nhooks: {notice: {kind: shell, command: [uptime]}}',
     )
     app = app_with(make_settings(config_file=path)).build(
         AgentContributions(),

@@ -9,11 +9,18 @@ from pydantic import Field, JsonValue
 from app.contracts.auth import RouterEngine
 from app.contracts.channels import AttachmentKind, TurnEnding
 from app.contracts.runs import RunOrigin
-from app.core.config.types import parse_service_binding
+from app.core.config.types import ScalarValue, parse_service_binding
+from app.core.history import ExternalSource
 from app.core.schema import AppEntity, AppValue
 from lib.llm import Message, ModelCapabilities
 
-from .config import AgentConfig, BindingSource, DefaultsConfig, RouterConfig
+from .config import (
+    AgentConfig,
+    BindingSource,
+    DefaultsConfig,
+    RouterConfig,
+    parse_model_ref,
+)
 
 _DEFAULT_MAX_ITERATIONS = 10
 _DEFAULT_TURN_TIMEOUT = 300.0
@@ -44,22 +51,27 @@ class SelectionPolicy(AppValue):
         return 6 if self.engine == 'decision' else 0
 
 
-def selection_policy(router: RouterConfig) -> SelectionPolicy:
+def selection_policy(
+    router: RouterConfig,
+    agents: tuple[str, ...],
+) -> SelectionPolicy:
+    ref = None if router.model is None else parse_model_ref(router.model)
+    shadow = None if router.shadow is None else parse_model_ref(router.shadow.model)
     return SelectionPolicy(
         fallback=router.fallback,
         engine=router.engine,
         history_turns=router.history_turns,
-        model=router.model,
-        provider=router.provider,
-        allowed=frozenset(router.allowed),
+        model=None if ref is None else ref.model,
+        provider=None if ref is None else ref.provider,
+        allowed=frozenset(agents),
         min_confidence=router.min_confidence,
         min_margin=router.min_margin,
         shadow=(
             None
-            if router.shadow is None
+            if shadow is None
             else ShadowPolicy(
-                model=router.shadow.model,
-                provider=router.shadow.provider,
+                model=shadow.model,
+                provider=shadow.provider,
             )
         ),
     )
@@ -89,6 +101,10 @@ class PromptAttachment(AppValue):
 
 
 class TurnPrompt(AppValue):
+    event_id: UUID | None = None
+    reply_to: str | None = None
+    source: ExternalSource | None = None
+    interaction_id: UUID | None = None
     origin: Annotated[Literal['user', 'template', 'delegated'], Field()] = 'user'
     original_text: Annotated[str | None, Field()] = None
     message_id: Annotated[str | None, Field()] = None
@@ -98,8 +114,13 @@ class TurnPrompt(AppValue):
     account: Annotated[str | None, Field()] = None
     handle: Annotated[str | None, Field()] = None
     display_name: Annotated[str | None, Field()] = None
+    language_code: str | None = None
     memory_scope: Annotated[str | None, Field()] = None
     bindings: Annotated[tuple[tuple[str, str, str], ...], Field()] = ()
+
+    @property
+    def visible(self) -> bool:
+        return bool(self.text or self.attachments or self.source is not None)
 
 
 class RoutingTurn(AppValue):
@@ -116,6 +137,12 @@ class RoutingContext(AppValue):
 
 
 class TurnRequest(AppValue):
+    input_events: tuple[UUID, ...] = ()
+    parent_run_id: UUID | None = None
+    execution: TranscriptExecution | None = None
+    conversation_id: UUID | None = None
+    agent_run_id: UUID | None = None
+    trigger_schedule_id: UUID | None = None
     run_depth: Annotated[int, Field(ge=0, le=5)] = 0
     channel: Annotated[str, Field()]
     chat: Annotated[str, Field()]
@@ -126,6 +153,7 @@ class TurnRequest(AppValue):
 
 
 class TurnScope(AppValue):
+    vars: Annotated[dict[str, ScalarValue], Field()] = Field(default_factory=dict)
     run_id: Annotated[UUID | None, Field()] = None
     worker: Annotated[bool, Field()] = False
     worker_attempt: Annotated[int | None, Field()] = None
@@ -138,6 +166,7 @@ class TurnScope(AppValue):
     account: Annotated[str | None, Field()] = None
     handle: Annotated[str | None, Field()] = None
     display_name: Annotated[str | None, Field()] = None
+    language_code: str | None = None
     memory_scope: Annotated[str | None, Field()] = None
     bindings: Annotated[tuple[tuple[str, str, str], ...], Field()] = ()
     document_blobs: Annotated[frozenset[str], Field()] = frozenset()
@@ -155,6 +184,7 @@ class TurnScope(AppValue):
             account=self.account,
             handle=self.handle,
             display_name=self.display_name,
+            language_code=self.language_code,
             memory_scope=self.memory_scope,
             bindings=self.bindings,
         )
@@ -204,6 +234,12 @@ def resolve_bindings(
 ) -> dict[str, JsonValue] | None:
     resolved = dict(inject)
     for key, source in bind.items():
+        if source.startswith('vars.'):
+            name = source.removeprefix('vars.')
+            if name not in scope.vars:
+                return None
+            resolved[key] = scope.vars[name]
+            continue
         value = _lookup_binding(key, source, scope)
         if not value or not _SAFE_BOUND_VALUE.fullmatch(value):
             return None
@@ -249,6 +285,10 @@ class TurnInput(AppValue):
     channel: Annotated[str, Field()]
     capabilities: Annotated[ModelCapabilities, Field()]
     prior_turns: Annotated[tuple[Message, ...], Field()] = ()
+    input_headers: tuple[str, ...] = ()
+    input_order: tuple[int | Message, ...] = ()
+    time_zone: str | None = None
+    previous_at: datetime | None = None
     dynamic_instructions: Annotated[tuple[str, ...], Field()] = ()
     max_completion_tokens: Annotated[int | None, Field()] = None
     budget: Annotated[TurnBudget, Field()] = Field(default_factory=TurnBudget)
@@ -279,3 +319,31 @@ class RoutingTarget(AppValue):
 
 class RoutingTargets(AppValue):
     entries: Annotated[Mapping[str, RoutingTarget], Field()]
+
+
+class TranscriptExecution(AppValue):
+    summary_seq: int | None = None
+    answering: dict[str, JsonValue] = Field(default_factory=dict)
+    input_headers: tuple[str, ...] = ()
+    input_order: tuple[int | Message, ...] = ()
+    time_zone: str | None = None
+    previous_at: datetime | None = None
+    last_input_seq: int = 0
+    trigger_schedule_id: UUID | None = None
+    interaction_id: UUID | None = None
+    conversation_id: UUID
+    first_seq: int
+    run_id: UUID | None = None
+    history: tuple[Message, ...] = ()
+    document_blobs: frozenset[str] = frozenset()
+
+
+class TranscriptOutput(AppValue):
+    text: UUID | None = None
+    artifacts: tuple[UUID, ...] = ()
+
+
+class TurnPlan(AppValue):
+    request: TurnRequest
+    origin: RunOrigin
+    timeout_s: int

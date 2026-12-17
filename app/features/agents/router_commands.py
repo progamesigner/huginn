@@ -10,7 +10,7 @@ from typer import Context, prompt
 from app.core.config.registry import HuginnConfig
 from lib.command import Exit, Option, Typer, echo, resolve
 
-from .config import AGENTS, NO_AGENT, validate_router_selection
+from .config import AGENTS, NO_AGENT, parse_model_ref, validate_router_selection
 from .contracts import TranscriptServiceContract
 from .entities import RoutingTarget, RoutingTargets, SelectionPolicy
 from .eval_dataset import json_text, make_sample, read_samples, write_private
@@ -127,9 +127,7 @@ def run_eval(
         Option('--engine'),
     ] = 'both',
     decision_model: Annotated[str | None, Option('--decision-model')] = None,
-    decision_provider: Annotated[str | None, Option('--decision-provider')] = None,
     llm_model: Annotated[str | None, Option('--llm-model')] = None,
-    llm_provider: Annotated[str | None, Option('--llm-provider')] = None,
     prices: Annotated[
         Path | None,
         Option(
@@ -162,19 +160,30 @@ def run_eval(
         raise ValueError(
             'dataset router, fallback or candidates differ from current authorized configuration; export again',
         )
+    llm_ref = None if llm_model is None else parse_model_ref(llm_model, '--llm-model')
+    decision_ref = (
+        None
+        if decision_model is None
+        else parse_model_ref(decision_model, '--decision-model')
+    )
     llm = SelectionPolicy(
         fallback=selection.fallback,
-        model=llm_model or (selection.model if selection.engine == 'llm' else None),
-        provider=llm_provider
-        or (selection.provider if selection.engine == 'llm' else None),
+        model=llm_ref.model
+        if llm_ref is not None
+        else (selection.model if selection.engine == 'llm' else None),
+        provider=llm_ref.provider
+        if llm_ref is not None
+        else (selection.provider if selection.engine == 'llm' else None),
     )
     decision = SelectionPolicy(
         fallback=selection.fallback,
         engine='decision',
-        model=decision_model
-        or (selection.model if selection.engine == 'decision' else None),
-        provider=decision_provider
-        or (selection.provider if selection.engine == 'decision' else None),
+        model=decision_ref.model
+        if decision_ref is not None
+        else (selection.model if selection.engine == 'decision' else None),
+        provider=decision_ref.provider
+        if decision_ref is not None
+        else (selection.provider if selection.engine == 'decision' else None),
     )
     choices = dict[Variant, SelectionPolicy](
         {
@@ -189,8 +198,7 @@ def run_eval(
             config,
             router,
             engine=choice.engine,
-            provider=choice.provider,
-            model=choice.model,
+            model=None if choice.model is None else f'{choice.provider}/{choice.model}',
             allowed=tuple(selection.allowed),
             thresholds=False,
             shadow=None,

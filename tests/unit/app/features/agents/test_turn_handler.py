@@ -1,15 +1,19 @@
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import override
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import ReplyArtifact
+from app.contracts.notices import Notice
 from app.contracts.runs import (
     DelegatedTurn,
     DelegatedTurnError,
+    ExecutorSelection,
+    ExecutorTarget,
     LocalOutcome,
     LocalRunsContract,
     RunFile,
@@ -20,10 +24,7 @@ from app.contracts.runs import (
 )
 from app.features.agents.config import (
     AgentConfig,
-    ApiRuntimeConfig,
-    DefaultRuntimeConfig,
     DefaultsConfig,
-    RunnerRuntimeConfig,
 )
 from app.features.agents.contracts import (
     NamedTool,
@@ -40,6 +41,8 @@ from app.features.agents.entities import (
     RoutingPolicy,
     RoutingTurn,
     SelectionPolicy,
+    TranscriptExecution,
+    TranscriptOutput,
     TurnBudget,
     TurnPrompt,
     TurnRequest,
@@ -54,6 +57,7 @@ from app.features.agents.router import Router
 from app.features.agents.services import TurnHandler, _turn_scope
 from lib.llm import (
     CompletionChunk,
+    CompletionRequest,
     FinishChunk,
     LLMClient,
     LLMContract,
@@ -63,6 +67,8 @@ from lib.llm import (
     TextChunk,
     TextSegment,
     ToolCallChunk,
+    ToolCallSegment,
+    ToolResultSegment,
 )
 from lib.temporal import ClockContract, ClockManager
 from tests.helpers.clock import FakeClock
@@ -79,7 +85,7 @@ from .test_agent_runner import (
     drawing,
 )
 
-DEFAULTS = DefaultsConfig(model='default-model')
+DEFAULTS = DefaultsConfig(model='openai/default-model')
 
 
 class FakeModels(LLMContract):
@@ -111,8 +117,8 @@ class FakeTranscript:
 
 class FakeStore(TranscriptServiceContract):
     artifacts: list[ReplyArtifact]
-    maintain_error: Exception | None
-    maintained: list[tuple[str, str, str, ModelRef]]
+    prepare_error: Exception | None
+    prepared: list[tuple[str, str, str, ModelRef]]
     opened: list[tuple[str, str]]
     record_error: Exception | None
     transcript: FakeTranscript
@@ -121,15 +127,72 @@ class FakeStore(TranscriptServiceContract):
         self,
         transcript: FakeTranscript | None = None,
         *,
-        maintain_error: Exception | None = None,
+        prepare_error: Exception | None = None,
         record_error: Exception | None = None,
     ) -> None:
         self.artifacts = []
-        self.maintain_error = maintain_error
-        self.maintained = []
+        self.notices = list[tuple[TurnRequest, Notice]]()
+        self.outputs = list[TranscriptExecution]()
+        self.targets = dict[UUID, tuple[str, str]]()
+        self.prepare_error = prepare_error
+        self.prepared = []
         self.opened = []
         self.record_error = record_error
         self.transcript = transcript or FakeTranscript()
+
+    @override
+    async def notice(self, request: TurnRequest, notice: Notice) -> None:
+        self.notices.append((request, notice))
+
+    @override
+    async def start(
+        self,
+        request: TurnRequest,
+        agent: str,
+        *,
+        origin: RunOrigin,
+        timeout_s: int,
+        runs: LocalRunsContract | None = None,
+        session: AsyncSession | None = None,
+        route: Callable[[RoutingContext], Awaitable[tuple[RunOrigin, int]]]
+        | None = None,
+    ) -> TranscriptExecution:
+        if route is not None:
+            turns, summary = (), None
+            selection = request.policy.selection
+            if (
+                request.policy.agent is None
+                and selection is not None
+                and selection.history_limit
+            ):
+                turns, summary = await self.recent_turns(
+                    request.channel,
+                    request.chat,
+                    selection.history_limit,
+                )
+            origin, timeout_s = await route(
+                RoutingContext(current=request.prompts, turns=turns, summary=summary),
+            )
+        if not hasattr(self, 'inputs'):
+            self.inputs = dict[UUID, tuple[TurnPrompt, ...]]()
+        identifier = UUID(int=len(self.inputs) + 1)
+        self.inputs[identifier] = request.prompts
+        self.targets[identifier] = (request.channel, request.chat)
+        run_id = None
+        if runs is not None:
+            run_id = await runs.start(
+                origin,
+                '\n\n'.join(prompt.text for prompt in request.prompts),
+                source='chat',
+                timeout_s=timeout_s,
+            )
+        history = await self.history(request.channel, request.chat)
+        return TranscriptExecution(
+            conversation_id=identifier,
+            first_seq=1,
+            run_id=run_id,
+            history=history,
+        )
 
     @override
     async def history(
@@ -145,15 +208,17 @@ class FakeStore(TranscriptServiceContract):
         return frozenset()
 
     @override
-    async def record(
+    async def output(
         self,
-        channel: str,
-        chat: str,
+        execution: TranscriptExecution,
         agent: str,
-        prompts: Sequence[TurnPrompt],
         answer: str,
         artifacts: Sequence[ReplyArtifact] = (),
-    ) -> None:
+        *,
+        complete: bool = True,
+    ) -> TranscriptOutput:
+        self.outputs.append(execution)
+        prompts = self.inputs[execution.conversation_id]
         if self.record_error is not None:
             raise self.record_error
 
@@ -162,31 +227,46 @@ class FakeStore(TranscriptServiceContract):
             (tuple(prompt.text for prompt in prompts), answer),
         )
 
+        return TranscriptOutput()
+
     @override
-    async def maintain(
+    async def tool_events(
         self,
-        channel: str,
-        chat: str,
+        execution: TranscriptExecution,
+        agent: str,
+        calls: tuple[ToolCallSegment, ...],
+        results: tuple[ToolResultSegment, ...] | None,
+        artifacts: Sequence[Sequence[ReplyArtifact]],
+    ) -> None:
+        pass
+
+    @override
+    async def prepare(
+        self,
+        execution: TranscriptExecution,
         agent: str,
         ref: ModelRef,
-    ) -> None:
-        self.maintained.append((channel, chat, agent, ref))
-        if self.maintain_error is not None:
-            raise self.maintain_error
+    ) -> TranscriptExecution:
+        channel, chat = self.targets[execution.conversation_id]
+        self.prepared.append((channel, chat, agent, ref))
+        if self.prepare_error is not None:
+            raise self.prepare_error
+        return execution
 
 
 class SharedFakeStore(FakeStore):
     @override
-    async def record(
+    async def output(
         self,
-        channel: str,
-        chat: str,
+        execution: TranscriptExecution,
         agent: str,
-        prompts: Sequence[TurnPrompt],
         answer: str,
         artifacts: Sequence[ReplyArtifact] = (),
-    ) -> None:
-        await super().record(channel, chat, agent, prompts, answer, artifacts)
+        *,
+        complete: bool = True,
+    ) -> TranscriptOutput:
+        prompts = self.inputs[execution.conversation_id]
+        await super().output(execution, agent, answer, artifacts)
         replay = tuple(
             Message(role='user', segments=(TextSegment(text=prompt.text),))
             for prompt in prompts
@@ -198,6 +278,7 @@ class SharedFakeStore(FakeStore):
                 Message(role='assistant', segments=(TextSegment(text=answer),)),
             )
         self.transcript.prior = (*self.transcript.prior, *replay)
+        return TranscriptOutput()
 
 
 def agents() -> dict[str, AgentConfig]:
@@ -205,7 +286,7 @@ def agents() -> dict[str, AgentConfig]:
         'scout': AgentConfig(
             description='scouts',
             instructions='be helpful',
-            model='scout-model',
+            use=('openai/scout-model',),
         ),
     }
 
@@ -625,25 +706,44 @@ async def test_every_prompt_of_a_coalesced_round_reaches_the_model() -> None:
         if message.role == 'user'
         # NOTE: segments[0] is the current-time stamp every user message carries
         for segment in message.segments[1:]
-        if isinstance(segment, TextSegment)
+        if isinstance(segment, TextSegment) and not segment.text.startswith('\nnow ')
     ]
     assert texts == ['first', 'second']
 
 
-async def test_compaction_runs_after_the_turn_committed() -> None:
+async def test_compaction_is_prepared_before_the_model_call() -> None:
     store = FakeStore()
 
-    await make_handler(answering(), store).handle(request('hello'), RecordingReply())
+    class CheckPreparation(FakeLLM):
+        @override
+        async def stream(
+            self,
+            request: CompletionRequest,
+        ) -> AsyncIterator[CompletionChunk]:
+            assert len(store.prepared) == 1
+            yield TextChunk(text='done')
 
-    assert store.maintained == [
-        ('support_bot', '4242', 'scout', ModelRef(model='scout-model')),
+    await make_handler(CheckPreparation([]), store).handle(
+        request('hello'),
+        RecordingReply(),
+    )
+
+    assert store.prepared == [
+        (
+            'support_bot',
+            '4242',
+            'scout',
+            ModelRef(model='scout-model', provider='openai'),
+        ),
     ]
 
 
 async def test_a_turn_asks_the_provider_the_agent_pinned() -> None:
     llm = answering()
     models = FakeModels(llm)
-    pinned = agents()['scout'].model_copy(update={'provider': 'bifrost'})
+    pinned = agents()['scout'].model_copy(
+        update={'use': ('bifrost/scout-model',)},
+    )
     handler = TurnHandler(
         llm=models,
         router=Router(
@@ -664,12 +764,10 @@ async def test_a_turn_asks_the_provider_the_agent_pinned() -> None:
 
 
 async def test_an_agent_without_a_model_inherits_the_default_provider() -> None:
-    # NOTE: the paired-inheritance rule -- defaults.provider rides along only when
-    # defaults.model is what got used
     llm = answering()
     models = FakeModels(llm)
     bare = AgentConfig(description='scouts', instructions='be helpful')
-    defaults = DefaultsConfig(model='default-model', provider='openai')
+    defaults = DefaultsConfig(model='openai/default-model')
     handler = TurnHandler(
         llm=models,
         router=Router({'scout': bare}, FakeModels(llm), defaults, logger=make_logger()),
@@ -685,12 +783,10 @@ async def test_an_agent_without_a_model_inherits_the_default_provider() -> None:
     assert models.refs == [ModelRef(model='default-model', provider='openai')]
 
 
-async def test_an_agent_naming_only_a_model_does_not_inherit_the_default_provider() -> (
-    None
-):
+async def test_an_agent_model_includes_its_own_provider() -> None:
     llm = answering()
     models = FakeModels(llm)
-    defaults = DefaultsConfig(model='default-model', provider='openai')
+    defaults = DefaultsConfig(model='openai/default-model')
     handler = TurnHandler(
         llm=models,
         router=Router(agents(), FakeModels(llm), defaults, logger=make_logger()),
@@ -703,7 +799,7 @@ async def test_an_agent_naming_only_a_model_does_not_inherit_the_default_provide
 
     await handler.handle(request('hello'), RecordingReply())
 
-    assert models.refs == [ModelRef(model='scout-model')]
+    assert models.refs == [ModelRef(model='scout-model', provider='openai')]
 
 
 # NOTE: the live failure -- tool assembly or the stream raised, nothing was recorded, and
@@ -828,7 +924,7 @@ async def test_a_completed_turn_names_no_ending_at_all() -> None:
 
 
 async def test_a_failed_compaction_does_not_fail_a_delivered_answer() -> None:
-    store = FakeStore(maintain_error=RuntimeError('summariser died'))
+    store = FakeStore(prepare_error=RuntimeError('summariser died'))
     reply = RecordingReply()
 
     await make_handler(answering(), store).handle(request('hello'), reply)
@@ -949,7 +1045,7 @@ async def test_a_round_with_nothing_to_answer_is_not_a_turn() -> None:
     await make_handler(answering(), store).handle(request(), RecordingReply())
 
     assert store.opened == []
-    assert store.maintained == []
+    assert store.prepared == []
 
 
 async def test_every_user_message_of_the_round_carries_the_same_header() -> None:
@@ -969,8 +1065,8 @@ async def test_every_user_message_of_the_round_carries_the_same_header() -> None
         if isinstance(segment, TextSegment)
     ]
     assert headers == [
-        '[2026-03-04T12:30:00+00:00] (support_bot) user:1:\n\n',
-        '[2026-03-04T12:30:00+00:00] (support_bot) user:1:\n\n',
+        '[2026-03-04T12:30:00Z] user:1:\n',
+        '[2026-03-04T12:30:00Z] user:1:\n',
     ]
 
 
@@ -1062,10 +1158,13 @@ class FakeDelegate(TurnDelegateContract):
     async def run(
         self,
         origin: RunOrigin,
-        executors: Sequence[str],
+        executors: Sequence[ExecutorTarget],
         prompt: str,
         *,
         instructions: str | None,
+        history: str = '',
+        first_seq: int | None = None,
+        summary_seq: int | None = None,
         resume: bool,
         timeout_s: int,
         claim_timeout_s: int,
@@ -1080,6 +1179,9 @@ class FakeDelegate(TurnDelegateContract):
                 'claim_timeout_s': claim_timeout_s,
                 'prompt': prompt,
                 'instructions': instructions,
+                'history': history,
+                'first_seq': first_seq,
+                'summary_seq': summary_seq,
                 'resume': resume,
                 'timeout_s': timeout_s,
                 'files': tuple(files),
@@ -1097,9 +1199,12 @@ def delegated_handler(
     llm: FakeLLM | None = None,
     **overrides: object,
 ) -> TurnHandler:
-    runtime = RunnerRuntimeConfig(kind='runner', executors=('dev-codex', 'dev-claude'))
+    use = (
+        ExecutorSelection(executor='workstation/codex/main'),
+        ExecutorSelection(executor='workstation/claude/main'),
+    )
     agent = agents()['scout'].model_copy(
-        update={'runtime': runtime, 'turn_timeout': 60, **overrides},
+        update={'use': use, 'turn_timeout': 60, **overrides},
     )
     return TurnHandler(
         llm=FakeModels(llm),
@@ -1127,14 +1232,21 @@ async def test_a_runner_runtime_agent_answers_through_its_executor() -> None:
     assert delegate.calls == [
         {
             'origin': RunOrigin(
+                conversation_id=UUID(int=1),
                 agent='scout',
                 actor='user:1',
                 channel='support_bot',
                 chat='4242',
             ),
-            'executors': ('dev-codex', 'dev-claude'),
+            'executors': (
+                ExecutorSelection(executor='workstation/codex/main'),
+                ExecutorSelection(executor='workstation/claude/main'),
+            ),
             'claim_timeout_s': 45,
-            'prompt': 'fix it\n\nnow',
+            'prompt': delegate.calls[0]['prompt'],
+            'history': '',
+            'first_seq': 1,
+            'summary_seq': None,
             'instructions': 'be helpful',
             'resume': False,
             'timeout_s': 60,
@@ -1142,11 +1254,13 @@ async def test_a_runner_runtime_agent_answers_through_its_executor() -> None:
             'steers': (),
         },
     ]
+    assert 'user:1:\nfix it' in str(delegate.calls[0]['prompt'])
+    assert 'previous none' in str(delegate.calls[0]['prompt'])
     assert reply.routed == ['scout']
     assert reply.fragments == ['done remotely']
     assert reply.finished
     assert store.transcript.recorded == [(('fix it', 'now'), 'done remotely')]
-    assert store.maintained == []
+    assert store.prepared == []
 
 
 async def test_a_runner_runtime_agent_hands_the_chats_files_to_the_run() -> None:
@@ -1172,7 +1286,7 @@ async def test_a_runner_runtime_agent_hands_the_chats_files_to_the_run() -> None
     assert delegate.calls[0]['files'] == (
         RunFile(mime='image/png', data=b'png', name='shot.png'),
     )
-    assert delegate.calls[0]['prompt'] == 'look\n[image]'
+    assert 'user:1:\nlook\n[image]\nnow ' in str(delegate.calls[0]['prompt'])
 
 
 async def test_a_runner_runtime_agent_resumes_once_the_chat_has_history() -> None:
@@ -1204,24 +1318,29 @@ async def test_a_failed_runner_runtime_turn_tells_the_person_why() -> None:
 
     await delegated_handler(store, delegate).handle(request('try'), reply)
 
-    assert reply.fragments == [
-        'The remote agent failed: the runner reported: out of quota',
-    ]
+    assert reply.fragments == []
+    assert [item.code for item in reply.notices] == ['remote_agent_failed']
+    assert [item.code for _, item in store.notices] == ['remote_agent_failed']
     assert reply.finished
     assert store.transcript.recorded == [
-        (('try',), 'The remote agent failed: the runner reported: out of quota'),
+        (('try',), ''),
     ]
 
 
-async def test_a_turn_a_later_executor_answered_names_it() -> None:
+async def test_a_turn_records_the_answering_executor_as_metadata() -> None:
     store = FakeStore()
     reply = RecordingReply()
-    delegate = FakeDelegate(DelegatedTurn(text='done', executor='dev-claude'))
+    delegate = FakeDelegate(
+        DelegatedTurn(text='done', executor='workstation/claude/main'),
+    )
 
     await delegated_handler(store, delegate).handle(request('fix'), reply)
 
-    assert reply.fragments == ['done\n\n(answered on dev-claude)']
-    assert store.transcript.recorded == [(('fix',), 'done\n\n(answered on dev-claude)')]
+    assert reply.fragments == ['done']
+    assert store.outputs[-1].answering['executor'] == 'workstation/claude/main'
+    assert store.transcript.recorded == [
+        (('fix',), 'done'),
+    ]
 
 
 async def test_without_a_fallback_the_person_hears_when_runners_return() -> None:
@@ -1234,14 +1353,12 @@ async def test_without_a_fallback_the_person_hears_when_runners_return() -> None
 
     await delegated_handler(store, delegate).handle(request('fix'), reply)
 
-    assert reply.fragments == [
-        (
-            'No runner can take this now: every executor is rate limited.'
-            ' The first executor is back at 2026-12-10T09:30:00+00:00.'
-        ),
+    assert reply.fragments == []
+    assert reply.notices == [
+        Notice(code='runner_unavailable_until', params={'retry_at': back.isoformat()}),
     ]
     assert reply.finished
-    assert store.maintained == []
+    assert store.prepared == []
 
 
 async def test_an_api_fallback_answers_when_no_runner_can() -> None:
@@ -1249,53 +1366,24 @@ async def test_an_api_fallback_answers_when_no_runner_can() -> None:
     reply = RecordingReply()
     delegate = FakeDelegate(RunnerUnavailableError('no runner claimed the turn'))
     llm = answering('from the API')
-    fallback = ApiRuntimeConfig(kind='api', model='fallback-model')
+    use = (
+        ExecutorSelection(executor='workstation/codex/main'),
+        'openai/fallback-model',
+    )
 
-    await delegated_handler(store, delegate, llm, fallback=fallback).handle(
+    await delegated_handler(store, delegate, llm, use=use).handle(
         request('read this'),
         reply,
     )
 
-    note = (
-        'Runners are unavailable (no runner claimed the turn); answering with the API.'
-    )
-    assert reply.fragments == [f'{note}\n\n', 'from the API']
+    assert reply.fragments == ['from the API']
+    assert reply.notices == [Notice(code='runner_handover')]
+    assert len(store.notices) == 1
     assert reply.finished
 
 
-async def test_a_runner_fallback_is_no_fallback_for_an_unavailable_runner() -> None:
-    reply = RecordingReply()
-    delegate = FakeDelegate(RunnerUnavailableError('no runner claimed the turn'))
-    fallback = RunnerRuntimeConfig(kind='runner', executors=('other',))
-
-    await delegated_handler(FakeStore(), delegate, fallback=fallback).handle(
-        request('x'),
-        reply,
-    )
-
-    assert reply.fragments == [
-        'No runner can take this now: no runner claimed the turn.',
-    ]
-
-
-def test_an_agent_runs_the_default_runtime_unless_told_otherwise() -> None:
-    assert agents()['scout'].runtime == DefaultRuntimeConfig()
-    explicit = AgentConfig.model_validate(
-        {'description': 'd', 'instructions': 'i', 'runtime': {'kind': 'default'}},
-    )
-    assert explicit.runtime == DefaultRuntimeConfig()
-
-
-async def test_an_explicit_default_runtime_answers_with_the_model() -> None:
-    store = FakeStore()
-    reply = RecordingReply()
-
-    await configured_handler(answering(), store, runtime=DefaultRuntimeConfig()).handle(
-        request('hello'),
-        reply,
-    )
-
-    assert reply.fragments == ['answer']
+def test_an_agent_omits_use_until_defaults_are_resolved() -> None:
+    assert AgentConfig(description='d', instructions='i').use is None
 
 
 async def test_a_runner_runtime_agent_reads_attachments_as_their_text() -> None:
@@ -1332,7 +1420,9 @@ async def test_a_runner_runtime_agent_reads_attachments_as_their_text() -> None:
 
     await delegated_handler(FakeStore(), delegate).handle(turn, RecordingReply())
 
-    assert delegate.calls[0]['prompt'] == '[image 800x600]\n\nand this\nfix the build'
+    prompt = str(delegate.calls[0]['prompt'])
+    assert 'user:1:\n[image 800x600]' in prompt
+    assert 'user:1:\nand this\nfix the build\nnow ' in prompt
 
 
 class FakeLocalRuns(LocalRunsContract):
@@ -1351,6 +1441,7 @@ class FakeLocalRuns(LocalRunsContract):
         *,
         source: str,
         timeout_s: int,
+        session: AsyncSession | None = None,
     ) -> UUID:
         self.started.append((origin, prompt, source))
         return self.run
@@ -1432,8 +1523,11 @@ async def test_cancelling_a_native_turns_run_stops_the_turn() -> None:
 async def test_a_native_turn_that_fails_fails_its_run() -> None:
     runs = FakeLocalRuns()
 
-    with pytest.raises(UnservableModelError):
-        await tracked_handler(None, runs).handle(request('hello'), RecordingReply())
+    with pytest.raises(MalformedToolCallError):
+        await tracked_handler(
+            FakeLLM([[ToolCallChunk(index=0, arguments='{}')]]),
+            runs,
+        ).handle(request('hello'), RecordingReply())
 
     assert runs.ended[0][0] == 'failed'
 
@@ -1474,3 +1568,138 @@ async def test_a_guided_runner_turn_hands_its_steers_on_and_shows_its_files() ->
         RunSteer(text='use pg 18', account=UUID(int=9)),
     )
     assert reply.artifacts == [drawn]
+
+
+@pytest.mark.parametrize('failed', [False, True])
+async def test_output_events_bind_without_a_second_channel_write(failed: bool) -> None:
+    from uuid import uuid4
+
+    from app.contracts.channels import InboundMessage
+    from app.features.channels.telegram.gateways import BufferedReply
+
+    event_id = uuid4()
+    store = FakeStore()
+    store.output = AsyncMock(return_value=TranscriptOutput(text=event_id))
+    store.delivered = AsyncMock()
+    outbox = MagicMock()
+    outbox.typing = AsyncMock()
+    reply = BufferedReply(
+        outbox,
+        InboundMessage(
+            channel='support_bot',
+            chat='4242',
+            id='1',
+            event='1',
+            kind='message',
+            text='input',
+        ),
+    )
+    chunks = [TextChunk(text='answer')]
+    chunks.append(
+        ToolCallChunk(index=0, arguments='{}')
+        if failed
+        else FinishChunk(reason='stop'),
+    )
+    handler = make_handler(FakeLLM([chunks]), store)
+    if failed:
+        with pytest.raises(MalformedToolCallError):
+            await handler.handle(request('input'), reply)
+        await reply.abandon()
+    else:
+        await handler.handle(request('input'), reply)
+    store.output.assert_awaited_once()
+    assert reply.events == (event_id,)
+    store.delivered.assert_not_awaited()
+    outbox.service.assert_not_called()
+
+
+async def test_text_image_and_document_bind_their_saved_events() -> None:
+    from uuid import uuid4
+
+    from app.contracts.channels import InboundMessage
+    from app.features.channels.telegram.gateways import BufferedReply
+
+    text, image, document = uuid4(), uuid4(), uuid4()
+    store = FakeStore()
+    store.output = AsyncMock(
+        return_value=TranscriptOutput(text=text, artifacts=(image, document)),
+    )
+    store.delivered = AsyncMock()
+    outbox = MagicMock()
+    reply = BufferedReply(
+        outbox,
+        InboundMessage(
+            channel='support_bot',
+            chat='4242',
+            id='1',
+            event='1',
+            kind='message',
+            text='input',
+        ),
+    )
+    artifacts = (
+        ReplyArtifact(
+            blob=str(uuid4()),
+            kind='image',
+            mime='image/png',
+            size=1,
+            data=b'a',
+        ),
+        ReplyArtifact(
+            blob=str(uuid4()),
+            kind='document',
+            mime='application/pdf',
+            size=1,
+            data=b'b',
+        ),
+    )
+    await reply.on_text('answer')
+    for artifact in artifacts:
+        await reply.on_artifact(artifact)
+    turn = request('input').model_copy(
+        update={'execution': TranscriptExecution(conversation_id=uuid4(), first_seq=1)},
+    )
+    await make_handler(None, store)._complete(turn, reply, 'scout', 'answer', artifacts)
+    assert reply.events == (text, image, document)
+    store.delivered.assert_not_awaited()
+    outbox.service.assert_not_called()
+
+
+async def test_native_prompt_uses_default_time_zone_without_an_account_override() -> (
+    None
+):
+    llm = FakeLLM([[TextChunk(text='done')]])
+    handler = configured_handler(llm, FakeStore())
+    handler.defaults = DefaultsConfig(time_zone='Asia/Taipei')
+    await handler.handle(request('hello'), RecordingReply())
+    text = ''.join(
+        segment.text
+        for message in llm.requests[0].messages
+        for segment in message.segments
+        if isinstance(segment, TextSegment)
+    )
+    assert 'Asia/Taipei' in text
+
+
+async def test_a_prestarted_http_run_does_not_append_the_input_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = FakeStore()
+    handler = make_handler(answering(), store)
+    incoming = request('already accepted')
+    plan = await handler.plan(incoming)
+    accepted = await store.start(
+        plan.request,
+        'scout',
+        origin=plan.origin,
+        timeout_s=plan.timeout_s,
+    )
+    duplicate = AsyncMock(
+        side_effect=AssertionError('execution must reuse the committed input'),
+    )
+    monkeypatch.setattr(store, 'start', duplicate)
+    reply = RecordingReply()
+    await handler.handle(plan.request.model_copy(update={'execution': accepted}), reply)
+    duplicate.assert_not_awaited()
+    assert len(store.inputs) == 1
+    assert store.prepared

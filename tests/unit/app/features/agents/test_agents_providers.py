@@ -21,9 +21,14 @@ from app.providers.contributions import (
 from lib.concurrency import TaskSupervisor
 from tests.helpers.settings import app_with, make_settings
 
-_VALID_OVERLAY = """
+_VALID_OVERLAY = """providers:
+  openai:
+    adapter: openai
+    api_key: test
+    models: [gpt-5-mini]
+
 defaults:
-  model: gpt-5-mini
+  model: openai/gpt-5-mini
 tools:
   websearch:
     kind: websearch
@@ -38,9 +43,14 @@ agents:
         max_results: 3
 """
 
-_INVALID_OVERLAY = """
+_INVALID_OVERLAY = """providers:
+  openai:
+    adapter: openai
+    api_key: test
+    models: [gpt-5-mini]
+
 defaults:
-  model: gpt-5-mini
+  model: openai/gpt-5-mini
 tools:
   websearch:
     kind: websearch
@@ -55,9 +65,14 @@ agents:
         bogus: 1
 """
 
-_ROUTER_PROMPT_OVERLAY = """
+_ROUTER_PROMPT_OVERLAY = """providers:
+  openai:
+    adapter: openai
+    api_key: test
+    models: [gpt-5-mini]
+
 defaults:
-  model: gpt-5-mini
+  model: openai/gpt-5-mini
   router_prompt: Choose the agent best suited to the request.
 agents:
   scout:
@@ -120,6 +135,7 @@ def test_section_contributions_add_up_to_their_own_sections() -> None:
         'defaults',
         'limits',
         'providers',
+        'profiles',
         'transcription',
     }
 

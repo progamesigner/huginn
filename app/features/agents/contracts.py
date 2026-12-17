@@ -1,6 +1,13 @@
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Callable, Generator, Iterable, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generator,
+    Iterable,
+    Sequence,
+)
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -9,18 +16,24 @@ from typing import Literal, Protocol, cast, override
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, JsonValue
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import ChannelReplyContract, ReplyArtifact, ToolPhase
-from app.contracts.runs import LocalRunsContract, RunSteer
-from lib.llm import Message, ModelRef
+from app.contracts.notices import Notice
+from app.contracts.runs import LocalRunsContract, RunOrigin, RunSteer
+from lib.llm import Message, ModelRef, ToolCallSegment, ToolResultSegment
 
 from .config import AgentConfig
 from .entities import (
+    RoutingContext,
     RoutingHistory,
     RoutingPolicy,
     RoutingTurn,
+    TranscriptExecution,
+    TranscriptOutput,
     TurnBudget,
     TurnOutput,
+    TurnPlan,
     TurnPrompt,
     TurnRequest,
     TurnScope,
@@ -128,6 +141,15 @@ class ToolSource(ABC):
     async def collect(self, agent: AgentConfig, scope: TurnScope) -> ToolHarvest: ...
 
 
+class ToolRecorder(Protocol):
+    async def __call__(
+        self,
+        calls: tuple[ToolCallSegment, ...],
+        results: tuple[ToolResultSegment, ...] | None,
+        artifacts: Sequence[Sequence[ReplyArtifact]],
+    ) -> None: ...
+
+
 class TranscriptServiceContract(ABC):
     def routing_samples(
         self,
@@ -142,6 +164,8 @@ class TranscriptServiceContract(ABC):
         channel: str,
         chat: str,
         limit: int,
+        *,
+        conversation_id: UUID | None = None,
     ) -> tuple[tuple[RoutingTurn, ...], str | None]:
         return (), None
 
@@ -156,27 +180,66 @@ class TranscriptServiceContract(ABC):
     async def document_blobs(self, channel: str, chat: str) -> frozenset[str]: ...
 
     @abstractmethod
-    async def record(
+    async def start(
         self,
-        channel: str,
-        chat: str,
+        request: TurnRequest,
         agent: str,
-        prompts: Sequence[TurnPrompt],
-        answer: str,
-        artifacts: Sequence[ReplyArtifact] = (),
-    ) -> None: ...
+        *,
+        origin: RunOrigin,
+        timeout_s: int,
+        runs: LocalRunsContract | None = None,
+        session: AsyncSession | None = None,
+        route: Callable[[RoutingContext], Awaitable[tuple[RunOrigin, int]]]
+        | None = None,
+    ) -> TranscriptExecution: ...
 
     @abstractmethod
-    async def maintain(
+    async def notice(self, request: TurnRequest, notice: Notice) -> None: ...
+
+    @abstractmethod
+    async def output(
+        self,
+        execution: TranscriptExecution,
+        agent: str,
+        answer: str,
+        artifacts: Sequence[ReplyArtifact] = (),
+        *,
+        complete: bool = True,
+    ) -> TranscriptOutput: ...
+
+    async def tool_events(
+        self,
+        execution: TranscriptExecution,
+        agent: str,
+        calls: tuple[ToolCallSegment, ...],
+        results: tuple[ToolResultSegment, ...] | None,
+        artifacts: Sequence[Sequence[ReplyArtifact]],
+    ) -> None:
+        raise NotImplementedError('this transcript store cannot record tool events')
+
+    async def delivered(
         self,
         channel: str,
         chat: str,
+        event_id: UUID,
+        agent: str,
+        messages: Sequence[str],
+    ) -> None:
+        return None
+
+    @abstractmethod
+    async def prepare(
+        self,
+        execution: TranscriptExecution,
         agent: str,
         ref: ModelRef,
-    ) -> None: ...
+    ) -> TranscriptExecution: ...
 
 
 class TurnServiceContract(ABC):
+    async def plan(self, request: TurnRequest) -> TurnPlan:
+        raise NotImplementedError('HTTP execution planning is unavailable')
+
     @abstractmethod
     async def handle(
         self,
@@ -225,6 +288,7 @@ class ExecutionContext:
     max_completion_tokens: int | None
     tools: dict[str, Tool]
     depth: int = 0
+    recorder: ToolRecorder | None = None
     user_messages: tuple[TurnPrompt, ...] = ()
 
 

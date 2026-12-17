@@ -17,6 +17,7 @@ from lib.llm import (
     CompletionRequest,
     LLMContract,
     Message,
+    ModelRef,
     TextChunk,
     TextSegment,
 )
@@ -323,7 +324,11 @@ class Router:
                 render_routing_state(context),
                 candidates,
             )
-            ref = resolve_selection(selection.provider, selection.model, self.defaults)
+            ref = (
+                ModelRef(model=selection.model, provider=selection.provider)
+                if selection.model is not None
+                else resolve_selection(None, self.defaults)
+            )
             result = RoutingDecision(
                 choice,
                 None if choice else 'invalid_choice',
@@ -397,7 +402,11 @@ class Router:
         message: str,
         routable: Mapping[str, AgentConfig],
     ) -> str | None:
-        ref = resolve_selection(selection.provider, selection.model, self.defaults)
+        ref = (
+            ModelRef(model=selection.model, provider=selection.provider)
+            if selection.model is not None
+            else resolve_selection(None, self.defaults)
+        )
         client = self.llm.client_for(ref)
         if client is None:
             self.logger.warning(

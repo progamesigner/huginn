@@ -7,7 +7,7 @@ from lib.llm import ToolCallSegment, ToolResultSegment
 from lib.observability import Logger
 
 from .contracts import Tool, ToolResult
-from .exceptions import DuplicateToolNameError
+from .exceptions import DuplicateToolNameError, ToolRecordingError
 
 type Instances = dict[str, Tool]
 type ToolOutcome = tuple[ToolResultSegment, tuple[ReplyArtifact, ...]]
@@ -57,6 +57,8 @@ class ToolSet:
         tool = self.tools[call.name]
         try:
             output = await tool.invoke(call.arguments)
+        except ToolRecordingError:
+            raise
         except ValidationError as error:
             return _failed(call, str(error))
         except Exception as error:

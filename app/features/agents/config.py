@@ -1,23 +1,36 @@
+import json
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, Self, override
 
-from pydantic import BaseModel, Field, JsonValue, RootModel, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    Field,
+    JsonValue,
+    RootModel,
+    ValidationError,
+    model_validator,
+)
 
 from app.contracts.auth import RouterEngine
-from app.contracts.runs import Executor
+from app.contracts.runs import ExecutorSelection
+from app.core.config.exceptions import InvalidConfigError
+from app.core.config.llm import parse_model_ref
 from app.core.config.providers import decision_providers, llm_providers
 from app.core.config.registry import HuginnConfig, SectionSpec
-from app.core.config.schema import ConfigValue
-from app.core.config.types import BindingExpr, DurationSeconds
+from app.core.config.schema import ConfigValue, InheritedDefault
+from app.core.config.types import BindingExpr, DurationSeconds, ScalarValue
+from app.core.executors import unique_executor_targets
+from app.core.localization import LocaleSetting, TimeZoneSetting
 from lib.decision import MAX_CHOICES
 from lib.llm import ModelRef
 
 from .exceptions import (
     AgentError,
     AmbiguousInstructionsError,
-    AmbiguousModelError,
     MissingModelError,
     ProviderModelMismatchError,
     ReservedAgentNameError,
@@ -34,8 +47,9 @@ MAX_ROUTED_AGENTS = MAX_CHOICES - 1
 
 
 class DefaultsConfig(ConfigValue):
+    locale: LocaleSetting | None = None
+    time_zone: TimeZoneSetting | None = None
     model: Annotated[str | None, Field()] = None
-    provider: Annotated[str | None, Field()] = None
     router_prompt: Annotated[str | None, Field()] = None
     router_instructions: Annotated[str | None, Field(min_length=1)] = None
     max_completion_tokens: Annotated[int | None, Field(gt=0)] = None
@@ -44,6 +58,7 @@ class DefaultsConfig(ConfigValue):
 
 
 type BindingSource = BindingExpr
+type AgentAsset = Literal['skills', 'commands', 'subagents', 'brief']
 
 
 class InjectionConfig(ConfigValue):
@@ -56,36 +71,87 @@ class InjectionConfig(ConfigValue):
             raise ValueError(f'inject and bind overlap: {", ".join(overlap)}')
         return self
 
+    def with_defaults(self, defaults: InjectionConfig, path: str) -> Self:
+        try:
+            return type(self).model_validate(
+                {
+                    **self.model_dump(),
+                    'inject': defaults.inject | self.inject,
+                    'bind': defaults.bind | self.bind,
+                },
+            )
+        except ValidationError as error:
+            raise InvalidConfigError(f'{path}: {error.errors()[0]["msg"]}') from error
+
 
 class ToolRef(InjectionConfig):
     name: Annotated[str, Field()]
     params: Annotated[dict[str, JsonValue], Field()] = Field(default_factory=dict)
 
 
+type ToolRefValue = Annotated[
+    ToolRef,
+    BeforeValidator(
+        lambda ref: {'name': ref} if isinstance(ref, str) else ref,
+        json_schema_input_type=str | ToolRef,
+    ),
+]
+
+
 class MCPRef(InjectionConfig):
-    server: Annotated[str, Field()]
-    allow: Annotated[tuple[str, ...], Field()] = ()
-    delegate: Annotated[tuple[str, ...], Field()] = ()
+    allow: Annotated[tuple[str, ...], Field(), InheritedDefault()] = ()
+    delegate: Annotated[tuple[str, ...], Field(), InheritedDefault()] = ()
 
     @model_validator(mode='after')
     def delegates_allowed(self) -> Self:
-        if missing := sorted(set(self.delegate) - set(self.allow)):
+        if 'allow' in self.model_fields_set and (
+            missing := sorted(set(self.delegate) - set(self.allow))
+        ):
             raise ValueError(f'delegate tools must be allowed: {", ".join(missing)}')
         return self
+
+    @override
+    def with_defaults(self, defaults: InjectionConfig, path: str) -> Self:
+        try:
+            effective = type(self).model_validate(
+                {
+                    'allow': (),
+                    'delegate': (),
+                    **defaults.model_dump(include={'allow', 'delegate'}),
+                    **self.model_dump(exclude_unset=True),
+                },
+            )
+        except ValidationError as error:
+            raise InvalidConfigError(f'{path}: {error.errors()[0]["msg"]}') from error
+        return InjectionConfig.with_defaults(effective, defaults, path)
+
+
+def _parse_mcp_ref(value: object) -> MCPRef:
+    if isinstance(value, MCPRef):
+        return value
+    if isinstance(value, (list, tuple)):
+        value = {'allow': value}
+    return MCPRef.model_validate_json(json.dumps(value))
+
+
+type MCPRefValue = Annotated[
+    MCPRef,
+    BeforeValidator(
+        _parse_mcp_ref,
+        json_schema_input_type=list[str] | MCPRef,
+    ),
+]
 
 
 class RouterShadowConfig(ConfigValue):
     model: Annotated[str, Field()]
-    provider: Annotated[str | None, Field()] = None
 
 
 class RouterConfig(ConfigValue):
     engine: Annotated[RouterEngine, Field()] = 'llm'
     history_turns: Annotated[int | None, Field(ge=0)] = None
     fallback: Annotated[str, Field()]
-    allowed: Annotated[tuple[str, ...], Field()] = ()
     model: Annotated[str | None, Field()] = None
-    provider: Annotated[str | None, Field()] = None
     min_confidence: Annotated[float | None, Field(ge=0, le=1)] = None
     min_margin: Annotated[float | None, Field(ge=0, le=1)] = None
     shadow: Annotated[RouterShadowConfig | None, Field()] = None
@@ -97,7 +163,6 @@ class RouterConfig(ConfigValue):
 
 class SkillsConfig(ConfigValue):
     source: Annotated[str | None, Field(min_length=1)] = None
-    enabled: Annotated[bool, Field()] = False
     allow: Annotated[tuple[str, ...], Field()] = ()
 
 
@@ -119,62 +184,46 @@ class SubagentsConfig(SkillsConfig):
 
 
 class BriefConfig(ConfigValue):
-    enabled: Annotated[bool, Field()] = False
     writable: Annotated[bool, Field()] = False
     source: Annotated[str | None, Field(min_length=1)] = None
     # Handles that may update a shared brief, one not bound to the sender.
     writers: Annotated[tuple[str, ...], Field()] = ()
 
-    @model_validator(mode='after')
-    def write_needs_read(self) -> Self:
-        if self.writable and not self.enabled:
-            raise ValueError('brief.writable requires brief.enabled')
-        return self
+
+def _unique_use(
+    entries: tuple[str | ExecutorSelection, ...],
+) -> tuple[str | ExecutorSelection, ...]:
+    unique_executor_targets(
+        tuple(entry for entry in entries if isinstance(entry, ExecutorSelection)),
+    )
+    return entries
 
 
-class DefaultRuntimeConfig(ConfigValue):
-    kind: Annotated[Literal['default'], Field()] = 'default'
-
-
-class ApiRuntimeConfig(ConfigValue):
-    kind: Annotated[Literal['api'], Field()]
-    provider: Annotated[str | None, Field()] = None
-    model: Annotated[str | None, Field()] = None
-    max_completion_tokens: Annotated[int | None, Field(gt=0)] = None
-    max_iterations: Annotated[int | None, Field(gt=0)] = None
-    turn_timeout: Annotated[DurationSeconds | None, Field()] = None
-    tool_timeout: Annotated[DurationSeconds | None, Field()] = None
-
-
-class RunnerRuntimeConfig(ConfigValue):
-    kind: Annotated[Literal['runner'], Field()]
-    executors: Annotated[tuple[Executor, ...], Field(min_length=1)]
-    claim_timeout: Annotated[DurationSeconds, Field()] = 45.0
-    turn_timeout: Annotated[DurationSeconds | None, Field()] = None
-
-    @property
-    def executor(self) -> Executor:
-        return self.executors[0]
-
-
-type RuntimeConfig = Annotated[
-    DefaultRuntimeConfig | ApiRuntimeConfig | RunnerRuntimeConfig,
-    Field(discriminator='kind'),
+type UseChain = Annotated[
+    tuple[str | ExecutorSelection, ...],
+    Field(min_length=1),
+    AfterValidator(_unique_use),
 ]
 
 
+class ProfilesConfig(RootModel[dict[str, UseChain]]):
+    pass
+
+
 class AgentConfig(ConfigValue):
+    vars: Annotated[dict[str, ScalarValue], Field()] = Field(default_factory=dict)
     description: Annotated[str, Field()]
-    model: Annotated[str | None, Field()] = None
-    provider: Annotated[str | None, Field()] = None
+    use: Annotated[UseChain | None, Field()] = None
+    claim_timeout: Annotated[DurationSeconds, Field()] = 45.0
     max_completion_tokens: Annotated[int | None, Field(gt=0)] = None
     max_iterations: Annotated[int | None, Field(gt=0)] = None
     turn_timeout: Annotated[DurationSeconds | None, Field()] = None
     tool_timeout: Annotated[DurationSeconds | None, Field()] = None
     instructions: Annotated[str | None, Field()] = None
     instructions_file: Annotated[str | None, Field()] = None
-    tools: Annotated[tuple[ToolRef, ...], Field()] = ()
-    mcp: Annotated[tuple[MCPRef, ...], Field()] = ()
+    tools: Annotated[tuple[ToolRefValue, ...], Field()] = ()
+    mcp: Annotated[dict[str, MCPRefValue], Field()] = Field(default_factory=dict)
+    assets: Annotated[tuple[AgentAsset, ...], Field()] = ()
     hooks: Annotated[tuple[str, ...], Field()] = ()
     skills: Annotated[SkillsConfig, Field()] = Field(default_factory=SkillsConfig)
     commands: Annotated[SkillsConfig, Field()] = Field(default_factory=SkillsConfig)
@@ -182,39 +231,40 @@ class AgentConfig(ConfigValue):
         default_factory=SubagentsConfig,
     )
     brief: Annotated[BriefConfig, Field()] = Field(default_factory=BriefConfig)
-    runtime: Annotated[RuntimeConfig, Field()] = Field(
-        default_factory=DefaultRuntimeConfig,
-    )
-    fallback: Annotated[RuntimeConfig | None, Field()] = None
+
+    @model_validator(mode='after')
+    def asset_switches(self) -> Self:
+        if len(set(self.assets)) != len(self.assets):
+            raise ValueError('assets must contain unique kinds')
+        if self.brief.writable and 'brief' not in self.assets:
+            raise ValueError('brief.writable requires brief in assets')
+        return self
 
 
 class AgentConfigList(RootModel[dict[str, AgentConfig]]):
     pass
 
 
-def _describe_agent(name: str, agent: AgentConfig) -> str:
-    model = agent.model or 'default'
-    provider = agent.provider or 'any'
+def _describe_agent(name: str, agent: AgentConfig, defaults: DefaultsConfig) -> str:
+    ref = next((entry for entry in agent.use or () if isinstance(entry, str)), None)
+    model = ref or defaults.model or 'default'
     tools = ', '.join(tool.name for tool in agent.tools) or 'none'
-    servers = ', '.join(ref.server for ref in agent.mcp) or 'none'
-    if isinstance(agent.runtime, RunnerRuntimeConfig):
-        return (
-            f'  {name}: runtime=runner executor={agent.runtime.executor} mcp={servers}'
-        )
-    return f'  {name}: provider={provider} model={model} tools={tools} mcp={servers}'
+    servers = ', '.join(agent.mcp) or 'none'
+    return f'  {name}: model={model} tools={tools} mcp={servers}'
 
 
 def _describe_agents(config: HuginnConfig) -> list[str]:
     # NOTE: instructions are secrets by policy; the summary must never echo them
     agents = config.section(AGENTS).root
     lines = [f'agents ({len(agents)}):']
-    lines.extend(_describe_agent(name, agent) for name, agent in agents.items())
+    lines.extend(
+        _describe_agent(name, agent, config.section(DEFAULTS))
+        for name, agent in agents.items()
+    )
     return lines
 
 
 def _validate_agents(config: HuginnConfig) -> None:
-    defaults = config.section(DEFAULTS)
-
     for agent_name, agent in config.section(AGENTS).root.items():
         base = f'agents.{agent_name}'
 
@@ -223,84 +273,74 @@ def _validate_agents(config: HuginnConfig) -> None:
                 f'{base}: exactly one of instructions/instructions_file is required',
             )
 
-        if isinstance(agent.runtime, RunnerRuntimeConfig):
-            if isinstance(agent.fallback, (DefaultRuntimeConfig, ApiRuntimeConfig)):
-                fb_provider = (
-                    agent.fallback.provider
-                    if isinstance(agent.fallback, ApiRuntimeConfig)
-                    else agent.provider
-                )
-                fb_model = (
-                    agent.fallback.model
-                    if isinstance(agent.fallback, ApiRuntimeConfig)
-                    else agent.model
-                )
-                try:
-                    ref = resolve_selection(fb_provider, fb_model, defaults)
-                except MissingModelError as error:
-                    raise MissingModelError(f'{base}.fallback: {error}') from error
-                validate_selection(config, f'{base}.fallback', ref)
-            continue
+        entries = agent.use
+        if entries is None:
+            ref = resolve_selection(None, config.section(DEFAULTS), f'{base}.use')
+            validate_selection(config, f'{base}.use', ref)
+        for index, entry in enumerate(entries or ()):
+            if isinstance(entry, str):
+                path = f'{base}.use[{index}]'
+                validate_selection(config, path, parse_model_ref(entry, path))
+        for name, entry in agent.subagents.definitions.items():
+            if entry.model is not None:
+                path = f'{base}.subagents.definitions.{name}.model'
+                validate_selection(config, path, parse_model_ref(entry.model, path))
 
-        runtime_provider = (
-            agent.runtime.provider
-            if isinstance(agent.runtime, ApiRuntimeConfig)
-            else None
-        )
-        runtime_model = (
-            agent.runtime.model if isinstance(agent.runtime, ApiRuntimeConfig) else None
-        )
-        try:
-            ref = resolve_selection(
-                runtime_provider or agent.provider,
-                runtime_model or agent.model,
-                defaults,
-            )
-        except MissingModelError as error:
-            raise MissingModelError(f'{base}.model: {error}') from error
 
-        validate_selection(config, base, ref)
+def _validate_profiles(config: HuginnConfig) -> None:
+    for name, entries in config.section(PROFILES).root.items():
+        for index, entry in enumerate(entries):
+            if isinstance(entry, str):
+                path = f'profiles.{name}[{index}]'
+                validate_selection(config, path, parse_model_ref(entry, path))
+
+
+def _validate_defaults(config: HuginnConfig) -> None:
+    if (model := config.section(DEFAULTS).model) is not None:
+        validate_selection(
+            config,
+            'defaults.model',
+            parse_model_ref(model, 'defaults.model'),
+        )
 
 
 def build_sections() -> Iterator[SectionSpec[BaseModel]]:
+    yield replace(PROFILES, validate=_validate_profiles)
     yield replace(AGENTS, validate=_validate_agents)
-    yield DEFAULTS
+    yield replace(DEFAULTS, validate=_validate_defaults)
 
 
 def resolve_selection(
-    provider: str | None,
     model: str | None,
     defaults: DefaultsConfig,
+    path: str = 'model',
 ) -> ModelRef:
-    if (resolved := model or defaults.model) is None:
-        raise MissingModelError('no model configured; set the model or defaults.model')
+    resolved = model if model is not None else defaults.model
+    if resolved is None:
+        raise MissingModelError(
+            f'{path}: no model configured; set the model or defaults.model',
+        )
+    return parse_model_ref(resolved, path)
 
-    inherited = None if model is not None else defaults.provider
-    return ModelRef(model=resolved, provider=provider or inherited)
+
+def resolve_agent_selection(
+    agent: AgentConfig,
+    defaults: DefaultsConfig,
+    path: str = 'model',
+) -> ModelRef:
+    model = next((entry for entry in agent.use or () if isinstance(entry, str)), None)
+    return resolve_selection(model, defaults, path)
 
 
-def validate_selection(config: HuginnConfig, base: str, ref: ModelRef) -> None:
+def validate_selection(config: HuginnConfig, path: str, ref: ModelRef) -> None:
     providers = llm_providers(config)
-    if ref.provider is not None:
-        if (provider := providers.get(ref.provider)) is None:
-            raise UnknownProviderReferenceError(
-                f'{base}.provider: unknown provider {ref.provider!r}',
-            )
-
-        if ref.model not in provider.models:
-            raise ProviderModelMismatchError(
-                f'{base}.model: provider {ref.provider!r} does not list {ref.model!r}',
-            )
-
-        return
-
-    owners = sorted(
-        name for name, provider in providers.items() if ref.model in provider.models
-    )
-    if len(owners) > 1:
-        raise AmbiguousModelError(
-            f'{base}.model: {ref.model!r} is offered by {", ".join(owners)};'
-            f' name one in {base}.provider',
+    if (provider := providers.get(ref.provider or '')) is None:
+        raise UnknownProviderReferenceError(
+            f'{path}: unknown provider {ref.provider!r}',
+        )
+    if provider.models is not None and ref.model not in provider.models:
+        raise ProviderModelMismatchError(
+            f'{path}: provider {ref.provider!r} does not list {ref.model!r}',
         )
 
 
@@ -309,7 +349,6 @@ def validate_router_selection(
     base: str,
     *,
     engine: RouterEngine,
-    provider: str | None,
     model: str | None,
     allowed: tuple[str, ...],
     thresholds: bool,
@@ -323,23 +362,15 @@ def validate_router_selection(
         if engine != 'llm':
             raise RouterShadowError(f'{base}.shadow: only an llm router is shadowed')
         _validate_decision_candidates(config, base, allowed)
-        _validate_decision_model(
-            config,
-            f'{base}.shadow',
-            shadow.provider,
-            shadow.model,
-        )
+        _validate_decision_model(config, f'{base}.shadow.model', shadow.model)
     if engine == 'llm':
-        try:
-            ref = resolve_selection(provider, model, config.section(DEFAULTS))
-        except MissingModelError as error:
-            raise MissingModelError(f'{base}.model: {error}') from error
-        validate_selection(config, base, ref)
+        ref = resolve_selection(model, config.section(DEFAULTS), f'{base}.model')
+        validate_selection(config, f'{base}.model', ref)
         return
     if not model:
         raise MissingModelError(f'{base}.model: decision routing requires a model')
     _validate_decision_candidates(config, base, allowed)
-    _validate_decision_model(config, base, provider, model)
+    _validate_decision_model(config, f'{base}.model', model)
 
 
 def _validate_decision_candidates(
@@ -349,7 +380,7 @@ def _validate_decision_candidates(
 ) -> None:
     if len(allowed) > MAX_ROUTED_AGENTS:
         raise TooManyRouterCandidatesError(
-            f'{base}.allowed: decision routing takes at most {MAX_ROUTED_AGENTS} agents',
+            f'{base.rsplit(".router", 1)[0]}.agents: decision routing takes at most {MAX_ROUTED_AGENTS} agents',
         )
     if NO_AGENT in config.section(AGENTS).root:
         raise ReservedAgentNameError(
@@ -357,30 +388,17 @@ def _validate_decision_candidates(
         )
 
 
-def _validate_decision_model(
-    config: HuginnConfig,
-    base: str,
-    provider: str | None,
-    model: str,
-) -> None:
+def _validate_decision_model(config: HuginnConfig, path: str, model: str) -> None:
+    ref = parse_model_ref(model, path)
     providers = decision_providers(config)
-    if provider is not None:
-        if provider not in providers:
-            raise UnknownProviderReferenceError(
-                f'{base}.provider: unknown decision provider {provider!r}',
-            )
-        if model not in providers[provider].models:
-            raise ProviderModelMismatchError(
-                f'{base}.model: not offered by decision provider {provider!r}',
-            )
-        return
-    owners = [name for name, entry in providers.items() if model in entry.models]
-    if not owners:
-        raise ProviderModelMismatchError(
-            f'{base}.model: no decision provider offers {model!r}',
+    if (provider := providers.get(ref.provider or '')) is None:
+        raise UnknownProviderReferenceError(
+            f'{path}: unknown decision provider {ref.provider!r}',
         )
-    if len(owners) > 1:
-        raise AmbiguousModelError(f'{base}.provider: name one of {", ".join(owners)}')
+    if ref.model not in provider.models:
+        raise ProviderModelMismatchError(
+            f'{path}: not offered by decision provider {ref.provider!r}',
+        )
 
 
 def load_instructions(agent: AgentConfig) -> str:
@@ -401,3 +419,5 @@ AGENTS = SectionSpec(
 )
 
 DEFAULTS = SectionSpec('defaults', DefaultsConfig)
+
+PROFILES = SectionSpec('profiles', ProfilesConfig)

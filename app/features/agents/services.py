@@ -1,23 +1,35 @@
 import asyncio
 import math
 from base64 import b64encode
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from itertools import groupby
 from typing import override
 from uuid import UUID, uuid4
 
 from structlog.contextvars import bound_contextvars, get_contextvars
 
-from app.contracts.channels import ChannelReplyContract, ReplyArtifact, ToolPhase
+from app.contracts.channels import (
+    ChannelReplyContract,
+    DeliveredMessage,
+    ReplyArtifact,
+    ToolPhase,
+    TurnEnding,
+)
+from app.contracts.notices import Notice
 from app.contracts.runs import (
     DelegatedTurn,
     DelegatedTurnError,
+    ExecutorSelection,
     LocalOutcome,
     LocalRunsContract,
     RunFile,
     RunnerUnavailableError,
+    RunOrigin,
     RunSteer,
     TurnDelegateContract,
 )
+from app.core.config.types import ScalarValue
+from app.core.history import external_content, header, now_line, resolve_time_zone
 from app.core.watching import stop_when
 from lib.llm import (
     CompletionChunk,
@@ -44,11 +56,10 @@ from lib.temporal import ClockContract, isoformat
 
 from .config import (
     AgentConfig,
-    ApiRuntimeConfig,
-    DefaultRuntimeConfig,
     DefaultsConfig,
-    RunnerRuntimeConfig,
     load_instructions,
+    parse_model_ref,
+    resolve_agent_selection,
     resolve_selection,
 )
 from .contracts import (
@@ -59,6 +70,7 @@ from .contracts import (
     SubagentDefinition,
     SubagentServiceContract,
     SubagentStream,
+    ToolRecorder,
     ToolSource,
     ToolSourceRegistry,
     TranscriptServiceContract,
@@ -72,14 +84,21 @@ from .entities import (
     RoutingContext,
     Step,
     ToolExecution,
+    TranscriptOutput,
     TurnInput,
     TurnOutput,
+    TurnPlan,
     TurnPrompt,
     TurnRequest,
     TurnScope,
     resolve_budget,
 )
-from .exceptions import MalformedToolCallError, UnservableModelError
+from .exceptions import (
+    MalformedToolCallError,
+    ScopedCommandError,
+    ToolRecordingError,
+    UnservableModelError,
+)
 from .execution import current_execution, execution
 from .router import Router
 from .tooling import ToolSet
@@ -233,8 +252,37 @@ def _prompt_segments(
             yield TextSegment(text=attachment.transcript or attachment.hint)
 
 
+def _external_prompt(prompt: TurnPrompt) -> TurnPrompt:
+    if prompt.source is not None:
+        return prompt.model_copy(
+            update={
+                'text': external_content(prompt.source, prompt.text),
+                'attachments': tuple(
+                    attachment.model_copy(
+                        update={
+                            'hint': external_content(prompt.source, attachment.hint),
+                            'transcript': external_content(
+                                prompt.source,
+                                attachment.transcript or attachment.hint,
+                            ),
+                            'document_text': external_content(
+                                prompt.source,
+                                attachment.document_text,
+                            )
+                            if attachment.document_text
+                            else attachment.document_text,
+                        },
+                    )
+                    for attachment in prompt.attachments
+                ),
+            },
+        )
+    return prompt
+
+
 def _delegated_text(prompt: TurnPrompt) -> str:
     # NOTE: the files themselves go as run inputs; the text still says what each one is
+    prompt = _external_prompt(prompt)
     parts = [prompt.text] if prompt.text else []
     parts.extend(item.transcript or item.hint for item in prompt.attachments)
     return '\n'.join(parts)
@@ -249,13 +297,51 @@ def _build_messages(turn: TurnInput, *, logger: Logger) -> Iterator[Message]:
     for content in turn.dynamic_instructions:
         yield Message(role='system', segments=(TextSegment(text=content),))
     yield from turn.prior_turns
-    dt = isoformat(turn.now)
-    for prompt in turn.prompts:
-        if segments := tuple(
+    own_inputs = dict[int, Message]()
+    for index, original in enumerate(turn.prompts):
+        prompt = _external_prompt(original)
+        segments = tuple(
             _prompt_segments(prompt, turn.capabilities, turn.model, logger=logger),
-        ):
-            header = TextSegment(text=f'[{dt}] ({turn.channel}) {prompt.actor}:\n\n')
-            yield Message(role='user', segments=(header, *segments))
+        )
+        if not segments:
+            continue
+        label = (
+            turn.input_headers[index]
+            if index < len(turn.input_headers)
+            else header(
+                turn.now,
+                'system'
+                if prompt.source is not None
+                else prompt.display_name or prompt.actor or 'unknown',
+            )
+        )
+        own_inputs[index] = Message(
+            role='user',
+            segments=(TextSegment(text=f'{label}\n'), *segments),
+        )
+    inputs = (
+        [
+            item if isinstance(item, Message) else own_inputs[item]
+            for item in turn.input_order
+            if isinstance(item, Message) or item in own_inputs
+        ]
+        if turn.input_order
+        else list(own_inputs.values())
+    )
+    if inputs:
+        last = inputs[-1]
+        inputs[-1] = last.model_copy(
+            update={
+                'segments': (
+                    *last.segments,
+                    TextSegment(
+                        text='\n'
+                        + now_line(turn.now, turn.previous_at, turn.time_zone),
+                    ),
+                ),
+            },
+        )
+    yield from inputs
 
 
 def _assistant_message(
@@ -303,6 +389,8 @@ async def _execute(
     sink: TurnStream,
     *,
     logger: Logger,
+    completed: Callable[[ToolResultSegment, tuple[ReplyArtifact, ...]], None]
+    | None = None,
 ) -> tuple[ToolResultSegment, ToolExecution]:
     timer = clock.timer()
     await sink.on_tool(call.name, 'started')
@@ -335,6 +423,8 @@ async def _execute(
             (),
         )
 
+    if completed is not None:
+        completed(result, artifacts)
     record = ToolExecution(
         name=call.name,
         duration=timer.elapsed().total_seconds(),
@@ -354,6 +444,18 @@ async def _execute(
     return result, record
 
 
+async def _record_tools(
+    recorder: ToolRecorder,
+    calls: tuple[ToolCallSegment, ...],
+    results: tuple[ToolResultSegment, ...] | None,
+    artifacts: Sequence[Sequence[ReplyArtifact]],
+) -> None:
+    try:
+        await recorder(calls, results, artifacts)
+    except Exception as error:
+        raise ToolRecordingError('Could not persist tool events') from error
+
+
 async def _execute_calls(
     tools: ToolSet,
     calls: tuple[ToolCallSegment, ...],
@@ -362,18 +464,65 @@ async def _execute_calls(
     sink: TurnStream,
     *,
     logger: Logger,
+    recorder: ToolRecorder | None = None,
 ) -> tuple[tuple[ToolResultSegment, ...], Step]:
-    async with asyncio.TaskGroup() as group:
-        tasks = [
-            group.create_task(
-                _execute(tools, call, tool_timeout, clock, sink, logger=logger),
+    if recorder is not None:
+        await _record_tools(recorder, calls, None, ())
+    buffered = dict[int, tuple[ToolResultSegment, tuple[ReplyArtifact, ...]]]()
+
+    async def invoke(
+        index: int,
+        call: ToolCallSegment,
+    ) -> tuple[ToolResultSegment, ToolExecution]:
+        return await _execute(
+            tools,
+            call,
+            tool_timeout,
+            clock,
+            sink,
+            logger=logger,
+            completed=lambda result, artifacts: buffered.__setitem__(
+                index,
+                (result, artifacts),
+            ),
+        )
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [
+                group.create_task(invoke(index, call))
+                for index, call in enumerate(calls)
+            ]
+    finally:
+        if recorder is not None:
+            outcomes = [
+                buffered.get(
+                    index,
+                    (
+                        ToolResultSegment(
+                            tool_call_id=call.id,
+                            content='cancelled',
+                            error=True,
+                        ),
+                        (),
+                    ),
+                )
+                for index, call in enumerate(calls)
+            ]
+            recorded_results = tuple(result for result, _ in outcomes)
+            recorded_artifacts = tuple(artifacts for _, artifacts in outcomes)
+            recording = asyncio.create_task(
+                _record_tools(recorder, calls, recorded_results, recorded_artifacts),
             )
-            for call in calls
-        ]
+            try:
+                await asyncio.shield(recording)
+            except asyncio.CancelledError:
+                await asyncio.shield(recording)
+                raise
     completed = [task.result() for task in tasks]
-    results = tuple(result for result, _ in completed)
-    records = tuple(record for _, record in completed)
-    return results, Step(tools=records)
+    return tuple(result for result, _ in completed), Step(
+        tools=tuple(record for _, record in completed),
+    )
 
 
 async def _consume(
@@ -416,7 +565,9 @@ class AgentRunner:
         clock: ClockContract,
         *,
         logger: Logger,
+        recorder: ToolRecorder | None = None,
     ) -> None:
+        self.recorder = recorder
         self.logger = logger.bind(component='agents')
         self.llm = llm
         self.tools = tools
@@ -498,6 +649,7 @@ class AgentRunner:
                             self.clock,
                             sink,
                             logger=self.logger,
+                            recorder=self.recorder,
                         )
             except TimeoutError:
                 self.logger.warning(
@@ -564,8 +716,63 @@ class TurnHandler(TurnServiceContract):
         self.sources = sources
         self.store = store
 
+    async def _resolve_route(
+        self,
+        request: TurnRequest,
+        context: RoutingContext,
+    ) -> tuple[RoutedAgent, LLMClient | None, RunOrigin, int]:
+        agent = await self.router.resolve(request.policy, request.chat, context)
+        client = None
+        first = agent.config.use[0] if agent.config.use else None
+        if agent.config.use is None:
+            ref = resolve_selection(None, self.defaults)
+            first = f'{ref.provider}/{ref.model}'
+        if isinstance(first, str):
+            ref = parse_model_ref(first)
+            client = self.llm.client_for(ref)
+            if client is None:
+                raise UnservableModelError(
+                    f'model {ref.model!r} has no configured provider',
+                )
+        origin = _turn_scope(
+            request,
+            agent.name,
+            vars=agent.config.vars,
+            logger=self.logger,
+        ).run_origin()
+        timeout_s = math.ceil(resolve_budget(agent.config, self.defaults).turn_timeout)
+        return agent, client, origin, timeout_s
+
+    @override
+    async def plan(self, request: TurnRequest) -> TurnPlan:
+        if self.commands is not None:
+            request = await self.commands.resolve(request)
+        selection = request.policy.selection
+        turns, summary = await self.store.recent_turns(
+            request.channel,
+            request.chat,
+            selection.history_limit if selection is not None else 0,
+            conversation_id=request.conversation_id,
+        )
+        agent, _, origin, timeout_s = await self._resolve_route(
+            request,
+            RoutingContext(current=request.prompts, turns=turns, summary=summary),
+        )
+        request = request.model_copy(
+            update={'policy': request.policy.model_copy(update={'agent': agent.name})},
+        )
+        return TurnPlan(request=request, origin=origin, timeout_s=timeout_s)
+
     @override
     async def handle(self, request: TurnRequest, reply: ChannelReplyContract) -> None:
+        if request.execution is not None:
+            agent = await self.router.resolve(
+                request.policy,
+                request.chat,
+                RoutingContext(current=request.prompts),
+            )
+            await self._run_started(request, reply, agent)
+            return
         if not request.prompts:
             self.logger.info('Nothing to answer for chat %s', request.chat)
             return
@@ -574,85 +781,152 @@ class TurnHandler(TurnServiceContract):
             try:
                 request = await self.commands.resolve(request)
             except ValueError as error:
-                await reply.on_text(str(error))
+                await self._notice(
+                    request,
+                    reply,
+                    error.notice
+                    if isinstance(error, ScopedCommandError)
+                    else Notice(code='command.inventory_unavailable'),
+                )
                 await reply.finish()
                 return
 
-        context = RoutingContext(current=request.prompts)
-        selection = request.policy.selection
-        if (
-            request.policy.agent is None
-            and selection is not None
-            and selection.history_limit
-        ):
-            turns, summary = await self.store.recent_turns(
-                request.channel,
-                request.chat,
-                selection.history_limit,
-            )
-            context = RoutingContext(
-                current=request.prompts,
-                turns=turns,
-                summary=summary,
-            )
+        agent = None
+        initial_client = None
 
-        agent = await self.router.resolve(
-            request.policy,
-            request.chat,
-            context,
+        async def route(context: RoutingContext) -> tuple[RunOrigin, int]:
+            nonlocal agent, initial_client
+            agent, initial_client, origin, timeout_s = await self._resolve_route(
+                request,
+                context,
+            )
+            return origin, timeout_s
+
+        started = await self.store.start(
+            request,
+            request.policy.agent or '',
+            origin=_turn_scope(
+                request,
+                request.policy.agent or '',
+                logger=self.logger,
+            ).run_origin(),
+            timeout_s=0,
+            runs=self.runs if current_guidance() is None else None,
+            route=route,
         )
-        await reply.on_routed(agent.name)
-        if isinstance(agent.config.runtime, RunnerRuntimeConfig):
-            try:
-                await self._delegate(request, reply, agent, agent.config.runtime)
-                return
-            except RunnerUnavailableError as error:
-                fallback = _fallback(agent)
-                if fallback is None:
-                    await self._unavailable(request, reply, agent, error)
-                    return
-                agent = fallback
-                await reply.on_text(
-                    f'Runners are unavailable ({error.reason}); answering with the API.\n\n',
-                )
+        if agent is None:
+            raise RuntimeError('Execution start did not select an agent')
+        await self._run_started(
+            request.model_copy(update={'execution': started}),
+            reply,
+            agent,
+            initial_client,
+        )
 
-        await self._tracked(request, reply, agent)
-
-    async def _tracked(
+    async def _run_started(
         self,
         request: TurnRequest,
         reply: ChannelReplyContract,
         agent: RoutedAgent,
+        initial_client: LLMClient | None = None,
     ) -> None:
-        """The native turn as a run, so the chat can list, steer and cancel it."""
-        # NOTE: a turn that some run already guides, such as a trigger's, is that run
-        if self.runs is None or current_guidance() is not None:
-            await self._native(request, reply, agent)
+        await reply.on_routed(agent.name)
+        execution = request.execution
+        if (
+            execution is None
+            or self.runs is None
+            or current_guidance() is not None
+            or execution.run_id is None
+        ):
+            await self._execute(request, reply, agent, initial_client)
             return
         runs = self.runs
-        run = await runs.start(
-            _turn_scope(request, agent.name, logger=self.logger).run_origin(),
-            '\n\n'.join(filter(None, map(_delegated_text, request.prompts))),
-            source='chat',
-            timeout_s=math.ceil(
-                resolve_budget(agent.config, self.defaults).turn_timeout,
-            ),
-        )
-        await reply.on_run(run)
-        with guided(RunGuidance(runs, run)):
-            turn = asyncio.create_task(self._native(request, reply, agent))
+        await reply.on_run(execution.run_id)
+        with guided(RunGuidance(runs, execution.run_id)):
+            turn = asyncio.create_task(
+                self._execute(request, reply, agent, initial_client),
+            )
         try:
-            outcome, error = await self._watched(turn, runs, run, reply)
+            outcome, error = await self._watched(
+                turn,
+                runs,
+                execution.run_id,
+                reply,
+                request,
+            )
         except Exception as failure:
             await asyncio.shield(
-                runs.finish(run, 'failed', str(failure) or type(failure).__name__),
+                runs.finish(
+                    execution.run_id,
+                    'failed',
+                    str(failure) or type(failure).__name__,
+                ),
             )
             raise
         except asyncio.CancelledError:
-            # NOTE: whoever holds the turn stopped it, such as a chat client's cancel
-            await asyncio.shield(runs.finish(run, 'cancelled'))
+            await asyncio.shield(runs.finish(execution.run_id, 'cancelled'))
             raise
-        await runs.finish(run, outcome, error)
+        await runs.finish(execution.run_id, outcome, error)
+
+    async def _execute(
+        self,
+        request: TurnRequest,
+        reply: ChannelReplyContract,
+        agent: RoutedAgent,
+        initial_client: LLMClient | None = None,
+    ) -> None:
+        if request.execution is not None:
+            try:
+                prepared = await self.store.prepare(
+                    request.execution,
+                    agent.name,
+                    resolve_agent_selection(agent.config, self.defaults),
+                )
+                request = request.model_copy(update={'execution': prepared})
+            except Exception:
+                self.logger.exception('Could not prepare conversation %s', request.chat)
+        unavailable = RunnerUnavailableError('execution chain exhausted')
+        runner_failure = None
+        entries = agent.config.use or ()
+        if agent.config.use is None:
+            ref = resolve_selection(None, self.defaults)
+            entries = (f'{ref.provider}/{ref.model}',)
+        for delegated, group in groupby(
+            entries,
+            lambda entry: isinstance(entry, ExecutorSelection),
+        ):
+            choices = tuple(group)
+            if delegated:
+                executors = tuple(
+                    entry for entry in choices if isinstance(entry, ExecutorSelection)
+                )
+                try:
+                    await self._delegate(request, reply, agent, executors)
+                    return
+                except RunnerUnavailableError as error:
+                    unavailable = error
+                    runner_failure = error
+                    continue
+            for entry in choices:
+                if not isinstance(entry, str):
+                    continue
+                if runner_failure is not None:
+                    await self._notice(request, reply, Notice(code='runner_handover'))
+                    runner_failure = None
+                try:
+                    selected = initial_client
+                    initial_client = None
+                    await self._native(
+                        request,
+                        reply,
+                        agent,
+                        parse_model_ref(entry),
+                        selected,
+                    )
+                    return
+                except _APIUnavailable as error:
+                    unavailable = RunnerUnavailableError(str(error))
+        await self._unavailable(request, reply, agent, unavailable)
 
     async def _watched(
         self,
@@ -660,6 +934,7 @@ class TurnHandler(TurnServiceContract):
         runs: LocalRunsContract,
         run: UUID,
         reply: ChannelReplyContract,
+        request: TurnRequest,
     ) -> tuple[LocalOutcome, str | None]:
         """How the turn ended; one whose run was cancelled is stopped and says so."""
         stopped = await stop_when(
@@ -672,7 +947,7 @@ class TurnHandler(TurnServiceContract):
             turn.result()
             return 'succeeded', None
         self.logger.info('Stopped the turn of cancelled run %s', run)
-        await reply.unfinished('cancelled')
+        await self._ending(request, reply, 'cancelled')
         await reply.finish()
         return 'cancelled', None
 
@@ -681,28 +956,30 @@ class TurnHandler(TurnServiceContract):
         request: TurnRequest,
         reply: ChannelReplyContract,
         agent: RoutedAgent,
+        ref: ModelRef,
+        client: LLMClient | None = None,
     ) -> None:
-        ref = resolve_selection(
-            agent.config.provider,
-            agent.config.model,
-            self.defaults,
-        )
-        client = self.llm.client_for(ref)
+        client = client if client is not None else self.llm.client_for(ref)
         if client is None:
             raise UnservableModelError(
                 f'model {ref.model!r} has no configured provider',
             )
 
-        await self._run(request, reply, agent, ref, client)
-        # NOTE: after the turn's transaction, and never a reason to fail a delivered
-        # answer -- compaction is housekeeping the next turn benefits from
-        try:
-            await self.store.maintain(request.channel, request.chat, agent.name, ref)
-        except Exception:
-            self.logger.exception(
-                'Could not compact the conversation for %s',
-                request.chat,
+        if request.execution is not None:
+            request = request.model_copy(
+                update={
+                    'execution': request.execution.model_copy(
+                        update={
+                            'answering': {
+                                'provider': ref.provider,
+                                'model': ref.model,
+                                'executor': None,
+                            },
+                        },
+                    ),
+                },
             )
+        await self._run(request, reply, agent, ref, _ChainClient(client))
 
     async def _run(
         self,
@@ -712,15 +989,22 @@ class TurnHandler(TurnServiceContract):
         ref: ModelRef,
         client: LLMClient,
     ) -> None:
-        history = await self.store.history(request.channel, request.chat)
+        history = request.execution.history if request.execution is not None else ()
         witness = AnswerRecorder(reply)
         deadline = None
         try:
-            document_blobs = await self.store.document_blobs(
-                request.channel,
-                request.chat,
+            document_blobs = (
+                request.execution.document_blobs
+                if request.execution is not None
+                else frozenset()
             )
-            scope = _turn_scope(request, agent.name, document_blobs, logger=self.logger)
+            scope = _turn_scope(
+                request,
+                agent.name,
+                document_blobs,
+                vars=agent.config.vars,
+                logger=self.logger,
+            )
             budget = resolve_budget(agent.config, self.defaults)
             limit = (
                 request.max_completion_tokens
@@ -731,12 +1015,14 @@ class TurnHandler(TurnServiceContract):
                 deadline=asyncio.get_running_loop().time() + budget.turn_timeout,
                 semaphore=asyncio.Semaphore(agent.config.subagents.max_concurrency),
                 scope=scope,
-                model=ref,
+                model=resolve_agent_selection(agent.config, self.defaults),
                 budget=budget,
                 max_completion_tokens=limit,
                 tools={},
                 user_messages=tuple(
-                    prompt for prompt in request.prompts if prompt.origin == 'user'
+                    prompt
+                    for prompt in request.prompts
+                    if prompt.origin == 'user' and prompt.source is None
                 ),
             )
             with execution(context):
@@ -755,13 +1041,42 @@ class TurnHandler(TurnServiceContract):
                     ):
                         extra.append(_SENT_CONTENT_NOTE)
                     missing_hooks = []
-                    for source in self.hooks.sources():
-                        harvest = await source.collect(agent.config, scope)
-                        if harvest.content:
-                            extra.append(harvest.content)
-                        missing_hooks.extend(harvest.unreachable)
+                    hook_sources = self.hooks.sources()
+                    if hook_sources:
+                        harvests = await asyncio.gather(
+                            *(
+                                source.collect(agent.config, scope)
+                                for source in hook_sources
+                            ),
+                        )
+                        for harvest in harvests:
+                            if harvest.content:
+                                extra.append(harvest.content)
+                            missing_hooks.extend(harvest.unreachable)
                     context.tools = tools.tools
-                    runner = AgentRunner(client, tools, self.clock, logger=self.logger)
+
+                    async def record_tools(
+                        calls: tuple[ToolCallSegment, ...],
+                        results: tuple[ToolResultSegment, ...] | None,
+                        artifacts: Sequence[Sequence[ReplyArtifact]],
+                    ) -> None:
+                        if request.execution is not None:
+                            await self.store.tool_events(
+                                request.execution,
+                                agent.name,
+                                calls,
+                                results,
+                                artifacts,
+                            )
+
+                    context.recorder = record_tools
+                    runner = AgentRunner(
+                        client,
+                        tools,
+                        self.clock,
+                        logger=self.logger,
+                        recorder=record_tools,
+                    )
                     output = await runner.run(
                         TurnInput(
                             instructions=_instructions(
@@ -776,6 +1091,21 @@ class TurnHandler(TurnServiceContract):
                             now=self.clock.now(),
                             channel=request.channel,
                             prior_turns=history,
+                            input_order=request.execution.input_order
+                            if request.execution
+                            else (),
+                            input_headers=request.execution.input_headers
+                            if request.execution
+                            else (),
+                            time_zone=resolve_time_zone(
+                                request.execution.time_zone
+                                if request.execution
+                                else None,
+                                self.defaults.time_zone,
+                            ).key,
+                            previous_at=request.execution.previous_at
+                            if request.execution
+                            else None,
                             max_completion_tokens=(
                                 request.max_completion_tokens
                                 or agent.config.max_completion_tokens
@@ -794,30 +1124,32 @@ class TurnHandler(TurnServiceContract):
                     agent.name,
                     witness.answer,
                     witness.artifacts,
+                    reply,
                 )
                 raise
             output = TurnOutput(text=witness.answer, ending='timeout')
+        except _APIUnavailable:
+            raise
         except Exception:
             await self._salvage(
                 request,
                 agent.name,
                 witness.answer,
                 witness.artifacts,
+                reply,
             )
             raise
 
         if not output.completed:
             self.logger.info('Turn ended %s for chat %s', output.ending, request.chat)
-            await reply.unfinished(output.ending)
 
-        await reply.finish()
-        await self.store.record(
-            request.channel,
-            request.chat,
+        await self._complete(
+            request,
+            reply,
             agent.name,
-            request.prompts,
             output.text,
             witness.artifacts,
+            ending=output.ending,
         )
 
     async def _delegate(
@@ -825,19 +1157,81 @@ class TurnHandler(TurnServiceContract):
         request: TurnRequest,
         reply: ChannelReplyContract,
         agent: RoutedAgent,
-        runtime: RunnerRuntimeConfig,
+        executors: Sequence[ExecutorSelection],
     ) -> None:
         if self.delegate is None:
-            raise UnservableModelError(f'agent {agent.name!r} needs a runner here')
-        scope = _turn_scope(request, agent.name, logger=self.logger)
+            raise RunnerUnavailableError(f'agent {agent.name!r} needs a runner here')
+        scope = _turn_scope(
+            request,
+            agent.name,
+            vars=agent.config.vars,
+            logger=self.logger,
+        )
         # NOTE: an empty transcript means a new chat or a /new, so the remote session
         # starts over too
-        history = await self.store.history(request.channel, request.chat)
+        history = request.execution.history if request.execution is not None else ()
+        now = self.clock.now()
+        own_parts = dict[int, str]()
+        for index, prompt in enumerate(request.prompts):
+            if not prompt.visible:
+                continue
+            label = (
+                request.execution.input_headers[index]
+                if request.execution and index < len(request.execution.input_headers)
+                else header(
+                    now,
+                    'system'
+                    if prompt.source is not None
+                    else prompt.display_name or prompt.actor or 'unknown',
+                )
+            )
+            own_parts[index] = f'{label}\n{_delegated_text(prompt)}'
+        order = request.execution.input_order if request.execution else ()
+        parts = (
+            [
+                '\n'.join(
+                    segment.text
+                    for segment in item.segments
+                    if isinstance(segment, TextSegment)
+                )
+                if isinstance(item, Message)
+                else own_parts[item]
+                for item in order
+                if isinstance(item, Message) or item in own_parts
+            ]
+            if order
+            else list(own_parts.values())
+        )
+        if parts:
+            parts[-1] += '\n' + now_line(
+                now,
+                request.execution.previous_at if request.execution else None,
+                resolve_time_zone(
+                    request.execution.time_zone if request.execution else None,
+                    self.defaults.time_zone,
+                ).key,
+            )
         try:
             output = await self.delegate.run(
-                scope.run_origin(),
-                runtime.executors,
-                '\n\n'.join(filter(None, map(_delegated_text, request.prompts))),
+                scope.run_origin().model_copy(
+                    update={
+                        'conversation_id': request.execution.conversation_id
+                        if request.execution
+                        else request.conversation_id,
+                    },
+                ),
+                executors,
+                '\n\n'.join(parts),
+                first_seq=request.execution.first_seq if request.execution else None,
+                summary_seq=request.execution.summary_seq
+                if request.execution
+                else None,
+                history='\n\n'.join(
+                    segment.text
+                    for message in history
+                    for segment in message.segments
+                    if isinstance(segment, TextSegment)
+                ),
                 instructions=_instructions(
                     agent.config,
                     (),
@@ -848,7 +1242,7 @@ class TurnHandler(TurnServiceContract):
                 timeout_s=math.ceil(
                     resolve_budget(agent.config, self.defaults).turn_timeout,
                 ),
-                claim_timeout_s=math.ceil(runtime.claim_timeout),
+                claim_timeout_s=math.ceil(agent.config.claim_timeout),
                 files=tuple(
                     RunFile(mime=item.mime, data=item.data, name=item.name)
                     for prompt in request.prompts
@@ -859,13 +1253,29 @@ class TurnHandler(TurnServiceContract):
                 else source.take,
                 on_run=reply.on_run,
             )
-        except DelegatedTurnError as error:
-            output = DelegatedTurn(text=f'The remote agent failed: {error}')
+        except DelegatedTurnError:
+            self.logger.warning('Remote agent failed for chat %s', request.chat)
+            await self._notice(request, reply, Notice(code='remote_agent_failed'))
+            output = DelegatedTurn(text='')
 
         text = output.text
-        # NOTE: a later executor is a different harness or account, so the person hears it
-        if text and output.executor not in {None, runtime.executor}:
-            text = f'{text}\n\n(answered on {output.executor})'
+        if request.execution is not None:
+            request = request.model_copy(
+                update={
+                    'execution': request.execution.model_copy(
+                        update={
+                            'answering': {
+                                'provider': None,
+                                'model': output.model,
+                                'executor': output.executor,
+                                'run_id': str(output.run_id) if output.run_id else None,
+                                'attempt': output.attempt,
+                                'external_session_id': output.external_session_id,
+                            },
+                        },
+                    ),
+                },
+            )
         if text:
             await reply.on_text(text)
         for artifact in output.artifacts:
@@ -876,15 +1286,13 @@ class TurnHandler(TurnServiceContract):
                 output.ending,
                 request.chat,
             )
-            await reply.unfinished(output.ending)
-        await reply.finish()
-        await self.store.record(
-            request.channel,
-            request.chat,
+        await self._complete(
+            request,
+            reply,
             agent.name,
-            request.prompts,
             text,
             output.artifacts,
+            ending=output.ending,
         )
 
     async def _unavailable(
@@ -894,18 +1302,97 @@ class TurnHandler(TurnServiceContract):
         agent: RoutedAgent,
         error: RunnerUnavailableError,
     ) -> None:
-        text = f'No runner can take this now: {error.reason}.'
-        if error.retry_at is not None:
-            text += f' The first executor is back at {isoformat(error.retry_at)}.'
-        await reply.on_text(text)
-        await reply.finish()
-        await self.store.record(
-            request.channel,
-            request.chat,
-            agent.name,
-            request.prompts,
-            text,
+        notice = (
+            Notice(
+                code='runner_unavailable_until',
+                params={'retry_at': isoformat(error.retry_at)},
+            )
+            if error.retry_at
+            else Notice(code='runner_unavailable')
         )
+        await self._notice(request, reply, notice)
+        await self._complete(request, reply, agent.name, '')
+
+    async def _notice(
+        self,
+        request: TurnRequest,
+        reply: ChannelReplyContract,
+        notice: Notice,
+    ) -> None:
+        await self.store.notice(request, notice)
+        await reply.on_notice(notice)
+
+    async def _ending(
+        self,
+        request: TurnRequest,
+        reply: ChannelReplyContract,
+        ending: TurnEnding,
+    ) -> None:
+        code = {
+            'timeout': 'turn_timeout',
+            'exhausted': 'turn_exhausted',
+            'cancelled': 'turn_cancelled',
+        }.get(ending)
+        if code is not None:
+            await self.store.notice(request, Notice(code=code))
+        await reply.unfinished(ending)
+
+    async def _bind_delivery(
+        self,
+        request: TurnRequest,
+        reply: ChannelReplyContract,
+        output: TranscriptOutput,
+        agent: str,
+    ) -> None:
+        if output.text is None and not output.artifacts:
+            return
+
+        ids = ((output.text,) if output.text is not None else ()) + output.artifacts
+        if await reply.bind_events(ids) is True:
+            return
+
+        async def delivered(messages: Sequence[DeliveredMessage]) -> None:
+            for message in messages:
+                event_id = (
+                    output.text
+                    if message.artifact_index is None
+                    else output.artifacts[message.artifact_index]
+                )
+                if event_id is not None:
+                    await self.store.delivered(
+                        request.channel,
+                        request.chat,
+                        event_id,
+                        agent,
+                        (message.external_id,),
+                    )
+
+        await reply.bind_delivery(delivered)
+
+    async def _complete(
+        self,
+        request: TurnRequest,
+        reply: ChannelReplyContract,
+        agent: str,
+        answer: str,
+        artifacts: Sequence[ReplyArtifact] = (),
+        *,
+        ending: TurnEnding = 'complete',
+    ) -> None:
+        output = (
+            await self.store.output(request.execution, agent, answer, artifacts)
+            if request.execution is not None
+            else TranscriptOutput()
+        )
+        await self._bind_delivery(request, reply, output, agent)
+        if ending != 'complete':
+            try:
+                await self._ending(request, reply, ending)
+            except Exception:
+                self.logger.exception(
+                    'Could not record the ending of the committed answer',
+                )
+        await reply.finish()
 
     async def _salvage(
         self,
@@ -913,16 +1400,18 @@ class TurnHandler(TurnServiceContract):
         agent: str,
         answer: str,
         artifacts: Sequence[ReplyArtifact],
+        reply: ChannelReplyContract,
     ) -> None:
         try:
-            await self.store.record(
-                request.channel,
-                request.chat,
-                agent,
-                request.prompts,
-                answer,
-                artifacts,
-            )
+            if request.execution is not None:
+                output = await self.store.output(
+                    request.execution,
+                    agent,
+                    answer,
+                    artifacts,
+                    complete=False,
+                )
+                await self._bind_delivery(request, reply, output, agent)
         except Exception:
             self.logger.exception(
                 'Could not record the failed turn for %s',
@@ -930,19 +1419,34 @@ class TurnHandler(TurnServiceContract):
             )
 
 
-def _fallback(agent: RoutedAgent) -> RoutedAgent | None:
-    """The agent answering natively when its runners are gone, or None without one."""
-    fallback = agent.config.fallback
-    if fallback is None or isinstance(fallback, RunnerRuntimeConfig):
-        return None
-    update = dict[str, object](runtime=DefaultRuntimeConfig(), fallback=None)
-    if isinstance(fallback, ApiRuntimeConfig):
-        update |= {
-            name: value
-            for name, value in fallback.model_dump(exclude={'kind'}).items()
-            if value is not None
-        }
-    return agent.model_copy(update={'config': agent.config.model_copy(update=update)})
+class _APIUnavailable(Exception):
+    pass
+
+
+class _ChainClient:
+    def __init__(self, client: LLMClient) -> None:
+        self.client = client
+        self.started = False
+
+    async def stream(
+        self,
+        request: CompletionRequest,
+    ) -> AsyncIterator[CompletionChunk]:
+        try:
+            async for chunk in self.client.stream(request):
+                self.started = True
+                yield chunk
+        except Exception as error:
+            status = getattr(error, 'status_code', None)
+            if status is None:
+                status = getattr(error, 'code', None)
+            if (
+                not self.started
+                and isinstance(status, int)
+                and (status == 429 or 500 <= status < 600)
+            ):
+                raise _APIUnavailable(str(error)) from error
+            raise
 
 
 async def build_tool_set(
@@ -955,8 +1459,12 @@ async def build_tool_set(
 ) -> tuple[ToolSet, tuple[str, ...]]:
     tools = ToolSet(logger=logger)
     unreachable = []
-    for source in sources:
-        harvest = await source.collect(agent, scope)
+    if not sources:
+        return tools, ()
+    harvests = await asyncio.gather(
+        *(source.collect(agent, scope) for source in sources),
+    )
+    for harvest in harvests:
         unreachable.extend(harvest.unreachable)
         tools.dynamic_instructions.extend(harvest.context)
         for name, tool in harvest.tools:
@@ -974,6 +1482,7 @@ def _turn_scope(
     agent: str,
     document_blobs: frozenset[str] = frozenset(),
     *,
+    vars: dict[str, ScalarValue] | None = None,
     logger: Logger,
 ) -> TurnScope:
     prompt = request.prompts[-1]
@@ -991,9 +1500,15 @@ def _turn_scope(
         memory_scope = None
         bindings = ()
     return TurnScope(
-        run_id=source.run
-        if isinstance((source := current_guidance()), RunGuidance)
-        else None,
+        vars=vars or {},
+        run_id=request.execution.run_id
+        if request.execution is not None
+        else request.agent_run_id
+        or (
+            source.run
+            if isinstance((source := current_guidance()), RunGuidance)
+            else None
+        ),
         run_depth=request.run_depth,
         message_id=prompt.message_id,
         actor=prompt.actor,
@@ -1003,6 +1518,9 @@ def _turn_scope(
         account=account,
         handle=handle,
         display_name=display_name,
+        language_code=prompt.language_code
+        if len({(item.account, item.actor) for item in request.prompts}) == 1
+        else None,
         memory_scope=memory_scope,
         bindings=bindings,
         document_blobs=document_blobs,
@@ -1031,11 +1549,11 @@ class SubagentRunner(SubagentServiceContract):
     ) -> TurnOutput:
         if context.depth >= 1:
             raise ValueError('nested delegation is disabled')
-        model = definition.model or context.model.model
         parent = self.llm.provider_for(context.model)
-        ref = ModelRef(
-            model=model,
-            provider=parent.name if parent is not None else context.model.provider,
+        ref = (
+            parse_model_ref(definition.model)
+            if definition.model is not None
+            else context.model
         )
         child = self.llm.provider_for(ref)
         client = self.llm.client_for(ref)
@@ -1095,6 +1613,7 @@ class SubagentRunner(SubagentServiceContract):
             max_completion_tokens=min(limits) if limits else None,
             tools=selected,
             depth=1,
+            recorder=context.recorder,
         )
         with execution(child_context), guided(None):
             return await AgentRunner(
@@ -1102,6 +1621,7 @@ class SubagentRunner(SubagentServiceContract):
                 ToolSet(selected, logger=self.logger),
                 self.clock,
                 logger=self.logger,
+                recorder=context.recorder,
             ).run(
                 TurnInput(
                     instructions=definition.instructions,
@@ -1112,7 +1632,7 @@ class SubagentRunner(SubagentServiceContract):
                             origin='delegated',
                         ),
                     ),
-                    model=model,
+                    model=ref.model,
                     now=self.clock.now(),
                     channel=context.scope.channel,
                     capabilities=self.llm.capabilities(ref),

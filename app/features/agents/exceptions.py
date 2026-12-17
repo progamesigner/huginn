@@ -1,4 +1,8 @@
+from app.contracts.notices import Notice
+from app.core.config import exceptions as config_errors
 from app.core.config.exceptions import ConfigError
+
+MissingModelError = config_errors.MissingModelError
 
 
 class AgentError(Exception):
@@ -29,19 +33,11 @@ class UnknownAgentReferenceError(ConfigError):
     pass
 
 
-class MissingModelError(ConfigError):
-    pass
-
-
 class UnknownProviderReferenceError(ConfigError):
     pass
 
 
 class ProviderModelMismatchError(ConfigError):
-    pass
-
-
-class AmbiguousModelError(ConfigError):
     pass
 
 
@@ -59,3 +55,16 @@ class RouterShadowError(ConfigError):
 
 class RouterThresholdError(ConfigError):
     pass
+
+
+class ToolRecordingError(AgentError):
+    """A tool audit could not be stored; the execution must fail."""
+
+
+class ScopedCommandError(ValueError):
+    def __init__(self, code: str, *, name: str | None = None) -> None:
+        super().__init__(code)
+        self.notice = Notice(
+            code=code,
+            params={'name': name} if name is not None else {},
+        )

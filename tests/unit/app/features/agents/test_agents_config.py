@@ -15,16 +15,15 @@ def test_agents_config_accepts_full_example() -> None:
         {
             'scout': AgentConfig(
                 description='General-purpose research agent',
-                model='claude-sonnet-5',
+                use=('anthropic/claude-sonnet-5',),
                 instructions='You are scout.',
                 tools=(ToolRef(name='websearch', params={'max_results': 5}),),
-                mcp=(
-                    MCPRef(
-                        server='memory',
+                mcp={
+                    'memory': MCPRef(
                         allow=('recall_memory_notes',),
                         inject={'agent': 'default', 'user': 'swag'},
                     ),
-                ),
+                },
             ),
         },
     )
@@ -92,7 +91,7 @@ def test_agent_config_defaults_have_no_tools_or_mcp_or_instructions() -> None:
     agent = AgentConfig(description='x')
 
     assert agent.tools == ()
-    assert agent.mcp == ()
+    assert agent.mcp == {}
     assert agent.instructions is None
     assert agent.instructions_file is None
 
@@ -126,7 +125,7 @@ def test_tool_ref_accepts_params_and_inject() -> None:
 
 
 def test_mcp_ref_defaults_to_no_allowlist_or_injected_params() -> None:
-    ref = MCPRef(server='memory')
+    ref = MCPRef()
 
     assert ref.allow == ()
     assert ref.inject == {}
@@ -135,7 +134,7 @@ def test_mcp_ref_defaults_to_no_allowlist_or_injected_params() -> None:
 
 @pytest.mark.parametrize('ref', [ToolRef, MCPRef])
 def test_inject_and_bind_cannot_share_a_key(ref: type[ToolRef | MCPRef]) -> None:
-    field = {'name': 'websearch'} if ref is ToolRef else {'server': 'memory'}
+    field = {'name': 'websearch'} if ref is ToolRef else {}
 
     with pytest.raises(ValidationError, match='inject and bind overlap: user'):
         ref.model_validate(
