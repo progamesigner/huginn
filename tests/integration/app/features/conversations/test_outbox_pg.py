@@ -2,6 +2,7 @@ import asyncio
 from uuid import UUID, uuid4
 
 import pytest
+from pydantic import JsonValue
 from sqlalchemy import delete, func, insert, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
@@ -1109,3 +1110,36 @@ async def test_outbound_delivery_cannot_reference_a_missing_event(
     with pytest.raises(IntegrityError):
         async with session.begin_nested():
             await session.execute(insert(EventMessageRecord).values(values))
+
+
+async def test_only_system_replies_quote_the_message_they_answer(
+    session: AsyncSession,
+) -> None:
+    _, event, _, _ = await queued(session)
+    repository = outbox(session)
+    incoming = (
+        await _events(session).append(
+            event.conversation_id,
+            [EventDraft(author='user', actor_external_id='tester')],
+        )
+    )[0]
+    await repository.received(incoming.id, '9')
+    answer, notice = await _events(session).append(
+        event.conversation_id,
+        [
+            EventDraft(author='agent', agent='helper', reply_to_id=incoming.id),
+            EventDraft(author='system', reply_to_id=incoming.id),
+        ],
+    )
+    payloads = list[dict[str, JsonValue]]()
+    for source in (answer, notice):
+        rows = await repository.for_event(source.id) or await repository.enqueue(
+            source.id,
+            (DeliveryPlan(operation='message', payload={'text': 'reply'}),),
+        )
+        payloads.append(await repository.prepare(rows[0]))
+    assert 'reply_parameters' not in payloads[0]
+    assert payloads[1]['reply_parameters'] == {
+        'message_id': '9',
+        'allow_sending_without_reply': True,
+    }

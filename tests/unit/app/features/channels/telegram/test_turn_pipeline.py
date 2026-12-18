@@ -248,7 +248,6 @@ async def test_a_webhook_message_reaches_the_agent_turn_and_answers_in_chat(
     assert json.loads(send.calls.last.request.content) == {
         'chat_id': str(_CHAT_ID),
         'text': 'the answer',
-        'reply_parameters': {'message_id': '1234', 'allow_sending_without_reply': True},
     }
     assert send.call_count == 1
     assert not edit.called

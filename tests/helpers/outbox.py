@@ -38,11 +38,12 @@ def memory_outbox(http: MockHTTP, bot: str = 'bot-token') -> MagicMock:
         help_menu: dict[str, JsonValue] | None = None,
     ) -> UUID:
         event = uuid4()
+        # NOTE: only notices quote their source, like DeliveryRepository.prepare
         queued[event] = (
             chat,
             render_notice(text, 'en') if isinstance(text, Notice) else text,
             artifact,
-            source,
+            source if isinstance(text, Notice) else None,
         )
         await receipt(channel, event)
         return event

@@ -553,9 +553,11 @@ class DeliveryRepository:
             if row is None or row.external_message_id is None:
                 raise DeliveryError('TargetUnavailable')
             payload['message_id'] = row.external_message_id
+        # NOTE: agent answers keep reply_to_id as lineage but, as in v0.13, do not quote
         if (
             delivery.part == 0
             and event.reply_to_id is not None
+            and event.author != 'agent'
             and 'reply_parameters' not in payload
         ):
             target = next(
