@@ -182,3 +182,22 @@ async def test_artifact_uploads_stay_in_delivery_transport(
     )
     assert route.call_count == 1
     assert f'name="{field}"'.encode() in route.calls.last.request.content
+
+
+async def test_a_stalled_connect_times_out_before_the_delivery_deadline(
+    http: MockHTTP,
+) -> None:
+    route = http.post(f'{_BASE_URL}/sendMessage').mock(
+        return_value=httpx2.Response(
+            200,
+            json={'ok': True, 'result': {'message_id': 7}},
+        ),
+    )
+    await TelegramDeliveryTransport(make_client(http)).send(
+        'message',
+        {'chat_id': '42', 'text': 'hello'},
+        request_timeout_s=90,
+    )
+    timeout = route.calls.last.request.extensions['timeout']
+    assert timeout['connect'] == 10
+    assert timeout['read'] == 90

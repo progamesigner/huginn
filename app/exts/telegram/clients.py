@@ -21,6 +21,7 @@ from .types import (
 )
 
 MAX_ATTEMPTS = 3
+CONNECT_TIMEOUT_S = 10.0
 
 type Multipart = dict[str, tuple[str, bytes, str]]
 
@@ -42,7 +43,7 @@ def _checked(response: httpx2.Response, path: str) -> httpx2.Response:
 
 
 class _RequestOptions(TypedDict, total=False):
-    timeout: float
+    timeout: httpx2.Timeout
 
 
 class TelegramClient:
@@ -200,9 +201,18 @@ class TelegramClient:
         request_timeout_s: float | None = None,
     ) -> bytes:
         async with self.http.connect(base_url) as client:
-            request_options = (
-                _RequestOptions(timeout=request_timeout_s)
+            # NOTE: a connect stall must fail as ConnectTimeout, before the caller's deadline
+            timeout = (
+                httpx2.Timeout(
+                    request_timeout_s,
+                    connect=min(CONNECT_TIMEOUT_S, request_timeout_s),
+                )
                 if request_timeout_s is not None
+                else None
+            )
+            request_options = (
+                _RequestOptions(timeout=timeout)
+                if timeout is not None
                 else _RequestOptions()
             )
             for attempt in range(attempts):
@@ -220,10 +230,7 @@ class TelegramClient:
                         **request_options,
                     )
                 else:
-                    if request_timeout_s is None:
-                        response = await client.get(path)
-                    else:
-                        response = await client.get(path, timeout=request_timeout_s)
+                    response = await client.get(path, **request_options)
                 delay = None
                 if response.status_code == 429:
                     try:
