@@ -230,7 +230,10 @@ class TelegramClient:
                         **request_options,
                     )
                 else:
-                    response = await client.get(path, **request_options)
+                    if timeout is None:
+                        response = await client.get(path)
+                    else:
+                        response = await client.get(path, timeout=timeout)
                 delay = None
                 if response.status_code == 429:
                     try:
