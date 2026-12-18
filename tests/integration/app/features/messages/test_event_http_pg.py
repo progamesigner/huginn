@@ -1127,7 +1127,6 @@ async def test_event_acceptance_precedes_delivery_and_replay_never_sends_again(
     failure: str | None,
     kind: Literal['message', 'card'],
 ) -> None:
-    from sqlalchemy import update
 
     from app.contracts.channels import (
         ActionButton,
@@ -1137,7 +1136,6 @@ async def test_event_acceptance_precedes_delivery_and_replay_never_sends_again(
     )
     from app.features.conversations.delivery_worker import DeliveryWorker
     from app.features.conversations.repositories.delivery import DeliveryRepository
-    from app.features.conversations.sources.sqlalchemy import EventMessageRecord
     from app.features.interactions.sources.sqlalchemy import InteractionRecord
     from app.features.messages.receipts import MessageReceipts
 
@@ -1188,11 +1186,7 @@ async def test_event_acceptance_precedes_delivery_and_replay_never_sends_again(
         assert repeated.event.id == first.event.id
         assert repeated.receipt is not None
         assert repeated.receipt.delivery_status == (
-            'sent'
-            if failure is None
-            else 'pending'
-            if failure == 'uncertain'
-            else 'failed'
+            'sent' if failure is None else 'failed'
         )
         assert repeated.receipt.external_message_id == (
             '42' if failure is None else None
@@ -1208,19 +1202,6 @@ async def test_event_acceptance_precedes_delivery_and_replay_never_sends_again(
             assert interaction.status == 'pending'
             assert repeated.event.interaction_id == first.event.interaction_id
         send.assert_awaited_once()
-        if failure == 'uncertain':
-            await session.execute(
-                update(EventMessageRecord)
-                .where(EventMessageRecord.event_id == first.event.id)
-                .values(next_attempt_at=None),
-            )
-            assert await worker.deliver_once()
-            assert send.await_count == 2
-            terminal, replayed = await service.create(body, caller, 'send-once')
-            assert replayed
-            assert terminal.event.id == first.event.id
-            assert terminal.receipt is not None
-            assert terminal.receipt.delivery_status == 'failed'
         assert not await worker.deliver_once()
         await session.refresh(saved)
         current = EventReceipt.model_validate(saved.receipt)

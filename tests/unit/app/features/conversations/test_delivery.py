@@ -62,7 +62,9 @@ def test_empty_display_has_no_transport_parts(text: str) -> None:
 def test_timeout_scales_with_upload_size_and_lease_exceeds_timeout() -> None:
     text = DeliveryPlan(operation='message', payload={'text': 'hello'})
     upload = DeliveryPlan(operation='artifact', payload={'size': 50 * 1024 * 1024})
-    assert text.timeout_s == 30
+    edit = DeliveryPlan(operation='edit', payload={'text': 'hello'})
+    assert text.timeout_s == 90
+    assert edit.timeout_s == 30
     assert upload.timeout_s > 400
     assert upload.lease == timedelta(seconds=upload.timeout_s + 30)
 

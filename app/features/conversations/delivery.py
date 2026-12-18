@@ -19,7 +19,8 @@ class DeliveryPlan(AppValue):
         size = self.payload.get('size')
         if self.operation == 'artifact':
             return 60 + max(0, size if isinstance(size, int) else 0) / (128 * 1024)
-        return 30
+        # NOTE: an unanswered send is never resent, so give a slow network time to answer
+        return 90 if self.operation == 'message' else 30
 
     @property
     def lease(self) -> timedelta:

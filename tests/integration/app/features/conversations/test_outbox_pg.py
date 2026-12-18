@@ -106,7 +106,7 @@ async def test_head_of_line_backoff_failure_and_separate_chats(
     assert [r.status for r in all_rows] == ['failed'] * 3
 
 
-async def test_expired_lease_resends_once_and_maps_fenced_late_success(
+async def test_an_expired_message_lease_is_not_resent_and_a_late_receipt_still_maps(
     session: AsyncSession,
 ) -> None:
     _, event, _, _ = await queued(session)
@@ -118,12 +118,11 @@ async def test_expired_lease_resends_once_and_maps_fenced_late_success(
         .where(EventMessageRecord.id == first.id)
         .values(next_attempt_at=text("clock_timestamp() - interval '1 second'")),
     )
-    second = await repository.claim('event-test')
-    assert second
-    assert second.claim_token != first.claim_token
-    assert second.ambiguous_replays == 1
+    assert await repository.claim('event-test') is None
+    uncertain = (await repository.for_event(event.id))[0]
+    assert uncertain.status == 'failed'
+    assert uncertain.ambiguous_replays == 1
     assert not await repository.complete(first, 'original')
-    assert not await repository.complete(second, 'resend')
     original = await repository.lookup(
         first.channel,
         first.external_chat_id,
@@ -136,14 +135,10 @@ async def test_expired_lease_resends_once_and_maps_fenced_late_success(
     assert original.claim_token is None
     assert original.next_attempt_at is None
     assert original.sent_at is not None
-    resent = await repository.lookup(first.channel, first.external_chat_id, 'resend')
-    assert resent
-    assert resent.event_id == event.id
-    assert resent.part == 1
-    assert len(await repository.for_event(event.id)) == 2
+    assert len(await repository.for_event(event.id)) == 1
 
 
-async def test_second_ambiguous_outcome_stops_and_unsent_release_does_not_spend_allowance(
+async def test_an_ambiguous_outcome_is_not_resent_and_unsent_release_does_not_count(
     session: AsyncSession,
 ) -> None:
     _, event, _, _ = await queued(session)
@@ -155,16 +150,9 @@ async def test_second_ambiguous_outcome_stops_and_unsent_release_does_not_spend_
     assert first
     assert first.ambiguous_replays == 0
     await repository.fail(first, DeliveryError('timeout', ambiguous=True), jitter=0)
-    await session.execute(
-        update(EventMessageRecord)
-        .where(EventMessageRecord.id == first.id)
-        .values(next_attempt_at=None),
-    )
-    second = await repository.claim('event-test')
-    assert second
-    assert second.ambiguous_replays == 1
-    await repository.fail(second, DeliveryError('timeout', ambiguous=True), jitter=0)
-    assert (await repository.for_event(event.id))[0].status == 'failed'
+    row = (await repository.for_event(event.id))[0]
+    assert row.status == 'failed'
+    assert row.ambiguous_replays == 1
     assert await repository.claim('event-test') is None
 
 
@@ -275,7 +263,7 @@ async def test_pending_card_expiration_and_atomic_plan_mismatch(
 
 
 @pytest.mark.usefixtures('_migrated')
-async def test_worker_crash_after_real_fake_send_resends_at_most_once(
+async def test_worker_crash_after_a_real_fake_send_is_never_resent(
     database_url: str,
 ) -> None:
     from app.features.conversations.delivery_worker import DeliveryWorker
@@ -324,11 +312,10 @@ async def test_worker_crash_after_real_fake_send_resends_at_most_once(
                         next_attempt_at=text("clock_timestamp() - interval '1 second'"),
                     ),
                 )
-            assert await worker.deliver_once()
             assert not await worker.deliver_once()
             assert (
                 await audit.scalar(text('SELECT count(*) FROM telegram_send_audit'))
-                == 2
+                == 1
             )
             assert (
                 await audit.scalar(
@@ -339,7 +326,9 @@ async def test_worker_crash_after_real_fake_send_resends_at_most_once(
                 == 0
             )
             async with database.session() as session:
-                assert (await outbox(session).for_event(event.id))[0].status == 'sent'
+                row = (await outbox(session).for_event(event.id))[0]
+                assert row.status == 'failed'
+                assert row.ambiguous_replays == 1
     finally:
         async with database.transaction() as session:
             await session.execute(
@@ -423,10 +412,8 @@ async def test_non_replay_excludes_boundaries_routing_latest_agent_and_previews(
     assert [item.preview for item in listing.data] == ['question']
 
 
-@pytest.mark.parametrize('failure_first', [False, True])
 async def test_late_success_promotes_primary_and_preserves_remaining_parts(
     session: AsyncSession,
-    failure_first: bool,
 ) -> None:
     _, event, plans, _ = await queued(session, count=3)
     repository = outbox(session)
@@ -437,13 +424,8 @@ async def test_late_success_promotes_primary_and_preserves_remaining_parts(
         .where(EventMessageRecord.id == first.id)
         .values(next_attempt_at=text("clock_timestamp() - interval '1 second'")),
     )
-    second = await repository.claim('event-test')
-    assert second
-    if failure_first:
-        assert await repository.fail(second, DeliveryError('Forbidden'), jitter=0)
+    assert await repository.claim('event-test') is None
     assert not await repository.complete(first, 'actually-sent')
-    if not failure_first:
-        assert not await repository.fail(second, DeliveryError('Forbidden'), jitter=0)
     rows = await repository.for_event(event.id)
     assert [row.status for row in rows] == ['sent', 'pending', 'pending']
     assert rows[0].external_message_id == 'actually-sent'
@@ -647,7 +629,7 @@ async def test_receipt_queue_follows_chat_order_across_conversations(
     ]
 
 
-async def test_expiring_sent_claim_keeps_ambiguity_accounting(
+async def test_expiring_sent_claim_marks_the_message_uncertain(
     session: AsyncSession,
 ) -> None:
     await queued(session)
@@ -659,14 +641,13 @@ async def test_expiring_sent_claim_keeps_ambiguity_accounting(
     assert released.status == 'sending'
     assert released.attempts == 1
     assert released.claim_token == original.claim_token
-    reclaimed = await repository.claim('event-test')
-    assert reclaimed is not None
-    assert reclaimed.id == original.id
-    assert reclaimed.claim_token != original.claim_token
-    assert reclaimed.attempts == 2
-    assert reclaimed.ambiguous_replays == 1
+    assert await repository.claim('event-test') is None
+    uncertain = (await repository.for_event(original.event_id))[0]
+    assert uncertain.status == 'failed'
+    assert uncertain.ambiguous_replays == 1
     assert not await repository.expire_claim(original)
-    assert await repository.complete(reclaimed, '77')
+    assert not await repository.complete(original, '77')
+    assert (await repository.for_event(original.event_id))[0].status == 'sent'
 
 
 async def test_structured_notice_renders_once_at_enqueue_and_rolls_back_atomically(

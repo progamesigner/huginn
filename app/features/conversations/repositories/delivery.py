@@ -946,14 +946,6 @@ class DeliveryRepository:
                     skipped.add(row.external_chat_id)
                     await reservation.rollback()
                     continue
-                if row.attempts >= 8 or (
-                    row.status == 'sending'
-                    and row.ambiguous_replays == 1
-                    and cast(dict[str, JsonValue], row.delivery).get('operation')
-                    in ('message', 'artifact')
-                ):
-                    await self._permanent(row.event_id, row.part, 'RecoveryExhausted')
-                    continue
                 if row.status == 'sending' and cast(
                     dict[str, JsonValue],
                     row.delivery,
@@ -961,7 +953,14 @@ class DeliveryRepository:
                     'message',
                     'artifact',
                 ):
-                    row.ambiguous_replays += 1
+                    # NOTE: Telegram lacks idempotency keys; never resend what may have landed
+                    row.ambiguous_replays = 1
+                    await self.session.flush()
+                    await self._permanent(row.event_id, row.part, 'RecoveryUncertain')
+                    continue
+                if row.attempts >= 8:
+                    await self._permanent(row.event_id, row.part, 'RecoveryExhausted')
+                    continue
                 now = await self._now()
                 try:
                     plan = Delivery.model_validate(row).plan
@@ -1147,11 +1146,10 @@ class DeliveryRepository:
         )
         if row is None:
             return False
-        if (
-            row.attempts >= 8
-            or not (error.retryable or error.ambiguous)
-            or (error.ambiguous and row.ambiguous_replays == 1)
-        ):
+        if error.ambiguous:
+            row.ambiguous_replays = 1
+            await self.session.flush()
+        if row.attempts >= 8 or error.ambiguous or not error.retryable:
             await self._permanent(row.event_id, row.part, error.code)
             return True
         next_attempt = await self._now() + retry_delay(
@@ -1159,8 +1157,6 @@ class DeliveryRepository:
             jitter=jitter,
             retry_after=error.retry_after,
         )
-        if error.ambiguous:
-            row.ambiguous_replays = 1
         row.status = 'pending'
         row.claim_token = None
         row.last_error = error.code

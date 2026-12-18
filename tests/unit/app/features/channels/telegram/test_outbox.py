@@ -187,7 +187,7 @@ async def test_receipt_accounts_for_queue_backoff_and_exponentially_polls(
     ):
         await outbox.receipt('tg', row.event_id)
     budget = timeout.call_args.args[0]
-    assert 99 < budget <= 100
+    assert 219 < budget <= 220
     assert [call.args[0] for call in sleep.call_args_list] == [0.1, 0.2, 0.4, 0.8, 1, 1]
 
 
@@ -304,9 +304,9 @@ def test_receipt_budget_tracks_injected_clock() -> None:
         MagicMock(),
         clock=clock,
     )
-    assert outbox._receipt_budget((row,)) == 70
+    assert outbox._receipt_budget((row,)) == 130
     clock.advance(timedelta(seconds=35))
-    assert outbox._receipt_budget((row,)) == 35
+    assert outbox._receipt_budget((row,)) == 95
 
 
 async def test_receipt_watchdog_bounds_initial_wait_without_clock_advancement(

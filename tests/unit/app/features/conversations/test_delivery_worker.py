@@ -498,7 +498,7 @@ async def test_dispose_finishes_in_flight_send_without_replaying(
                 await shutdown
             assert (
                 wait.call_args_list[0].kwargs['timeout']
-                == (61 if operation == 'artifact' else 30) + 10
+                == (61 if operation == 'artifact' else 90) + 10
             )
         assert row.status == 'sent'
         assert row.external_message_id == '77'
