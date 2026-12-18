@@ -2,6 +2,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
 
+import click
 import pytest
 import yaml
 
@@ -547,8 +548,10 @@ def test_cli_flags_and_help(tmp_path: Path) -> None:
     assert upgraded['agents']['b']['use'] == ['r/old/default']
     result = invoke_cli(['config', 'upgrade', '--help'])
     assert result.exit_code == 0
-    assert 'includes are refused' in ' '.join(result.stdout.split())
-    assert 'Comments are lost' in ' '.join(result.stdout.replace('│', '').split())
+    # NOTE: Rich colors help on CI, and escape codes split the words being matched
+    text = ' '.join(click.unstyle(result.stdout).replace('│', '').split())
+    assert 'includes are refused' in text
+    assert 'Comments are lost' in text
 
 
 @pytest.mark.parametrize(
