@@ -886,8 +886,8 @@ The runtime stage runs as a non-root user and defaults `HUGINN_SERVER_HOST` to `
 
 ### Image builds in CI
 
-- The `docker` check builds the image on every push and pull request and runs its entrypoints, without pushing. This surfaces a broken layer as early as any other check. It builds for the runner's architecture only, so an arm64-only breakage shows up when a release publishes.
-- Only a release tag pushes to the registry. `main` publishes nothing.
+- The `docker` check builds the image on main pushes, pull requests and merge groups, then runs its entrypoints without pushing. It builds for the runner's architecture; main publishes build both supported architectures.
+- After checks pass, each push to `main` publishes only `sha-<short>`. Pull requests never publish.
 
 ### Building and inspecting the image
 
@@ -907,7 +907,7 @@ docker buildx imagetools inspect ghcr.io/progamesigner/huginn:latest
 
 ### Releasing
 
-A release is a signed tag on `main`. Pushing the tag is the whole procedure, and there is nothing to click afterwards. `pyproject.toml` holds the version of record. CI refuses to publish a tag that disagrees with it or that points off `main`, so the bump and the tag travel together. Tag a commit whose checks have passed; the release does not run them again. The release checks the tag, pushes the image, and only then creates the GitHub release, so a failed publish leaves no release without an image. `python3 tools/release/verify.py vX.Y.Z` checks the tag against the version locally:
+A release is a signed tag on `main`. Pushing the tag is the whole procedure, and there is nothing to click afterwards. `pyproject.toml` holds the version of record. CI refuses to publish a tag that disagrees with it or that points off `main`, so the bump and the tag travel together. Wait for the main publish workflow to succeed for that exact commit before pushing its tag. Tag CI checks the version and successful main publish, verifies the image's OCI revision, and promotes the existing image digest without rebuilding or repeating the full checks. It makes the GitHub release public after promotion succeeds:
 
 ```sh
 # set version = "X.Y.Z" in pyproject.toml and commit it, then
@@ -922,11 +922,11 @@ Tag `vX.Y.Z` publishes these image tags:
 | `X.Y.Z` | Immutable | Names this release. |
 | `X.Y` | Floating | Follows its patch releases. |
 | `X` | Floating | Follows its minor releases. Withheld below `1.0.0`, where a floating `0` would claim compatibility across every minor release the project has yet to make. |
-| `latest` | Floating | Follows the newest release, the same as `ghcr.io/progamesigner/muninn:latest`. |
+| `latest` | Floating | Follows the most recently promoted stable release. |
 
 Tag naming rules:
 
-- The leading `v` is stripped, so `v1.2.3` publishes `1.2.3` and not `v1.2.3`. That part matches how `progamesigner/muninn` names its release images. The floating tags are huginn's own, and muninn publishes neither.
+- The leading `v` is stripped, so `v1.2.3` publishes `1.2.3` and not `v1.2.3`. Every stable release updates its applicable floating tags, including older versions released later.
 - `vX.Y.Z` and the pre-releases `vX.Y.Z-alpha.N`, `vX.Y.Z-beta.N` and `vX.Y.Z-rc.N` are the only accepted spellings. A tag CI cannot read that way fails and does not publish. Build metadata (`+...`) is not accepted.
 - A pre-release tag matches `pyproject.toml` however PEP 440 spells the same version, so `v0.12.0-rc.1` matches `0.12.0rc1` and `0.12.0-rc.1` alike. Other labels are refused because PEP 440 has no spelling for them.
 - A pre-release is marked as one on GitHub and never becomes the latest release. Its image gets only its own tag, such as `0.12.0-rc.1`, and leaves `X.Y`, `X` and `latest` where they are.

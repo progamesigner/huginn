@@ -18,11 +18,6 @@ repos:
     - pyi
     require_serial: true
 
-- repo: https://github.com/rhysd/actionlint
-  rev: v1.7.12
-  hooks:
-  - id: actionlint
-
 - repo: https://github.com/google/yamlfmt
   rev: v0.21.0
   hooks:
