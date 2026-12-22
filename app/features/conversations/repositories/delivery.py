@@ -1011,7 +1011,8 @@ class DeliveryRepository:
                 return Delivery.model_validate(row)
 
     async def _now(self) -> datetime:
-        return (await self.session.execute(select(func.clock_timestamp()))).scalar_one()
+        result = await self.session.execute(select(func.clock_timestamp()))
+        return cast(datetime, result.scalar_one())
 
     @staticmethod
     def _claimed(delivery: Delivery) -> tuple[ColumnElement[bool], ...]:

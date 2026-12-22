@@ -403,10 +403,10 @@ async def test_failed_input_start_rolls_back_run_blobs_and_events(
                 runs=LocalRuns(database, GUIDManager(), ClockManager()),
             )
         async with database.session() as session:
-            for table in (AgentRunRecord, EventRecord, BlobRecord):
+            for record in (AgentRunRecord, EventRecord, BlobRecord):
                 assert (
-                    await session.scalar(select(func.count()).select_from(table))
-                    == before[table]
+                    await session.scalar(select(func.count()).select_from(record))
+                    == before[record]
                 )
     finally:
         await database.dispose()

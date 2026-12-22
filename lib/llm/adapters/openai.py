@@ -91,6 +91,8 @@ def build_messages(
                                 'output': content,
                             },
                         )
+                    case _:
+                        pass  # a tool message only sends its results
             return
 
         texts = [
@@ -154,6 +156,8 @@ def build_messages(
                             name=call.name,
                             arguments=call.arguments,
                         )
+                    case _:
+                        pass  # other segments are not function calls
 
     for message in messages:
         entries = list(build_entries(message))
@@ -218,6 +222,8 @@ def decode_chunk(
             )
         case ResponseFailedEvent() | ResponseErrorEvent():
             yield FinishChunk(reason='error')
+        case _:
+            pass  # other stream events carry no completion chunk
 
 
 class OpenAIAdapter:

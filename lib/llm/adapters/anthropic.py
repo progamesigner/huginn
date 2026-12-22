@@ -205,6 +205,8 @@ def decode_event(event: RawMessageStreamEvent) -> Iterator[CompletionChunk]:
             yield ThinkingChunk(text=thinking)
         case RawMessageDeltaEvent() if event.delta.stop_reason is not None:
             yield FinishChunk(reason=_STOP_REASONS[event.delta.stop_reason])
+        case _:
+            pass  # other stream events carry no completion chunk
 
 
 class AnthropicAdapter:

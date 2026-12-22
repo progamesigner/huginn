@@ -50,4 +50,6 @@ def test_app_never_references_legacy_tables() -> None:
                         re.IGNORECASE,
                     ):
                         violations.append(f'{path.relative_to(root)}:{node.lineno}')
+                case _:
+                    pass  # other nodes cannot name a table
     assert not violations, '\n'.join(violations)
