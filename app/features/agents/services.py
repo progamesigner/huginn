@@ -544,7 +544,7 @@ async def _consume(
                 builder.arguments += arguments
             case ThinkingChunk(data=data) if data is not None:
                 draft.thinking.append(ThinkingSegment(data=data))
-            case FinishChunk():
+            case ThinkingChunk() | FinishChunk():
                 pass
 
 
