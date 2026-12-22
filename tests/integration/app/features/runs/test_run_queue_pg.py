@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, override
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
 
 import httpx2
@@ -73,6 +73,7 @@ from app.features.runs.exceptions import (
 from app.features.runs.schedules import ScheduleService, next_run
 from app.features.runs.services import _summary
 from app.features.runs.sources.sqlalchemy import AgentRunAttemptRecord, AgentRunRecord
+from app.features.runs.supervisor import RunSupervisor
 from app.features.tools.config import TOOLS, ToolConfigList
 from app.features.tools.fetch.tool import FetchToolConfig
 from app.features.tools.interactions.tool import (
@@ -395,6 +396,9 @@ async def _harness(
         application.use(RedisContract, redis or make_redis(FakeClient())),
         application.use(ChannelNotifierContract, notes),
         application.use(ClockContract, clock) if clock else nullcontext(),
+        # NOTE: background passes lock chats, which a claim skips; tests sweep explicitly
+        patch.object(RunSupervisor, '_sweep'),
+        patch.object(RunSupervisor, '_dispatch'),
     ):
         app = application.resolve(RouterContract).app
         assert isinstance(app, FastAPI)
