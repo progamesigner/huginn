@@ -82,6 +82,8 @@ def build_contents(messages: tuple[Message, ...]) -> list[types.Content]:
                     )
                 case ThinkingSegment(data={'vendor': 'gemini', 'part': dict(part)}):
                     replay.append(types.Part.model_validate(part))
+                case ThinkingSegment():
+                    pass  # only Gemini's own signed parts can be replayed
         # Preserve signed parts in their original order, including signature-only parts.
         if replay:
             native_calls = [part.function_call for part in replay if part.function_call]
