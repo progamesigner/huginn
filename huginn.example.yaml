@@ -122,6 +122,7 @@ assets:
         skill: Agents/@/skills/**/SKILL.md
         command: Agents/@/commands/*.md
         subagent: Agents/@/agents/*/PROMPT.md
+        workflow: Agents/@/workflows/*.md
       brief_path: Agents/@/AGENTS.md
       bind:
         user: memory_scope
@@ -268,6 +269,22 @@ channels:
     router:
       model: openai/gpt-5-mini
       fallback: concierge
+
+# Workflows: Markdown files whose steps run as subagents; see "Declarative
+# workflows" in docs/assets.md.
+# Off until an agent is listed. A workflow file cannot raise these limits.
+# workflows:
+#   agents: [scout]
+#   models: []              # extra models a vault subagent may choose in a step
+#   max_steps: 10
+#   max_concurrency: 3      # the agent's subagents.max_concurrency also applies
+#   source: default         # the asset source with globs.workflow
+#   timeout: 600            # seconds for the whole workflow
+#   max_output_chars: 20000 # per step, and for the answer
+#   max_llm_calls: 40       # shared by all steps, like the two below
+#   max_tool_calls: 60
+#   max_tokens: 400000
+#   max_completion_tokens: 16384  # one model call, when the agent sets no limit
 
 # Event-driven triggers (e.g. POST /webhooks/github/<name>).
 # triggers:

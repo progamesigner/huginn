@@ -7,7 +7,12 @@ from lib.llm import ToolCallSegment, ToolResultSegment
 from lib.observability import Logger
 
 from .contracts import Tool, ToolResult
-from .exceptions import DuplicateToolNameError, ToolRecordingError
+from .exceptions import (
+    ApprovalUnavailableError,
+    DelegationError,
+    DuplicateToolNameError,
+    ToolRecordingError,
+)
 
 type Instances = dict[str, Tool]
 type ToolOutcome = tuple[ToolResultSegment, tuple[ReplyArtifact, ...]]
@@ -57,8 +62,10 @@ class ToolSet:
         tool = self.tools[call.name]
         try:
             output = await tool.invoke(call.arguments)
-        except ToolRecordingError:
+        except ToolRecordingError, ApprovalUnavailableError:
             raise
+        except DelegationError as error:
+            return _failed(call, str(error), error.artifacts)
         except ValidationError as error:
             return _failed(call, str(error))
         except Exception as error:
@@ -79,5 +86,12 @@ def _describe(error: Exception) -> str:
     return f'{name}: {error}' if str(error) else name
 
 
-def _failed(call: ToolCallSegment, content: str) -> ToolOutcome:
-    return ToolResultSegment(tool_call_id=call.id, content=content, error=True), ()
+def _failed(
+    call: ToolCallSegment,
+    content: str,
+    artifacts: tuple[ReplyArtifact, ...] = (),
+) -> ToolOutcome:
+    return (
+        ToolResultSegment(tool_call_id=call.id, content=content, error=True),
+        artifacts,
+    )

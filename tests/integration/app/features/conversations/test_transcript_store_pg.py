@@ -10,6 +10,7 @@ from sqlalchemy import column, delete, func, select, table, update
 from app.contracts.channels import ReplyArtifact
 from app.contracts.runs import RunOrigin
 from app.core.config.registry import HuginnConfig
+from app.features.agents.config import AgentConfig, AgentConfigList
 from app.features.agents.entities import (
     PromptAttachment,
     RoutingContext,
@@ -44,10 +45,13 @@ from lib.llm import (
     Message,
     ModelRef,
     ProviderConfig,
+    TextChunk,
     TextSegment,
 )
 from lib.temporal import ClockManager
 from tests.helpers.logging import make_logger
+from tests.unit.app.features.agents.test_agent_runner import FakeLLM
+from tests.unit.app.features.subagents.test_subagents import Models
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures('_migrated')]
 
@@ -101,14 +105,23 @@ class NoModels(LLMContract):
         return None
 
 
-def _store(database: DatabaseContract) -> ConversationTranscriptStore:
+def _store(
+    database: DatabaseContract,
+    models: LLMContract | None = None,
+) -> ConversationTranscriptStore:
     return ConversationTranscriptStore(
         database,
         GUIDManager(),
         ClockManager(),
-        NoModels(),
+        models or NoModels(),
         HuginnConfig(
-            sections={'blobs': BlobsConfig(), 'compaction': CompactionConfig()},
+            sections={
+                'blobs': BlobsConfig(),
+                'compaction': CompactionConfig(),
+                'agents': AgentConfigList(
+                    {'scout': AgentConfig(description='d', instructions='i')},
+                ),
+            },
         ),
         BlobService(database, GUIDManager(), ClockManager()),
         logger=make_logger(),
@@ -1518,5 +1531,50 @@ async def test_text_image_and_document_anchors_resolve_to_their_own_saved_events
             assert bodies[0]['text'] == 'answer'
             assert bodies[1]['media_kind'] == 'image'
             assert bodies[2]['media_kind'] == 'document'
+    finally:
+        await database.dispose()
+
+
+async def test_preparing_without_compaction_changes_nothing_else(
+    database_url: str,
+) -> None:
+    database = DatabaseManager({None: database_url})
+    llm = FakeLLM([[TextChunk(text='{"summary":"short"}')]])
+    ref = ModelRef(model='parent', provider='upstream')
+    try:
+        store = _store(database, Models(llm))
+        origin = RunOrigin(
+            agent='scout',
+            actor='user:1',
+            channel='support_bot',
+            chat=_CHAT,
+        )
+        for index in range(15):
+            turn = await store.start(
+                _request(_prompt(f'{index} ' + 'long history ' * 3000)),
+                'scout',
+                origin=origin,
+                timeout_s=60,
+            )
+            await store.output(turn, 'scout', f'answer {index}')
+        current = await store.start(
+            _request(_prompt('/digest')),
+            'scout',
+            origin=origin,
+            timeout_s=60,
+        )
+        plain = await store.prepare(current, 'scout', ref, compact=False)
+        assert not llm.requests
+        assert len(plain.history) == 30
+        assert (
+            plain.model_copy(
+                update={'history': current.history, 'summary_seq': current.summary_seq},
+            )
+            == current
+        )
+
+        compacted = await store.prepare(current, 'scout', ref)
+        assert len(llm.requests) == 1
+        assert len(compacted.history) < len(plain.history)
     finally:
         await database.dispose()

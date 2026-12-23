@@ -59,6 +59,9 @@ class ConfiguredTool(Tool):
         self.name = tool.name
         self.description = description
         self.tool = tool
+        self.inherits_to_child = tool.inherits_to_child
+        self.writes_brief = tool.writes_brief
+        self.execution_policy = tool.execution_policy
         self.params = dict(params)
         self.inject = dict(inject)
 

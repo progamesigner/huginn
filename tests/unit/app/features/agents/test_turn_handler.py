@@ -136,6 +136,7 @@ class FakeStore(TranscriptServiceContract):
         self.targets = dict[UUID, tuple[str, str]]()
         self.prepare_error = prepare_error
         self.prepared = []
+        self.compacted = list[bool]()
         self.opened = []
         self.record_error = record_error
         self.transcript = transcript or FakeTranscript()
@@ -246,8 +247,11 @@ class FakeStore(TranscriptServiceContract):
         execution: TranscriptExecution,
         agent: str,
         ref: ModelRef,
+        *,
+        compact: bool = True,
     ) -> TranscriptExecution:
         channel, chat = self.targets[execution.conversation_id]
+        self.compacted.append(compact)
         self.prepared.append((channel, chat, agent, ref))
         if self.prepare_error is not None:
             raise self.prepare_error

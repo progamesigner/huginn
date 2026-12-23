@@ -9,6 +9,7 @@ from pydantic import Field, JsonValue
 from app.contracts.auth import RouterEngine
 from app.contracts.channels import AttachmentKind, TurnEnding
 from app.contracts.runs import RunOrigin
+from app.contracts.workflows import WorkflowStart
 from app.core.config.types import ScalarValue, parse_service_binding
 from app.core.history import ExternalSource
 from app.core.schema import AppEntity, AppValue
@@ -149,6 +150,8 @@ class TurnRequest(AppValue):
     chat: Annotated[str, Field()]
     policy: Annotated[RoutingPolicy, Field()]
     prompts: Annotated[tuple[TurnPrompt, ...], Field()]
+    # NOTE: runs in place of the agent's own model loop
+    workflow: WorkflowStart | None = None
     denied_tools: Annotated[frozenset[str], Field()] = frozenset()
     max_completion_tokens: Annotated[int | None, Field()] = None
 

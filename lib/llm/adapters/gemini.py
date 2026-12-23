@@ -172,6 +172,7 @@ class GeminiAdapter:
                 api_version='v1beta',
                 base_url=self.provider.base_url,
                 httpx_async_client=http_client,
+                # NOTE: never retries, so `request.retry` changes nothing here
                 retry_options=types.HttpRetryOptions(attempts=1),
             )
             client = self.client_factory(
@@ -241,6 +242,9 @@ class GeminiAdapter:
                                 if reason == 'STOP'
                                 else 'error'
                             ),
+                            tokens=event.usage_metadata.total_token_count
+                            if event.usage_metadata
+                            else None,
                         )
                         finished = True
                 if not finished:

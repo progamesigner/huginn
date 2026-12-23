@@ -79,13 +79,13 @@ _COVERAGE_GROUPS = (
         _expand_fields(
             'assets',
             {
-                'AssetGlobs': 'command skill subagent',
+                'AssetGlobs': 'command skill subagent workflow',
                 'AssetsConfig': (
                     'max_description max_descriptions max_entries max_file_bytes'
                     ' max_files sources'
                 ),
                 'DocumentPaths': 'hooks mcp permissions',
-                'FilesystemAssetGlobs': 'command skill subagent',
+                'FilesystemAssetGlobs': 'command skill subagent workflow',
                 'FilesystemAssetSourceConfig': (
                     'brief_path command_agent_field documents globs kind root'
                     ' shared_documents'
@@ -234,6 +234,18 @@ _COVERAGE_GROUPS = (
             {
                 'GenericTriggerConfig': 'agent as_handle channel chat kind rate_limit_per_min session',
                 'GitHubTriggerConfig': 'agent as_handle channel chat events kind rate_limit_per_min repository session',
+            },
+        ),
+    ),
+    (
+        'excluded: Added after v0.13, so no upgraded file has it; off unless agents are listed.',
+        _expand_fields(
+            'workflows',
+            {
+                'WorkflowsConfig': (
+                    'agents max_completion_tokens max_concurrency max_llm_calls max_output_chars max_steps '
+                    'max_tokens max_tool_calls models source timeout'
+                ),
             },
         ),
     ),

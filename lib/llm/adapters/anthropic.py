@@ -17,6 +17,7 @@ from anthropic.types import (
     RawContentBlockDeltaEvent,
     RawContentBlockStartEvent,
     RawMessageDeltaEvent,
+    RawMessageStartEvent,
     RawMessageStreamEvent,
     SystemMessageParam,
     TextBlockParam,
@@ -261,6 +262,8 @@ class AnthropicAdapter:
                 http_client=http_client,
                 timeout=timeout,
             )
+            if not request.retry:
+                client = client.with_options(max_retries=0)
             message = await client.messages.create(
                 model=request.model,
                 max_tokens=request.max_completion_tokens or self.max_tokens,
@@ -274,6 +277,21 @@ class AnthropicAdapter:
                 stream=True,
             )
 
+            prompt = 0
             async for event in message:
+                if isinstance(event, RawMessageStartEvent):
+                    usage = event.message.usage
+                    prompt = (
+                        usage.input_tokens
+                        + (usage.cache_creation_input_tokens or 0)
+                        + (usage.cache_read_input_tokens or 0)
+                    )
                 for piece in decode_event(event):
+                    if isinstance(event, RawMessageDeltaEvent) and isinstance(
+                        piece,
+                        FinishChunk,
+                    ):
+                        piece = piece.model_copy(
+                            update={'tokens': prompt + event.usage.output_tokens},
+                        )
                     yield piece

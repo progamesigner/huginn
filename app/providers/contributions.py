@@ -131,6 +131,9 @@ from app.features.triggers.callbacks import (
 from app.features.triggers.config import TRIGGERS
 from app.features.triggers.contracts import CallbackServiceContract
 from app.features.triggers.providers import TriggerProvider
+from app.features.workflows.config import WORKFLOWS
+from app.features.workflows.contracts import WorkflowCatalogServiceContract
+from app.features.workflows.providers import WorkflowsProvider
 from lib.container import ContainerContract, ProviderContract
 from lib.guid import GUIDContract
 from lib.http import HTTPClientContract
@@ -226,6 +229,7 @@ class ChannelContributions(ProviderContract):
                 asset_settings(c.resolve(HuginnConfig)),
                 c.resolve(AssetsServiceContract),
                 frozenset(c.resolve(CommandRegistry).names()),
+                workflows=c.resolve(WorkflowCatalogServiceContract),
                 logger=c.resolve(Logger),
             ),
             shared=True,
@@ -613,6 +617,14 @@ class SubagentContributions(ProviderContract):
                 logger=c.resolve(Logger),
             ),
         )
+
+
+class WorkflowContributions(ProviderContract):
+    dependencies = (WorkflowsProvider,)
+
+    @override
+    def __call__(self, container: ContainerContract) -> None:
+        _section(container, WORKFLOWS)
 
 
 class BriefContributions(ProviderContract):

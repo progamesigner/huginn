@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
-from typing import override
+from typing import Literal, override
 
 import pytest
 from pydantic import JsonValue, SecretStr
@@ -29,11 +29,14 @@ from app.features.subagents.tools import SubagentToolSource
 from lib.llm import (
     CompletionChunk,
     CompletionRequest,
+    FinishChunk,
+    FinishReason,
     LLMClient,
     LLMContract,
     ModelRef,
     ProviderConfig,
     TextChunk,
+    ToolCallChunk,
 )
 from tests.helpers.clock import FakeClock
 from tests.helpers.logging import make_logger
@@ -390,10 +393,17 @@ async def test_queue_and_slow_prompt_load_spend_the_parent_deadline(
     (folder / 'PROMPT.md').write_text(
         '---\nname: review\ndescription: Review\n---\nreview',
     )
+    # The loop's own clock, moved by hand: neither wait takes real time.
+    loop = asyncio.get_running_loop()
+    real = loop.time
+    skipped = 0.0
+    monkeypatch.setattr(loop, 'time', lambda: real() + skipped)
     llm = FakeLLM([[TextChunk(text='unused')]])
     runner = SubagentRunner(Models(llm), FakeClock(), logger=make_logger())
     src = source(tmp_path, runner)
-    parent = context(seconds=0.08)
+    # Children must end by 900 s and need 100 s to start.
+    parent = context(seconds=1000)
+    parent.budget = TurnBudget(min_iteration_budget=100, max_iterations=2)
     with execution(parent):
         tool = (
             await src.collect(
@@ -411,18 +421,32 @@ async def test_queue_and_slow_prompt_load_spend_the_parent_deadline(
             name: str,
             scope: Mapping[str, JsonValue],
         ) -> Asset | None:
-            await asyncio.sleep(0.05)
+            nonlocal skipped
+            skipped += 850
             return await original(source, kind, name, scope)
 
         monkeypatch.setattr(src.assets, 'load', slow_load)
         result = await tool.invoke('{"name":"review","task":"task"}')
         assert 'refused' in str(result)
     assert not llm.requests
-    queued = context(seconds=0.04)
-    await queued.semaphore.acquire()
+
+    waiting = asyncio.Event()
+
+    class Queue(asyncio.Semaphore):
+        @override
+        async def acquire(self) -> Literal[True]:
+            waiting.set()
+            return await super().acquire()
+
+    queued = context(seconds=1000)
+    queued.budget = parent.budget
+    queued.semaphore = Queue(0)
     with execution(queued):
         tool = (await src.collect(configured(), queued.scope)).tools[0][1]
-        assert 'timed out' in str(await tool.invoke('{"name":"review","task":"task"}'))
+        call = asyncio.create_task(tool.invoke('{"name":"review","task":"task"}'))
+        await waiting.wait()
+        skipped += 950
+        assert 'timed out' in str(await call)
     assert not llm.requests
 
 
@@ -466,3 +490,29 @@ async def test_inline_definitions_work_without_assets_or_a_library() -> None:
             await harvest.tools[0][1].invoke('{"name":"review","task":"task"}')
             == 'config wins'
         )
+
+
+@pytest.mark.parametrize(
+    ('reason', 'told'),
+    [('error', 'the model reported an error'), ('length', 'output limit')],
+)
+async def test_an_unfinished_child_answer_is_reported_as_a_failure(
+    tmp_path: Path,
+    reason: FinishReason,
+    told: str,
+) -> None:
+    # A cut-off tool call must not run either.
+    call = ToolCallChunk(index=0, id='c', name='echo', arguments='{"text":"x"}')
+    for chunks in ([TextChunk(text='half an ans')], [call]):
+        llm = FakeLLM([[*chunks, FinishChunk(reason=reason)]])
+        runner = SubagentRunner(Models(llm), FakeClock(), logger=make_logger())
+        parent = context(tools={'echo': EchoTool()})
+        with execution(parent):
+            harvest = await source(tmp_path, runner).collect(
+                configured(),
+                parent.scope,
+            )
+            result = await harvest.tools[0][1].invoke('{"name":"review","task":"t"}')
+        assert told in str(result)
+        assert 'half an ans' not in str(result)
+        assert len(llm.requests) == 1

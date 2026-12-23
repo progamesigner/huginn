@@ -1,5 +1,6 @@
 import re
 from collections.abc import AsyncIterator, Mapping
+from contextlib import aclosing
 from dataclasses import dataclass, replace
 from time import perf_counter
 
@@ -23,7 +24,9 @@ from lib.llm import (
 )
 from lib.observability import Logger
 
+from .budget import estimate_tokens, metered
 from .config import NO_AGENT, AgentConfig, DefaultsConfig, resolve_selection
+from .contracts import SharedBudget
 from .entities import (
     RoutedAgent,
     RoutingContext,
@@ -32,7 +35,7 @@ from .entities import (
     ShadowPolicy,
     TurnPrompt,
 )
-from .exceptions import UnroutableError
+from .exceptions import BudgetSpentError, UnroutableError
 from .routing_context import render_routing_state, routing_state
 
 _ROUTER_MAX_TOKENS = 32
@@ -149,6 +152,7 @@ class Router:
         policy: RoutingPolicy,
         chat_id: str,
         message: str | RoutingContext,
+        budget: SharedBudget | None = None,
     ) -> RoutedAgent:
         if isinstance(message, str):
             message = RoutingContext(current=(TurnPrompt(text=message, actor=''),))
@@ -172,6 +176,7 @@ class Router:
                 chat_id,
                 message,
                 routable,
+                budget,
             ),
             routable,
         )
@@ -208,9 +213,10 @@ class Router:
         chat_id: str,
         context: RoutingContext,
         routable: Mapping[str, AgentConfig],
+        budget: SharedBudget | None = None,
     ) -> str:
         candidates = self._candidates(selection, routable)
-        decision = await self.decide(selection, context, candidates)
+        decision = await self.decide(selection, context, candidates, budget)
         self.logger.info(
             'Router engine=%s choice=%s confidence=%s margin=%s elapsed_ms=%.1f '
             'model=%s upstream=%s fallback=%s reason=%s chat=%s',
@@ -230,7 +236,8 @@ class Router:
             if decision.fallback_reason is None and decision.choice
             else selection.fallback
         )
-        if selection.shadow is not None and self.shadows is not None:
+        # NOTE: a comparison is not worth part of a workflow's budget
+        if budget is None and selection.shadow is not None and self.shadows is not None:
             self.shadows.spawn(
                 self._shadow(
                     selection,
@@ -289,13 +296,19 @@ class Router:
         selection: SelectionPolicy,
         context: RoutingContext,
         candidates: Mapping[str, AgentConfig],
+        budget: SharedBudget | None = None,
     ) -> RoutingDecision:
         # NOTE: live routing and offline replay both come through here, so the two
         # cannot drift apart; the candidates are already authorised
         started = perf_counter()
         if selection.engine == 'decision':
             try:
-                result = await self._guarded_decision(selection, context, candidates)
+                result = await self._guarded_decision(
+                    selection,
+                    context,
+                    candidates,
+                    budget,
+                )
             except _UnexpectedDecisionError as error:
                 # NOTE: only the type is logged; a gateway error can echo the private
                 # state it was sent
@@ -323,6 +336,7 @@ class Router:
                 selection,
                 render_routing_state(context),
                 candidates,
+                budget,
             )
             ref = (
                 ModelRef(model=selection.model, provider=selection.provider)
@@ -341,9 +355,10 @@ class Router:
         selection: SelectionPolicy,
         context: RoutingContext,
         candidates: Mapping[str, AgentConfig],
+        budget: SharedBudget | None,
     ) -> RoutingDecision:
         try:
-            return await self._ask_decision(selection, context, candidates)
+            return await self._ask_decision(selection, context, candidates, budget)
         except DecisionError:
             raise
         except Exception as error:
@@ -355,6 +370,7 @@ class Router:
         selection: SelectionPolicy,
         context: RoutingContext,
         candidates: Mapping[str, AgentConfig],
+        budget: SharedBudget | None,
     ) -> RoutingDecision:
         if not candidates:
             return RoutingDecision(None, 'no_candidates')
@@ -369,19 +385,30 @@ class Router:
             return RoutingDecision(None, 'missing_client', model=selection.model)
         criteria = {name: agent.description for name, agent in candidates.items()}
         criteria[NO_AGENT] = 'No agent fits, or the request is too vague to decide.'
-        result = await client.decide(
-            DecisionRequest(
-                model=selection.model,
-                state=routing_state(context),
-                questions={
-                    'agent': ChoiceQuestion(
-                        instructions=self.defaults.router_instructions
-                        or _DEFAULT_QUESTION,
-                        criteria=criteria,
-                    ),
-                },
-            ),
+        request = DecisionRequest(
+            model=selection.model,
+            state=routing_state(context),
+            questions={
+                'agent': ChoiceQuestion(
+                    instructions=self.defaults.router_instructions or _DEFAULT_QUESTION,
+                    criteria=criteria,
+                ),
+            },
         )
+        if budget is None:
+            result = await client.decide(request)
+        else:
+            prompt = estimate_tokens(request.model_dump_json())
+            output = await budget.reserve(prompt, _ROUTER_MAX_TOKENS)
+            if output is None:
+                return RoutingDecision(None, 'budget_spent', model=selection.model)
+            used = prompt
+            try:
+                result = await client.decide(request)
+                if (usage := result.usage) is not None:
+                    used = usage.input_tokens + usage.output_tokens or prompt
+            finally:
+                budget.settle(prompt + output, used)
         answer = result.answers.get('agent')
         if answer is None:
             return RoutingDecision(None, 'missing_answer', model=result.model)
@@ -401,6 +428,7 @@ class Router:
         selection: SelectionPolicy,
         message: str,
         routable: Mapping[str, AgentConfig],
+        budget: SharedBudget | None = None,
     ) -> str | None:
         ref = (
             ModelRef(model=selection.model, provider=selection.provider)
@@ -428,7 +456,14 @@ class Router:
         )
 
         try:
-            reply = await _collect_text(client.stream(request))
+            if budget is None:
+                reply = await _collect_text(client.stream(request))
+            else:
+                async with aclosing(metered(client, request, budget)) as chunks:
+                    reply = await _collect_text(chunks)
+        except BudgetSpentError:
+            self.logger.warning('No budget left to route a workflow; using fallback')
+            return None
         except Exception:
             self.logger.exception('Router LLM call failed; using fallback')
             return None

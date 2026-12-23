@@ -3,7 +3,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from app.contracts.workflows import WorkflowBudget
 from app.features.agents.config import AgentConfig
+from app.features.agents.contracts import SharedBudget
 from app.features.agents.entities import (
     RoutingContext,
     RoutingPolicy,
@@ -19,6 +21,7 @@ from lib.decision import (
     DecisionContract,
     DecisionResult,
     DecisionTimeoutError,
+    DecisionUsage,
 )
 from lib.llm import TextChunk
 from tests.helpers.logging import make_logger
@@ -143,3 +146,44 @@ async def test_a_router_without_a_shadow_never_asks_the_decision_engine() -> Non
 
     shadows.spawn.assert_not_called()
     decide.assert_not_called()
+
+
+async def test_a_workflow_turn_pays_for_routing_and_skips_the_shadow() -> None:
+    selection = SelectionPolicy(
+        fallback='b',
+        engine='decision',
+        model='jev',
+        shadow=ShadowPolicy(model='jev'),
+    )
+    usage = DecisionUsage(input_tokens=30, output_tokens=2)
+    for calls, tokens, asked, left, name in (
+        (2, 5000, 1, 4968, 'a'),
+        (0, 5000, 0, 5000, 'b'),
+        (2, 20, 0, 20, 'b'),
+    ):
+        decide = AsyncMock(
+            return_value=_answer('a').model_copy(update={'usage': usage}),
+        )
+        shadows = TaskSupervisor(logger=make_logger())
+        router = Router(
+            _agents(),
+            _llm_choosing('b'),
+            decisions=_jev(decide),
+            shadows=shadows,
+            logger=make_logger(),
+        )
+        budget = SharedBudget(
+            WorkflowBudget(
+                llm_calls=calls,
+                tool_calls=1,
+                tokens=tokens,
+                completion_tokens=100,
+            ),
+        )
+        policy = RoutingPolicy(selection=selection)
+        routed = await router.resolve(policy, 'chat-1', _CONTEXT, budget)
+        assert routed.name == name
+        assert decide.await_count == asked
+        assert budget.remaining().tokens == left
+        assert not budget.running
+        assert not shadows.tasks

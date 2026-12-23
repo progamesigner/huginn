@@ -1,5 +1,6 @@
 from typing import Annotated, Any, cast, override
 
+import pytest
 from pydantic import Field
 
 from app.features.agents.contracts import Tool, ToolOutput, ToolParams, TypedTool
@@ -148,3 +149,19 @@ def test_same_kind_instances_are_distinguishable_in_a_tool_set() -> None:
     }
 
     assert named == {'search': 'Basic', 'supersearch': 'Deep'}
+
+
+class FlaggedTool(SearchTool):
+    inherits_to_child = False
+    writes_brief = True
+    execution_policy = 'delegation'
+
+
+@pytest.mark.parametrize(
+    'flag',
+    ['inherits_to_child', 'writes_brief', 'execution_policy'],
+)
+def test_configured_tool_preserves_inheritance(flag: str) -> None:
+    wrapped = ConfiguredTool(FlaggedTool(), {}, {}, 'Flagged')
+
+    assert getattr(wrapped, flag) == getattr(FlaggedTool, flag)

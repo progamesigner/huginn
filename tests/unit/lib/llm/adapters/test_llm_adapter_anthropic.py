@@ -10,6 +10,7 @@ from anthropic.types import (
     RawContentBlockStartEvent,
     RawContentBlockStopEvent,
     RawMessageDeltaEvent,
+    RawMessageStartEvent,
     RawMessageStopEvent,
     RawMessageStreamEvent,
     TextBlock,
@@ -562,4 +563,51 @@ async def test_stream_uses_the_provider_cache_override() -> None:
     assert isinstance(messages, Iterator)
     assert list(messages) == [
         {'role': 'user', 'content': [{'type': 'text', 'text': 'hi'}]},
+    ]
+
+
+async def test_stream_reports_the_tokens_of_the_whole_call() -> None:
+    events = (
+        RawMessageStartEvent.model_validate(
+            {
+                'type': 'message_start',
+                'message': {
+                    'id': 'm',
+                    'type': 'message',
+                    'role': 'assistant',
+                    'model': 'claude',
+                    'content': [],
+                    'usage': {
+                        'input_tokens': 5,
+                        'cache_read_input_tokens': 20,
+                        'cache_creation_input_tokens': 10,
+                        'output_tokens': 1,
+                    },
+                },
+            },
+        ),
+        RawMessageDeltaEvent(
+            type='message_delta',
+            delta=Delta(stop_reason='end_turn'),
+            usage=MessageDeltaUsage(output_tokens=7),
+        ),
+    )
+
+    async def create(**_: object) -> AsyncIterator[RawMessageStreamEvent]:
+        async def stream() -> AsyncIterator[RawMessageStreamEvent]:
+            for event in events:
+                yield event
+
+        return stream()
+
+    def factory(**_: object) -> SimpleNamespace:
+        return SimpleNamespace(messages=SimpleNamespace(create=create))
+
+    adapter = AnthropicAdapter(
+        _provider(),
+        HTTPClientManager(),
+        client_factory=cast(Callable[..., AsyncAnthropic], factory),
+    )
+    assert [chunk async for chunk in adapter.stream(_request())] == [
+        FinishChunk(reason='stop', tokens=42),
     ]

@@ -26,6 +26,7 @@ from .contracts import (
     ToolSourceRegistry,
     TranscriptServiceContract,
     TurnServiceContract,
+    WorkflowServiceContract,
 )
 from .router import Router
 from .services import SubagentRunner, TurnHandler
@@ -67,6 +68,10 @@ def _turns(container: ContainerContract) -> TurnHandler:
         hooks=container.resolve(HookRegistry),
         commands=container.resolve(ScopedCommandsServiceContract)
         if container.bound(ScopedCommandsServiceContract)
+        else None,
+        # NOTE: bound by the workflows feature; without it no command starts one
+        workflows=container.resolve(WorkflowServiceContract)
+        if container.bound(WorkflowServiceContract)
         else None,
         store=container.resolve(TranscriptServiceContract),
         clock=container.resolve(ClockContract),

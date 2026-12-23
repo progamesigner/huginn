@@ -20,6 +20,7 @@ from app.features.channels.telegram.config import TelegramChannelConfig
 from app.features.channels.telegram.outbox import TelegramOutbox
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import AnonymousPrincipal, Principal
+from app.features.workflows.config import WORKFLOWS, WorkflowsConfig
 from bin.server import build
 from lib.http import HTTPClientContract
 from lib.mcp import MCPClientContract
@@ -160,6 +161,7 @@ def make_config() -> HuginnConfig:
             ),
             'channels': ChannelConfigList({'support_bot': channel}),
             'transcription': TranscriptionConfig(),
+            WORKFLOWS.key: WorkflowsConfig(),
         },
     )
 

@@ -5,7 +5,14 @@ from unicodedata import category
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _WEEKDAYS = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
-type ExternalSource = Literal['trigger', 'webhook', 'callback', 'service', 'page']
+type ExternalSource = Literal[
+    'trigger',
+    'webhook',
+    'callback',
+    'service',
+    'page',
+    'step',
+]
 
 
 def utc_timestamp(value: datetime) -> str:

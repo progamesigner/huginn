@@ -4,14 +4,23 @@ from typing import override
 
 from pydantic import JsonValue
 
+from app.contracts.workflows import WorkflowStart
 from app.core.config.registry import HuginnConfig
-from app.features.agents.config import AGENTS
+from app.features.agents.config import AGENTS, AgentConfig
 from app.features.agents.contracts import CommandInfo, ScopedCommandsServiceContract
-from app.features.agents.entities import RoutingPolicy, TurnRequest, TurnScope
+from app.features.agents.entities import (
+    RoutingPolicy,
+    TurnPrompt,
+    TurnRequest,
+    TurnScope,
+)
 from app.features.agents.exceptions import ScopedCommandError
 from app.features.assets.config import AssetsConfig
 from app.features.assets.contracts import AssetsServiceContract
 from app.features.assets.entities import AssetMeta
+from app.features.workflows.contracts import WorkflowCatalogServiceContract
+from app.features.workflows.entities import WorkflowMeta
+from app.features.workflows.exceptions import WorkflowError
 from lib.observability import Logger
 
 _COMMAND = re.compile(r'^/([^\s/@]+)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*))?$')
@@ -19,9 +28,25 @@ _COMMAND = re.compile(r'^/([^\s/@]+)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*))?$')
 
 @dataclass(frozen=True)
 class ScopedCommand:
-    meta: AssetMeta
+    meta: AssetMeta | WorkflowMeta
     binding: dict[str, JsonValue]
     agents: frozenset[str]
+
+    @property
+    def description(self) -> str:
+        return (
+            self.meta.description
+            if isinstance(self.meta, WorkflowMeta)
+            else str(self.meta.frontmatter['description'])
+        )
+
+    def same(self, other: ScopedCommand) -> bool:
+        return (
+            type(self.meta) is type(other.meta)
+            and self.meta.source == other.meta.source
+            and self.meta.path == other.meta.path
+            and self.binding == other.binding
+        )
 
 
 def command_scope(request: TurnRequest, agent: str) -> TurnScope:
@@ -55,7 +80,9 @@ class ScopedCommands(ScopedCommandsServiceContract):
         reserved: frozenset[str],
         *,
         logger: Logger,
+        workflows: WorkflowCatalogServiceContract | None = None,
     ) -> None:
+        self.workflows = workflows
         self.logger = logger.bind(component='commands')
         self.config = config
         self.settings = settings
@@ -71,6 +98,41 @@ class ScopedCommands(ScopedCommandsServiceContract):
             return frozenset({policy.agent})
         return frozenset()
 
+    async def _templates(
+        self,
+        name: str,
+        agent: AgentConfig,
+        scope: TurnScope,
+    ) -> list[ScopedCommand]:
+        if 'commands' not in agent.assets:
+            return []
+        source = agent.commands.source or 'default'
+        binding = self.settings.binding(source, scope)
+        if binding is None:
+            return []
+        commands = []
+        for meta in await self.assets.inventory(source, 'command', binding):
+            if agent.commands.allow and meta.name not in agent.commands.allow:
+                continue
+            description = meta.frontmatter.get('description')
+            if not isinstance(description, str) or not description.strip():
+                self.logger.warning(
+                    'Skipping command with invalid description source=%s path=%s',
+                    source,
+                    meta.path,
+                )
+                continue
+            commands.append(ScopedCommand(meta, binding, frozenset({name})))
+        return commands
+
+    async def _runnable(self, name: str, scope: TurnScope) -> list[ScopedCommand]:
+        if self.workflows is None:
+            return []
+        return [
+            ScopedCommand(meta, meta.binding, frozenset({name}))
+            for meta in await self.workflows.inventory(name, scope)
+        ]
+
     async def _available(self, request: TurnRequest) -> dict[str, ScopedCommand]:
         if not request.prompts:
             return {}
@@ -80,58 +142,44 @@ class ScopedCommands(ScopedCommandsServiceContract):
         conflicts = set[str]()
         for name in sorted(self._agents(request.policy)):
             agent = configured.get(name)
-            if agent is None or 'commands' not in agent.assets:
+            if agent is None:
                 continue
-            source = agent.commands.source or 'default'
-            binding = self.settings.binding(
-                source,
-                command_scope(request, name).model_copy(update={'vars': agent.vars}),
-            )
-            if binding is None:
-                continue
-            for meta in await self.assets.inventory(source, 'command', binding):
-                if agent.commands.allow and meta.name not in agent.commands.allow:
-                    continue
-                description = meta.frontmatter.get('description')
-                if not isinstance(description, str) or not description.strip():
-                    self.logger.warning(
-                        'Skipping command with invalid description source=%s path=%s',
-                        source,
-                        meta.path,
-                    )
-                    continue
+            scope = command_scope(request, name).model_copy(update={'vars': agent.vars})
+            for command in (
+                *await self._templates(name, agent, scope),
+                *await self._runnable(name, scope),
+            ):
+                meta = command.meta
                 if meta.name in self.reserved:
                     self.logger.warning(
                         'Skipping command %r in source %s: it conflicts with a built-in command',
                         meta.name,
-                        source,
+                        meta.source,
                     )
                     continue
                 previous = found.get(meta.name)
-                if previous is not None:
-                    if (
-                        previous.meta.source != source
-                        or previous.meta.path != meta.path
-                        or previous.binding != binding
-                    ):
-                        self.logger.warning(
-                            'Withholding command %r: it is ambiguous across sources or scopes',
-                            meta.name,
-                        )
-                        conflicts.add(meta.name)
-                        continue
+                if previous is None:
+                    found[meta.name] = command
+                elif previous.same(command):
                     found[meta.name] = replace(
                         previous,
                         agents=previous.agents | {name},
                     )
                 else:
-                    found[meta.name] = ScopedCommand(meta, binding, frozenset({name}))
+                    self.logger.warning(
+                        'Withholding command %r: it is ambiguous across sources or scopes',
+                        meta.name,
+                    )
+                    conflicts.add(meta.name)
         # A metadata target must belong to the same resolved source and scope.
         return {
             name: command
             for name, command in found.items()
             if name not in conflicts
-            and self._target(command.meta, command.agents) is not False
+            and (
+                isinstance(command.meta, WorkflowMeta)
+                or self._target(command.meta, command.agents) is not False
+            )
         }
 
     def _target(self, meta: AssetMeta, agents: frozenset[str]) -> str | bool | None:
@@ -145,16 +193,40 @@ class ScopedCommands(ScopedCommandsServiceContract):
     def enabled(self, policy: RoutingPolicy) -> bool:
         configured = self.config.section(AGENTS).root
         return any(
-            (agent := configured.get(name)) is not None and 'commands' in agent.assets
+            (agent := configured.get(name)) is not None
+            and (
+                'commands' in agent.assets
+                or (self.workflows is not None and self.workflows.enabled(name))
+            )
             for name in self._agents(policy)
         )
 
     @override
     async def inventory(self, request: TurnRequest) -> tuple[CommandInfo, ...]:
         return tuple(
-            CommandInfo(name, str(entry.meta.frontmatter['description']))
+            CommandInfo(name, entry.description)
             for name, entry in sorted((await self._available(request)).items())
         )
+
+    async def _start(
+        self,
+        meta: WorkflowMeta,
+        prompt: TurnPrompt,
+        arguments: str,
+    ) -> WorkflowStart:
+        if self.workflows is None:
+            raise ScopedCommandError('command.not_found', name=meta.name)
+        try:
+            workflow = await self.workflows.prepare(meta, arguments, prompt.source)
+        except WorkflowError as error:
+            raise ScopedCommandError(
+                'command.workflow_refused',
+                name=meta.name,
+                reason=str(error),
+            ) from error
+        if workflow is None:
+            raise ScopedCommandError('command.not_found', name=meta.name)
+        return workflow
 
     @override
     async def resolve(self, request: TurnRequest) -> TurnRequest:
@@ -172,6 +244,7 @@ class ScopedCommands(ScopedCommandsServiceContract):
         expanded = []
         allowed = self._agents(request.policy)
         target = None
+        workflow = None
         changed = False
         for prompt in request.prompts:
             match = _COMMAND.fullmatch(prompt.text) if prompt.origin == 'user' else None
@@ -192,6 +265,18 @@ class ScopedCommands(ScopedCommandsServiceContract):
                 continue
             if mixed:
                 raise ScopedCommandError('command.scope_mixed')
+            if isinstance(command.meta, WorkflowMeta):
+                if prompt.interaction_id is not None:
+                    # A choice the model wrote is no request to start a workflow.
+                    expanded.append(prompt)
+                    continue
+                if len(request.prompts) > 1:
+                    raise ScopedCommandError('command.workflow_alone', name=name)
+                workflow = await self._start(command.meta, prompt, args)
+                allowed &= command.agents
+                expanded.append(prompt)
+                changed = True
+                continue
             asset = await self.assets.load(
                 command.meta.source,
                 'command',
@@ -251,6 +336,7 @@ class ScopedCommands(ScopedCommandsServiceContract):
         return request.model_copy(
             update={
                 'prompts': tuple(expanded),
+                'workflow': workflow,
                 'policy': RoutingPolicy(
                     agent=fixed,
                     allowed=allowed,

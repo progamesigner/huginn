@@ -1,4 +1,5 @@
-from app.contracts.notices import Notice
+from app.contracts.channels import ReplyArtifact
+from app.contracts.notices import Notice, NoticeParam
 from app.core.config import exceptions as config_errors
 from app.core.config.exceptions import ConfigError
 
@@ -61,10 +62,27 @@ class ToolRecordingError(AgentError):
     """A tool audit could not be stored; the execution must fail."""
 
 
+class BudgetSpentError(AgentError):
+    """The shared budget cannot pay for another model call."""
+
+
+class DelegationError(AgentError):
+    """A delegated task ended without a final answer; the message is safe to show."""
+
+    def __init__(
+        self,
+        message: str,
+        artifacts: tuple[ReplyArtifact, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.artifacts = artifacts
+
+
+class ApprovalUnavailableError(DelegationError):
+    """A child's tool call needs an approval that cannot be waited for; the child ends."""
+
+
 class ScopedCommandError(ValueError):
-    def __init__(self, code: str, *, name: str | None = None) -> None:
+    def __init__(self, code: str, **params: NoticeParam) -> None:
         super().__init__(code)
-        self.notice = Notice(
-            code=code,
-            params={'name': name} if name is not None else {},
-        )
+        self.notice = Notice(code=code, params=params)

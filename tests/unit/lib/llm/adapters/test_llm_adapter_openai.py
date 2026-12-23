@@ -16,6 +16,7 @@ from openai.types.responses import (
     ResponseReasoningTextDeltaEvent,
     ResponseStreamEvent,
     ResponseTextDeltaEvent,
+    ResponseUsage,
 )
 from openai.types.responses.response import IncompleteDetails
 from pydantic import JsonValue, SecretStr
@@ -417,6 +418,14 @@ def test_decode_chunk_maps_completed_text_to_stop() -> None:
     event = ResponseCompletedEvent.model_construct(response=response)
 
     assert list(decode_chunk(event)) == [FinishChunk(reason='stop')]
+
+
+def test_decode_chunk_reports_the_tokens_of_the_whole_call() -> None:
+    usage = ResponseUsage.model_construct(total_tokens=42)
+    response = Response.model_construct(output=[], usage=usage)
+    event = ResponseCompletedEvent.model_construct(response=response)
+
+    assert list(decode_chunk(event)) == [FinishChunk(reason='stop', tokens=42)]
 
 
 def test_decode_chunk_maps_completed_function_call_to_tool_calls() -> None:

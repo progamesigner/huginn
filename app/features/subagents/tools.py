@@ -1,6 +1,7 @@
 import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Annotated, override
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from structlog.contextvars import bound_contextvars
 
 from app.features.agents.config import AgentConfig, SubagentDefinitionConfig
 from app.features.agents.contracts import (
+    DelegationTool,
     ExecutionAccess,
     SubagentDefinition,
     SubagentServiceContract,
@@ -18,9 +20,12 @@ from app.features.agents.contracts import (
     ToolParams,
     ToolResult,
     ToolSource,
-    TypedTool,
 )
 from app.features.agents.entities import TurnScope
+from app.features.agents.exceptions import (
+    ApprovalUnavailableError,
+    DelegationError,
+)
 from app.features.assets.config import AssetsConfig
 from app.features.assets.contracts import AssetsServiceContract
 from lib.observability import Logger
@@ -54,10 +59,13 @@ class AgentParams(ToolParams):
     task: Annotated[str, Field(min_length=1)]
 
 
-class SubagentTool(TypedTool[AgentParams]):
+class StepParams(AgentParams):
+    tools: tuple[str, ...] = ()
+
+
+class SubagentTool(DelegationTool[AgentParams]):
     name = 'agent'
     params = AgentParams
-    execution_policy = 'delegation'
 
     def __init__(
         self,
@@ -80,11 +88,37 @@ class SubagentTool(TypedTool[AgentParams]):
             + '\n'.join(descriptions)
         )
         self.logger = logger.bind(component='subagents')
+        self.snapshots = dict[str, SubagentDefinition]()
+
+    @override
+    async def snapshot(self, names: Sequence[str]) -> Mapping[str, SubagentDefinition]:
+        context = ExecutionAccess.current()
+        self.params = StepParams
+        for name in names:
+            if context is None or not self._allowed(name):
+                continue
+            try:
+                definition = await self._load(name, context.scope)
+            except Exception:
+                self.logger.exception('Could not read subagent %s', name)
+                continue
+            if definition is not None:
+                self.snapshots[name] = definition
+        return self.snapshots
+
+    def _allowed(self, name: str) -> bool:
+        allow = self.agent.subagents.allow
+        return name in self.names and (not allow or name in allow)
 
     @override
     async def run(self, params: AgentParams) -> ToolOutput:
         stream = SubagentStream()
-        text = await self._delegate(params, stream)
+        try:
+            text = await self._delegate(params, stream)
+        except DelegationError as error:
+            if isinstance(params, StepParams):
+                raise DelegationError(str(error), tuple(stream.artifacts)) from error
+            text = str(error)
         # Files a child produced are delivered even when its answer is incomplete.
         return (
             ToolResult(text=text, artifacts=tuple(stream.artifacts))
@@ -102,11 +136,11 @@ class SubagentTool(TypedTool[AgentParams]):
                 and not self.agent.subagents.definitions
             )
         ):
-            return 'delegation denied: no parent execution or depth limit reached'
-        if params.name not in self.names or (
-            self.agent.subagents.allow and params.name not in self.agent.subagents.allow
-        ):
-            return f'unknown or disallowed subagent {params.name!r}'
+            raise DelegationError(
+                'delegation denied: no parent execution or depth limit reached',
+            )
+        if not self._allowed(params.name):
+            raise DelegationError(f'unknown or disallowed subagent {params.name!r}')
         started = asyncio.get_running_loop().time()
         execution_id = uuid4().hex
         with bound_contextvars(subagent=params.name, subagent_execution=execution_id):
@@ -115,9 +149,15 @@ class SubagentTool(TypedTool[AgentParams]):
                 deadline = context.deadline - context.budget.min_iteration_budget
                 async with asyncio.timeout_at(deadline), context.semaphore:
                     # Waiting and fetching the body both spend the parent's time.
-                    definition = await self._load(params.name, context.scope)
+                    definition = (
+                        replace(self.snapshots[params.name], tools=params.tools)
+                        if isinstance(params, StepParams)
+                        else await self._load(params.name, context.scope)
+                    )
                     if definition is None:
-                        return 'subagent no longer available; refresh the inventory'
+                        raise DelegationError(
+                            'subagent no longer available; refresh the inventory',
+                        )
                     result = await self.runner.execute(
                         definition,
                         params.task,
@@ -125,19 +165,30 @@ class SubagentTool(TypedTool[AgentParams]):
                         stream,
                     )
                     status = result.ending
-                    return (
-                        result.text
-                        if result.completed
-                        else f'subagent {result.ending}; no final answer returned'
-                    )
-            except TimeoutError:
+                    if not result.completed:
+                        raise DelegationError(
+                            f'subagent {result.ending}; no final answer returned',
+                        )
+                    return result.text
+            except ExceptionGroup as group:
+                if (refused := group.subgroup(ApprovalUnavailableError)) is None:
+                    raise
+                error = refused.exceptions[0]
+                while isinstance(error, ExceptionGroup):
+                    error = error.exceptions[0]
+                raise DelegationError(str(error)) from group
+            except TimeoutError as error:
                 status = 'timeout'
-                return 'subagent timed out before the parent answer deadline'
+                raise DelegationError(
+                    'subagent timed out before the parent answer deadline',
+                ) from error
             except asyncio.CancelledError:
                 status = 'cancelled'
                 raise
-            except ValueError, ValidationError:
-                return 'subagent definition or budget is invalid; delegation refused'
+            except (ValueError, ValidationError) as error:
+                raise DelegationError(
+                    'subagent definition or budget is invalid; delegation refused',
+                ) from error
             finally:
                 self.logger.info(
                     'Subagent finished status=%s duration=%.3fs',
@@ -168,6 +219,7 @@ class SubagentTool(TypedTool[AgentParams]):
             max_iterations=config.max_iterations,
             max_completion_tokens=config.max_completion_tokens,
             turn_timeout=config.turn_timeout,
+            configured=name in setting.definitions,
         )
 
 

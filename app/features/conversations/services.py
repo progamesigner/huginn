@@ -1066,6 +1066,8 @@ class ConversationTranscriptStore(TranscriptServiceContract):
         execution: TranscriptExecution,
         agent: str,
         ref: ModelRef,
+        *,
+        compact: bool = True,
     ) -> TranscriptExecution:
         async with self.database.session() as session:
             conversation = await self._repository(session).for_segment(
@@ -1075,7 +1077,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             )
         if conversation is None:
             return execution
-        prepared = await _compactor(
+        compactor = _compactor(
             self.database,
             self.guid,
             self.clock,
@@ -1083,7 +1085,12 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             self.config,
             agent,
             self.logger,
-        ).prepare(conversation, ref)
+        )
+        prepared = (
+            await compactor.prepare(conversation, ref)
+            if compact
+            else await compactor.read(conversation)
+        )
         return execution.model_copy(
             update={
                 'history': prepared.messages(),

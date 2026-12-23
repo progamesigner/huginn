@@ -15,6 +15,7 @@ from app.features.channels.config import ChannelConfigList
 from app.features.channels.telegram.actor import TelegramChatActor
 from app.features.channels.telegram.config import TelegramChannelConfig
 from app.features.channels.telegram.outbox import TelegramOutbox
+from app.features.workflows.config import WORKFLOWS, WorkflowsConfig
 from bin.server import build
 from lib.http import HTTPClientContract
 from lib.mcp import MCPClientContract
@@ -93,7 +94,12 @@ def telegram(secret: str) -> TelegramChannelConfig:
 
 
 def make_config(channels: dict[str, TelegramChannelConfig]) -> HuginnConfig:
-    return HuginnConfig(sections={'channels': ChannelConfigList(channels)})
+    return HuginnConfig(
+        sections={
+            'channels': ChannelConfigList(channels),
+            WORKFLOWS.key: WorkflowsConfig(),
+        },
+    )
 
 
 def make_redis(store: set[str], *, fail: bool = False) -> MagicMock:

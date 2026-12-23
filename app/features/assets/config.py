@@ -23,10 +23,11 @@ class AssetGlobs(ConfigValue):
     skill: Annotated[str | None, Field(min_length=1)] = None
     command: Annotated[str | None, Field(min_length=1)] = None
     subagent: Annotated[str | None, Field(min_length=1)] = None
+    workflow: Annotated[str | None, Field(min_length=1)] = None
 
     @model_validator(mode='after')
     def contained(self) -> Self:
-        for value in (self.skill, self.command, self.subagent):
+        for value in (self.skill, self.command, self.subagent, self.workflow):
             if value is not None:
                 _contained(value)
         return self
@@ -36,6 +37,7 @@ class AssetGlobs(ConfigValue):
             'skill': self.skill,
             'command': self.command,
             'subagent': self.subagent,
+            'workflow': self.workflow,
         }[kind]
 
 
@@ -43,6 +45,7 @@ class FilesystemAssetGlobs(AssetGlobs):
     skill: Annotated[str, Field(min_length=1)] = 'skills/**/SKILL.md'
     command: Annotated[str, Field(min_length=1)] = 'commands/*.md'
     subagent: Annotated[str, Field(min_length=1)] = 'agents/*/PROMPT.md'
+    workflow: Annotated[str, Field(min_length=1)] = 'workflows/*.md'
 
 
 def _document_path(value: str) -> str:

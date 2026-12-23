@@ -6,6 +6,7 @@ from collections.abc import (
     Callable,
     Generator,
     Iterable,
+    Mapping,
     Sequence,
 )
 from contextlib import contextmanager
@@ -21,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.contracts.channels import ChannelReplyContract, ReplyArtifact, ToolPhase
 from app.contracts.notices import Notice
 from app.contracts.runs import LocalRunsContract, RunOrigin, RunSteer
+from app.contracts.workflows import WorkflowBudget, WorkflowStart
 from lib.llm import Message, ModelRef, ToolCallSegment, ToolResultSegment
 
 from .config import AgentConfig
@@ -233,7 +235,10 @@ class TranscriptServiceContract(ABC):
         execution: TranscriptExecution,
         agent: str,
         ref: ModelRef,
-    ) -> TranscriptExecution: ...
+        *,
+        compact: bool = True,
+    ) -> TranscriptExecution:
+        """Read the history, first summarizing one that grew too long if `compact`."""
 
 
 class TurnServiceContract(ABC):
@@ -278,6 +283,70 @@ class HookRegistry:
         return tuple(self.collect())
 
 
+# NOTE: the smallest output limit every provider accepts
+_LEAST_OUTPUT = 16
+
+
+class SharedBudget:
+    """What every model and tool call of one workflow turn may still spend together."""
+
+    def __init__(self, limits: WorkflowBudget) -> None:
+        self.llm_calls = limits.llm_calls
+        self.tool_calls = limits.tool_calls
+        self.tokens = limits.tokens
+        self.completion_tokens = limits.completion_tokens
+        self.exhausted = limits.tokens < 1
+        self.held = 0
+        self.running = 0
+        self.settled = asyncio.Event()
+
+    def remaining(self) -> WorkflowBudget:
+        return WorkflowBudget(
+            llm_calls=self.llm_calls,
+            tool_calls=self.tool_calls,
+            tokens=self.tokens,
+            completion_tokens=self.completion_tokens,
+        )
+
+    async def reserve(self, prompt: int, limit: int | None) -> int | None:
+        """Hold one model call and return its output limit, or None if it cannot fit.
+
+        Only requests in flight hold tokens and each of them settles, so a wait for
+        one always ends.
+        """
+        wanted = limit or self.completion_tokens
+        while self.llm_calls > 0 and self.tokens > 0:
+            room = self.tokens - self.held - prompt
+            alone = self.running == 0
+            if room >= wanted or (alone and room >= min(wanted, _LEAST_OUTPUT)):
+                output = min(wanted, room)
+                self.llm_calls -= 1
+                self.running += 1
+                self.held += prompt + output
+                return output
+            if alone:
+                break
+            await self.settled.wait()
+        self.exhausted = True
+        return None
+
+    def settle(self, held: int, used: int) -> None:
+        self.running -= 1
+        self.held -= held
+        self.tokens -= used
+        if self.tokens < 1:
+            self.exhausted = True
+        self.settled.set()
+        self.settled = asyncio.Event()
+
+    def take_tool_calls(self, count: int) -> bool:
+        if self.tool_calls < count or self.tokens < 1:
+            self.exhausted = True
+            return False
+        self.tool_calls -= count
+        return True
+
+
 @dataclass
 class ExecutionContext:
     deadline: float
@@ -290,6 +359,7 @@ class ExecutionContext:
     depth: int = 0
     recorder: ToolRecorder | None = None
     user_messages: tuple[TurnPrompt, ...] = ()
+    shared_budget: SharedBudget | None = None
 
 
 @dataclass(frozen=True)
@@ -302,6 +372,8 @@ class SubagentDefinition:
     max_iterations: int | None = None
     max_completion_tokens: int | None = None
     turn_timeout: float | None = None
+    # NOTE: written in huginn.yaml; `source` cannot tell, any asset source may be `config`
+    configured: bool = False
 
 
 class SubagentStream(TurnStream):
@@ -334,6 +406,53 @@ class SubagentServiceContract(ABC):
         task: str,
         context: ExecutionContext,
         stream: TurnStream | None = None,
+    ) -> TurnOutput: ...
+
+
+class DelegationTool[P: ToolParams](TypedTool[P]):
+    execution_policy = 'delegation'
+
+    @abstractmethod
+    async def snapshot(self, names: Sequence[str]) -> Mapping[str, SubagentDefinition]:
+        """Read these subagents once and serve workflow steps from the copies.
+
+        Afterwards a call takes `{name, task, tools}`, grants only the tools it lists
+        and fails when no final answer came back. Unavailable names are left out.
+        """
+
+
+class WorkflowSteps(ABC):
+    """What a workflow may do in the turn that runs it."""
+
+    # NOTE: the tools of the turn that a step may list
+    tools: frozenset[str]
+
+    @abstractmethod
+    async def definitions(
+        self,
+        names: Sequence[str],
+    ) -> Mapping[str, SubagentDefinition]: ...
+
+    @abstractmethod
+    async def notify(self, notice: Notice) -> None: ...
+
+    @abstractmethod
+    async def step(
+        self,
+        agent: str,
+        task: str,
+        tools: tuple[str, ...],
+    ) -> ToolResultSegment:
+        """Delegate one step as an ordinary tool call; `error` when it has no answer."""
+
+
+class WorkflowServiceContract(ABC):
+    @abstractmethod
+    async def run(
+        self,
+        workflow: WorkflowStart,
+        context: ExecutionContext,
+        steps: WorkflowSteps,
     ) -> TurnOutput: ...
 
 

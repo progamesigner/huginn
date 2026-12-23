@@ -33,6 +33,7 @@ from .contributions import (
     SubagentContributions,
     ToolContributions,
     TriggerContributions,
+    WorkflowContributions,
 )
 from .identities import IdentityTargetsProvider
 from .telegram import TelegramGatewayProvider
@@ -70,6 +71,7 @@ class HuginnProvider(ProviderContract):
         SubagentContributions,
         ToolContributions,
         TriggerContributions,
+        WorkflowContributions,
         TelegramGatewayProvider,
     )
 

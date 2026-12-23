@@ -1,7 +1,16 @@
 import asyncio
+import json
 import math
 from base64 import b64encode
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import aclosing
 from itertools import groupby
 from typing import override
 from uuid import UUID, uuid4
@@ -28,6 +37,7 @@ from app.contracts.runs import (
     RunSteer,
     TurnDelegateContract,
 )
+from app.contracts.workflows import WorkflowStart
 from app.core.config.types import ScalarValue
 from app.core.history import external_content, header, now_line, resolve_time_zone
 from app.core.watching import stop_when
@@ -54,6 +64,7 @@ from lib.llm import (
 from lib.observability import Logger
 from lib.temporal import ClockContract, isoformat
 
+from .budget import metered
 from .config import (
     AgentConfig,
     DefaultsConfig,
@@ -63,19 +74,24 @@ from .config import (
     resolve_selection,
 )
 from .contracts import (
+    DelegationTool,
     ExecutionContext,
     HookRegistry,
     RunGuidance,
     ScopedCommandsServiceContract,
+    SharedBudget,
     SubagentDefinition,
     SubagentServiceContract,
     SubagentStream,
+    Tool,
     ToolRecorder,
     ToolSource,
     ToolSourceRegistry,
     TranscriptServiceContract,
     TurnServiceContract,
     TurnStream,
+    WorkflowServiceContract,
+    WorkflowSteps,
     current_guidance,
     guided,
 )
@@ -94,6 +110,8 @@ from .entities import (
     resolve_budget,
 )
 from .exceptions import (
+    BudgetSpentError,
+    DelegationError,
     MalformedToolCallError,
     ScopedCommandError,
     ToolRecordingError,
@@ -188,6 +206,7 @@ class TurnDraft:
         self.thinking = []
         self.fragments = []
         self.calls = {}
+        self.reason = None
 
     @property
     def text(self) -> str:
@@ -544,8 +563,18 @@ async def _consume(
                 builder.arguments += arguments
             case ThinkingChunk(data=data) if data is not None:
                 draft.thinking.append(ThinkingSegment(data=data))
-            case ThinkingChunk() | FinishChunk():
+            case FinishChunk(reason=reason):
+                draft.reason = reason
+            case ThinkingChunk():
                 pass
+
+
+def _require_answer(draft: TurnDraft) -> None:
+    # NOTE: before any tool call runs, since a cut-off one may have lost arguments
+    if draft.reason == 'error':
+        raise DelegationError('subagent failed: the model reported an error')
+    if draft.reason == 'length':
+        raise DelegationError('subagent failed: its answer hit the output limit')
 
 
 def _affordable(deadline: float, minimum: float) -> bool:
@@ -588,6 +617,7 @@ class AgentRunner:
             if context is not None
             else asyncio.get_running_loop().time() + budget.turn_timeout
         )
+        shared = context.shared_budget if context is not None else None
 
         for iteration in range(budget.max_iterations):
             # NOTE: the first iteration always opens -- a turn that never reached the
@@ -618,7 +648,15 @@ class AgentRunner:
                         tools=self.tools.schemas(),
                         max_completion_tokens=turn.max_completion_tokens,
                     )
-                    await _consume(self.llm.stream(request), sink, draft)
+                    if shared is None:
+                        await _consume(self.llm.stream(request), sink, draft)
+                    else:
+                        async with aclosing(
+                            metered(self.llm, request, shared),
+                        ) as chunks:
+                            await _consume(chunks, sink, draft)
+                    if context is not None and context.depth:
+                        _require_answer(draft)
                     tool_calls = draft.tool_calls()
 
                     # NOTE: a steer sent while the answer streamed gets one more round
@@ -636,6 +674,16 @@ class AgentRunner:
                         return TurnOutput(text=draft.text, steps=(*steps, Step()))
 
                     results, step = (), Step()
+                    if (
+                        shared is not None
+                        and tool_calls
+                        and not shared.take_tool_calls(len(tool_calls))
+                    ):
+                        return TurnOutput(
+                            text=draft.text,
+                            ending='exhausted',
+                            steps=tuple(steps),
+                        )
                     if tool_calls:
                         self.logger.info(
                             'Iteration %d executing %d tool calls',
@@ -651,6 +699,9 @@ class AgentRunner:
                             logger=self.logger,
                             recorder=self.recorder,
                         )
+            except BudgetSpentError:
+                self.logger.warning('Stopping: the shared budget is spent')
+                return TurnOutput(text=text, ending='exhausted', steps=tuple(steps))
             except TimeoutError:
                 self.logger.warning(
                     'Turn exceeded turn_timeout=%.1fs; delivering what it had',
@@ -700,9 +751,11 @@ class TurnHandler(TurnServiceContract):
         commands: ScopedCommandsServiceContract | None = None,
         delegate: TurnDelegateContract | None = None,
         runs: LocalRunsContract | None = None,
+        workflows: WorkflowServiceContract | None = None,
         watch: float = 2.0,
     ) -> None:
         self.commands = commands
+        self.workflows = workflows
         self.delegate = delegate
         self.runs = runs
         self.watch = watch
@@ -720,8 +773,14 @@ class TurnHandler(TurnServiceContract):
         self,
         request: TurnRequest,
         context: RoutingContext,
+        budget: SharedBudget | None = None,
     ) -> tuple[RoutedAgent, LLMClient | None, RunOrigin, int]:
-        agent = await self.router.resolve(request.policy, request.chat, context)
+        agent = await self.router.resolve(
+            request.policy,
+            request.chat,
+            context,
+            budget,
+        )
         client = None
         first = agent.config.use[0] if agent.config.use else None
         if agent.config.use is None:
@@ -754,10 +813,13 @@ class TurnHandler(TurnServiceContract):
             selection.history_limit if selection is not None else 0,
             conversation_id=request.conversation_id,
         )
+        budget = _workflow_budget(request)
         agent, _, origin, timeout_s = await self._resolve_route(
             request,
             RoutingContext(current=request.prompts, turns=turns, summary=summary),
+            budget,
         )
+        request = _after_routing(request, budget)
         request = request.model_copy(
             update={'policy': request.policy.model_copy(update={'agent': agent.name})},
         )
@@ -795,11 +857,14 @@ class TurnHandler(TurnServiceContract):
         initial_client = None
 
         async def route(context: RoutingContext) -> tuple[RunOrigin, int]:
-            nonlocal agent, initial_client
+            nonlocal agent, initial_client, request
+            budget = _workflow_budget(request)
             agent, initial_client, origin, timeout_s = await self._resolve_route(
                 request,
                 context,
+                budget,
             )
+            request = _after_routing(request, budget)
             return origin, timeout_s
 
         started = await self.store.start(
@@ -881,10 +946,21 @@ class TurnHandler(TurnServiceContract):
                     request.execution,
                     agent.name,
                     resolve_agent_selection(agent.config, self.defaults),
+                    # NOTE: steps never see the history, and a summary costs model calls
+                    compact=request.workflow is None,
                 )
                 request = request.model_copy(update={'execution': prepared})
             except Exception:
                 self.logger.exception('Could not prepare conversation %s', request.chat)
+        if request.workflow is not None:
+            # NOTE: steps use the API model subagents use, never the chain's executors
+            await self._native(
+                request,
+                reply,
+                agent,
+                resolve_agent_selection(agent.config, self.defaults),
+            )
+            return
         unavailable = RunnerUnavailableError('execution chain exhausted')
         runner_failure = None
         entries = agent.config.use or ()
@@ -1077,6 +1153,16 @@ class TurnHandler(TurnServiceContract):
                         logger=self.logger,
                         recorder=record_tools,
                     )
+                    if request.workflow is not None:
+                        runner = _WorkflowRunner(
+                            self.workflows,
+                            request.workflow,
+                            context,
+                            tools,
+                            lambda notice: self._notice(request, reply, notice),
+                            self.clock,
+                            logger=self.logger,
+                        )
                     output = await runner.run(
                         TurnInput(
                             instructions=_instructions(
@@ -1477,6 +1563,17 @@ async def build_tool_set(
     return tools, tuple(unreachable)
 
 
+def _workflow_budget(request: TurnRequest) -> SharedBudget | None:
+    return None if request.workflow is None else SharedBudget(request.workflow.budget)
+
+
+def _after_routing(request: TurnRequest, budget: SharedBudget | None) -> TurnRequest:
+    if request.workflow is None or budget is None:
+        return request
+    workflow = request.workflow.model_copy(update={'budget': budget.remaining()})
+    return request.model_copy(update={'workflow': workflow})
+
+
 def _turn_scope(
     request: TurnRequest,
     agent: str,
@@ -1530,6 +1627,96 @@ def _turn_scope(
     )
 
 
+def _inheritable(tools: Mapping[str, Tool]) -> dict[str, Tool]:
+    return {
+        name: tool
+        for name, tool in tools.items()
+        if tool.inherits_to_child
+        and tool.execution_policy != 'delegation'
+        and not tool.writes_brief
+    }
+
+
+class _WorkflowRunner(WorkflowSteps):
+    """Runs a workflow where an agent's model loop would run."""
+
+    def __init__(
+        self,
+        service: WorkflowServiceContract | None,
+        workflow: WorkflowStart,
+        context: ExecutionContext,
+        tools: ToolSet,
+        notify: Callable[[Notice], Awaitable[None]],
+        clock: ClockContract,
+        *,
+        logger: Logger,
+    ) -> None:
+        self.service = service
+        self.workflow = workflow
+        self.context = context
+        self.toolset = tools
+        self.tools = frozenset(_inheritable(tools.tools))
+        self.agent = next(
+            (tool for tool in tools.tools.values() if isinstance(tool, DelegationTool)),
+            None,
+        )
+        self.tell = notify
+        self.clock = clock
+        self.logger = logger
+        self.sink = SubagentStream()
+
+    async def run(self, turn: TurnInput, sink: TurnStream) -> TurnOutput:
+        if self.service is None:
+            raise RuntimeError('no workflow service is bound')
+        self.sink = sink
+        output = await self.service.run(self.workflow, self.context, self)
+        if output.text:
+            await sink.on_text(output.text)
+        return output
+
+    @override
+    async def definitions(
+        self,
+        names: Sequence[str],
+    ) -> Mapping[str, SubagentDefinition]:
+        if self.agent is None:
+            return dict[str, SubagentDefinition]()
+        return await self.agent.snapshot(names)
+
+    @override
+    async def notify(self, notice: Notice) -> None:
+        await self.tell(notice)
+
+    @override
+    async def step(
+        self,
+        agent: str,
+        task: str,
+        tools: tuple[str, ...],
+    ) -> ToolResultSegment:
+        if self.agent is None:
+            raise RuntimeError('a workflow step needs the delegation tool')
+        call = ToolCallSegment(
+            id=f'step_{uuid4().hex}',
+            name=self.agent.name,
+            arguments=json.dumps(
+                {'name': agent, 'task': task, 'tools': tools},
+                ensure_ascii=False,
+            ),
+        )
+        # NOTE: the same tool-call point a model's own delegation goes through
+        results, _ = await _execute_calls(
+            self.toolset,
+            (call,),
+            self.context.budget.tool_timeout,
+            self.clock,
+            self.sink,
+            logger=self.logger,
+            recorder=self.context.recorder,
+        )
+        return results[0]
+
+
 class SubagentRunner(SubagentServiceContract):
     def __init__(
         self,
@@ -1573,11 +1760,8 @@ class SubagentRunner(SubagentServiceContract):
             raise ValueError('subagent requests tools unavailable to its parent')
         selected = {
             name: tool
-            for name, tool in context.tools.items()
-            if tool.inherits_to_child
-            and tool.execution_policy != 'delegation'
-            and not tool.writes_brief
-            and (definition.tools is None or name in definition.tools)
+            for name, tool in _inheritable(context.tools).items()
+            if definition.tools is None or name in definition.tools
         }
         deadline = context.deadline - context.budget.min_iteration_budget
         if definition.turn_timeout is not None:
@@ -1617,6 +1801,7 @@ class SubagentRunner(SubagentServiceContract):
             tools=selected,
             depth=1,
             recorder=context.recorder,
+            shared_budget=context.shared_budget,
         )
         with execution(child_context), guided(None):
             return await AgentRunner(

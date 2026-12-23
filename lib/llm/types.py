@@ -89,6 +89,8 @@ class ThinkingChunk(LLMValue):
 
 class FinishChunk(LLMValue):
     reason: Annotated[FinishReason, Field()]
+    # NOTE: input and output of the whole call; None when the vendor did not say
+    tokens: Annotated[int | None, Field()] = None
 
 
 type CompletionChunk = TextChunk | ToolCallChunk | ThinkingChunk | FinishChunk
@@ -116,3 +118,5 @@ class CompletionRequest(LLMValue):
     effort: Annotated[Effort, Field()] = 'none'
     max_completion_tokens: Annotated[int | None, Field()] = None
     output_schema: Annotated[OutputSchema | None, Field()] = None
+    # NOTE: False sends one HTTP request at most, for callers that count them
+    retry: Annotated[bool, Field()] = True

@@ -121,8 +121,12 @@ def bounded(meta: AssetMeta, limits: AssetsConfig) -> AssetMeta:
     )
 
 
+# NOTE: kinds whose file is named after them; the others sit in a folder that is
+_FLAT = frozenset[AssetKind]({'command', 'workflow'})
+
+
 def _inferred_name(kind: AssetKind, path: str) -> str:
-    return Path(path).stem if kind == 'command' else Path(path).parent.name
+    return Path(path).stem if kind in _FLAT else Path(path).parent.name
 
 
 def _payload(raw: str) -> object:

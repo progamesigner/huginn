@@ -1,6 +1,6 @@
-# Skills, commands, subagents and the brief
+# Skills, commands, subagents, workflows and the brief
 
-Assets are the skills, commands, subagents, and collaboration brief that an agent loads from a named library. Use this page when you want an agent to pick up those files from a memory service (over MCP) or from a directory on disk.
+Assets are the skills, commands, subagents, workflows, and collaboration brief that an agent loads from a named library. Use this page when you want an agent to pick up those files from a memory service (over MCP) or from a directory on disk.
 
 ## Asset sources
 
@@ -291,8 +291,96 @@ A subagent is a child agent that the parent agent calls as a tool to handle one 
 ### Limits and logging
 
 - Logs identify the parent turn and child execution without logging task or instruction text.
-- There is no aggregate token or spending cap across children.
-- The current streaming contract does not expose model token-usage counters.
+- There is no aggregate token or spending cap across children, except inside a [workflow](#declarative-workflows).
+
+## Declarative workflows
+
+A workflow is a Markdown file that lists steps for subagents to run. Someone starts it by sending `/name`, and Huginn answers once, when the steps have ended. The file is only data: it cannot run code.
+
+Workflows are off until `workflows.agents` lists an agent. That agent needs an API model and at least one source of subagents.
+
+Workflow files live in an asset source, chosen by `workflows.source` (`default` unless set). A `filesystem` source reads `workflows/*.md`. An `mcp` source needs `list_tool`, `read_tool` and `globs.workflow`:
+
+```yaml
+assets:
+  sources:
+    default:
+      # kind, server, tools and the other globs as before
+      globs:
+        workflow: Agents/@/workflows/*.md
+workflows:
+  agents: [assistant]
+```
+
+The source's own `bind` decides whose files a person sees. The file is read again each time someone starts it. A file that cannot be parsed is skipped, and so is one whose `name` differs from its file name.
+
+### Writing a workflow
+
+```markdown
+---
+description: Research a topic and write a summary
+steps:
+- id: search
+  agent: researcher
+  tools: [websearch, fetch]
+  task: "Find recent sources about {{input}}"
+- id: write
+  agent: writer
+  needs: [search]
+  task: "Write a summary from these findings: {{search}}"
+---
+Answer in the language of the topic.
+```
+
+- `name` is optional and defaults to the file name. The body is guidance placed before every step's task.
+- `agent` names a subagent the parent agent may use.
+- `tools` lists the tools the step gets. **A step without `tools` gets none**, unlike an ordinary subagent. A tool must be available to the parent, inheritable by children and allowed by the subagent's own `tools`.
+- `{{input}}` is the text after the command. `{{step_id}}` is the output of a step listed in `needs`. Placeholders are replaced once, so `{{...}}` inside an output or input stays plain text.
+- `inputs` optionally lists required input names. A single name receives the whole text; several names are given as `/name topic=... audience=...`.
+- Step outputs reach later steps marked as external content. So does the input when a schedule or trigger started the workflow.
+
+A file may be 64 KiB, its frontmatter 16 KiB, each task 8 KiB and the input 16 KiB. A task may grow to 256 KiB once its placeholders are filled in; a larger one fails its step.
+
+Unknown keys, duplicate ids, missing references, cycles, unknown placeholders and too many steps are refused with the path of the field, such as `steps[1].needs[0]`, before any step runs.
+
+### Starting one
+
+- `/name` follows the same rules as [personal commands](#personal-commands-and-telegram-menus): built-in names win, and a name offered by two different files is withheld.
+- Send the command without other messages. Attachments and messages sent while it runs do not reach the steps.
+- A native schedule whose prompt is `/name ...` starts the workflow too.
+- Steps always use an API model, even when the agent's `use` list starts with an executor.
+
+### Limits
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `max_steps` | 10 | Steps in one file |
+| `max_concurrency` | 3 | Steps running at once; the agent's `subagents.max_concurrency` (default 1) also applies |
+| `timeout` | 600 | Seconds for the whole workflow; the agent's `turn_timeout` also applies |
+| `max_output_chars` | 20000 | Characters kept from each step and in the answer |
+| `max_llm_calls` | 40 | Model calls by all steps together, plus the one that chooses the agent when the channel has a router |
+| `max_tool_calls` | 60 | Tool calls by all steps together |
+| `max_tokens` | 400000 | Input and output tokens of all steps together |
+| `max_completion_tokens` | 16384 | Output tokens of one model call, for agents and subagents that set no limit of their own |
+| `source` | `default` | Asset source that holds the workflow files |
+| `models` | `[]` | Models, besides the parent's, that a vault subagent may choose in a step |
+
+A workflow file cannot change these settings.
+
+Before each model call, Huginn reserves the estimated input and the largest allowed output, then replaces the reservation with the usage the provider reports. A call that does not fit waits for running calls to finish. If it still does not fit, it gets whatever output is left, or the workflow stops. The total can pass `max_tokens` when the real input is larger than its estimate, which is one token per three bytes. It can also pass it when the router uses `engine: decision`, because decision providers offer no output limit, but then no further model call starts. The same estimate is charged when a provider reports no usage or a call fails.
+
+`max_completion_tokens` exists so that steps can run at the same time. Without it, a call from an agent with no limit of its own would reserve all the remaining tokens, and the other steps would have to wait. A higher value reserves more, so fewer steps fit side by side.
+
+Model calls inside a workflow are not retried by the provider's SDK, and the turn does not compact the conversation history.
+
+### When something goes wrong
+
+- **A step fails:** this includes a model that reports an error or runs into its output limit. Steps that need the result do not run, and independent steps continue. The answer contains the finished outputs that no other finished step used, and a notice lists the steps without a result.
+- **Time or budget runs out:** no further step starts, and the finished outputs are returned in the same way.
+- **The user stops it:** running steps are cancelled and no partial answer is sent.
+- **Huginn restarts:** the workflow does not resume. Its run is marked failed, and it has to be started again.
+
+A running workflow keeps the definition it started with, even if the file changes. Steps cannot start workflows, schedules, callbacks or other subagents.
 
 ## Collaboration brief
 

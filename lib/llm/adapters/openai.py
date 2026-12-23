@@ -210,6 +210,7 @@ def decode_chunk(
                     )
                     else 'stop'
                 ),
+                tokens=response.usage.total_tokens if response.usage else None,
             )
         case ResponseIncompleteEvent(response=response):
             details = response.incomplete_details
@@ -219,6 +220,7 @@ def decode_chunk(
                     if details is not None and details.reason == 'max_output_tokens'
                     else 'error'
                 ),
+                tokens=response.usage.total_tokens if response.usage else None,
             )
         case ResponseFailedEvent() | ResponseErrorEvent():
             yield FinishChunk(reason='error')
@@ -265,6 +267,8 @@ class OpenAIAdapter:
                 http_client=http_client,
                 timeout=timeout,
             )
+            if not request.retry:
+                client = client.with_options(max_retries=0)
             response = await client.responses.create(
                 model=request.model,
                 input=list(

@@ -290,6 +290,8 @@ async def test_runner_and_api_fallback_both_receive_the_prepared_full_history() 
             execution: TranscriptExecution,
             agent: str,
             ref: ModelRef,
+            *,
+            compact: bool = True,
         ) -> TranscriptExecution:
             await super().prepare(execution, agent, ref)
             return execution.model_copy(update={'history': history, 'summary_seq': 42})
@@ -325,6 +327,8 @@ async def test_input_span_interleaves_context_for_api_and_runner(
             execution: TranscriptExecution,
             agent: str,
             ref: ModelRef,
+            *,
+            compact: bool = True,
         ) -> TranscriptExecution:
             return execution.model_copy(
                 update={

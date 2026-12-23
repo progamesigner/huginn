@@ -7,6 +7,7 @@ from app.core.providers.http import HTTPClientProvider
 from app.features.assets.providers import AssetsProvider
 from app.features.conversations.providers import ConversationProvider
 from app.features.identities.providers import IdentityProvider
+from app.features.workflows.providers import WorkflowsProvider
 from lib.container import ContainerContract, ProviderContract
 from lib.http import HTTPClientContract
 from lib.observability import Logger
@@ -67,6 +68,7 @@ class ChannelProvider(ProviderContract):
         ConversationProvider,
         HTTPClientProvider,
         IdentityProvider,
+        WorkflowsProvider,
     )
 
     @override

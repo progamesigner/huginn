@@ -4,7 +4,7 @@ from pydantic import Field, JsonValue
 
 from app.core.schema import AppValue
 
-type AssetKind = Literal['skill', 'command', 'subagent']
+type AssetKind = Literal['skill', 'command', 'subagent', 'workflow']
 
 
 class AssetMeta(AppValue):
