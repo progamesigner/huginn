@@ -14,6 +14,7 @@ async def read(
     http: HTTPClientContract,
     config: HTTPHookConfig,
     bound: Mapping[str, JsonValue],
+    event: Mapping[str, JsonValue] | None = None,
 ) -> str:
     async with asyncio.timeout(config.timeout):
         async with (
@@ -24,6 +25,8 @@ async def read(
                     {key: str(value) for key, value in bound.items()},
                 ),
                 timeout=config.timeout,
+                # NOTE: an event travels in the body, so only a POST hook receives it
+                json=dict(event) if event and config.method == 'POST' else None,
             ) as response,
         ):
             response.raise_for_status()

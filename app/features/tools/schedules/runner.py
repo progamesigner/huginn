@@ -142,15 +142,17 @@ class ScheduledTurnRunner(ScheduledTurnContract):
             channel=channel,
             chat=chat,
             policy=RoutingPolicy(agent=agent),
+            denied_tools=frozenset(origin.denied_tools if origin is not None else ()),
+            participants=origin.participants if origin is not None else (),
             prompts=(
                 TurnPrompt(
                     source='trigger'
                     if origin is None or origin.interaction_id is None
                     else None,
-                    origin='template'
-                    if origin is not None
-                    and origin.run_id is not None
-                    and origin.interaction_id is None
+                    origin='interaction'
+                    if origin is not None and origin.interaction_id is not None
+                    else 'template'
+                    if origin is not None and origin.run_id is not None
                     else 'user',
                     interaction_id=origin.interaction_id
                     if origin is not None

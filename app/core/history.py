@@ -12,6 +12,7 @@ type ExternalSource = Literal[
     'service',
     'page',
     'step',
+    'hook',
 ]
 
 

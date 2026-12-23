@@ -15,6 +15,11 @@ EXECUTOR_PATTERN = r'^[^/\s]+(?:/[^/\s]+){2,}$'
 
 type Executor = Annotated[str, Field(pattern=EXECUTOR_PATTERN, max_length=200)]
 
+# NOTE: tools the runner's server answers itself; no server or built-in takes these names
+NOTIFY_TOOL = 'notify_user'
+SCHEDULES_TOOL = 'schedules'
+HARNESS_TOOLS = frozenset({NOTIFY_TOOL, SCHEDULES_TOOL})
+
 
 class ExecutorSelection(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
@@ -48,6 +53,10 @@ class RunOrigin(BaseModel):
     language_code: str | None = None
     memory_scope: str | None = None
     bindings: tuple[tuple[str, str, str], ...] = ()
+    # NOTE: the creator's tool denials; runs stored before this field have none
+    denied_tools: tuple[str, ...] = ()
+    # NOTE: every account in the turn that queued this, so their documents all apply
+    participants: tuple[str, ...] = ()
 
 
 class WorkerTool(BaseModel):
@@ -73,25 +82,33 @@ class WorkerToolsContract(ABC):
         arguments: Mapping[str, JsonValue],
     ) -> str: ...
 
+    @abstractmethod
+    async def has(self, origin: RunOrigin, name: str) -> bool:
+        """Whether the agent's own tools hold the name, denied or not."""
 
-# NOTE: one server-sent event of a run; `event` names it the way chat turns do
-class RunFrame(BaseModel):
-    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+    @abstractmethod
+    async def offered(self, origin: RunOrigin, name: str) -> bool:
+        """Whether a tool the harness itself serves may be listed."""
 
-    event: str
-    data: dict[str, JsonValue]
+    @abstractmethod
+    async def admit(
+        self,
+        origin: RunOrigin,
+        name: str,
+        arguments: Mapping[str, JsonValue],
+    ) -> None:
+        """Pass a harness tool's call through the permission gate."""
 
-
-type RunEnding = Literal['done', 'error', 'cancelled']
-
-
-@dataclass(frozen=True)
-class RunStreamSnapshot:
-    state: str
-    alive: bool
-    count: int
-    frames: tuple[str, ...]
-    epoch: str = ''
+    @abstractmethod
+    async def finished(
+        self,
+        origin: RunOrigin,
+        name: str,
+        arguments: Mapping[str, JsonValue],
+        result: str,
+        error: bool,
+    ) -> None:
+        """Tell the hooks a harness tool ran; `admit` came first."""
 
 
 class RunStreamContract(ABC):
@@ -289,3 +306,23 @@ class ScheduledTurnContract(ABC):
 class RunDeliveryContract(ABC):
     @abstractmethod
     async def status(self, session: AsyncSession, run: UUID) -> str | None: ...
+
+
+# NOTE: one server-sent event of a run; `event` names it the way chat turns do
+class RunFrame(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+
+    event: str
+    data: dict[str, JsonValue]
+
+
+type RunEnding = Literal['done', 'error', 'cancelled']
+
+
+@dataclass(frozen=True)
+class RunStreamSnapshot:
+    state: str
+    alive: bool
+    count: int
+    frames: tuple[str, ...]
+    epoch: str = ''

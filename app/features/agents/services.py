@@ -75,7 +75,9 @@ from .config import (
 )
 from .contracts import (
     DelegationTool,
+    EventHooks,
     ExecutionContext,
+    GuardedTool,
     HookRegistry,
     RunGuidance,
     ScopedCommandsServiceContract,
@@ -84,6 +86,7 @@ from .contracts import (
     SubagentServiceContract,
     SubagentStream,
     Tool,
+    ToolGate,
     ToolRecorder,
     ToolSource,
     ToolSourceRegistry,
@@ -94,6 +97,7 @@ from .contracts import (
     WorkflowSteps,
     current_guidance,
     guided,
+    identify,
 )
 from .entities import (
     RoutedAgent,
@@ -316,6 +320,11 @@ def _build_messages(turn: TurnInput, *, logger: Logger) -> Iterator[Message]:
     for content in turn.dynamic_instructions:
         yield Message(role='system', segments=(TextSegment(text=content),))
     yield from turn.prior_turns
+    if turn.context:
+        yield Message(
+            role='user',
+            segments=tuple(TextSegment(text=text) for text in turn.context),
+        )
     own_inputs = dict[int, Message]()
     for index, original in enumerate(turn.prompts):
         prompt = _external_prompt(original)
@@ -753,7 +762,11 @@ class TurnHandler(TurnServiceContract):
         runs: LocalRunsContract | None = None,
         workflows: WorkflowServiceContract | None = None,
         watch: float = 2.0,
+        gate: ToolGate | None = None,
+        events: EventHooks | None = None,
     ) -> None:
+        self.gate = gate
+        self.events = events
         self.commands = commands
         self.workflows = workflows
         self.delegate = delegate
@@ -1109,7 +1122,10 @@ class TurnHandler(TurnServiceContract):
                         scope,
                         request.denied_tools,
                         logger=self.logger,
+                        gate=self.gate,
+                        hooks=self.events,
                     )
+                    context.refused = frozenset(tools.refused)
                     extra = []
                     if any(
                         tool.name in {'reply_segment', 'present_options', 'ask_user'}
@@ -1117,6 +1133,7 @@ class TurnHandler(TurnServiceContract):
                     ):
                         extra.append(_SENT_CONTENT_NOTE)
                     missing_hooks = []
+                    external = []
                     hook_sources = self.hooks.sources()
                     if hook_sources:
                         harvests = await asyncio.gather(
@@ -1129,6 +1146,7 @@ class TurnHandler(TurnServiceContract):
                             if harvest.content:
                                 extra.append(harvest.content)
                             missing_hooks.extend(harvest.unreachable)
+                            external.extend(harvest.external)
                     context.tools = tools.tools
 
                     async def record_tools(
@@ -1199,6 +1217,7 @@ class TurnHandler(TurnServiceContract):
                             ),
                             budget=budget,
                             dynamic_instructions=tuple(tools.dynamic_instructions),
+                            context=tuple(external),
                         ),
                         witness,
                     )
@@ -1237,6 +1256,16 @@ class TurnHandler(TurnServiceContract):
             witness.artifacts,
             ending=output.ending,
         )
+        if self.events is not None:
+            self.events.after_reply(
+                output.text,
+                _turn_scope(
+                    request,
+                    agent.name,
+                    vars=agent.config.vars,
+                    logger=self.logger,
+                ),
+            )
 
     async def _delegate(
         self,
@@ -1542,6 +1571,8 @@ async def build_tool_set(
     denied: frozenset[str] = frozenset(),
     *,
     logger: Logger,
+    gate: ToolGate | None = None,
+    hooks: EventHooks | None = None,
 ) -> tuple[ToolSet, tuple[str, ...]]:
     tools = ToolSet(logger=logger)
     unreachable = []
@@ -1558,7 +1589,12 @@ async def build_tool_set(
                 logger.info('Tool %s is denied for this turn', name)
                 continue
 
-            tools.add(name, tool)
+            if gate and await gate.decide(identify(name, tool), scope) == 'deny':
+                tools.refused.add(name)
+            elif gate or hooks:
+                tools.add(name, GuardedTool(name, tool, gate, scope, hooks))
+            else:
+                tools.add(name, tool)
 
     return tools, tuple(unreachable)
 
@@ -1624,6 +1660,15 @@ def _turn_scope(
         bindings=bindings,
         exclusive_bindings=exclusive,
         document_blobs=document_blobs,
+        denied_tools=request.denied_tools,
+        participants=tuple(
+            sorted(
+                {
+                    *request.participants,
+                    *(str(item) for item in accounts if item is not None),
+                },
+            ),
+        ),
     )
 
 
@@ -1656,8 +1701,13 @@ class _WorkflowRunner(WorkflowSteps):
         self.context = context
         self.toolset = tools
         self.tools = frozenset(_inheritable(tools.tools))
+        # NOTE: read from behind the gate; `step` still calls it through the gate
+        inner = (
+            tool.tool if isinstance(tool, GuardedTool) else tool
+            for tool in tools.tools.values()
+        )
         self.agent = next(
-            (tool for tool in tools.tools.values() if isinstance(tool, DelegationTool)),
+            (tool for tool in inner if isinstance(tool, DelegationTool)),
             None,
         )
         self.tell = notify
@@ -1802,11 +1852,14 @@ class SubagentRunner(SubagentServiceContract):
             depth=1,
             recorder=context.recorder,
             shared_budget=context.shared_budget,
+            refused=context.refused,
         )
+        child_tools = ToolSet(selected, logger=self.logger)
+        child_tools.refused.update(context.refused)
         with execution(child_context), guided(None):
             return await AgentRunner(
                 client,
-                ToolSet(selected, logger=self.logger),
+                child_tools,
                 self.clock,
                 logger=self.logger,
                 recorder=context.recorder,

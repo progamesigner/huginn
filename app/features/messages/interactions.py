@@ -98,6 +98,7 @@ class InteractionHTTP:
                 **body.model_dump(exclude={'channel', 'chat', 'account'}),
                 'account': account,
                 'api_key': client.key,
+                'denied_tools': tuple(sorted(client.denied_tools)),
                 'idempotency_key': f'interactions:{key}' if key is not None else None,
             },
         )

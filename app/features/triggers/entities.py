@@ -15,6 +15,8 @@ class CallbackSpec(AppValue):
     note: Annotated[str | None, Field()] = None
     max_uses: Annotated[int, Field(ge=1)] = 1
     expires_at: Annotated[datetime, Field()]
+    denied_tools: Annotated[tuple[str, ...], Field()] = ()
+    participants: Annotated[tuple[str, ...], Field()] = ()
 
 
 class IssuedCallback(AppValue):

@@ -12,9 +12,11 @@ from app.core.localization import config_localization_defaults
 from app.core.providers.config import ConfigProvider
 from app.features.agents.config import build_sections as agent_sections
 from app.features.agents.contracts import (
+    EventHooks,
     HookSource,
     ScopedCommandsServiceContract,
     SubagentServiceContract,
+    ToolGate,
     ToolSource,
     TurnServiceContract,
 )
@@ -49,7 +51,7 @@ from app.features.conversations.config import COMPACTION
 from app.features.conversations.contracts import ConversationServiceContract
 from app.features.conversations.providers import ConversationProvider
 from app.features.conversations.services import ConversationBlobReferences
-from app.features.hooks.config import HOOKS
+from app.features.hooks.config import DOCUMENT_HOOKS, HOOKS
 from app.features.hooks.providers import HooksProvider
 from app.features.hooks.sources.configured import ConfiguredHookSource
 from app.features.identities.contracts import (
@@ -66,6 +68,8 @@ from app.features.mcp.entities import MUTATING_TOOLS
 from app.features.mcp.providers import MCPProvider
 from app.features.mcp.sources import MCPToolSource
 from app.features.mcp.worker import WorkerTools
+from app.features.permissions.config import PERMISSIONS
+from app.features.permissions.providers import PermissionProvider
 from app.features.runs.config import build_sections as run_sections
 from app.features.runs.contracts import RunServiceContract, ScheduleServiceContract
 from app.features.runs.providers import RunProvider
@@ -79,6 +83,7 @@ from app.features.tools.artifacts import ArtifactWriter
 from app.features.tools.browser.config import BrowserToolConfig
 from app.features.tools.browser.sessions import BrowserSessions
 from app.features.tools.browser.tool import BrowserTool, build_browser
+from app.features.tools.config import TOOLS
 from app.features.tools.config import build_sections as tool_sections
 from app.features.tools.document.config import DocumentToolConfig
 from app.features.tools.document.tool import ReadDocumentTool, build_read_document
@@ -339,10 +344,31 @@ class MCPContributions(ProviderContract):
                     ),
                 ),
                 lambda: c.resolve(HuginnConfig),
+                lambda: c.resolve(ToolGate) if c.bound(ToolGate) else None,
+                reserved=lambda: _configured_tool_names(c.resolve(HuginnConfig)),
+                hooks=lambda: c.resolve(EventHooks) if c.bound(EventHooks) else None,
                 identities=lambda: c.resolve(IdentityResolutionServiceContract),
             ),
             shared=True,
         )
+
+
+def _configured_tool_names(config: HuginnConfig) -> frozenset[str]:
+    """Every name and kind huginn.yaml gives a built-in; no remote tool takes one."""
+    configured = config.sections.get(TOOLS.key)
+    if not isinstance(configured, TOOLS.model):
+        return frozenset()
+    return frozenset(
+        {*configured.root, *(tool.kind for tool in configured.root.values())},
+    )
+
+
+class PermissionContributions(ProviderContract):
+    dependencies = (PermissionProvider,)
+
+    @override
+    def __call__(self, container: ContainerContract) -> None:
+        _section(container, PERMISSIONS)
 
 
 class SkillContributions(ProviderContract):
@@ -598,6 +624,7 @@ class HookContributions(ProviderContract):
     @override
     def __call__(self, container: ContainerContract) -> None:
         _section(container, HOOKS)
+        _section(container, DOCUMENT_HOOKS)
         container.contribute(
             HookSource,
             lambda c: c.resolve(ConfiguredHookSource),

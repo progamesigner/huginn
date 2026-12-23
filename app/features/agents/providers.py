@@ -18,10 +18,12 @@ from lib.temporal import ClockContract
 
 from .config import AGENTS, DEFAULTS, DefaultsConfig
 from .contracts import (
+    EventHooks,
     HookRegistry,
     HookSource,
     ScopedCommandsServiceContract,
     SubagentServiceContract,
+    ToolGate,
     ToolSource,
     ToolSourceRegistry,
     TranscriptServiceContract,
@@ -78,6 +80,8 @@ def _turns(container: ContainerContract) -> TurnHandler:
         defaults=defaults,
         default_max_completion_tokens=defaults.max_completion_tokens,
         logger=container.resolve(Logger),
+        gate=container.resolve(ToolGate) if container.bound(ToolGate) else None,
+        events=container.resolve(EventHooks) if container.bound(EventHooks) else None,
         # NOTE: bound by the runs feature; without it a runner runtime agent cannot answer
         delegate=container.resolve(TurnDelegateContract)
         if container.bound(TurnDelegateContract)

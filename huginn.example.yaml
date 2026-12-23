@@ -88,6 +88,24 @@ tools:
     voice: alloy
     # Default: format: opus
 
+# Optional. Which tools run freely, ask first or are denied; see
+# "Tool permissions" in docs/permissions.md.
+# permissions:
+#   rules:
+#   - tool: mcp__mail__send
+#     action: ask
+#   - tool: fetch
+#     action: ask
+#   safe: [websearch]
+
+# Optional. What an agent's own hooks document may reach; see "Hooks on tool calls and replies".
+# document_hooks:
+#   http_hosts: [hooks.example]
+#   mcp_tools:
+#     memory: [load_session_context]
+#   bindable: [channel, chat]
+#   event_content: false # true also sends arguments, results and replies
+
 mcp_servers:
   memory:
     transport: http
@@ -185,6 +203,14 @@ assets:
 #     inherit_env: [TZ]
 #     bind:
 #       user: handle
+#   guard:
+#     kind: http
+#     url: https://policy.example/check
+#     method: POST
+#     event: before_tool        # turn (default) | before_tool | after_tool | after_reply
+#     tools: [mcp__mail__*]
+#     on_error: block           # or continue, when the hook gives no clear answer
+#     document_callable: true   # a person's hooks document may refer to it
 # Attach a hook to an agent with hooks: [notice].
 
 profiles:

@@ -106,7 +106,11 @@ class TurnPrompt(AppValue):
     reply_to: str | None = None
     source: ExternalSource | None = None
     interaction_id: UUID | None = None
-    origin: Annotated[Literal['user', 'template', 'delegated'], Field()] = 'user'
+    # NOTE: an `interaction` answer wraps model-written text, so it asks for nothing itself
+    origin: Annotated[
+        Literal['user', 'template', 'delegated', 'interaction'],
+        Field(),
+    ] = 'user'
     original_text: Annotated[str | None, Field()] = None
     message_id: Annotated[str | None, Field()] = None
     text: Annotated[str, Field()]
@@ -153,6 +157,8 @@ class TurnRequest(AppValue):
     # NOTE: runs in place of the agent's own model loop
     workflow: WorkflowStart | None = None
     denied_tools: Annotated[frozenset[str], Field()] = frozenset()
+    # NOTE: accounts of the turn that led to this one; their limits still apply
+    participants: Annotated[tuple[str, ...], Field()] = ()
     max_completion_tokens: Annotated[int | None, Field()] = None
 
 
@@ -175,6 +181,8 @@ class TurnScope(AppValue):
     bindings: Annotated[tuple[tuple[str, str, str], ...], Field()] = ()
     exclusive_bindings: Annotated[tuple[tuple[str, str], ...], Field()] = ()
     document_blobs: Annotated[frozenset[str], Field()] = frozenset()
+    denied_tools: Annotated[frozenset[str], Field()] = frozenset()
+    participants: Annotated[tuple[str, ...], Field()] = ()
 
     def run_origin(self) -> RunOrigin:
         """Who a run this turn queues acts for, so it borrows the same tools and scope."""
@@ -192,6 +200,8 @@ class TurnScope(AppValue):
             language_code=self.language_code,
             memory_scope=self.memory_scope,
             bindings=self.bindings,
+            denied_tools=tuple(sorted(self.denied_tools)),
+            participants=self.participants,
         )
 
     def service_binding(self, service: str, key: str) -> str | None:
@@ -306,6 +316,8 @@ class TurnInput(AppValue):
     time_zone: str | None = None
     previous_at: datetime | None = None
     dynamic_instructions: Annotated[tuple[str, ...], Field()] = ()
+    # NOTE: external content for this turn, outside the system instructions
+    context: Annotated[tuple[str, ...], Field()] = ()
     max_completion_tokens: Annotated[int | None, Field()] = None
     budget: Annotated[TurnBudget, Field()] = Field(default_factory=TurnBudget)
 

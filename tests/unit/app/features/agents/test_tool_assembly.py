@@ -16,6 +16,22 @@ from app.features.agents.contracts import (
 from app.features.agents.entities import TurnScope
 from app.features.agents.exceptions import AgentError, DuplicateToolNameError
 from app.features.agents.services import build_tool_set
+from app.features.permissions.entities import (
+    Absent,
+    LastValid,
+    Policy,
+    PolicyInput,
+    Rule,
+    Unavailable,
+    Valid,
+)
+from app.features.permissions.services import (
+    PermissionGate,
+    PolicyDocuments,
+    ServerInfo,
+    no_documents,
+)
+from lib.llm import ToolCallSegment
 from tests.helpers.logging import make_logger
 
 _SCOPE = TurnScope(actor='user:1', agent='test', channel='test', chat='1')
@@ -155,3 +171,99 @@ def test_load_instructions_raises_when_neither_is_set() -> None:
 
     with pytest.raises(AgentError):
         load_instructions(agent)
+
+
+class RecallTool(EchoTool):
+    name = 'recall'
+
+
+class TwoTools(FakeSource):
+    def __init__(self) -> None:
+        super().__init__()
+        self.named = (('echo', EchoTool()), ('recall', RecallTool()))
+
+
+def _gate(
+    policy: Policy,
+    documents: PolicyDocuments = no_documents,
+) -> PermissionGate:
+    return PermissionGate(
+        lambda: policy,
+        lambda: None,
+        lambda: None,
+        lambda _: ServerInfo(),
+        logger=make_logger(),
+        documents=documents,
+    )
+
+
+async def test_a_gate_without_rules_offers_and_runs_every_tool() -> None:
+    tools, _ = await build_tool_set(
+        (FakeSource('echo'),),
+        _agent(),
+        _SCOPE,
+        logger=make_logger(),
+        gate=_gate(Policy()),
+    )
+
+    assert set(tools.tools) == {'echo'}
+    result, _ = await tools.execute(
+        ToolCallSegment(id='1', name='echo', arguments='{"text": "hi"}'),
+    )
+    assert (result.content, result.error) == ('hi', False)
+
+
+async def test_a_denied_tool_is_not_offered_and_says_so_when_called() -> None:
+    tools, _ = await build_tool_set(
+        (FakeSource('echo'),),
+        _agent(),
+        _SCOPE,
+        logger=make_logger(),
+        gate=_gate(Policy(ceiling=(Rule(tool='echo', action='deny'),))),
+    )
+
+    assert not tools.tools
+    result, _ = await tools.execute(
+        ToolCallSegment(id='1', name='echo', arguments='{"text": "hi"}'),
+    )
+    assert result.error
+    assert 'denied by the permission policy' in result.content
+
+
+@pytest.mark.parametrize(
+    ('documents', 'offered'),
+    [
+        ((Absent(),), {'echo', 'recall'}),
+        ((Unavailable(),), {'recall'}),
+        ((TimeoutError(),), {'recall'}),
+        ((ValueError('bad YAML'),), {'recall'}),
+        ((LastValid(rules=(Rule(tool='echo', action='deny'),)),), {'recall'}),
+        (
+            (
+                Valid(rules=(Rule(tool='echo', action='deny'),)),
+                Valid(rules=(Rule(tool='recall', action='deny'),)),
+            ),
+            set[str](),
+        ),
+    ],
+    ids=['absent', 'unavailable', 'timeout', 'bad-document', 'last-valid', 'mixed'],
+)
+async def test_unreadable_permissions_fail_closed(
+    documents: tuple[PolicyInput | Exception, ...],
+    offered: set[str],
+) -> None:
+    async def read(_scope: TurnScope) -> tuple[PolicyInput, ...]:
+        for document in documents:
+            if isinstance(document, Exception):
+                raise document
+        return tuple(d for d in documents if not isinstance(d, Exception))
+
+    tools, _ = await build_tool_set(
+        (TwoTools(),),
+        _agent(),
+        _SCOPE,
+        logger=make_logger(),
+        gate=_gate(Policy(safe=('recall',)), read),
+    )
+
+    assert set(tools.tools) == offered

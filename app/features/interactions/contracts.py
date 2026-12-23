@@ -3,6 +3,7 @@ from collections.abc import Awaitable, Callable
 from typing import Literal
 from uuid import UUID
 
+from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import MessageOptions
@@ -10,6 +11,26 @@ from app.contracts.runs import RunOrigin
 from app.features.agents.entities import SelectionPolicy
 
 from .entities import ActionProposal, Interaction, InteractionSpec, ResponseInput
+
+
+class ApprovalServiceContract(ABC):
+    """Single-use button approvals of one exact payload."""
+
+    @abstractmethod
+    async def claim(self, account: UUID, payload: dict[str, JsonValue]) -> bool:
+        """Spend an approval of exactly this payload; True at most once for each."""
+
+    @abstractmethod
+    async def waiting(self, account: UUID, payload: dict[str, JsonValue]) -> bool:
+        """Whether a card for exactly this payload still awaits its answer."""
+
+    @abstractmethod
+    async def opened(self, run: UUID) -> bool:
+        """Whether a card that this run created still awaits its answer."""
+
+    @abstractmethod
+    async def discard(self, account: UUID, payload: dict[str, JsonValue]) -> None:
+        """Cancel the tool-call cards of exactly this payload that still wait."""
 
 
 class InteractionServiceContract(ABC):

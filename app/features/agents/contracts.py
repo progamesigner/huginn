@@ -40,6 +40,7 @@ from .entities import (
     TurnRequest,
     TurnScope,
 )
+from .exceptions import ToolRefusedError
 
 type NamedTool = tuple[str, Tool]
 type ToolOutput = str | ToolResult
@@ -136,6 +137,102 @@ class ToolHarvest:
     tools: tuple[NamedTool, ...] = ()
     unreachable: tuple[str, ...] = ()
     context: tuple[str, ...] = ()
+
+
+# NOTE: a built-in has no server; rules never compare the joined `mcp__server__tool` string
+@dataclass(frozen=True)
+class ToolIdentity:
+    server: str | None
+    tool: str
+
+
+def identify(name: str, tool: Tool) -> tuple[ToolIdentity, ...]:
+    """Who a tool is: its server and remote name, or its built-in name and alias."""
+    server = getattr(tool, 'server', None)
+    if isinstance(server, str):
+        return (ToolIdentity(server, str(getattr(tool, 'tool', tool.name))),)
+    return tuple(
+        dict.fromkeys((ToolIdentity(None, tool.name), ToolIdentity(None, name))),
+    )
+
+
+type ToolAction = Literal['allow', 'ask', 'deny']
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    name: str
+    tool: Tool
+    arguments: str
+    scope: TurnScope
+
+
+class ToolGate(ABC):
+    """The one check every tool call passes: turns, subagents, runners and workflows."""
+
+    @abstractmethod
+    async def decide(
+        self,
+        identities: Sequence[ToolIdentity],
+        scope: TurnScope,
+    ) -> ToolAction: ...
+
+    @abstractmethod
+    async def admit(self, call: ToolCall) -> None:
+        """Return when the call may run now; raise ToolRefusedError when it may not."""
+
+
+class GuardedTool(Tool):
+    """A tool whose every call passes the gate and the tool hooks."""
+
+    def __init__(
+        self,
+        name: str,
+        tool: Tool,
+        gate: ToolGate | None,
+        scope: TurnScope,
+        hooks: EventHooks | None = None,
+    ) -> None:
+        self.name = tool.name
+        self.description = tool.description
+        self.execution_policy = tool.execution_policy
+        self.writes_brief = tool.writes_brief
+        self.inherits_to_child = tool.inherits_to_child
+        self.exposed = name
+        self.tool = tool
+        self.gate = gate
+        self.scope = scope
+        self.hooks = hooks
+
+    @override
+    async def invoke(self, arguments: str) -> ToolOutput:
+        identities = identify(self.exposed, self.tool)
+        # NOTE: hooks see a call before a person is asked, and never a denied one
+        if self.hooks is not None and (
+            self.gate is None
+            or await self.gate.decide(identities, self.scope) != 'deny'
+        ):
+            reason = await self.hooks.before_tool(identities, arguments, self.scope)
+            if reason is not None:
+                raise ToolRefusedError(reason)
+        if self.gate is not None:
+            await self.gate.admit(
+                ToolCall(self.exposed, self.tool, arguments, self.scope),
+            )
+        if self.hooks is None:
+            return await self.tool.invoke(arguments)
+        result, error = 'the call did not finish', True
+        try:
+            output = await self.tool.invoke(arguments)
+            result = output if isinstance(output, str) else output.text
+            error = False
+            return output
+        finally:
+            self.hooks.after_tool(identities, arguments, result, error, self.scope)
+
+    @override
+    def schema(self) -> JsonValue:
+        return self.tool.schema()
 
 
 class ToolSource(ABC):
@@ -268,6 +365,34 @@ class ToolSourceRegistry:
 class HookHarvest:
     content: str | None = None
     unreachable: tuple[str, ...] = ()
+    # NOTE: already marked as external content; never part of the instructions
+    external: tuple[str, ...] = ()
+
+
+class EventHooks(ABC):
+    """Hooks on what a turn does; the after events never fail or delay it."""
+
+    @abstractmethod
+    async def before_tool(
+        self,
+        identities: Sequence[ToolIdentity],
+        arguments: str,
+        scope: TurnScope,
+    ) -> str | None:
+        """The reason this call is blocked, or None."""
+
+    @abstractmethod
+    def after_tool(
+        self,
+        identities: Sequence[ToolIdentity],
+        arguments: str,
+        result: str,
+        error: bool,
+        scope: TurnScope,
+    ) -> None: ...
+
+    @abstractmethod
+    def after_reply(self, reply: str, scope: TurnScope) -> None: ...
 
 
 class HookSource(ABC):
@@ -360,6 +485,7 @@ class ExecutionContext:
     recorder: ToolRecorder | None = None
     user_messages: tuple[TurnPrompt, ...] = ()
     shared_budget: SharedBudget | None = None
+    refused: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

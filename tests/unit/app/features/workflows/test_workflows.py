@@ -19,6 +19,7 @@ from app.features.agents.contracts import (
     ExecutionAccess,
     ExecutionContext,
     SharedBudget,
+    ToolGate,
     ToolSource,
     ToolSourceRegistry,
 )
@@ -178,6 +179,7 @@ class Setup:
         llm: LLMClient | None = None,
         router: LLMClient | None = None,
         decisions: DecisionContract | None = None,
+        gate: ToolGate | None = None,
         source: WorkflowSource | None = None,
     ) -> None:
         self.llm = TaskLLM(lambda task: f'[{task}]')
@@ -230,6 +232,7 @@ class Setup:
             workflows=WorkflowEngine(config, logger=logger),
             runs=runs,
             watch=0.01,
+            gate=gate,
             logger=logger,
         )
 

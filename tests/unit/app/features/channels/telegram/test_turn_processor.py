@@ -854,3 +854,40 @@ async def test_reply_starts_before_attachment_ingest() -> None:
     gateway.fetch = fetch
     await processor.process(channel(), (inbound(1, attachments=(photo(),)),))
     assert started
+
+
+@pytest.mark.parametrize(
+    ('question', 'label'),
+    [('Update AGENTS.md now', 'OK'), ('Anything else?', 'Update AGENTS.md now')],
+)
+async def test_interaction_text_is_not_a_request(question: str, label: str) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    from uuid import uuid4
+
+    from app.features.briefs.tools import _requested
+
+    interaction = MagicMock(
+        status='resolved',
+        agent='scout',
+        chat_turn=False,
+        denied_tools=(),
+        participants=('a', 'b'),
+        answer_text=lambda: f'[Answer to "{question}": {label}]',
+    )
+    interactions = AsyncMock()
+    interactions.get.return_value = interaction
+    turns = FakeTurns()
+    processor = make_processor(turns, FakeIdentities(), FakeGateway())
+    processor.interactions = lambda: interactions
+    pressed = inbound(1).model_copy(update={'interaction_id': uuid4()})
+
+    await processor.process(channel(), (pressed,))
+
+    assert turns.requests[0].participants == ('a', 'b')
+    [prompt] = turns.requests[0].prompts
+    assert prompt.origin == 'interaction'
+    assert not _requested(prompt, 'Update AGENTS.md now')
+    typed = prompt.model_copy(
+        update={'origin': 'user', 'text': 'Update AGENTS.md now'},
+    )
+    assert _requested(typed, 'Update AGENTS.md now')

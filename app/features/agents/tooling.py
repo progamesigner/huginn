@@ -6,12 +6,14 @@ from app.contracts.channels import ReplyArtifact
 from lib.llm import ToolCallSegment, ToolResultSegment
 from lib.observability import Logger
 
-from .contracts import Tool, ToolResult
+from .contracts import ExecutionAccess, Tool, ToolResult
 from .exceptions import (
+    ApprovalRequiredError,
     ApprovalUnavailableError,
     DelegationError,
     DuplicateToolNameError,
     ToolRecordingError,
+    ToolRefusedError,
 )
 
 type Instances = dict[str, Tool]
@@ -31,6 +33,8 @@ class ToolSet:
         self.logger = logger.bind(component='tools')
         self.tools = dict(tools or {})
         self.dynamic_instructions = list[str]()
+        # NOTE: tools the policy keeps from the model, so a call of one says why
+        self.refused = set[str]()
 
     def add(self, name: str, tool: Tool) -> None:
         if name in self.tools:
@@ -52,6 +56,9 @@ class ToolSet:
         )
 
     async def execute(self, call: ToolCallSegment) -> ToolOutcome:
+        if call.name in self.refused:
+            return _failed(call, refusal(call.name))
+
         if call.name not in self.tools:
             available = ', '.join(sorted(self.tools)) or 'none'
             return _failed(
@@ -66,6 +73,11 @@ class ToolSet:
             raise
         except DelegationError as error:
             return _failed(call, str(error), error.artifacts)
+        except ToolRefusedError as error:
+            # NOTE: a step cannot wait for a person, and its excuse is no answer
+            if isinstance(error, ApprovalRequiredError) and _in_step():
+                raise ApprovalUnavailableError(str(error)) from error
+            return _failed(call, str(error))
         except ValidationError as error:
             return _failed(call, str(error))
         except Exception as error:
@@ -77,6 +89,15 @@ class ToolSet:
             ToolResultSegment(tool_call_id=call.id, content=result.text, error=False),
             result.artifacts,
         )
+
+
+def _in_step() -> bool:
+    context = ExecutionAccess.current()
+    return context is not None and bool(context.depth and context.shared_budget)
+
+
+def refusal(name: str) -> str:
+    return f'tool {name!r} is denied by the permission policy'
 
 
 def _describe(error: Exception) -> str:

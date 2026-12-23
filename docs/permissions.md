@@ -1,6 +1,68 @@
-# MCP servers added at runtime
+# Permissions, hooks and added MCP servers
 
-Servers under `mcp_servers` are fixed when Huginn starts. This page covers those that are added later, and the limits `huginn.yaml` puts on them.
+This page covers what limits an agent's tools: rules in `huginn.yaml` that allow, ask or deny, hooks that run around a tool call, and the hosts from which MCP servers may be added at runtime.
+
+## Tool permissions
+
+`permissions` in `huginn.yaml` decides whether a tool is allowed, needs a person's approval, or is denied:
+
+```yaml
+permissions:
+  rules:
+    - tool: mcp__mail__send
+      action: ask
+    - tool: mcp__mail__*
+      action: deny
+    - tool: fetch
+      action: ask
+  safe: [websearch]
+```
+
+- `tool` is a built-in tool name, `mcp__server__tool`, or `mcp__server` for every tool of a server. `*` is the only wildcard. A bare name never matches an MCP tool.
+- The first matching rule wins. A tool no rule matches is allowed, so a file without `permissions` changes nothing. No tool asks by default. Set `ask` on `fetch` or `browser` yourself if you want it.
+- The same check covers chat turns, subagents, and the tools Huginn lends to runners. A denied tool is not offered to the model.
+- It does not cover a runner's own tools or its own MCP servers, or what a provider does inside a tool.
+- A permission document from a less trusted source can only make a tool stricter. `safe` names the tools that still run while such a document cannot be read and no earlier copy exists. This release does not load documents yet.
+
+With `ask`, the call does not run. Huginn sends a card with the agent, the server host, the full tool name and the arguments; those `huginn.yaml` sets are listed by name without their values. Then the turn ends. After the person presses Approve, the agent may make that exact call once within an hour. A change to the arguments, the server's configuration or the tool's schema needs a new approval. Identical calls made at the same moment can each send a card, and every card you approve runs the call once. While a card of a turn waits, its later calls to allowed tools are refused too, so it can only answer. An approval that was pressed but never continued, for example after a crash, is continued a few minutes later. The call is refused when the turn has no single linked account, as in most schedules and triggers, or when the arguments do not fit on the card.
+
+## Hooks on tool calls and replies
+
+A hook has an `event`: `turn` (the default, loads text before a turn), `before_tool`, `after_tool` or `after_reply`. Attach it to an agent through `hooks`, as before.
+
+```yaml
+hooks:
+  guard:
+    kind: http
+    url: https://policy.example/check
+    method: POST
+    event: before_tool
+    tools: [mcp__mail__*]
+    on_error: block # or continue
+    document_callable: true
+
+document_hooks:
+  http_hosts: [hooks.example]
+  mcp_tools:
+    memory: [load_session_context]
+  bindable: [channel, chat]
+```
+
+- `tools` uses the same patterns as `permissions`. A `before_tool` hook blocks the call by answering `{"decision": "block", "reason": "..."}`. An empty reply or `{"decision": "allow"}` allows it. When the hook fails or times out, or its reply is anything else or 64 KiB or longer, `on_error` decides; earlier versions treated such replies as allow.
+- The after events run in the background and never fail a turn.
+- An MCP hook gets the event as the `hook_event` argument, an HTTP hook gets it as a JSON body when `method` is `POST`, and a shell hook reads it from stdin. An HTTP `GET` hook gets only its bound values.
+- A hook's own calls go straight to its server, so they trigger no hook.
+- A hook written in `huginn.yaml` is the operator's own guard and is not subject to `permissions`, so denying its tool there or in a document cannot switch it off.
+- `after_reply` covers chat turns that Huginn answers itself, not turns a runner answers.
+
+An agent's own hooks document can add to these, and `huginn.yaml` wins on a name clash. This release does not load such documents yet. A document may name a `document_callable` hook as `{ref: guard}`, or define an `mcp` or `http` hook of its own:
+
+- An MCP hook may call only a tool listed in `mcp_tools` that the agent's own `mcp` reference allows, and that no permission rule denies or sets to `ask`. The reference's `inject` and `bind` still apply.
+- An HTTP hook sends a `GET` with no headers to a listed HTTPS host, over a connection pinned to a public address.
+- A document's hook learns only the event and the tool name. `event_content: true` under `document_hooks` also sends it the arguments, results and replies.
+- While a hooks document cannot be read, or an entry of it that may block cannot be loaded, `before_tool` calls are blocked.
+- A document binds only the values in `bindable`, never `vars.*` or `binding.*`. Nothing is expanded from the environment.
+- Its output enters the turn as external content, not as instructions. It gets at most 5 seconds, is cached for at most 5 minutes, and is cut to 4000 characters per hook and 8000 per turn.
 
 ## Runtime MCP servers
 

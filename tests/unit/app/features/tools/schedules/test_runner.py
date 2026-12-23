@@ -226,3 +226,73 @@ async def test_busy_mailbox_owner_does_not_fall_back_to_bare_lock() -> None:
     )
     assert await runner.run('scout', 'support_bot', '42', 'answer', None) is False
     turns.handle.assert_not_awaited()
+
+
+async def test_a_scheduled_turn_keeps_the_denials_it_was_created_under() -> None:
+    from app.contracts.runs import RunOrigin
+    from app.features.agents.services import _turn_scope
+
+    turns = MagicMock(spec=TurnServiceContract)
+    turns.handle = AsyncMock()
+    runner = ScheduledTurnRunner(MagicMock(), lambda: turns, lambda: None)
+    origin = RunOrigin(
+        agent='scout',
+        actor='u',
+        channel='tg',
+        chat='42',
+        denied_tools=('mcp__mail__send',),
+    )
+
+    await runner.run('scout', 'tg', '42', 'digest', origin)
+
+    request = turns.handle.call_args.args[0]
+    assert request.denied_tools == {'mcp__mail__send'}
+    scope = _turn_scope(request, 'scout', logger=MagicMock())
+    assert scope.run_origin().denied_tools == ('mcp__mail__send',)
+
+
+async def test_a_continued_answer_is_not_typed_by_the_person() -> None:
+    from uuid import uuid4
+
+    from app.contracts.runs import RunOrigin
+
+    turns = MagicMock(spec=TurnServiceContract)
+    turns.handle = AsyncMock()
+    runner = ScheduledTurnRunner(MagicMock(), lambda: turns, lambda: None)
+    origin = RunOrigin(
+        agent='scout',
+        actor='u',
+        channel='tg',
+        chat='42',
+        interaction_id=uuid4(),
+    )
+
+    await runner.run('scout', 'tg', '42', '[Answer to "Q": OK]', origin)
+
+    assert turns.handle.call_args.args[0].prompts[0].origin == 'interaction'
+
+
+@pytest.mark.parametrize('interaction', [False, True])
+async def test_a_later_turn_keeps_everyone_who_took_part(interaction: bool) -> None:
+    from uuid import uuid4
+
+    from app.contracts.runs import RunOrigin
+    from app.features.agents.services import _turn_scope
+
+    turns = MagicMock(spec=TurnServiceContract)
+    turns.handle = AsyncMock()
+    runner = ScheduledTurnRunner(MagicMock(), lambda: turns, lambda: None)
+    first, second = str(uuid4()), str(uuid4())
+    origin = RunOrigin(
+        agent='scout',
+        actor='u',
+        channel='tg',
+        chat='42',
+        participants=(first, second),
+        interaction_id=uuid4() if interaction else None,
+    )
+
+    await runner.run('scout', 'tg', '42', 'digest', origin)
+
+    scope = _turn_scope(turns.handle.call_args.args[0], 'scout', logger=MagicMock())
+    assert set(scope.participants) == {first, second}

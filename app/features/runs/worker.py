@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
@@ -17,12 +17,18 @@ from mcp.types import (
 from starlette.requests import Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app.contracts.runs import RunOrigin, WorkerToolsContract
+from app.contracts.runs import (
+    NOTIFY_TOOL,
+    SCHEDULES_TOOL,
+    RunOrigin,
+    WorkerToolsContract,
+)
 from app.core.codespaces import Code
 from app.core.exceptions import AppError
 from app.core.executors import executor_selection
 from app.core.recurrence import resolve_rrule
 from app.core.renderers import problem_response
+from app.features.interactions.entities import MARK
 from lib.mcp import MCPError
 
 from .contracts import RunServiceContract, ScheduleServiceContract
@@ -30,7 +36,7 @@ from .entities import Run, RunScope, ScheduleSpec
 
 PATH = '/v1/worker/mcp'
 NOTIFY = Tool(
-    name='notify_user',
+    name=NOTIFY_TOOL,
     description='Send a message to the person this run is for, in the chat it came from.',
     input_schema={
         'type': 'object',
@@ -39,7 +45,7 @@ NOTIFY = Tool(
     },
 )
 SCHEDULES = Tool(
-    name='schedules',
+    name=SCHEDULES_TOOL,
     description=(
         'Manage recurring schedules in the conversation this run came from. '
         'Accepts RFC 5545 rrule or a five-field cron shorthand converted to rrule.'
@@ -154,13 +160,80 @@ class WorkerMCP:
             },
         )
 
+    def _gated(self, run: Run | None) -> tuple[WorkerToolsContract, RunOrigin] | None:
+        """Where a harness tool's call is checked, even for a run that names no one."""
+        if (lent := self._lent(run)) is not None:
+            return lent
+        tools = self.tools()
+        if run is None or tools is None:
+            return None
+        return tools, RunOrigin(
+            agent=run.agent or '',
+            actor='run',
+            channel=run.origin_channel or '',
+            chat=run.origin_chat or '',
+        )
+
+    async def _offered(self, run: Run | None, name: str) -> bool:
+        if (gated := self._gated(run)) is None:
+            return True
+        tools, origin = gated
+        return await tools.offered(origin, name)
+
+    async def _fallback_schedules(self, run: Run) -> bool:
+        # NOTE: an agent's own denied schedules tool must not bring back this one
+        if (lent := self._lent(run)) is not None:
+            tools, origin = lent
+            if await tools.has(origin, SCHEDULES.name):
+                return False
+        return await self._offered(run, SCHEDULES.name)
+
+    async def _admit(
+        self,
+        run: Run | None,
+        name: str,
+        arguments: dict[str, Any],
+    ) -> None:
+        if (gated := self._gated(run)) is not None:
+            tools, origin = gated
+            await tools.admit(origin, name, arguments)
+
+    async def _finished(
+        self,
+        run: Run | None,
+        name: str,
+        arguments: dict[str, Any],
+        result: CallToolResult,
+    ) -> None:
+        if (gated := self._gated(run)) is not None:
+            tools, origin = gated
+            text = ''.join(c.text for c in result.content if isinstance(c, TextContent))
+            await tools.finished(origin, name, arguments, text, bool(result.is_error))
+
+    async def _reported(
+        self,
+        run: Run | None,
+        name: str,
+        arguments: dict[str, Any],
+        work: Awaitable[CallToolResult],
+    ) -> CallToolResult:
+        """Run an admitted harness tool; after_tool hears of it however it ends."""
+        result = _text('the call did not finish', error=True)
+        try:
+            result = await work
+        finally:
+            await self._finished(run, name, arguments, result)
+        return result
+
     async def _list_tools(
         self,
         ctx: ServerRequestContext[Any],
         _params: PaginatedRequestParams | None,
     ) -> ListToolsResult:
         _, run = await self._claimed_run(ctx)
-        listed = [NOTIFY]
+        listed = list[Tool]()
+        if await self._offered(run, NOTIFY.name):
+            listed.append(NOTIFY)
         borrowed = list[Tool]()
         if lent := self._lent(run):
             tools, origin = lent
@@ -178,7 +251,9 @@ class WorkerMCP:
             run is not None
             and run.origin_scope is not None
             and self.schedules() is not None
+            and SCHEDULES.name not in run.origin_scope.denied_tools
             and all(tool.name != SCHEDULES.name for tool in borrowed)
+            and await self._fallback_schedules(run)
         ):
             listed.append(SCHEDULES)
         return ListToolsResult(tools=[*listed, *borrowed])
@@ -190,7 +265,7 @@ class WorkerMCP:
     ) -> CallToolResult:
         scheduler = self.schedules()
         origin = run.origin_scope
-        if scheduler is None or origin is None:
+        if scheduler is None or origin is None or SCHEDULES.name in origin.denied_tools:
             return _text('schedules tool is unavailable for this run', error=True)
         action = arguments.get('action')
         scope = RunScope(
@@ -259,16 +334,30 @@ class WorkerMCP:
         try:
             if params.name == NOTIFY.name:
                 text = arguments.get('text')
+                if isinstance(text, str):
+                    # NOTE: model text never carries the mark of an approval card
+                    text = arguments['text'] = text.replace(MARK, '')
                 if not isinstance(text, str) or not 0 < len(text) <= 8000:
                     return _text('text must be 1 to 8000 characters', error=True)
-                await self.service().notify(token, text)
-                return _text('sent')
+                await self._admit(run, NOTIFY.name, arguments)
+
+                async def send() -> CallToolResult:
+                    await self.service().notify(token, text)
+                    return _text('sent')
+
+                return await self._reported(run, NOTIFY.name, arguments, send())
             if lent := self._lent(run):
                 tools, origin = lent
-                if any(tool.name == params.name for tool in await tools.list(origin)):
+                if await tools.has(origin, params.name):
                     return _text(await tools.call(origin, params.name, arguments))
             if params.name == SCHEDULES.name and run is not None:
-                return await self._call_schedules(run, arguments)
+                await self._admit(run, SCHEDULES.name, arguments)
+                return await self._reported(
+                    run,
+                    SCHEDULES.name,
+                    arguments,
+                    self._call_schedules(run, arguments),
+                )
         except (AppError, LookupError, MCPError, ValueError) as error:
             return _text(str(error) or type(error).__name__, error=True)
         return _text(f'unknown tool {params.name!r}', error=True)

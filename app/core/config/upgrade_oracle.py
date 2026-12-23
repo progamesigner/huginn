@@ -157,10 +157,30 @@ _COVERAGE_GROUPS = (
         _expand_fields(
             'hooks',
             {
-                'HTTPHookConfig': 'bind cache_ttl kind method timeout url',
-                'MCPHookConfig': 'arguments bind cache_ttl kind server tool',
-                'ShellHookConfig': 'bind cache_ttl command inherit_env kind timeout',
+                'HTTPHookConfig': 'bind cache_ttl document_callable event kind method on_error timeout tools url',
+                'MCPHookConfig': 'arguments bind cache_ttl document_callable event kind on_error server timeout tool tools',
+                'ShellHookConfig': 'bind cache_ttl command document_callable event inherit_env kind on_error timeout tools',
             },
+        ),
+    ),
+    (
+        'excluded: Added after v0.13; a converted file has no rules, which allows every call.',
+        (
+            'permissions',
+            *_expand_fields(
+                'permissions',
+                {'PermissionRule': 'action tool', 'PermissionsConfig': 'rules safe'},
+            ),
+        ),
+    ),
+    (
+        'excluded: Added after v0.13; a converted file lets no document reach anything.',
+        (
+            'document_hooks',
+            *_expand_fields(
+                'document_hooks',
+                {'DocumentHooksConfig': 'bindable event_content http_hosts mcp_tools'},
+            ),
         ),
     ),
     (

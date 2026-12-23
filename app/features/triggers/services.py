@@ -259,6 +259,8 @@ class TriggerWorker:
             parent_run_id=claimed.id if claimed.session_mode != 'shared' else None,
             policy=RoutingPolicy(agent=claimed.agent),
             prompts=(prompt,),
+            denied_tools=frozenset(claimed.denied_tools),
+            participants=claimed.participants,
         )
         redis = self.redis()
         if claimed.session_mode == 'shared' and redis is not None:

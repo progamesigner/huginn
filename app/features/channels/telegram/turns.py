@@ -535,6 +535,8 @@ class TelegramTurnProcessor:
         prompts = []
         routed_agent = None
         answered_interaction = False
+        denied = set[str]()
+        participants = set[str]()
         for message in messages:
             attachments = await self._attachments(gateway, message)
             if not message.text and not attachments:
@@ -552,6 +554,7 @@ class TelegramTurnProcessor:
                 )
             interaction = None
             answer_id = None
+            answered_by_card = False
             interactions = self.interactions()
             if interactions is not None and message.command is None:
                 if message.interaction_id is not None:
@@ -579,6 +582,9 @@ class TelegramTurnProcessor:
                         )
                 if interaction is not None and interaction.status != 'resolved':
                     continue
+                if interaction is not None:
+                    denied.update(interaction.denied_tools)
+                    participants.update(interaction.participants)
                 if interaction is not None and interaction.agent is None:
                     # NOTE: GET readers already see the answer; only pushed ones reach the chat
                     if not interaction.chat_turn:
@@ -586,10 +592,12 @@ class TelegramTurnProcessor:
                     answer_id = interaction.id
                     if message.interaction_id is not None:
                         body = interaction.answer_text()
+                        answered_by_card = True
                     interaction = None
                 if interaction is not None:
                     answer_id = interaction.id
                     body = interaction.answer_text()
+                    answered_by_card = True
                     routed_agent = interaction.agent
                     answered_interaction = True
             if interaction is None and message.reply_to is not None:
@@ -618,6 +626,7 @@ class TelegramTurnProcessor:
                         'language_code': message.language_code,
                         'interaction_id': answer_id,
                         'reply_to': message.reply_to,
+                        'origin': 'interaction' if answered_by_card else 'user',
                     },
                 ),
             )
@@ -639,4 +648,6 @@ class TelegramTurnProcessor:
             chat=messages[-1].chat,
             policy=policy,
             prompts=tuple(prompts),
+            denied_tools=frozenset(denied),
+            participants=tuple(sorted(participants)),
         )

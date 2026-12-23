@@ -2672,6 +2672,14 @@
             ],
             "title": "Conversation Id"
           },
+          "denied_tools": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Denied Tools",
+            "type": "array"
+          },
           "depth": {
             "default": 0,
             "maximum": 5.0,
@@ -2745,6 +2753,14 @@
               }
             ],
             "title": "Message Id"
+          },
+          "participants": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Participants",
+            "type": "array"
           },
           "run_id": {
             "anyOf": [

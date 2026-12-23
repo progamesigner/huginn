@@ -58,6 +58,14 @@ class RouterThresholdError(ConfigError):
     pass
 
 
+class ToolRefusedError(AgentError, ValueError):
+    """The gate stopped a tool call; the message is safe for the model."""
+
+
+class ApprovalRequiredError(ToolRefusedError):
+    """The call needs a person's approval that it does not have."""
+
+
 class ToolRecordingError(AgentError):
     """A tool audit could not be stored; the execution must fail."""
 

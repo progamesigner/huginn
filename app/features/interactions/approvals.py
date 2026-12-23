@@ -1,16 +1,21 @@
 import hashlib
 import json
 import secrets
+from typing import cast, override
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import exists, select
+from sqlalchemy import ColumnElement, Exists, exists, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
+from sqlalchemy.sql import type_coerce
 
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.temporal import ClockContract
 
+from .contracts import ApprovalServiceContract
 from .sources.sqlalchemy import InteractionApprovalRecord, InteractionRecord
 
 
@@ -24,7 +29,7 @@ def payload_digest(payload: dict[str, JsonValue]) -> bytes:
     return hashlib.sha256(canonical.encode()).digest()
 
 
-class ApprovalService:
+class ApprovalService(ApprovalServiceContract):
     def __init__(
         self,
         database: DatabaseContract,
@@ -126,6 +131,111 @@ class ApprovalService:
             interaction.status = 'consumed'
         return True
 
+    @override
+    async def claim(self, account: UUID, payload: dict[str, JsonValue]) -> bool:
+        digest = payload_digest(payload)
+        async with self.database.transaction() as session:
+            candidates = await session.scalars(
+                select(InteractionRecord.id)
+                .where(
+                    *self._tool_call(account, payload, digest),
+                    InteractionRecord.status.in_(('resolved', 'consumed')),
+                    InteractionRecord.resolved_by_account_id == account,
+                    InteractionRecord.expires_at > self.clock.now(),
+                    ~_spent(InteractionRecord.id),
+                )
+                .order_by(InteractionRecord.resolved_at, InteractionRecord.id),
+            )
+            for identifier in candidates.all():
+                interaction = await session.scalar(
+                    select(InteractionRecord)
+                    .where(InteractionRecord.id == identifier)
+                    .with_for_update(key_share=True),
+                )
+                # NOTE: the wait for the lock may have outlasted the approval
+                now = self.clock.now()
+                # NOTE: asked again under the lock; a rival may have spent it meanwhile
+                if (
+                    interaction is None
+                    or interaction.expires_at <= now
+                    or not _approved(interaction.response)
+                    or await session.scalar(select(_spent(identifier)))
+                ):
+                    continue
+                session.add(
+                    InteractionApprovalRecord(
+                        id=self.guid.generate(),
+                        interaction_id=identifier,
+                        approver_account_id=account,
+                        payload_digest=digest,
+                        token_hash=hashlib.sha256(secrets.token_bytes(32)).digest(),
+                        expires_at=interaction.expires_at,
+                        consumed_at=now,
+                        created_at=now,
+                    ),
+                )
+                return True
+        return False
+
+    @override
+    async def waiting(self, account: UUID, payload: dict[str, JsonValue]) -> bool:
+        async with self.database.session() as session:
+            return bool(
+                await session.scalar(
+                    select(
+                        exists().where(
+                            *self._tool_call(account, payload, payload_digest(payload)),
+                            InteractionRecord.status == 'pending',
+                            InteractionRecord.expires_at > self.clock.now(),
+                        ),
+                    ),
+                ),
+            )
+
+    @override
+    async def opened(self, run: UUID) -> bool:
+        options = type_coerce(InteractionRecord.options, JSONB)
+        async with self.database.session() as session:
+            return bool(
+                await session.scalar(
+                    select(
+                        exists().where(
+                            InteractionRecord.agent_run_id == run,
+                            InteractionRecord.status == 'pending',
+                            InteractionRecord.expires_at > self.clock.now(),
+                            options['tool_call'].as_boolean().is_(True),
+                        ),
+                    ),
+                ),
+            )
+
+    @override
+    async def discard(self, account: UUID, payload: dict[str, JsonValue]) -> None:
+        async with self.database.transaction() as session:
+            await session.execute(
+                update(InteractionRecord)
+                .where(
+                    *self._tool_call(account, payload, payload_digest(payload)),
+                    InteractionRecord.status == 'pending',
+                )
+                .values(status='cancelled', updated_at=self.clock.now()),
+            )
+
+    def _tool_call(
+        self,
+        account: UUID,
+        payload: dict[str, JsonValue],
+        digest: bytes,
+    ) -> tuple[ColumnElement[bool], ...]:
+        options = type_coerce(InteractionRecord.options, JSONB)
+        return (
+            InteractionRecord.kind == 'propose_action',
+            InteractionRecord.account_id == account,
+            InteractionRecord.payload_digest == digest,
+            InteractionRecord.action_payload == payload,
+            cast('ColumnElement[bool]', options['tool_call'].as_boolean().is_(True)),
+        )
+
     async def _lock_proposal(
         self,
         session: AsyncSession,
@@ -151,13 +261,18 @@ class ApprovalService:
         )
         if interaction is None:
             return None
-        response = interaction.response
-        if (
-            not isinstance(response, dict)
-            or response.get('via') != 'button'
-            or type(response.get('index')) is not int
-            or response.get('index') != 0
-            or response.get('value') != 'approve'
-        ):
-            return None
-        return interaction
+        return interaction if _approved(interaction.response) else None
+
+
+def _approved(response: JsonValue) -> bool:
+    return (
+        isinstance(response, dict)
+        and response.get('via') == 'button'
+        and type(response.get('index')) is int
+        and response.get('index') == 0
+        and response.get('value') == 'approve'
+    )
+
+
+def _spent(interaction: UUID | InstrumentedAttribute[UUID]) -> Exists:
+    return exists().where(InteractionApprovalRecord.interaction_id == interaction)

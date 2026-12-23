@@ -823,6 +823,22 @@ class InteractionService(InteractionServiceContract):
                     update={
                         'conversation_id': interaction.conversation_id,
                         'interaction_id': interaction.id,
+                        'denied_tools': tuple(
+                            sorted(
+                                {
+                                    *interaction.denied_tools,
+                                    *(origin.denied_tools if origin else ()),
+                                },
+                            ),
+                        ),
+                        'participants': tuple(
+                            sorted(
+                                {
+                                    *interaction.participants,
+                                    *(origin.participants if origin else ()),
+                                },
+                            ),
+                        ),
                     },
                 ),
             )

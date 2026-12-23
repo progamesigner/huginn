@@ -6,7 +6,7 @@ One `huginn.yaml` declares agents, MCP server connections, tool wiring, channel 
 | --- | --- |
 | `providers`, `profiles`, `defaults.model`, media tools, `transcription` | [Models and media tools](models.md) |
 | `assets`, `skills`, `workflows`, and an agent's `commands`, `subagents` and `brief` | [Skills, commands, subagents, workflows and the brief](assets.md) |
-| `dynamic_mcp` | [MCP servers added at runtime](permissions.md) |
+| `permissions`, `hooks`, `document_hooks`, `dynamic_mcp` | [Permissions, hooks and added MCP servers](permissions.md) |
 | `channels` | [Telegram](telegram.md) |
 | `runners`, an agent's `use` chain, the `runs` tool | [Runs and runners](runs.md) |
 | `triggers`, the `schedules` and `create_callback` tools | [Schedules, triggers and callbacks](automation.md) |

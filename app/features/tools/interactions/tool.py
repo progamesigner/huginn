@@ -15,10 +15,15 @@ from app.contracts.channels import (
     MessageUrgency,
 )
 from app.core.exceptions import AppError
-from app.features.agents.contracts import ToolParams, TypedTool
+from app.features.agents.contracts import ToolOutput, ToolParams, TypedTool
 from app.features.agents.entities import TurnScope
 from app.features.interactions.contracts import InteractionServiceContract
-from app.features.interactions.entities import ActionProposal, Choice, InteractionSpec
+from app.features.interactions.entities import (
+    MARK,
+    ActionProposal,
+    Choice,
+    InteractionSpec,
+)
 from app.features.tools.config import ToolConfig
 from app.features.tools.exceptions import ToolError
 from lib.guid import parse_guid
@@ -72,7 +77,20 @@ class ReactParams(ToolParams):
     message_id: Annotated[str | None, Field(min_length=1)] = None
 
 
-class ReplySegmentTool(TypedTool[ReplySegmentParams]):
+class _ModelAuthoredTool[P: ToolParams](TypedTool[P]):
+    """A tool that posts model text; it cannot carry the mark of an approval card."""
+
+    @override
+    async def invoke(self, arguments: str) -> ToolOutput:
+        try:
+            # NOTE: decoded first, so an escaped mark is found too
+            arguments = json.dumps(json.loads(arguments), ensure_ascii=False)
+        except ValueError:
+            pass
+        return await super().invoke(arguments.replace(MARK, ''))
+
+
+class ReplySegmentTool(_ModelAuthoredTool[ReplySegmentParams]):
     name = 'reply_segment'
     params = ReplySegmentParams
     description = (
@@ -238,7 +256,7 @@ async def _present(
     )
 
 
-class PresentOptionsTool(TypedTool[PresentOptionsParams]):
+class PresentOptionsTool(_ModelAuthoredTool[PresentOptionsParams]):
     name = 'present_options'
     params = PresentOptionsParams
     description = (
@@ -260,6 +278,8 @@ class PresentOptionsTool(TypedTool[PresentOptionsParams]):
             self.turn,
             InteractionSpec(
                 author_agent=self.turn.agent,
+                denied_tools=tuple(sorted(self.turn.denied_tools)),
+                participants=self.turn.participants,
                 kind='options',
                 prompt=params.prompt,
                 choices=params.choices,
@@ -273,7 +293,7 @@ class PresentOptionsTool(TypedTool[PresentOptionsParams]):
         )
 
 
-class AskUserTool(TypedTool[AskUserParams]):
+class AskUserTool(_ModelAuthoredTool[AskUserParams]):
     name = 'ask_user'
     params = AskUserParams
     description = 'Ask the person a question with choices or free text; return immediately and end the turn.'
@@ -299,6 +319,8 @@ class AskUserTool(TypedTool[AskUserParams]):
             self.turn,
             InteractionSpec(
                 author_agent=self.turn.agent,
+                denied_tools=tuple(sorted(self.turn.denied_tools)),
+                participants=self.turn.participants,
                 kind='ask_user',
                 prompt=params.question,
                 choices=params.choices,
@@ -312,7 +334,7 @@ class AskUserTool(TypedTool[AskUserParams]):
         )
 
 
-class ProposeActionTool(TypedTool[ProposeActionParams]):
+class ProposeActionTool(_ModelAuthoredTool[ProposeActionParams]):
     name = 'propose_action'
     params = ProposeActionParams
     description = (
@@ -354,6 +376,8 @@ class ProposeActionTool(TypedTool[ProposeActionParams]):
             return 'The action proposal must fit in 3500 bytes of JSON.'
         proposal = ActionProposal(
             author_agent=self.turn.agent,
+            denied_tools=tuple(sorted(self.turn.denied_tools)),
+            participants=self.turn.participants,
             account=account,
             agent_run_id=self.turn.run_id,
             worker_attempt=self.turn.worker_attempt,

@@ -56,6 +56,10 @@ Built-in commands:
 
 While an agent works, Telegram shows the typing status. Replies arrive as completed segments. When a runner does the work, a silent progress message appears; replying to it steers the run and its Cancel button stops it. [Agents that run on a runner](runs.md#agents-that-run-on-a-runner) has the details.
 
+### Approval cards
+
+When a [permission rule](permissions.md#tool-permissions) says `ask`, the bot posts a card that shows the tool and its arguments, and the turn ends. The tool runs only after the person whose turn it was presses Approve.
+
 ## When something goes wrong
 
 A failed turn posts a system notice in the chat, and a message that Telegram did not confirm is recorded as failed and never sent twice. [Conversations, delivery and failures](conversations.md#how-a-failure-reaches-you) lists each case.

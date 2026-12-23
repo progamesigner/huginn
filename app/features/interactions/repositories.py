@@ -5,6 +5,7 @@ from uuid import UUID
 from pydantic import JsonValue
 from sqlalchemy import (
     Text,
+    and_,
     column,
     exists,
     func,
@@ -36,7 +37,7 @@ from lib.guid import GUIDContract
 from .approvals import payload_digest
 from .entities import ActionProposal, Interaction, InteractionResponse, InteractionSpec
 from .exceptions import InteractionNotFoundError, InteractionRefusedError
-from .sources.sqlalchemy import InteractionRecord
+from .sources.sqlalchemy import InteractionApprovalRecord, InteractionRecord
 
 CHANNEL = 'huginn_interactions'
 
@@ -177,6 +178,12 @@ class InteractionRepository:
             links=[link.model_dump() for link in spec.links],
             chat_turn=spec.chat_turn,
         )
+        if spec.denied_tools:
+            options['denied_tools'] = list(spec.denied_tools)
+        if spec.participants:
+            options['participants'] = list(spec.participants)
+        if isinstance(spec, ActionProposal) and spec.tool_call:
+            options['tool_call'] = True
         if (
             spec.account is not None
             and spec.agent_run_id is not None
@@ -344,6 +351,8 @@ class InteractionRepository:
                 'free_text': options.get('free_text', False),
                 'links': options.get('links', []),
                 'chat_turn': options.get('chat_turn', False),
+                'denied_tools': options.get('denied_tools', []),
+                'participants': options.get('participants', []),
                 'account_id': record.account_id,
                 'agent_run_id': record.agent_run_id,
                 'agent': anchor.agent if anchor else None,
@@ -529,7 +538,20 @@ class InteractionRepository:
                     .scalar_subquery()
                     .in_(('failed',)),
                 ),
-                InteractionRecord.kind != 'propose_action',
+                or_(
+                    InteractionRecord.kind != 'propose_action',
+                    # NOTE: only one that never started; a consumed or failed one stays
+                    and_(
+                        InteractionRecord.status == 'resolved',
+                        type_coerce(InteractionRecord.options, JSONB)['tool_call']
+                        .as_boolean()
+                        .is_(True),
+                        ~exists().where(
+                            InteractionApprovalRecord.interaction_id
+                            == InteractionRecord.id,
+                        ),
+                    ),
+                ),
                 InteractionRecord.resolved_at >= after,
                 InteractionRecord.resolved_at < before,
                 or_(

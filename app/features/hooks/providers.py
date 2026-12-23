@@ -3,31 +3,85 @@ from typing import override
 from app.core.config.registry import HuginnConfig
 from app.core.providers.http import HTTPClientProvider
 from app.core.providers.temporal import ClockProvider
+from app.features.agents.config import AGENTS, AgentConfigList
+from app.features.agents.contracts import EventHooks, ToolGate
 from app.features.agents.providers import AgentProvider
 from app.features.mcp.providers import MCPProvider
+from app.features.permissions.contracts import HookDisclosureServiceContract
+from app.features.permissions.providers import PermissionProvider
 from lib.container import ContainerContract, ProviderContract
 from lib.http import HTTPClientContract
 from lib.mcp import MCPClientContract
 from lib.observability import Logger
 from lib.temporal import ClockContract
 
-from .config import HOOKS
+from .config import (
+    DOCUMENT_HOOKS,
+    HOOKS,
+    DocumentHooksConfig,
+    HookConfigList,
+)
 from .sources.configured import ConfiguredHookSource
 
 
+class _Disclosure(HookDisclosureServiceContract):
+    def __init__(self, content: bool) -> None:
+        self.content = content
+
+    @override
+    def receives(self) -> str:
+        events = (
+            'the event, tool name, arguments, results and replies'
+            if self.content
+            else 'the event and tool name only'
+        )
+        return (
+            f'an event hook the document defines: {events}; every hook: the values '
+            'it binds; a hook of huginn.yaml: the whole event'
+        )
+
+
+def _disclosure(c: ContainerContract) -> _Disclosure:
+    allowed = c.resolve(HuginnConfig).sections.get(DOCUMENT_HOOKS.key)
+    return _Disclosure(
+        isinstance(allowed, DocumentHooksConfig) and allowed.event_content,
+    )
+
+
+def _source(c: ContainerContract) -> ConfiguredHookSource:
+    config = c.resolve(HuginnConfig)
+    allowed = config.sections.get(DOCUMENT_HOOKS.key)
+    hooks = config.sections.get(HOOKS.key)
+    agents = config.sections.get(AGENTS.key)
+    return ConfiguredHookSource(
+        hooks.root if isinstance(hooks, HookConfigList) else {},
+        c.resolve(MCPClientContract),
+        c.resolve(HTTPClientContract),
+        c.resolve(ClockContract),
+        logger=c.resolve(Logger),
+        agents=lambda name: (
+            agents.root.get(name) if isinstance(agents, AgentConfigList) else None
+        ),
+        allowed=allowed if isinstance(allowed, DocumentHooksConfig) else None,
+        gate=lambda: c.resolve(ToolGate) if c.bound(ToolGate) else None,
+    )
+
+
 class HooksProvider(ProviderContract):
-    dependencies = (AgentProvider, MCPProvider, HTTPClientProvider, ClockProvider)
+    dependencies = (
+        AgentProvider,
+        MCPProvider,
+        HTTPClientProvider,
+        ClockProvider,
+        PermissionProvider,
+    )
 
     @override
     def __call__(self, container: ContainerContract) -> None:
         container.bind(
             ConfiguredHookSource,
-            factory=lambda c: ConfiguredHookSource(
-                c.resolve(HuginnConfig).section(HOOKS).root,
-                c.resolve(MCPClientContract),
-                c.resolve(HTTPClientContract),
-                c.resolve(ClockContract),
-                logger=c.resolve(Logger),
-            ),
+            factory=_source,
             shared=True,
         )
+        container.bind(EventHooks, factory=lambda c: c.resolve(ConfiguredHookSource))
+        container.bind(HookDisclosureServiceContract, factory=_disclosure, shared=True)

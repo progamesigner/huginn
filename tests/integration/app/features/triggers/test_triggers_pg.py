@@ -470,7 +470,13 @@ async def test_an_agent_hands_out_a_callback_that_brings_the_call_back_to_its_ch
         assert h.notes.sent == [('support_bot', '77', 'Push reviewed.')]
 
 
-async def _called_run(h: _Harness, database: DatabaseManager, chat: str) -> UUID:
+async def _called_run(
+    h: _Harness,
+    database: DatabaseManager,
+    chat: str,
+    denied: tuple[str, ...] = (),
+    participants: tuple[str, ...] = (),
+) -> UUID:
     """A callback the agent handed out, called once, as the run it queued."""
     issued = await CallbackService(database, GUIDManager(), h.clock).issue(
         CallbackSpec(
@@ -478,6 +484,8 @@ async def _called_run(h: _Harness, database: DatabaseManager, chat: str) -> UUID
             channel='support_bot',
             chat=chat,
             expires_at=h.clock.now() + timedelta(hours=1),
+            denied_tools=denied,
+            participants=participants,
         ),
     )
     assert (await h.client.post(issued.path, content=b'ping')).status_code == 202
@@ -487,6 +495,25 @@ async def _called_run(h: _Harness, database: DatabaseManager, chat: str) -> UUID
         )
     assert run is not None
     return run
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_callback_keeps_the_denials_of_the_turn_that_made_it(
+    database_url: str,
+) -> None:
+    async with _harness(database_url) as h:
+        database = DatabaseManager({None: database_url})
+        try:
+            await _called_run(h, database, '80', ('mcp__mail__send',), ('a', 'b'))
+            assert await h.worker.process() is True
+            [request] = h.turns.requests
+            assert request.denied_tools == {'mcp__mail__send'}
+            assert request.participants == ('a', 'b')
+            assert 'denied_tools' not in request.prompts[0].text
+            # NOTE: deliver the answer too, so no work is left for the next test
+            assert await h.worker.process() is True
+        finally:
+            await database.dispose()
 
 
 @pytest.mark.usefixtures('_migrated')

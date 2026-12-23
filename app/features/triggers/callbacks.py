@@ -2,7 +2,7 @@ import secrets
 from datetime import timedelta
 from typing import Annotated, Literal, override
 
-from pydantic import BaseModel, Field, HttpUrl
+from pydantic import BaseModel, Field, HttpUrl, JsonValue
 
 from app.features.agents.contracts import ToolParams, TypedTool
 from app.features.agents.entities import TurnScope
@@ -33,6 +33,13 @@ class CallbackService(CallbackServiceContract):
     @override
     async def issue(self, spec: CallbackSpec) -> IssuedCallback:
         id, token = self.guid.generate(), secrets.token_urlsafe(32)
+        context = dict[str, JsonValue]()
+        if spec.note is not None:
+            context['note'] = spec.note
+        if spec.denied_tools:
+            context['denied_tools'] = list(spec.denied_tools)
+        if spec.participants:
+            context['participants'] = list(spec.participants)
         async with self.database.transaction() as session:
             await DeliveryRepository(session).issue_callback(
                 id,
@@ -41,7 +48,7 @@ class CallbackService(CallbackServiceContract):
                 spec.channel,
                 spec.chat,
                 spec.account,
-                {} if spec.note is None else {'note': spec.note},
+                context,
                 spec.max_uses,
                 spec.expires_at,
                 self.clock.now(),
@@ -113,6 +120,8 @@ class CreateCallbackTool(TypedTool[CallbackParams]):
                 chat=self.scope.chat,
                 account=parse_guid(self.scope.account),
                 note=params.note,
+                denied_tools=tuple(sorted(self.scope.denied_tools)),
+                participants=self.scope.participants,
                 max_uses=params.max_uses,
                 expires_at=self.clock.now() + timedelta(seconds=params.expires_in_s),
             ),

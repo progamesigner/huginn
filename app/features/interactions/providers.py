@@ -18,7 +18,7 @@ from lib.observability import Logger
 from lib.temporal import ClockContract
 
 from .approvals import ApprovalService
-from .contracts import InteractionServiceContract
+from .contracts import ApprovalServiceContract, InteractionServiceContract
 from .repositories import InteractionRepository
 from .services import InteractionService
 from .sources.sqlalchemy import InteractionApprovalRecord, InteractionRecord
@@ -50,6 +50,10 @@ class InteractionProvider(ProviderContract):
                 c.resolve(ClockContract),
                 c.resolve(GUIDContract),
             ),
+        )
+        container.bind(
+            ApprovalServiceContract,
+            factory=lambda c: c.resolve(ApprovalService),
         )
         container.bind(
             InteractionServiceContract,

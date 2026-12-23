@@ -378,6 +378,7 @@ Model calls inside a workflow are not retried by the provider's SDK, and the tur
 - **A step fails:** this includes a model that reports an error or runs into its output limit. Steps that need the result do not run, and independent steps continue. The answer contains the finished outputs that no other finished step used, and a notice lists the steps without a result.
 - **Time or budget runs out:** no further step starts, and the finished outputs are returned in the same way.
 - **The user stops it:** running steps are cancelled and no partial answer is sent.
+- **A step needs approval:** when [tool permissions](permissions.md#tool-permissions) ask before a tool, the person gets a card for that one call and the step fails. After approving, start the workflow again. The approval counts only if the step makes exactly the same call. While the card waits, a tool call by any other step fails that step too. A workflow started with no linked account, for example by a trigger, gets no card and the step fails.
 - **Huginn restarts:** the workflow does not resume. Its run is marked failed, and it has to be started again.
 
 A running workflow keeps the definition it started with, even if the file changes. Steps cannot start workflows, schedules, callbacks or other subagents.

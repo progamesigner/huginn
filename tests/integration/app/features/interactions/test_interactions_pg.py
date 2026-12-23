@@ -112,7 +112,7 @@ async def setup(
 async def question(
     service: InteractionService,
     account: UUID,
-    **updates: str | bool | int | None,
+    **updates: str | bool | int | tuple[str, ...] | None,
 ) -> Interaction:
     spec = InteractionSpec(
         kind='ask_user',
@@ -771,3 +771,33 @@ async def test_proposals_require_a_channel_with_buttons(
         await service.create('assistant', str(account), proposal)
     notifier.notify.assert_not_awaited()
     assert not await service.pending('assistant', str(account))
+
+
+async def test_an_answer_continues_under_the_asking_turns_denials(
+    setup: tuple[InteractionService, DatabaseManager, UUID, AsyncMock, FakeClock],
+) -> None:
+    service, _, account, _, _ = setup
+    runner = AsyncMock(spec=ScheduledTurnContract)
+    runner.accepts = lambda _: True
+    runner.run.return_value = True
+    service.turns = lambda: runner
+    asked = await question(
+        service,
+        account,
+        denied_tools=('mcp__mail__send',),
+        participants=('a', 'b'),
+    )
+    resolved = await service.resolve(
+        asked.id,
+        account,
+        ResponseInput(index=0),
+        channel='assistant',
+        chat=str(account),
+    )
+
+    await service.continue_turn(resolved, None)
+    await asyncio.gather(*service._tasks)
+
+    origin = runner.run.call_args.args[4]
+    assert origin.denied_tools == ('mcp__mail__send',)
+    assert set(origin.participants) == {'a', 'b'}

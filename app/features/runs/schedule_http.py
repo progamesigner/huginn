@@ -146,6 +146,7 @@ class ScheduleHTTP:
             bindings=principal.bindings
             if isinstance(principal, LinkedPrincipal)
             else (),
+            denied_tools=tuple(sorted(client.denied_tools)),
         )
 
     def run_scope(
@@ -364,6 +365,23 @@ class ScheduleHTTP:
                 target.chat,
                 merged.agent,
             )
+            # NOTE: editing never lifts the denials the schedule was created under
+            previous = (
+                None
+                if row.origin_scope is None
+                else RunOrigin.model_validate(row.origin_scope, strict=False)
+            )
+            if previous is not None:
+                origin = origin.model_copy(
+                    update={
+                        'denied_tools': tuple(
+                            sorted({*previous.denied_tools, *origin.denied_tools}),
+                        ),
+                        'participants': tuple(
+                            sorted({*previous.participants, *origin.participants}),
+                        ),
+                    },
+                )
             scope = self.run_scope(client, target.channel, target.chat, merged.agent)
             recurrence_changed = bool(body.model_fields_set & {'at', 'rrule', 'cron'})
             timing = None

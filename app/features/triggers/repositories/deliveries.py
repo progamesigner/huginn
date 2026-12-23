@@ -83,6 +83,12 @@ class ClaimedDelivery:
     failures: int
     account: UUID | None = None
     event_id: UUID | None = None
+    denied_tools: tuple[str, ...] = ()
+    participants: tuple[str, ...] = ()
+
+
+def _names(value: object) -> tuple[str, ...]:
+    return tuple(map(str, value)) if isinstance(value, list) else ()
 
 
 class DeliveryRepository:
@@ -132,6 +138,8 @@ class DeliveryRepository:
         webhook_id: UUID | None = None,
         callback_id: UUID | None = None,
         parent_run_id: UUID | None = None,
+        denied_tools: tuple[str, ...] = (),
+        participants: tuple[str, ...] = (),
     ) -> None:
         existing = await self.session.scalar(
             select(_AGENT_RUN.c.id).where(
@@ -171,7 +179,9 @@ class DeliveryRepository:
                     'trigger_name': trigger_name,
                     'delivery': str(delivery),
                     'digest': digest,
-                },
+                }
+                | ({'denied_tools': list(denied_tools)} if denied_tools else {})
+                | ({'participants': list(participants)} if participants else {}),
                 timeout_s=_DEFAULT_TRIGGER_TIMEOUT_S,
                 attempt_count=0,
                 max_attempts=3,
@@ -314,10 +324,13 @@ class DeliveryRepository:
             return 'not_found'
         record.use_count += 1
         full_prompt = prompt
-        if isinstance(record.context, dict) and record.context:
+        context = dict(record.context) if isinstance(record.context, dict) else {}
+        denied = context.pop('denied_tools', None)
+        participants = context.pop('participants', None)
+        if context:
             full_prompt = (
                 f'{prompt}\n\nCallback context:\n'
-                f'{json.dumps(record.context, ensure_ascii=False)}'
+                f'{json.dumps(context, ensure_ascii=False)}'
             )
         await self._enqueue_run(
             id=id,
@@ -332,6 +345,8 @@ class DeliveryRepository:
             now=now,
             callback_id=record.id,
             parent_run_id=record.parent_run_id,
+            denied_tools=_names(denied),
+            participants=_names(participants),
         )
         return 'accepted'
 
@@ -407,6 +422,8 @@ class DeliveryRepository:
             answer=answer if isinstance(answer, str) else None,
             failures=failures,
             account=row.account_id,
+            denied_tools=_names(payload.get('denied_tools')),
+            participants=_names(payload.get('participants')),
             event_id=UUID(output['event_id'])
             if isinstance(output.get('event_id'), str)
             else None,

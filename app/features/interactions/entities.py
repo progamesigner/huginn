@@ -8,6 +8,9 @@ from app.contracts.channels import ActionButton, MessageUrgency
 from app.core.schema import AppValue
 from app.features.notices.providers import render_label
 
+# NOTE: model-authored cards have this stripped, so only the server's cards open with it
+MARK = '\U0001f510'
+
 
 class Choice(AppValue):
     model_config = ConfigDict(extra='forbid', frozen=True, strict=False)
@@ -50,6 +53,8 @@ class InteractionSpec(InteractionContent):
     worker_attempt: int | None = None
     # NOTE: event cards without an agent continue through the default router.
     chat_turn: bool = False
+    denied_tools: tuple[str, ...] = ()
+    participants: tuple[str, ...] = ()
 
 
 class ActionProposal(AppValue):
@@ -62,6 +67,11 @@ class ActionProposal(AppValue):
     worker_attempt: int | None = None
     context: dict[str, JsonValue] = Field(default_factory=dict)
     urgency: MessageUrgency = 'normal'
+    denied_tools: tuple[str, ...] = ()
+    participants: tuple[str, ...] = ()
+    agent: str | None = None
+    # NOTE: only the permission gate may spend the approval of such a card
+    tool_call: bool = False
 
     kind: ClassVar[Literal['propose_action']] = 'propose_action'
     choices: ClassVar = (
@@ -70,7 +80,6 @@ class ActionProposal(AppValue):
     )
     free_text: ClassVar = False
     links: ClassVar[tuple[ActionButton, ...]] = ()
-    agent: ClassVar[None] = None
     chat_turn: ClassVar = False
 
 
@@ -112,6 +121,9 @@ class Interaction(AppValue):
     agent: str | None
     agent_run_id: UUID | None
     chat_turn: bool = False
+    # NOTE: the denials of the turn that asked; the turn answering it keeps them
+    denied_tools: Annotated[tuple[str, ...], Field(exclude=True)] = ()
+    participants: Annotated[tuple[str, ...], Field(exclude=True)] = ()
     anchor_id: UUID | None = None
     external_message_id: str | None = None
     delivery_status: Literal['pending', 'sent', 'failed'] = 'sent'

@@ -417,6 +417,7 @@ def test_turn_scope_carries_the_last_prompts_identity() -> None:
         chat='4242',
         account='account-1',
         handle='alice',
+        participants=('account-1',),
     )
 
 
