@@ -385,6 +385,8 @@ async def test_the_button_of_a_delivered_question_is_answered_at_once(
     async with bot.running(
         model := Model((ask,), says('Tell me.'), says('Booked.')),
     ) as process:
+        # NOTE: at this test's pace it would take up a press that is still on its way
+        await process.recovery.dispose()
         await process.receive(1, 'Book a table')
         await bot.heard(2)
         await eventually(process.settled)
