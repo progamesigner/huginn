@@ -1,0 +1,186 @@
+# Runs and runners
+
+Huginn queues work that runs elsewhere, on machines that hold the agent subscriptions. A runner on such a machine pulls runs over HTTP; Huginn never connects to it.
+
+Each run names its executors in order of preference. Names use `runner/harness/account`,
+for example `workstation/codex/main`, with at least three nonempty segments and at most
+200 characters without spaces. The first segment names a configured runner; that runner
+alone may claim the executor. Further segments belong to the runner's harness and account
+selection. The `runners` section declares each runner's token:
+
+```yaml
+runners:
+  workstation:
+    token:
+      value_from:
+        env: HUGINN_RUNNER_WORKSTATION
+```
+
+A runner token can only claim runs. It cannot chat with an agent or manage runs.
+
+## Who creates and manages runs
+
+Agents, HTTP clients and the CLI all manage runs. Each sees only its own:
+
+| Caller | Sees and cancels | May queue for |
+| --- | --- | --- |
+| An agent with a `runs` tool | Runs from the conversation it is answering | The tool's `executors` |
+| An API key with `runs` | Runs from its conversations; with `X-Huginn-User`, only that user's | The key's `runs.executors` |
+| `huginn runs` | Every run | Any executor a runner claims |
+
+Localized run completion notices show the run kind and, when present, `output.summary` or `output.text` in a separate paragraph. Failure notices identify the run kind; read the run resource for its error details.
+
+Every message a person sends is a run as well. A turn that Huginn answers itself is a `turn` run with `runtime` `api`; a turn delegated through an agent's `use` chain is the runner run it queues. The turn still answers at once, under the chat's lock, so it adds no wait. While it works, the chat's `/cancel`, `GET /v1/runs` and a steer through `POST /v1/runs/{id}/steers` treat it like any other run. In Telegram, steering by reply needs a progress message, and only a runner run posts one. Triggers and callbacks queue `api` runs too, and PostgreSQL `NOTIFY` wakes the worker that answers them. A trigger or callback turn whose worker died counts as a failed try, so one that keeps crashing its worker fails after three. A turn whose process stopped before it ended is failed by the sweep a minute after its timeout. For HTTP replies, the event receipt names the run so a client can steer or cancel it while it works. Huginn deletes the runs of finished chat turns it answered itself after seven days; the chat's messages stay.
+
+Omit a tool or API key's `executors` allowlist to permit every executor under every
+configured runner. An explicit empty list permits reading and cancellation without
+queuing runner runs; `schedules.executors: []` still permits native schedules only.
+A key without `runs` gets `403` on every runs request. Huginn rejects executor names
+whose runner is not configured. A `runs` tool with no configured default needs an
+explicit `executor` when creating work.
+
+```yaml
+tools:
+  runs:
+    kind: runs
+    executors:
+    - workstation/claude/main
+    # Defaults: timeout_s 1800, max_attempts 2, notify finish.
+
+api_keys:
+  web-frontend:
+    runs:
+      executors:
+      - workstation/codex/main
+```
+
+Executor entries in agent `use` chains and ordered lists in tools and API keys accept plain names
+or single-key YAML mappings such as `{workstation/claude/main: claude-sonnet-5}`.
+The model is a runner model name and does not use Huginn's LLM provider allowlist.
+Tools and API keys use that configured model when the caller selects the executor
+without choosing a model. Over HTTP, mix strings with objects:
+
+```json
+{"kind":"research","executors":["workstation/codex/main",{"executor":"workstation/claude/main","model":"claude-sonnet-5"}]}
+```
+
+The same executor may appear at several positions with different models, for example
+`[{workstation/claude/main: opus}, {workstation/claude/main: sonnet}]`.
+Exact duplicate executor/model pairs are rejected, including a plain name followed
+by the same name with `model: null`. Attempts retain their selected position, so a
+model cooldown can hand the run to the next model on the same account. A bare name
+uses the first configured default model when an allowlist contains several for that executor.
+
+The chosen model is stored with the run's executor and returned in `attempt.model`
+on claim (`null` when unset), including later attempts and detail reads. Runners that
+ignore this field keep their existing behavior. Scheduled runner work also preserves
+the selected model. Claim requests continue to list plain executor names.
+
+The `runs` tool takes one `action`: `create` (a `kind` and a `prompt`), `list`, `get`, `cancel` or `steer` (an `id` and the new instruction as `prompt`). `get` also shows the run's latest five events, so the agent can say how the work is going while the chat goes on. The tool manages the work beside the chat: `list` leaves out the chat's own turns, and the tool will not get, cancel or steer one. A `kind` uses `a-z`, `0-9` and `._:-`, and `turn` is kept for chat turns, for the tool, schedules and HTTP alike. Each run records what its chat hears when it ends: `failure` (the default for HTTP and the CLI), `finish` (the default for agents, which also reports success) or `none`. With `finish`, a run that succeeded also sends the chat the files its runner made, after the message. A file too large for the channel arrives as its `/v1/blobs/{id}` path instead.
+
+## Managing runs over HTTP
+
+API keys send `Authorization: Bearer` as for [events](http-api.md).
+
+| Request | What it does |
+| --- | --- |
+| `POST /v1/runs` | Queues a run: `kind`, `executors`, and optionally `payload`, `timeout_s`, `max_attempts`, `priority`, `not_before`, `expires_after_s` (default a day; `null` waits forever), `conversation`, `notify`, `session`, `claim_timeout_s` (default 45) and `inputs` (up to 20 blob ids this caller uploaded with `POST /v1/blobs`). Answers `201` with `Location`. |
+| `GET /v1/runs` | Lists runs newest first as `{"data": [...], "next_cursor": ...}`. Filters: `status` (repeatable), `kind`. Pages with `limit` and the opaque `cursor` from the last page's `next_cursor`. |
+| `GET /v1/runs/{id}` | `{"run": ..., "attempts": [...]}`. `?wait=30` holds the answer until the run ends or the seconds pass. |
+| `PUT /v1/runs/{id}/cancellation` | Cancels the run. Repeating it is safe; a run that already succeeded or failed answers `409`. A run Huginn answers itself stops its turn within two seconds. A chat turn then ends as cancelled: `/v1/runs/{id}/events` readers get `cancelled` and Telegram receives a localized cancellation notice. A trigger or callback turn posts nothing. |
+| `POST /v1/runs/{id}/steers` | `{"text": "..."}` gives a queued or running run a new instruction without starting another run. Answers `201` with the steer's `id`; a run that already ended answers `409`. A run Huginn answers itself, such as one a trigger or callback queued, takes its steers before its next model call; a steer that arrives while it writes its answer gets one more model call to apply it. A steer the run ended before taking is listed under `unapplied` in `GET /v1/runs/{id}` and by the `runs` tool's `get`, so an accepted steer is always either applied or reported. The steer records who gave it: the linked account behind `X-Huginn-User`, or in Telegram the person who replied. |
+
+- `Idempotency-Key` on `POST /v1/runs` makes a retry return the first run with `200`. The same key with a different kind, executors or payload answers `409`. Keys are scoped to the caller.
+- `conversation` ties an HTTP run to one of the key's chat conversations, so the agents answering there can see and cancel it.
+- A run another caller cannot see answers `404`, not `403`.
+- Every run carries a `workspace_key` for the runner to pick a worktree, directory or container by. `session` `shared` (the default) gives every run of one conversation the key `conv:<conversation id>`; `isolated`, or a run with no `conversation`, gets its own `run:<run id>`. Runs that the `runs` tool or a schedule queues are always isolated, so a long background run never holds up its chat's next turn. A run keeps its key across attempts. Runners claim one run per key at a time: the next run of a conversation waits in the queue until the attempt holding its workspace ends, while other keys go on. Huginn never touches the runner's files.
+
+## Managing runs from the command line
+
+`huginn runs` reads and writes the database directly, so it needs `HUGINN_DATABASE_URL` and sees every run.
+
+```sh
+huginn runs create research -e workstation/codex/main --prompt task.txt --origin support_bot:123456 --notify finish
+huginn runs list
+huginn runs get <run-id>
+huginn runs cancel <run-id>
+```
+
+`create` takes the run kind, one or more `-e` executors in order of preference, and either `--prompt` (a file whose text becomes `payload.prompt`) or `--payload` (a JSON object). `--origin channel:chat` names the chat the run belongs to and reports to. `huginn runs create --help` lists the rest: timeout, attempts, priority, start time, expiry and an idempotency key.
+
+## What a runner does
+
+Each claim creates an attempt and answers a token for that attempt only. Every later call for the attempt sends that token as `Authorization: Bearer`.
+
+| Request | What it does |
+| --- | --- |
+| `POST /v1/attempts` | `{"executors": [...], "wait": 30}` with the runner token. Waits up to `wait` seconds for a run, then answers `201` with `{"attempt": ..., "run": ..., "token": ...}`, or `204`. |
+| `PUT /v1/attempts/{id}/lease` | Extends the lease and answers `lease_until`, whether the run was cancelled, and its pending `steers` (`id`, `text`, `created_at`), oldest first. An optional `{"consumed": [steer ids]}` acknowledges the steers the harness took. |
+| `POST /v1/attempts/{id}/events` | `{"events": [{"seq": 1, "event": "progress", "data": {"text": "cloning"}}]}` streams progress to the run's readers. `event` is one of `delta`, `progress`, `tool`, `segment`, `reaction` and `attachment`. Answers `{"accepted": <highest seq>}`. |
+| `GET /v1/attempts/{id}/blobs/{blob}` | Downloads one of the run's `inputs`, or a file an earlier attempt of the run made, with its name in `X-Filename`. |
+| `POST /v1/attempts/{id}/blobs` | Keeps a file the run made: the bytes as the body, its type as `Content-Type`, and optionally a URL-encoded `X-Filename`. Answers `201` with `blob`, `kind`, `mime`, `size`, `name` and the `url` the client that queued the run downloads it from. Files are limited to 20 MiB and kept for `blobs.retention.generated`. |
+| `PUT /v1/attempts/{id}/result` | `{"status": "succeeded", "output": {...}}` or `{"status": "failed", "error": "...", "retry_after": 600}`. Add `"reason": "rate_limited"` when the subscription refused the work. Sending the same result again is safe. A `finish` notification quotes `output.summary`, or `output.text` when there is no summary. |
+
+- Waiting claims and `?wait` reads wake on a PostgreSQL `NOTIFY`, and check again every 5 seconds in case they missed one.
+- A lease lasts 90 seconds and never reaches past the run's `timeout_s`. An attempt that stops renewing is lost, and its run is queued again while attempts remain.
+- A run fails for good when it runs past `timeout_s`, when its last attempt is lost, when its runner reports a failure without `retry_after` (or has no attempts left), or when nobody claims it before it expires.
+- A background worker can use `ask_user` or `propose_action` once per attempt when the originating chat supports inline buttons and the worker has a linked account. After sending the request, end the turn and report `succeeded` with the harness session ID in `output.session`. Huginn returns `waiting_for_input` for both the attempt and the run. Release the worker slot and keep the workspace. A missing or invalid session ID fails the run.
+- Once the linked account answers, the next sweep queues the same run for its original runner and executor. This also works when the answer arrived before the report. The runner resumes the saved session with the answer in `payload.prompt`. The payload includes `interaction_id` and `response`. The new attempt gets a fresh token and does not cost a retry. Cancelling the question cancels the run. An unanswered question that expires fails the run.
+- Executors for a new run are tried in the run's order. The first may claim at once; each later one waits one more `claim_timeout_s` while the run stays unclaimed, so a run that names `[a, b]` goes to `b` after 45 seconds if no runner took it for `a`.
+- A `rate_limited` failure rests its executor for `retry_after` seconds (5 minutes when absent), using Redis key `huginn:executor:cooldown:<executor>`. By default every model on that executor rests. Add `"scope": "model"` to rest only the attempt's executor/model pair; other models and runs without that model remain eligible. Resting choices do not hold back later executors in the run's preference order. Only `rate_limited` rests a choice; any other failure says nothing about the account. A rate-limited attempt still counts toward `max_attempts`, and a run that has none left fails with the recovery time.
+- A claimed run lists its `inputs` (`blob`, `mime`, `size`, `name`). An attempt reads only its own run's files: any other blob, and every request after the attempt ended, answers `404` or `409`. A file the run makes is granted to the run and to the conversation that queued it, and adds an `attachment` event to the run's stream. Huginn keeps no separate file store for runners.
+- Each attempt numbers its events from 1. Huginn drops any `seq` it already has, so a runner that lost an answer sends the same events again. Huginn sets `executor` and `attempt` on every event itself, so readers always see where the work actually ran.
+- The client that queued a run reads `GET /v1/runs/{id}/events` with the same API key and asserted user. JSON and SSE use the same `<epoch>:<seq>` IDs; resume SSE with `Last-Event-ID`. Claims add `attempt` frames, retries add `retry`, and a terminal run ends with `done`, `error`, or `cancelled`. The stream remains readable while the run is queued or running. Cancel with `PUT /v1/runs/{id}/cancellation`. Redis retains finished run streams for an hour; expired history returns `410 STREAM_EXPIRED`. An ended attempt can no longer append frames.
+- Huginn repeats a steer on every renewal until the runner lists it in `consumed`, so a lost answer loses nothing. The runner injects each steer once by its `id` into the running harness session, then acknowledges it on the next renewal.
+- An attempt that ended answers `409` to its token. A cancelled run tells its runner through the lease, and finishes when that attempt ends.
+- The agent running a run calls back through the worker MCP server at `/v1/worker/mcp`, with the attempt token as its bearer token. `notify_user` sends a message to the chat the run came from.
+- A run that an agent queued with its `runs` tool, or an agent turn delegated through a `use` chain, also gets that agent's MCP tools, under the servers' own tool names, and its built-in `reply_segment`, `present_options`, `ask_user`, `react`, `schedules`, `runs` and `create_callback` tools, under the names the agent gives them. Huginn builds them exactly as in chat, applying `params`, `allow`, `inject` and `bind`, so the remote agent reads and writes the same Muninn scope, replies in the same chat and cannot pick another; injected parameters stay hidden from it. Other built-in tools such as `fetch` and `browser` stay with Huginn's own turns, since a runner has its own network and shell. When the agent has no `schedules` tool, the run still manages the origin chat's schedules through Huginn's own. Huginn lists those tools once a minute per origin, so a burst of calls does not list every server each time. Runs from the CLI or the HTTP API get only `notify_user`.
+- How many runs a runner holds at once is the runner's choice; Huginn hands out one per claim.
+
+## Agents that run on a runner
+
+Each agent's `use` chain lists what may answer, in order: API models (`provider/model`),
+runner executors (`runner/harness/account`), or single-key executor/model mappings.
+The first segment must name an LLM provider or runner; provider and runner names must
+be distinct. A `use` string selects a shared profile; an inline list defines the chain
+directly. Profiles and inline chains must be non-empty. Omitting `use` selects
+`[defaults.model]`, which must then be configured.
+
+Consecutive executor entries share one delegated run. When no runner can take that
+run, Huginn tries the next entry. An API entry falls through only on a 429 or 5xx
+before streaming starts; an error after output or tool calls began ends the turn.
+An exhausted chain uses the unavailable reply. Subagent definitions take an API `model`, not a chain.
+
+Agent budgets apply to every entry. Compaction and subagents use the first API model
+in the chain, or `defaults.model` when the chain contains only executors. Router
+candidates come from the channel or API key's `agents` list.
+
+```yaml
+profiles:
+  fast: [openai/gpt-5-mini]
+  development:
+  - workstation/codex/main: gpt-6.1-sol
+  - workstation/claude/main
+  - bifrost/claude-sonnet-5
+agents:
+  dev:
+    description: Works in the repositories on the runner machine.
+    instructions: You are dev, working for the person in this chat.
+    use: development
+    turn_timeout: 900
+    claim_timeout: 45
+```
+
+- Each consecutive executor group queues a `turn` run over its entries, in order, with one attempt per executor, and waits for it up to the agent's `turn_timeout`. The chat's lock keeps one turn per chat running at a time. A turn that runs out of time cancels its run and appends a localized timeout notice. A failed run appends a failure notice; its error details remain in the run resource.
+- A turn no runner claims within `claim_timeout` per executor plus 15 seconds expires, so the person learns that no runner is serving the executors instead of waiting out the whole `turn_timeout`. The window bounds only the wait for a claim: a run handed on after a rate limit or a lost runner gets a fresh window per executor, so each executor still in line has its turn before the run expires.
+- When every executor is resting after a rate limit, or no runner claimed the turn, a following API entry answers the turn with Huginn's own model and says so first. Without another entry, the reply says no runner can take it and, when known, when the first executor is back.
+- The answering model or executor is recorded in the agent event's `body.answering` metadata.
+- In Telegram, each attempt of an agent's run, a turn or one its `runs` tool or a schedule queued, posts a silent progress message once a runner claims it. The message names the executor and, from the second attempt on, the attempt number. Replying to it while the run is still going steers the run, the same as `POST /v1/runs/{id}/steers`, its Cancel button cancels that run, and `/cancel` cancels every queued or running run of the chat; `/cancel <run id>` cancels only that run, and anything else after `/cancel` cancels nothing. A slow Telegram holds the claiming runner for at most five seconds; past that the run goes on without its progress message. All three act at once instead of waiting behind the busy turn. The button needs Telegram to send button presses, which `huginn telegram set-webhook` registers by default (see [Telegram](telegram.md#register-the-webhook)). A cancelled turn ends with a localized cancellation notice and does not fall back to the API. A reply sent after the run has ended starts an ordinary turn. Anyone in the chat can steer or cancel its runs.
+- The payload is `{"prompt": ..., "instructions": ..., "session": ..., "sessions": {...}}`. `sessions` maps each executor to its last successful session in the conversation, since one harness cannot resume another's session; `session` is the first executor's. Huginn fills both in when a runner claims the turn, after the chat's previous turn ended, so turns sent back to back resume one session in order. The prompt joins the turn's message texts, with a voice note as its transcript and any other file as its one-line description. The files themselves are the run's `inputs`.
+- Telegram starts its typing status before attachment downloads, compaction or routing. The status refreshes while the turn is being prepared and answered. A failed turn replies with a failure note.
+- `present_options(prompt, choices, links?, expires_in_s?)` sends quick replies; `ask_user(question, choices?, free_text=true, expires_in_s?)` asks for an answer. Both return immediately. Do not repeat their content, or content sent by `reply_segment`, in the final reply; an empty final reply is fine. `reply_segment` accepts link and copy buttons; use `present_options` for decisions. Interactions expire after 24 hours by default (at most 7 days). Only the linked account whose turn asked may answer; the first answer wins. Telegram buttons lock after a successful answer. A numbered or case-insensitive label reply also answers; replying to an `ask_user` message accepts free text when enabled. With a Decision Model router, other messages may map to a choice or free-text answer using the router's confidence and margin thresholds; unrelated messages and model failures stay ordinary turns. Legacy decision buttons retain their text-reply behavior. `/new` cancels pending interactions, and another `ask_user` from the same agent replaces its previous question in that chat.
+- To let a worker request approval, add a tool with `kind: propose_action` and include its name in the agent's `tools`. Only background workers running on behalf of a linked account can see it. `propose_action(prompt, payload)` shows the prompt and the full JSON object in the originating chat. Everyone in that chat can read it, so keep secrets out of both fields. The prompt can contain up to 1,000 characters and the combined JSON must fit in 3,500 UTF-8 bytes. Only the linked account can select Approve or Reject using the buttons. The worker receives an interaction ID. Either decision resumes the session. The decision alone grants no authority to execute the action. Huginn keeps approval tokens out of model prompts.
+- The runner answers with `output` `{"text": ..., "session": ...}`. `text` is the reply. The last successful session for that agent and executor is handed back on the next turn, with events after its consumed-input cursor. A failed or cancelled report does not replace that session. A new chat, or one cleared with `/new`, starts with `session` `null`.
+- During a delegated turn, the agent's `mcp` entries and its chat and run tools are lent to the run through the worker MCP server.
+
+Schedules and webhook triggers that queue runs are covered in [Schedules, triggers and callbacks](automation.md).

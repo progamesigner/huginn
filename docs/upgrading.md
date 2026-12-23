@@ -1,0 +1,130 @@
+# Upgrading
+
+Huginn does not keep old spellings working. A config key or HTTP route that a release removes is gone in that release, and this page says what replaces it. Two things make an upgrade safe to rehearse:
+
+- The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
+- Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
+
+## From v0.14 to v0.15
+
+No migration, config change or HTTP change is needed. Two behaviors differ from v0.14.0:
+
+- Since v0.14.1 Huginn never resends a Telegram message or file whose outcome is unknown. It records the delivery as failed. v0.14.0 retried once, which could post a duplicate. See [What delivery promises](conversations.md#what-delivery-promises).
+- v0.15.0 adds `transport: realtime` for OpenAI speech. OpenAI shuts down `gpt-4o-mini-tts`, `tts-1` and `tts-1-hd` on 2027-01-06, so a `speech` tool on one of those models needs the change described in [OpenAI speech](models.md#openai-speech) before that date.
+
+## From v0.13 to v0.14
+
+v0.14 changes the HTTP contract, configuration and conversation storage. Upgrade the service and its clients together. There are no aliases for removed HTTP routes.
+
+### Breaking changes
+
+| v0.13 request | v0.14 request or replacement |
+| --- | --- |
+| POST /v1/chat | `POST /v1/events` with `kind: "message"` and `respond: true`. |
+| POST /v1/messages | `POST /v1/events` with `kind: "message"` or `"card"`. |
+| PATCH /v1/messages/{id} | `POST /v1/events/{id}/revisions`. |
+| DELETE /v1/messages/{id} | `PUT /v1/events/{id}/retraction`. |
+| GET /v1/chat/turns/{id}/events | Committed history: `GET /v1/conversations/{id}/events`; live progress: `GET /v1/runs/{id}/events`. |
+| PUT /v1/chat/turns/{id}/cancellation | `PUT /v1/runs/{id}/cancellation`. |
+| POST /v1/interactions/{id}/respond | `PUT /v1/interactions/{id}/answer`. |
+| POST /v1/interactions/{id}/cancel | `PUT /v1/interactions/{id}/cancellation`. |
+| POST /v1/runs/{id}/steer | `POST /v1/runs/{id}/steers`. |
+| POST /notify/github/{name} | `POST /webhooks/github/{name}`. Update GitHub's webhook URL. |
+| POST /openai/v1/chat/completions; POST /anthropic/v1/messages | Removed. Clients must use the event API. |
+
+Client changes beyond URLs:
+
+- Send `target: {channel, chat}` instead of the old chat/message request shapes. Event authors and timestamps come from the credential and server. Use the event UUID returned at creation for later revisions and retractions, rather than a Telegram message ID. Discover conversation segment IDs through the conversation API; a run's `conversation` now refers to a segment, not the old chat row.
+- Read `{version: 1, event, receipt, run}` after event writes. An HTTP-only event has no external receipt. External delivery states are `pending`, `sent` and `failed`; HTTP acceptance does not imply Telegram delivery.
+- Treat `committed_delivery_pending` and `committed_delivery_failed` as accepted mutations. Telegram refusal leaves the event and API-owned content changes committed. Retry with the same `Idempotency-Key` to read the existing acceptance, rather than creating a second mutation.
+- Parse `application/problem+json`, including `detail`, instead of the old error envelope's `message`. Collections return `{data, next_cursor}`. Follow the opaque cursor with the same caller and filters.
+- Keep conversation sequence IDs separate from run stream IDs. Conversation SSE resumes with a decimal `seq`; run SSE resumes with `<epoch>:<seq>`. After `410 STREAM_EXPIRED`, reload committed conversation events. Run JSON streams now use the collection envelope too.
+- Render `author: system` notices from `code` and `params`. Answering model/executor metadata replaces the old `(answered on ...)` text suffix. Telegram uses typing status and completed segments instead of live drafts.
+
+Configuration changes:
+
+- Qualify chat and decision model references as `provider/model`; remove separate model `provider` fields. Provider capabilities now use the built-in catalog and per-model overrides. The old provider-level `vision`, `documents` and `cache_control` lists are removed.
+- Replace agent `model`, `runtime` and `fallback` with an ordered `use` chain or a shared `profiles` name. API models and runner executors can share a chain. Subagent definitions still use an API `model`. Router candidates come from the owning channel/API key's `agents`; `router.allowed` is removed.
+- Name executors `runner/harness/account` and declare runner tokens once under `runners`. The old `runners.<name>.executors` list is removed. Executor/model selections belong to chain or allowlist entries. A runner must honor `attempt.model` to select a configured model; claims still send executor names.
+- Use MCP mappings keyed by server name, and `assets` lists instead of per-kind `enabled` flags. `mcp`, `use`, `tools` and `assets` overrides replace the inherited field. Review preset inheritance after conversion. The converter also consolidates repeated hook and asset settings with `vars`.
+- Convert a self-contained config with `huginn config upgrade` (see [Converting a v0.13 config](#converting-a-v013-config)); roots containing `includes` are refused. Do not set `version: 3`: the loader accepts only `1` or `2`, with the marker optional.
+
+History and session changes:
+
+- Pushes replay in their actual event order. `/new` starts a new conversation segment. Compaction runs before model calls. Failed or cancelled reports keep the last successful session, with later events supplied on resume.
+- Migration backfills events, delivery mappings and successful executor sessions. It renames unused tables to `legacy_conversation_turn`, `legacy_conversation_part`, `legacy_conversation_anchor` and `legacy_message_owner`; `legacy_conversation_session` is also retained. Their data is still present in v0.15. `message_push` remains active for idempotency and receipt caching.
+
+### Operator steps
+
+1. Inventory every HTTP caller, push/card producer, webhook sender and runner. Prepare the request, response, error and SSE changes above before cutover. Keep the v0.13 image, config and runner/client settings for rollback.
+2. With the v0.14 CLI, convert a copy of the config using the production environment for validation:
+
+   ```sh
+   uv run huginn config upgrade huginn.v0.13.yaml -o huginn.v0.14.yaml --check
+   uv run huginn config validate huginn.v0.14.yaml
+   ```
+
+   Add `--rename-executors` only when legacy executor names need conversion to `<owning-runner>/<old-name>/default`, and update those names on runner machines and client allowlists at cutover. The converter checks runtime equivalence before writing and refuses ambiguous or behavior-changing conversions. Review the output; YAML comments are lost. Keep credentials and real configs out of the source repository.
+3. Pause ingress and external producers, stop claiming new runs, and let active work finish. Stop all Huginn replicas and workers before migrating. Do not run v0.13 and v0.14 writers against the same database.
+4. Back up the stopped PostgreSQL database and original config. Record `uv run alembic current`. Use the normal libpq connection environment for the backup; `HUGINN_DATABASE_URL` is the SQLAlchemy URL used by Huginn and Alembic.
+
+   ```sh
+   pg_dump --format=custom --file=huginn-v0.13.dump
+   uv run alembic current
+   uv run alembic upgrade default@head
+   ```
+
+   Run Alembic with the v0.14 code and `HUGINN_DATABASE_URL` pointing to the stopped service's database. The backfill takes table locks, so allow a maintenance window based on a rehearsal against a restored copy.
+5. Deploy the immutable v0.14.0 image and converted config, update clients and runner names, and change each GitHub webhook URL from /notify/github/{name} to `POST /webhooks/github/{name}`. Keep its configured secret and delivery headers. The Telegram webhook URL stays the same.
+6. Check `/healthz` and `/readyz`, then test one linked-user turn, a service push/card, a mutation, an interaction answer, a runner resume and a webhook delivery. Read the event and receipt after each write. Confirm conversation ordering, run progress, locale/time-zone preferences and runner model selection before restoring ingress and producers.
+
+### Rollback
+
+Keep ingress and writers stopped throughout rollback. Before the upgraded service has written anything, the v0.14 migrations can downgrade to the original revision recorded above. Migration backfills preserve existing dirty markers; their own writes do not require marker clearing. Use the v0.14 CLI for the downgrade, then restore the v0.13 image, config, clients, executor names and GitHub webhook URLs together.
+
+After any v0.14 event, delivery, session, conversation or locale/time-zone change, the old tables may no longer represent the database. Dirty markers in `conversation_event_store_meta` make downgrade refuse rather than silently discard those changes. Clearing a marker is not a data conversion. The normal rollback after new writes is to restore the pre-upgrade database backup with the old deployment; changes made after that backup are lost. Preserve a copy of the upgraded database before restoring, and reconcile external messages and producer retries before resuming traffic.
+
+An operator may deliberately clear the dirty marker only after reviewing the changes that will be discarded and explicitly accepting that loss. Do not put marker-clearing SQL in an automatic rollback. A downgrade can also refuse if a run lists the same executor more than once with different models, because v0.13 allows each executor only once per run. Resolve those runs or restore the backup.
+
+## Converting a v0.13 config
+
+`huginn config upgrade OLD.yaml -o NEW.yaml` converts a v0.13 config to the current format. Without `-o`, YAML goes to stdout. PyYAML preserves key order but drops
+comments. Environment variables stay unexpanded. A setting that cannot be converted
+exits 1 and names its field path.
+
+Upgrade accepts one self-contained file. A root containing `includes` is refused
+before any included file is read or any output is written. `-o` names a file.
+Every upgrade compares runtime behavior before and after conversion, including
+preset inheritance, answer chains and budgets, tool and MCP permissions, assets,
+model capabilities, routing, runner permissions, and media credentials. Differences
+are listed by projection path with old and new values; no output is written.
+The old projection uses the preset merge rules frozen from v0.13, while the new
+projection uses the current loader's normalization and schema defaults.
+
+Use `--rename-executors` to rename legacy executors to
+`<owning-runner>/<old-name>/default`. Update the runner machines to the same names
+before using the new config. Without this flag, legacy names are listed as errors.
+Values equal to Pydantic defaults are omitted when their removal preserves behavior.
+Executor allowlists and required union discriminators are retained.
+Repeated agent execution chains become `p1`, `p2`, ... profiles; `--no-profiles`
+keeps chains inline. Redundant default budgets and router models are also omitted
+when the runtime projection proves that inheritance gives the same result.
+
+`--check` validates the result with the production loader and the process environment.
+The summary goes to stderr, alongside the before/after count of setting values
+(YAML scalars and empty collections), so stdout stays valid YAML. Validation runs before writing the destination.
+
+Further conversion rules:
+
+- Upgrade consolidates MCP hooks and asset sources that differ only in scalar arguments or injected values, and moves those values into [variables](configuration.md#agent-variables) on their consuming presets or agents. It also moves common child values into their parent preset. For majority values, differing children keep explicit overrides, and the change must reduce the leaf count. Consolidated asset sources receive a shared name. Hoisting repeats until the document stops changing; the equivalence check runs on each pass.
+- Upgrade hoists each MCP permission list to the server declaration only when every agent consumer of that server has the same effective value. Agents without a reference gain no tools.
+- The old MCP list of `{server: ...}` references and the per-kind asset `enabled` key are removed. The loader names the replacement when it meets one.
+
+The executor migration backfills each existing attempt's position. Downgrading removes model selections. It refuses while any run lists the same executor twice, because the old schema allows each executor once per run; resolve those runs first.
+
+## Earlier renames
+
+- v0.11.0 renamed `/v1/jobs` to `/v1/runs`, the `job` fields of its answers to `run`, the tool kind `jobs` to `runs`, the API key setting `jobs` to `runs`, the `huginn jobs` commands to `huginn runs`, and the errors `INVALID_JOB` and `FORBIDDEN_JOBS` to `INVALID_RUN` and `FORBIDDEN_RUNS` (their codes, 15 and 16, stay). The old names are gone.
+- v0.11.0 registers `callback_query` updates as well as `message` with Telegram. After upgrading from an older version, run `huginn telegram set-webhook` again so that button presses arrive.
+- `skills.sources` and `skills.source` still load. [Migrating from `skills.sources`](assets.md#migrating-from-skillssources) shows how to move them to `assets.sources`.
+- Identity links replaced an older registration flow. [Legacy registration cutover](identities.md#legacy-registration-cutover) has the steps.

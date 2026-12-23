@@ -1,0 +1,76 @@
+# Conversations, delivery and failures
+
+This page says what Huginn stores for a conversation, what it promises about delivering a message, and how a failure reaches the person or service waiting for an answer.
+
+## Conversation history
+
+PostgreSQL stores an append-only event log for each conversation. A chat identifies a channel and external chat ID; a conversation is one segment of that chat's history. `/new` closes the current segment and opens another. Closing a segment preserves its events, and work already bound to it can still finish there.
+
+Messages, service pushes, cards, answers, steers, run results and system notices share the log. A per-conversation `seq` determines their committed order. Pushes replay where they occurred, including pushes received while a turn was running. Event UUIDs and timestamps do not determine replay order. Revisions and retractions append events instead of rewriting earlier bodies.
+
+The model's history is rendered from these events with UTC timestamps and authors. The current input also carries the current UTC time, the user's local time and weekday, and elapsed time since the previous event. Service and webhook text is marked as external content. System notices use stable English code/parameter text in model history. Stored tool-call and tool-result events are excluded from replay. Compaction runs before a model call when needed and records the sequence range covered by its summary.
+
+Runner sessions track the last input sequence consumed by each agent and executor. A resumed session catches up on later events without replaying its own recorded output. Only successful reports replace the saved session. Failed or cancelled runs keep the last successful session and catch up from there on the next turn.
+
+## What delivery promises
+
+An event and its complete outbound delivery plan commit in one PostgreSQL transaction. A channel outbox worker then delivers the plan. External sends cannot roll back a committed event, so the event log is the record of what was said, and each event's delivery receipt says whether it reached the channel.
+
+Telegram shows typing status and sends completed segments. It does not stream character-by-character drafts.
+
+### Outbound messages are sent at most once
+
+Telegram has no idempotency key, so Huginn cannot ask whether an unanswered send arrived. It never resends a message or file whose outcome is unknown. The outcome is unknown when the request timed out, the connection broke after the request left, Telegram answered with a 5xx status, the answer carried no message ID, or the process stopped while the send was in flight. Huginn records such a delivery as `failed`. The message may still have arrived, so a `failed` receipt means "not confirmed", and a duplicate is not possible.
+
+Huginn retries only when it knows nothing was sent or when repeating is harmless:
+
+- A failed connection, a connection-pool timeout and HTTP 429 are retried. The wait doubles from one second up to five minutes, and Telegram's `Retry-After` is honored when it is longer. A delivery fails for good after eight attempts.
+- Edits, deletions, reactions and button updates are retried even after an unknown outcome, because repeating them changes nothing.
+- Any other refusal from Telegram is permanent and is recorded without a retry.
+
+A text message waits up to 90 seconds for Telegram's answer. Other operations wait 30 seconds. A file waits 60 seconds plus one second for every 128 KiB.
+
+Deliveries to one chat go out in the order of their events. A later delivery waits until every earlier one for that chat has been sent or has failed.
+
+### Inbound Telegram updates
+
+Huginn remembers each Telegram update ID in Redis for six hours and skips an update it has already seen. This check is best effort: when Redis cannot be reached, Huginn processes the update anyway, so an update that Telegram redelivers during a Redis outage can be answered twice.
+
+One turn runs per chat at a time. Messages that arrive while a turn is running wait in a Redis mailbox and are answered together in the next turn.
+
+### HTTP writes
+
+Event acceptance, the idempotency reservation and the delivery plan share one transaction. A failure before acceptance rolls all three back. A client that retries with the same `Idempotency-Key` gets the original event and run back, with no second event and no second model call. [Idempotency and delivery](http-api.md#idempotency-and-delivery) has the rules.
+
+## How a failure reaches you
+
+| What failed | What the chat or caller sees |
+| --- | --- |
+| A Telegram turn raised an error | A system notice in the chat: "I could not finish processing this message. Please try again." |
+| A turn ran out of time or steps | A system notice asking the person to continue. |
+| A reply requested over HTTP failed | The run ends as `failed` with an `error`, and its stream ends with an `error` frame. No agent message is appended. |
+| No runner or model in the agent's `use` chain could answer | A reply that says no runner can take the turn and, when known, when the first executor is back. |
+| A background run failed | A notice in the originating chat that names the run kind, unless the run was queued with `notify: none`. The run resource holds the error. |
+| A file could not be sent | A system notice in the chat. When the file is too large for the channel, the notice gives its `/v1/blobs/{id}` path. |
+| A text message could not be delivered | The event's receipt shows `delivery_status: failed`. Nothing is posted to the chat, since the chat is what failed. |
+| An MCP server is unreachable | `/readyz` still answers 200 and names the server in its `mcp` field. |
+
+A service that pushes messages should read the receipt after writing, because HTTP acceptance does not mean Telegram delivery. `GET /v1/events/{id}` returns the current receipt.
+
+Notices are stored as `author: system` events with a `code` and scalar `params`, separate from agent text. Telegram sends them silently with a localized prefix such as `[系統]` or `[System]`. HTTP clients receive structured notices and render them for their users.
+
+## Language and time zones
+
+System notices, command replies, card labels and Telegram menus support `zh-TW`, `zh-CN`, `en`, `ja` and `ko`.
+
+A linked account's locale takes precedence over the sender's Telegram `language_code`, then `defaults.locale`, then `en`. Telegram Traditional Chinese tags (`zh-Hant`, `zh-TW`, `zh-HK`, `zh-MO`) select `zh-TW`; other Chinese tags select `zh-CN`. An unsupported Telegram language selects English. Time zones resolve from the linked account, then `defaults.time_zone`, then `UTC`.
+
+```yaml
+defaults:
+  locale: zh-TW
+  time_zone: Asia/Taipei
+```
+
+In a private Telegram chat, a linked user can send `/language zh-TW` or `/timezone Asia/Taipei`. With no argument, either command reports the current setting. An argument changes the account preference across its linked identities. Time zones must be IANA names. `PATCH /v1/identity` also accepts `locale` and `time_zone`; null clears that preference so resolution uses the defaults again.
+
+The recipient's locale and time zone are resolved when a notice is enqueued. Its rendered delivery plan stays fixed during retries. Changing a preference affects later notices, without rewriting historical events or pending plans. Telegram menus refresh on interaction using the account's locale; group members can have different menus.

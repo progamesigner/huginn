@@ -1,0 +1,134 @@
+# HTTP API
+
+HTTP clients write events, read conversations, and follow runs. Authenticate with `Authorization: Bearer <token>` from `api_keys`. A trusted application server may add `X-Huginn-User` after authenticating its user. An API key alone writes as a service; the asserted user writes as a user. An active attempt token writes as the agent attached to that run. Clients cannot supply event authors, account IDs, run authorship, or timestamps.
+
+The complete method-and-path inventory is [routes.json](../tests/contract/routes.json). This page covers events, conversations, interactions, files and errors. Other endpoints have their own pages:
+
+| Endpoints | Page |
+| --- | --- |
+| `/v1/runs`, `/v1/attempts`, `/v1/worker/mcp` | [Runs and runners](runs.md) |
+| `/v1/schedules`, `/v1/triggers/{name}`, `/v1/webhooks/{webhook_id}`, `/v1/callbacks/{token}`, `/webhooks/github/{name}` | [Schedules, triggers and callbacks](automation.md) |
+| `/v1/identity` | [Identities](identities.md#registering-over-http) |
+
+Clients moving from the v0.13 routes should read [Upgrading](upgrading.md#breaking-changes).
+
+## API keys
+
+Each entry under `api_keys` has a `token` and the `agents` it may address. `agent` names the default agent; a `router` picks one per message instead. Optional settings narrow the key further: `messages: {channel, chat}` binds it to one external chat, `tools: {deny: [...]}` withholds tools from its turns, and `runs` lets it start replies and manage runs.
+
+```yaml
+api_keys:
+  web-frontend:
+    token: ${HUGINN_KEY_WEB}
+    agents: [scout, concierge]
+    agent: scout
+    runs:
+      executors: []
+```
+
+A reply is a run, so a key needs a `runs` block before it may send `respond: true`. `executors: []` allows replies and native schedules without letting the key queue work for runners. [Who creates and manages runs](runs.md#who-creates-and-manages-runs) explains the allowlist.
+
+## Targets and access
+
+Telegram sends channel updates to `POST /webhooks/telegram`.
+
+Requests use `target: {channel, chat}`. The public channel `http` selects the caller's own namespace. Each API key and asserted user has a separate namespace. An external channel must be configured and must name a chat. An API key bound with `messages: {channel, chat}` may omit its target; an explicit target must match the binding. Agent and executor allowlists still apply.
+
+A foreign resource UUID and a missing UUID both return 404. Conversation and event reads enforce target binding and agent access. Run reads also enforce run permissions and executor access. Attempt credentials can access only their run's conversation; they cannot create schedules, manage conversation lifecycle, or change service-owned cards.
+
+## Writing events and starting replies
+
+| Request | Result |
+| --- | --- |
+| `POST /v1/events` | Accept a `message` or `card`; return 201 and `Location: /v1/events/{id}`. |
+| `GET /v1/events/{id}` | Read an event and its current delivery receipt. |
+| `POST /v1/events/{id}/revisions` | Replace supplied `text`, `blocks`, or `actions`; return 201. |
+| `PUT /v1/events/{id}/retraction` | Retract a message or card and cancel its pending interaction. |
+| `PUT /v1/events/{id}/reaction` | Set the caller's reaction with `{emoji}`. |
+| `DELETE /v1/events/{id}/reaction` | Clear the caller's reaction. |
+
+`POST /v1/events` accepts `text`, `attachments`, `agent`, `context`, `blocks`, `actions`, `urgency`, and `sensitive`. A card uses `kind: "card"` and decision actions. A message can set `respond: true` to start an agent reply; cards cannot. An event needs text or attachments. Unknown request fields are rejected.
+
+```sh
+curl -X POST "$HUGINN_URL/v1/events" \
+  -H "Authorization: Bearer $HUGINN_TOKEN" \
+  -H 'X-Huginn-User: alice' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: question-42' \
+  -d '{"target":{"channel":"http","chat":"research"},"text":"Review this change","respond":true}'
+```
+
+The response is an `EventReceipt`: `{version: 1, event, receipt, run}`. The public event includes its UUID, conversation UUID, sequence, kind, credential-derived author, UTC timestamps, related event/run/interaction IDs, content, and attachment metadata. Private owner and delivery payloads are excluded. Sensitive content is masked on reads.
+
+`receipt` is null for HTTP-only events with no external delivery. Otherwise it contains the root `anchor_id`, this operation's `delivery_event_id`, `delivery_status` (`pending`, `sent`, or `failed`), nullable `external_message_id`, and mutation status. A committed pending or failed delivery is a successful HTTP acceptance. Read or replay the receipt to observe later delivery results.
+
+A key without `runs` gets `403 FORBIDDEN_TARGET` for `respond: true`. For `respond: true`, input events, the native run, and its receipt commit together before the response. `run` contains the run UUID and URL. Follow `/v1/runs/{id}/events` for progress. A disconnected HTTP client does not cancel the run; cancellation uses `PUT /v1/runs/{id}/cancellation`. A busy conversation returns 409. `agent`, the API key's default agent or router, tool restrictions, and `max_completion_tokens` apply to the turn.
+
+## Idempotency and delivery
+
+Supply `Idempotency-Key` with 1–128 printable ASCII characters and no spaces when retrying an event write or mutation. Keys are scoped to the credential and operation; mutation keys also include the resource ID. Identical retries return 200 with the original event and run IDs and refreshed delivery state. They neither append another event nor start another model call. A different validated body under the same key returns `422 IDEMPOTENCY_MISMATCH`; an acceptance still in progress returns `409 IDEMPOTENCY_IN_PROGRESS`.
+
+Event acceptance, the idempotency reservation, and the delivery plan share a PostgreSQL transaction. A failure before acceptance rolls them back. Accepted requests retain their receipt even if external delivery fails. Receipt and idempotency records are retained for 24 hours.
+
+The outbox worker retries retryable Telegram and network failures. Permanent refusals record failure without undoing the event or releasing its key. A refused revision retains its new content and interaction state. A pending retraction temporarily prevents further edits; a permanent delivery refusal makes the message editable again. To close buttons after a refused retraction, cancel the interaction explicitly.
+
+## Mutating service-owned content
+
+Revisions accept only supplied fields. Send `actions: []` or `blocks: []` to remove them. Empty revisions and explicit null values are rejected. Replacing decisions cancels the old interaction and creates a new one; removing decisions cancels it without replacement. Text-only changes keep the current interaction. Repeated current-content revisions and repeated retractions are no-ops. A concurrent mutation of the same event returns `503 MESSAGE_MUTATION_BUSY` with `Retry-After: 1`.
+
+Only the creating service API key, with its current target and agent permissions, may revise, retract, or cancel its content. An asserted-user or attempt credential cannot take over a service-owned event. Ownership is available for 30 days from creation. Use the creation event UUID to mutate a card; an interaction's own anchor may differ after replacement.
+
+Each mutation appends a new event and owner snapshot. Existing event bodies remain unchanged. API owner snapshots determine content, interaction, closed label, and deletion state; system or agent display revisions do not overwrite them. Mutation receipt status is `updated`, `deleted`, `cancelled`, `unchanged`, `committed_delivery_pending`, or `committed_delivery_failed`.
+
+```sh
+curl -X POST "$HUGINN_URL/v1/events/$EVENT_ID/revisions" \
+  -H "Authorization: Bearer $HUGINN_TOKEN" \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: pr-42-summary' \
+  -d '{"text":"PR merged.","actions":[],"blocks":[]}'
+
+curl -X PUT "$HUGINN_URL/v1/events/$EVENT_ID/retraction" \
+  -H "Authorization: Bearer $HUGINN_TOKEN" -H 'Idempotency-Key: pr-42-delete'
+```
+
+## Conversations and event streams
+
+| Request | Result |
+| --- | --- |
+| `POST /v1/conversations` | Open a conversation segment for the target, closing the prior open segment; return 201. |
+| `GET /v1/conversations` | List visible segments, including empty and closed segments. |
+| `GET /v1/conversations/{id}` | Read its target, thread key, agent, timestamps, last sequence, and preview. |
+| `PUT /v1/conversations/{id}/closure` | Close the segment and cancel its pending interactions; repeated closure keeps the first end time. |
+| `GET /v1/conversations/{id}/events` | Read committed public events as JSON or SSE. |
+| `GET /v1/runs/{id}/events` | Read provisional run progress as JSON or SSE. |
+
+Closure preserves history and does not cancel runs. Mutations and output already bound to a closed segment may still append there.
+
+All collection responses use `{data: [...], next_cursor: string|null}`. `limit` defaults to 20 and ranges from 1 to 100. Pass `next_cursor` back as `cursor`; null marks the end. Cursors belong to their resource, normalized filters, and caller scope. Invalid or cross-scope cursors return 400. Conversation lists use `(started_at, id)` descending; runs and schedules use `(created_at, id)` descending. Conversation events use sequence ascending.
+
+For SSE, send `Accept: text/event-stream`. Conversation frames use `event: <kind>`, a decimal sequence `id`, and an `EventView` as data. `Last-Event-ID` resumes strictly after that sequence. Conversation streams contain committed events and remain readable after closure. They have no history-pruning expiry.
+
+Run JSON items are `{seq, event, data}`. Both JSON `after` and SSE `Last-Event-ID` use `<epoch>:<seq>` from the retained Redis stream. These IDs are independent of conversation sequences. Run frames include routed agent, text fragments, tools, child runs, attachments, structured notices, and terminal `done`, `error`, or `cancelled` events. A terminal run closes its stream after retained frames are read. Expired history or a mismatched epoch returns `410 STREAM_EXPIRED` with a run resource link; reload committed conversation events for durable history.
+
+Streams send a heartbeat comment every 15 seconds, `Cache-Control: no-store`, and `X-Accel-Buffering: no`. Errors before streaming use problem responses. A stream failure after headers sends an unnumbered `problem` frame and closes the connection.
+
+## Interactions
+
+`POST /v1/interactions` creates an `options` or `ask_user` interaction. It accepts `prompt`, choices with `label` and `value`, optional free text, links, agent, recipient account handle, expiry, context, and urgency. Target binding and idempotency apply. `GET /v1/interactions/{id}?wait=0..30` can wait for an answer, expiry, or cancellation.
+
+`PUT /v1/interactions/{id}/answer` accepts a zero-based `{index}` or `{text}` and requires a linked `X-Huginn-User` authorized for that recipient. Repeating the same terminal answer succeeds without continuing the agent again; a conflicting terminal answer returns 409. Script-created interactions without an agent remain resolved.
+
+`PUT /v1/interactions/{id}/cancellation` closes an owned pending interaction without starting a turn. An optional `{label}` sets the button label; otherwise a localized handled label is used. Repeated cancellation preserves the first label. Answered, consumed, or expired interactions return `409 INTERACTION_REFUSED`. Cancellation returns an `EventReceipt`, and button delivery may remain pending after the interaction is closed.
+
+## Schedules
+
+`GET` and `POST /v1/schedules`, plus `PATCH` and `DELETE /v1/schedules/{id}`, manage scheduled turns and runner jobs. See [Schedules over HTTP](automation.md#schedules-over-http).
+
+## Files
+
+Upload with `POST /v1/blobs`, using multipart field `file`. The 201 response includes `id`, `kind`, `mime`, `size`, and name. Add up to 10 attachments to an event as `{blob: "<id>"}` or inline `{data: "<base64>", name: "..."}`. Files are typed from their bytes. Voice notes are transcribed and documents read before a responding turn starts. Remote URLs are refused without fetching them.
+
+Generated files are announced in run `attachment` frames with metadata and a relative `/v1/blobs/{id}` URL. Fetch the bytes using the same API key and asserted user. Missing, expired, or ungranted blobs all return 404. A failed grant emits an `attachment_unavailable` notice instead of a link. Unused uploads expire according to `blobs.retention.generated`.
+
+## Errors
+
+Every HTTP error uses `application/problem+json` with `type`, `title`, `status`, `detail`, `instance`, numeric `code`, named `error`, and nullable `request_id`. Validation problems also include field locations, messages, and error types. Sensitive input is excluded. Common refusals are 401 for invalid credentials, 403 for explicit ACL violations, 404 for hidden resources, 409 for busy/conflicting operations, 422 for invalid input, 413 for oversized files, and 415 for unsupported file types.
