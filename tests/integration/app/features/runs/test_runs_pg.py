@@ -333,6 +333,26 @@ async def test_a_rate_limit_without_a_time_rests_the_executor_five_minutes(
 
 
 @pytest.mark.usefixtures('_migrated')
+async def test_resending_a_rate_limit_does_not_rest_the_executor_for_longer(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    executor = _EXECUTORS[64]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        live.sync(await h.create(executor, max_attempts=1))
+        claimed = (await h.claim(executor)).json()
+        limit = {'reason': 'rate_limited', 'retry_after': 60}
+        first = await live.fail(claimed, **limit)
+        live.clock.advance(timedelta(seconds=50))
+        assert await live.fail(claimed, **limit) == first
+
+        await h.create(executor)
+        live.clock.advance(timedelta(seconds=11))
+        assert (await h.claim(executor)).status_code == 201
+
+
+@pytest.mark.usefixtures('_migrated')
 async def test_a_turn_moves_to_the_next_executor_when_the_first_is_rate_limited(
     database_url: str,
     redis_url: str,

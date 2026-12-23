@@ -88,6 +88,7 @@ from lib.guid import GUIDContract, parse_guid
 type Signal = Literal['queued', 'finished']
 # NOTE: past its timeout a turn still records and tidies its chat before it ends its run
 LOCAL_GRACE_S = 60
+_NO_SESSION = 'cannot resume worker input without a valid session'
 # NOTE: a finished chat turn is only worth listing for a while; its words live in the chat
 TURN_RETENTION = timedelta(days=7)
 PRUNE_BATCH = 500
@@ -113,6 +114,34 @@ _GRANT = table(
 
 def hash_token(token: str) -> bytes:
     return hashlib.sha256(token.encode()).digest()
+
+
+# NOTE: a claim or an answered question rewrites these in the stored payload
+_REWRITTEN = frozenset(
+    {
+        'continuation_input',
+        'first_seq',
+        'interaction_id',
+        'prompt',
+        'response',
+        'session',
+        'session_through_seq',
+        'sessions',
+    },
+)
+
+
+def _prompt(payload: JsonValue) -> str:
+    prompt = payload.get('prompt') if isinstance(payload, dict) else None
+    return prompt if isinstance(prompt, str) else ''
+
+
+def _requested(payload: JsonValue, prompt: str) -> JsonValue:
+    """What a claimed run still keeps of the payload it was created with."""
+    kept = payload.items() if isinstance(payload, dict) else ()
+    return {key: value for key, value in kept if key not in _REWRITTEN} | {
+        'prompt': prompt,
+    }
 
 
 def _requeue(run: AgentRunRecord, due: datetime, executors: int) -> None:
@@ -391,12 +420,6 @@ class RunRepository:
             if spec.origin_scope is not None
             else creator.removeprefix('agent:') or creator
         )
-        prompt = (
-            spec.payload.get('prompt', '')
-            if isinstance(spec.payload, dict)
-            and isinstance(spec.payload.get('prompt'), str)
-            else ''
-        )
         # NOTE: an HTTP run with no chat sits in its key's blank chat, so it is isolated too
         chat = spec.origin[1] if spec.origin else None
         workspace_key = (
@@ -439,7 +462,7 @@ class RunRepository:
             'resumes': spec.resumes,
             'priority': spec.priority,
             'workspace_key': workspace_key,
-            'prompt': prompt,
+            'prompt': _prompt(spec.payload),
             'payload': spec.payload,
             'origin_scope': None
             if spec.origin_scope is None
@@ -503,11 +526,15 @@ class RunRepository:
             existing.id,
             [],
         )
+        stored, asked = existing.payload, spec.payload
+        if existing.attempt_count:
+            stored = _requested(stored, existing.prompt)
+            asked = _requested(asked, _prompt(asked))
         # NOTE: the same key with the same request is a retry; anything else is a mistake
-        if (existing.kind, existing_executors, existing.payload) != (
+        if (existing.kind, existing_executors, stored) != (
             spec.kind,
             list(spec.executors),
-            spec.payload,
+            asked,
         ):
             raise RunConflictError(
                 f'idempotency key {spec.idempotency_key!r} already names run'
@@ -1021,7 +1048,11 @@ class RunRepository:
         if attempt.status != 'running':
             # NOTE: a runner that lost the answer may send the same result again
             if attempt.status == status or (
-                attempt.status == 'waiting_for_input' and status == 'succeeded'
+                status == 'succeeded'
+                and (
+                    attempt.status == 'waiting_for_input'
+                    or attempt.error == _NO_SESSION
+                )
             ):
                 outcome = Outcome(
                     attempt=cast(AttemptStatus, attempt.status),
@@ -1048,7 +1079,7 @@ class RunRepository:
             else:
                 await self._input(record, 'cancel')
                 status = 'failed'
-                error = 'cannot resume worker input without a valid session'
+                error = _NO_SESSION
                 retry_after = None
         attempt.status = status
         attempt.error = error
@@ -1619,6 +1650,8 @@ class RunRepository:
             select(AgentRunAttemptRecord).where(
                 AgentRunAttemptRecord.id == id,
                 AgentRunAttemptRecord.token_hash == hash_token(token),
+                # NOTE: a failure already reported has rested its executor; this is a resend
+                AgentRunAttemptRecord.status != 'failed',
             ),
         )
         if attempt is None:

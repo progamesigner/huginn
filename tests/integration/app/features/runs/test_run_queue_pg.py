@@ -1,6 +1,7 @@
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Mapping
+import socket
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,8 @@ import pytest
 from fastapi import FastAPI
 from pydantic import HttpUrl, JsonValue, SecretStr
 from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+from uvicorn import Config, Server
 
 from app.contracts.channels import (
     ActionButton,
@@ -108,7 +111,7 @@ pytestmark = pytest.mark.integration
 
 _RUNNER = {'Authorization': 'Bearer runner-key'}
 # NOTE: each test claims for its own executor, so runs other tests leave behind never match
-_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(60))
+_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(66))
 _MCP = {'accept': 'application/json, text/event-stream'}
 _WEB = {'Authorization': 'Bearer web-key'}
 _OPS = {'Authorization': 'Bearer ops-key'}
@@ -260,6 +263,7 @@ class Harness:
     chats: RunControlContract
     anchors: ConversationAnchorServiceContract
     interactions: InteractionServiceContract
+    app: FastAPI
 
     async def create(self, executor: str, kind: str = 'test', **changes: object) -> Run:
         spec = RunSpec(kind=kind, executors=(executor,), payload={})
@@ -424,7 +428,21 @@ async def _harness(
                 application.resolve(RunControlContract),
                 application.resolve(ConversationAnchorServiceContract),
                 application.resolve(InteractionServiceContract),
+                app,
             )
+
+
+@asynccontextmanager
+async def _listening(app: FastAPI) -> AsyncGenerator[int]:
+    """Serve the app on a real port, where a client can hang up."""
+    listener = socket.create_server(('127.0.0.1', 0))
+    server = Server(Config(app, lifespan='off', log_config=None))
+    serving = asyncio.create_task(server.serve([listener]))
+    try:
+        yield int(listener.getsockname()[1])
+    finally:
+        server.should_exit = True
+        await serving
 
 
 def _notify(token: str, text: str) -> tuple[dict[str, str], dict[str, object]]:
@@ -670,6 +688,63 @@ async def test_waiters_wake_on_notify(database_url: str) -> None:
 
 
 @pytest.mark.usefixtures('_migrated')
+async def test_a_runner_that_hung_up_claims_nothing(database_url: str) -> None:
+    executor = _EXECUTORS[65]
+    async with _harness(database_url) as h, _listening(h.app) as port:
+        claim, polling = h.service.claim, asyncio.Event()
+        answer = asyncio.get_running_loop().create_future()
+
+        async def watched(
+            runner: str,
+            executors: Sequence[str],
+            wait: float,
+            hung_up: Callable[[], Awaitable[bool]] | None = None,
+        ) -> None:
+            polling.set()
+            answer.set_result(await claim(runner, executors, wait, hung_up))
+
+        body = json.dumps({'executors': [executor], 'wait': 20}).encode()
+        head = (
+            'POST /v1/attempts HTTP/1.1\r\nHost: huginn\r\n'
+            f'Authorization: {_RUNNER["Authorization"]}\r\n'
+            f'Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n'
+        )
+        with patch.object(h.service, 'claim', watched):
+            _, writer = await asyncio.open_connection('127.0.0.1', port)
+            writer.write(head.encode() + body)
+            await asyncio.wait_for(polling.wait(), 10)
+            await asyncio.sleep(0.5)
+            writer.close()
+            await writer.wait_closed()
+            run = await h.create(executor)
+            assert await asyncio.wait_for(answer, 15) is None
+
+        assert await h.state(run.id) == ('queued', None, False)
+        claimed = (await h.claim(executor)).json()
+        assert (claimed['run']['id'], claimed['attempt']['number']) == (str(run.id), 1)
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_claim_is_undone_when_the_runner_hangs_up_during_it(
+    database_url: str,
+) -> None:
+    executor = _EXECUTORS[65]
+    async with _harness(database_url) as h:
+        run = await h.create(executor, payload={'topic': 'ai'})
+        looks = iter([False, True])
+
+        async def hung_up() -> bool:
+            return next(looks)
+
+        assert await h.service.claim('workstation', [executor], 0, hung_up) is None
+        detail = await h.service.get(ADMIN, run.id)
+        assert (detail.run.status, detail.run.payload) == ('queued', {'topic': 'ai'})
+        assert detail.attempts == ()
+        claimed = (await h.claim(executor)).json()
+        assert (claimed['run']['id'], claimed['attempt']['number']) == (str(run.id), 1)
+
+
+@pytest.mark.usefixtures('_migrated')
 async def test_api_keys_manage_only_their_own_runs(database_url: str) -> None:
     executor = _EXECUTORS[6]
     async with _harness(database_url) as h:
@@ -726,6 +801,115 @@ async def test_api_keys_manage_only_their_own_runs(database_url: str) -> None:
         assert cancelled.json()['status'] == again.json()['status'] == 'cancelled'
         detail = (await h.client.get(path, headers=alice)).json()
         assert (detail['run']['status'], detail['attempts']) == ('cancelled', [])
+
+
+@pytest.mark.usefixtures('_migrated')
+@pytest.mark.parametrize(
+    ('executor', 'payload'),
+    [
+        (_EXECUTORS[62], {'topic': 'ai'}),
+        (_EXECUTORS[63], {'topic': 'ai', 'prompt': 'summarize'}),
+    ],
+)
+async def test_a_retry_finds_its_run_after_a_runner_claimed_it(
+    database_url: str,
+    executor: str,
+    payload: dict[str, str],
+) -> None:
+    async with _harness(database_url) as h:
+        spec = {
+            'kind': 'digest',
+            'executors': [executor],
+            'payload': payload,
+            'conversation': uuid4().hex,
+        }
+        await h.client.post('/v1/runs', headers=_WEB, json=spec)
+        earlier = (await h.claim(executor)).json()
+        # NOTE: the claim puts this history into the next run's stored prompt
+        await h.report(
+            earlier['attempt']['id'],
+            earlier['token'],
+            status='succeeded',
+            output={'text': 'an earlier answer'},
+        )
+
+        keyed = {**_WEB, 'Idempotency-Key': uuid4().hex}
+        created = await h.client.post('/v1/runs', headers=keyed, json=spec)
+        claimed = (await h.claim(executor)).json()['run']
+        assert claimed['id'] == created.json()['id']
+        assert claimed['payload'] != payload
+
+        retried = await h.client.post('/v1/runs', headers=keyed, json=spec)
+        assert (retried.status_code, retried.json().get('id')) == (200, claimed['id'])
+        for changed in ({**payload, 'topic': 'b'}, {**payload, 'prompt': 'other'}):
+            clashed = await h.client.post(
+                '/v1/runs',
+                headers=keyed,
+                json={**spec, 'payload': changed},
+            )
+            assert clashed.status_code == 409
+
+
+async def _upload(h: Harness) -> str:
+    answer = await h.client.post(
+        '/v1/blobs',
+        headers=_WEB,
+        files={'file': ('notes.txt', uuid4().hex.encode(), 'text/plain')},
+    )
+    assert answer.status_code == 201, answer.text
+    return str(answer.json()['id'])
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_run_is_not_claimed_before_its_inputs_are_granted(
+    database_url: str,
+) -> None:
+    executor = _EXECUTORS[60]
+    async with _harness(database_url) as h:
+        blob, grant = await _upload(h), h.blobs.grant
+        early = list[int]()
+
+        async def claimed_early(
+            id: UUID,
+            owner: str,
+            *,
+            filename: str | None = None,
+            transaction: AsyncSession | None = None,
+        ) -> None:
+            early.append((await h.claim(executor)).status_code)
+            await grant(id, owner, filename=filename, transaction=transaction)
+
+        with patch.object(h.blobs, 'grant', claimed_early):
+            created = await h.client.post(
+                '/v1/runs',
+                headers=_WEB,
+                json={'kind': 'read', 'executors': [executor], 'inputs': [blob]},
+            )
+        assert (created.status_code, early) == (201, [204])
+        claimed = (await h.claim(executor)).json()['run']
+        assert claimed['id'] == created.json()['id']
+        assert [item['blob'] for item in claimed['inputs']] == [blob]
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_run_whose_inputs_could_not_be_granted_is_not_queued(
+    database_url: str,
+) -> None:
+    executor = _EXECUTORS[61]
+    async with _harness(database_url) as h:
+        blob = await _upload(h)
+        keyed = {**_WEB, 'Idempotency-Key': uuid4().hex}
+        spec = {'kind': 'read', 'executors': [executor], 'inputs': [blob]}
+        with (
+            patch.object(h.blobs, 'grant', side_effect=ConnectionError),
+            pytest.raises(ConnectionError),
+        ):
+            await h.client.post('/v1/runs', headers=keyed, json=spec)
+        assert (await h.claim(executor)).status_code == 204
+        retried = await h.client.post('/v1/runs', headers=keyed, json=spec)
+        assert retried.status_code == 201, retried.text
+        claimed = (await h.claim(executor)).json()['run']
+        assert [item['blob'] for item in claimed['inputs']] == [blob]
 
 
 @pytest.mark.usefixtures('_migrated')
@@ -1646,12 +1830,16 @@ async def test_a_worker_cannot_wait_without_reporting_a_session(
         origin, _ = await _crew_origin(h)
         run, claimed, interaction = await _ask_background_run(h, executor, origin)
         await _push_during_wait(h, run)
-        await h.report(
-            claimed['attempt']['id'],
-            claimed['token'],
-            status='succeeded',
-            output={'text': 'waiting'},
-        )
+        # NOTE: a runner that lost the first answer sends the same result again
+        for _ in range(2):
+            answer = await h.report(
+                claimed['attempt']['id'],
+                claimed['token'],
+                status='succeeded',
+                output={'text': 'waiting'},
+            )
+            assert answer.status_code == 200, answer.text
+            assert answer.json() == {'attempt': 'failed', 'run': 'failed'}
         state, error, finished = await h.state(run.id)
         assert (state, finished) == ('failed', True)
         assert error is not None

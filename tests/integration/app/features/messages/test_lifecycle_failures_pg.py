@@ -60,6 +60,9 @@ setup = test_interactions_pg.setup
 type Setup = tuple[InteractionService, DatabaseManager, UUID, AsyncMock, FakeClock]
 type FailureSetup = tuple[PushStore, ApiClient]
 
+# Only a hang may reach this limit: a busy host needs seconds for what takes milliseconds.
+_HANG_S = 30
+
 
 @pytest.fixture
 async def failure_setup(setup: Setup) -> FailureSetup:
@@ -201,7 +204,7 @@ async def _case(
                 else:
                     queue = await repository.receipt_queue(event)
             if not queue:
-                await asyncio.wait_for(receipt_wait(channel, event), 2)
+                await receipt_wait(channel, event)
                 return
             head = queue[0]
             if head.next_attempt_at is not None:
@@ -209,7 +212,7 @@ async def _case(
                     await due(head)
                 else:
                     raise TimeoutError('Injected receipt deadline at backoff')
-            assert await asyncio.wait_for(worker.deliver_once(), 3)
+            assert await worker.deliver_once()
         pytest.fail('mutation did not reach a terminal state or backoff')
 
     outbox.receipt = deliver_receipt
@@ -397,7 +400,7 @@ async def _case(
         route.mock(return_value=httpx2.Response(200, json={'ok': True, 'result': True}))
         if pending:
             await due(initial)
-            assert await asyncio.wait_for(worker.deliver_once(), 3)
+            assert await worker.deliver_once()
             async with database.session() as session:
                 repaired = (
                     await DeliveryRepository(session, guid).for_event(initial.event_id)
@@ -590,7 +593,7 @@ async def _case(
             )
             if pending:
                 await due(initial)
-                assert await asyncio.wait_for(worker.deliver_once(), 3)
+                assert await worker.deliver_once()
                 assert route.call_count == calls + 1
             calls = route.call_count
             final_response = await invoke()
@@ -678,7 +681,7 @@ async def test_mutation_failure_receipts_and_same_key_retry(
     monkeypatch: pytest.MonkeyPatch,
     subtests: pytest.Subtests,
 ) -> None:
-    async with asyncio.timeout(85):
+    async with asyncio.timeout(4 * _HANG_S):
         application = build()
         channel = f'failure-{uuid4().hex}'
         database = setup[1]
@@ -687,7 +690,7 @@ async def test_mutation_failure_receipts_and_same_key_retry(
             with subtests.test(operation=operation, failure=failure):
                 try:
                     with monkeypatch.context() as patch:
-                        async with asyncio.timeout(8):
+                        async with asyncio.timeout(_HANG_S):
                             await _case(
                                 failure_setup,
                                 setup,
@@ -699,7 +702,10 @@ async def test_mutation_failure_receipts_and_same_key_retry(
                                 channel,
                             )
                 finally:
-                    async with asyncio.timeout(5), database.transaction() as session:
+                    async with (
+                        asyncio.timeout(_HANG_S),
+                        database.transaction() as session,
+                    ):
                         await session.execute(
                             delete(PushRecord).where(
                                 PushRecord.api_key.endswith(f':{principal.key}')

@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
@@ -72,7 +72,9 @@ class RunServiceContract(ABC):
         runner: str,
         executors: Sequence[str],
         wait: float,
-    ) -> ClaimedAttempt | None: ...
+        hung_up: Callable[[], Awaitable[bool]] | None = None,
+    ) -> ClaimedAttempt | None:
+        """The next run for these executors, or None once `hung_up` says so."""
 
     @abstractmethod
     async def steer(

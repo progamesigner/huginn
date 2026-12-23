@@ -1,7 +1,7 @@
 import asyncio
 import hmac
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from datetime import timedelta
 from typing import Literal, override
@@ -300,9 +300,15 @@ class RunService(RunServiceContract):
                 expires_at,
                 now,
             )
-        if created and (blobs := self.blobs()) is not None:
-            for blob, name in names.items():
-                await blobs.grant(blob, _owner(run.id), filename=name)
+            # NOTE: in the run's own transaction, so no runner claims it without its inputs
+            if created and (blobs := self.blobs()) is not None:
+                for blob, name in names.items():
+                    await blobs.grant(
+                        blob,
+                        _owner(run.id),
+                        filename=name,
+                        transaction=transaction,
+                    )
         # NOTE: open from the start, so its creator can follow it before any runner claims it
         if created and run.runtime == 'runner' and run.origin_channel is not None:
             await self._keep(run.id, run.origin_channel)
@@ -453,6 +459,7 @@ class RunService(RunServiceContract):
         runner: str,
         executors: Sequence[str],
         wait: float,
+        hung_up: Callable[[], Awaitable[bool]] | None = None,
     ) -> ClaimedAttempt | None:
         if (
             runner not in self.config.section(RUNNERS).root
@@ -471,6 +478,8 @@ class RunService(RunServiceContract):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait
         while True:
+            if hung_up is not None and await hung_up():
+                return None
             woken = self.signals.queued.current()
             now = self.clock.now()
             async with self.database.transaction() as transaction:
@@ -489,6 +498,10 @@ class RunService(RunServiceContract):
                     if targets
                     else None
                 )
+                # NOTE: the token has not left this process, so undoing the claim is safe
+                if claimed is not None and hung_up is not None and await hung_up():
+                    await transaction.rollback()
+                    return None
             remaining = deadline - loop.time()
             if claimed is not None:
                 claimed = claimed.model_copy(

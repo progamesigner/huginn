@@ -258,12 +258,18 @@ async def _account(
 
 @router.post('/v1/attempts', status_code=201, response_model=None)
 async def claim(
+    request: Request,
     body: ClaimRequest,
     runner: Runner,
     runs: Runs,
     response: Response,
 ) -> ClaimedAttempt | Response:
-    claimed = await runs.claim(runner, body.executors, body.wait)
+    claimed = await runs.claim(
+        runner,
+        body.executors,
+        body.wait,
+        request.is_disconnected,
+    )
     if claimed is None:
         return Response(status_code=204)
     response.headers['Location'] = f'/v1/attempts/{claimed.attempt.id}'
