@@ -122,6 +122,8 @@ banned-api."__future__".msg = "__future__ has no valid use since Python 3.14 (PE
 [tool.ruff.lint.per-file-ignores]
 # Seeded Unicode property tests must reproduce the same failing input.
 "tests/unit/app/features/conversations/test_delivery.py" = ["S311"]
+# Seeded random rules must reproduce the same failing schedule.
+"tests/unit/app/core/test_recurrence.py" = ["S311"]
 # pytest checks results with bare assert statements and fixtures carry fake credentials
 "tests/**" = ["S101", "S105", "S106"]
 # ty infers a PEP 695 frozen dataclass as invariant; specs need explicit covariance

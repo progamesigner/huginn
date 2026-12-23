@@ -255,12 +255,18 @@ class ScheduleService(ScheduleServiceContract):
             runs = RunRepository(session, self.guid)
             for record, channel, chat in due:
                 due_at = record.next_run_at or now
-                following = next_occurrence(
-                    record.rrule,
-                    record.time_zone,
-                    now,
-                    dtstart=record.dtstart_at,
-                )
+                try:
+                    following = next_occurrence(
+                        record.rrule,
+                        record.time_zone,
+                        now,
+                        dtstart=record.dtstart_at,
+                    )
+                except ValueError as error:
+                    # NOTE: one stored rule that is now refused must not stop the others
+                    following = None
+                    if self.logger is not None:
+                        self.logger.warning('Ending schedule %s: %s', record.id, error)
                 if following is None:
                     record.next_run_at = None
                     record.status = 'completed'

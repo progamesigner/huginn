@@ -1,5 +1,5 @@
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -80,6 +80,57 @@ async def test_one_time_schedule_rejects_past_and_dst_gap(
                 prompt='go',
             ),
         )
+
+
+async def test_a_stored_rule_that_is_now_refused_does_not_stop_the_others() -> None:
+    from uuid import UUID
+
+    from app.contracts.runs import ScheduledTurnContract
+    from app.features.runs.sources.sqlalchemy import TriggerScheduleRecord
+
+    at = datetime(2026, 12, 14, 1, tzinfo=UTC)
+    refused, valid = (
+        TriggerScheduleRecord(
+            id=UUID(int=number),
+            agent='scout',
+            rrule=rrule,
+            time_zone='UTC',
+            dtstart_at=at,
+            next_run_at=at,
+            status='active',
+            executor=None,
+            kind='turn',
+            prompt='remind me',
+            origin_scope=None,
+            run_count=0,
+            max_runs=None,
+        )
+        for number, rrule in enumerate(
+            ('FREQ=DAILY;INTERVAL=-1', 'FREQ=DAILY;BYHOUR=1;BYMINUTE=0'),
+            start=1,
+        )
+    )
+    clock = MagicMock()
+    clock.now.return_value = at
+    runner = MagicMock(spec=ScheduledTurnContract)
+    runner.run = AsyncMock()
+    service = ScheduleService(
+        MagicMock(),
+        MagicMock(),
+        clock,
+        MagicMock(),
+        turns=lambda: runner,
+    )
+    with patch('app.features.runs.schedules.ScheduleRepository') as repository:
+        repository.return_value.due = AsyncMock(
+            return_value=[(refused, 'tg', '42'), (valid, 'tg', '43')],
+        )
+        await service.dispatch()
+        await asyncio.gather(*service._tasks)
+    assert (refused.status, refused.next_run_at) == ('completed', None)
+    assert (valid.status, valid.next_run_at) == ('active', at + timedelta(days=1))
+    assert runner.run.await_count == 2
+    await service.dispose()
 
 
 async def test_one_time_schedule_completes_after_one_dispatch() -> None:

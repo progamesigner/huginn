@@ -1,6 +1,12 @@
-from datetime import UTC, datetime
+import signal
+from collections.abc import Generator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from random import Random
+from zoneinfo import ZoneInfo
 
 import pytest
+from dateutil.rrule import rrulestr
 
 from app.core.recurrence import (
     cron_to_rrule,
@@ -8,6 +14,24 @@ from app.core.recurrence import (
     normalize_rrule,
     resolve_rrule,
 )
+
+_EVERY_MINUTE = 'FREQ=MINUTELY;BYSECOND=0'
+
+
+@contextmanager
+def _within(seconds: float) -> Generator[None]:
+    """Interrupt a search that would otherwise block the test run too."""
+
+    def stop(*_: object) -> None:
+        raise TimeoutError(f'still searching after {seconds}s')
+
+    previous = signal.signal(signal.SIGALRM, stop)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 @pytest.mark.parametrize(
@@ -118,3 +142,104 @@ def test_next_occurrence_skips_dst_repeated_hour() -> None:
         first,
     )
     assert following == datetime(2026, 11, 2, 6, 30, tzinfo=UTC)
+
+
+@pytest.mark.parametrize('interval', ['0', '-1'])
+def test_an_interval_below_one_is_rejected(interval: str) -> None:
+    with pytest.raises(ValueError, match='INTERVAL'):
+        normalize_rrule(f'FREQ=DAILY;INTERVAL={interval}')
+
+
+@pytest.mark.parametrize(
+    'rule',
+    [
+        'FREQ=MINUTELY;BYHOUR=9;BYMONTH=2;BYMONTHDAY=30',
+        'FREQ=MINUTELY;BYSETPOS=2',
+        'FREQ=HOURLY;BYHOUR=25',
+        'FREQ=DAILY;INTERVAL=7;BYDAY=MO',
+        'FREQ=WEEKLY;BYDAY=MO;BYSETPOS=2',
+        'FREQ=MONTHLY;BYDAY=FR;BYSETPOS=6',
+        'FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30',
+    ],
+)
+def test_a_rule_that_never_matches_ends_its_search(rule: str) -> None:
+    tuesday = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
+    with _within(1):
+        assert next_occurrence(rule, 'UTC', tuesday, dtstart=tuesday) is None
+
+
+@pytest.mark.parametrize('limit', ['', ';COUNT=9000000', ';UNTIL=20991231T000000Z'])
+def test_an_old_schedule_is_as_quick_as_a_new_one(limit: str) -> None:
+    after = datetime(2026, 12, 23, 8, 0, 30, tzinfo=UTC)
+    with _within(1):
+        following = next_occurrence(
+            _EVERY_MINUTE + limit,
+            'Asia/Taipei',
+            after,
+            dtstart=after - timedelta(days=3650),
+        )
+    assert following == datetime(2026, 12, 23, 8, 1, tzinfo=UTC)
+
+
+def test_a_count_ends_where_it_did_when_every_occurrence_was_walked() -> None:
+    dtstart = datetime(2026, 12, 1, 10, 3, tzinfo=UTC)
+    rule = 'FREQ=MINUTELY;INTERVAL=7;BYDAY=TU,TH;COUNT=600'
+    last = list(rrulestr(rule, dtstart=dtstart))[-1]
+    before = last - timedelta(minutes=1)
+    assert next_occurrence(rule, 'UTC', before, dtstart=dtstart) == last
+    assert next_occurrence(rule, 'UTC', last, dtstart=dtstart) is None
+
+
+def _random_rule(random: Random) -> str:
+    parts = [
+        f'FREQ={random.choice(["MINUTELY", "HOURLY", "DAILY", "WEEKLY", "MONTHLY"])}',
+        f'INTERVAL={random.choice([1, 1, 2, 3, 5, 11, 45])}',
+    ]
+    for name, low, high in (
+        ('BYSECOND', 0, 59),
+        ('BYMINUTE', 0, 59),
+        ('BYHOUR', 0, 23),
+        ('BYMONTHDAY', 1, 28),
+        ('BYMONTH', 1, 12),
+    ):
+        if random.random() < 0.3:
+            values = random.sample(range(low, high + 1), random.randint(1, 6))
+            parts.append(f'{name}={",".join(map(str, values))}')
+    if random.random() < 0.3:
+        parts.append(f'BYDAY={",".join(random.sample(["MO", "WE", "FR", "SU"], 2))}')
+    if random.random() < 0.2:
+        parts.append(f'BYSETPOS={random.choice([1, -1])}')
+    if random.random() < 0.2:
+        parts.append(f'COUNT={random.randint(1, 3000)}')
+    return ';'.join(parts)
+
+
+def test_random_rules_match_a_walk_from_their_start() -> None:
+    random = Random(20261223)
+    compared = 0
+    while compared < 300:
+        rule = _random_rule(random)
+        zone = random.choice(['UTC', 'Asia/Taipei', 'America/New_York'])
+        dtstart = datetime(2026, 9, 1, tzinfo=UTC) + timedelta(
+            minutes=random.randrange(60 * 24 * 60),
+        )
+        after = dtstart + timedelta(seconds=random.randrange(60 * 24 * 3600))
+        try:
+            with _within(0.5):
+                expected = next(
+                    (
+                        found.astimezone(UTC)
+                        for found in rrulestr(
+                            normalize_rrule(rule),
+                            dtstart=dtstart.astimezone(ZoneInfo(zone)),
+                        )
+                        if found > after.astimezone(ZoneInfo(zone))
+                        and found.astimezone(UTC) > after
+                    ),
+                    None,
+                )
+        except TimeoutError, ValueError:
+            continue
+        found = next_occurrence(rule, zone, after, dtstart=dtstart)
+        assert found == expected, (rule, zone, dtstart, after)
+        compared += 1
