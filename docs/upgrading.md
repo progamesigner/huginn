@@ -17,6 +17,8 @@ Change the image and the configuration together: v0.15 refuses the new settings.
 - Raise `assets.max_files` if a library has more than 64 files of one kind. Further files are skipped and logged.
 - Expect existing schedules to follow the person who created them. A schedule now uses the library linked to that person's account when it runs, not the one linked when it was made. If the account can't be read, it doesn't run.
 
+A runner can now report `session_lost`. This needs a Skirnir release newer than v0.1.3; older ones work as before.
+
 ### Upgrade steps
 
 1. Choose a moment when no chat turn is running, then stop every Huginn process. A turn that v0.15.0 is still working on is lost without a notice.

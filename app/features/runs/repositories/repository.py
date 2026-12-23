@@ -1019,6 +1019,7 @@ class RunRepository:
         output: JsonValue = None,
         error: str | None = None,
         retry_after: timedelta | None = None,
+        lost: Literal['untouched', 'begun'] | None = None,
     ) -> tuple[Outcome, Run | None, Run | None] | None:
         """The outcome, the run if this report ended it, and the run if it changed."""
         parent = (
@@ -1086,6 +1087,7 @@ class RunRepository:
                 status = 'failed'
                 error = _NO_SESSION
                 retry_after = None
+        restarts = lost is not None and await self._restarts(record, attempt, lost)
         attempt.status = status
         attempt.error = error
         attempt.finished_at = now
@@ -1103,6 +1105,14 @@ class RunRepository:
             record.output = output
             record.error = None
             record.finished_at = now
+        elif restarts:
+            # NOTE: without stored sessions the next attempt cannot lose one, so this ends
+            record.resumes = False
+            record.max_attempts += 1
+            _requeue(record, now, await self._executor_count(record.id))
+            record.error = error
+            ended = False
+            await self.wake('queued')
         elif retry_after is not None and record.attempt_count < record.max_attempts:
             _requeue(record, now + retry_after, await self._executor_count(record.id))
             record.error = error
@@ -1176,6 +1186,30 @@ class RunRepository:
         outcome = Outcome(attempt=status, run=cast(RunStatus, record.status))
         run = await self._hydrate_one(record)
         return outcome, run if ended else None, run
+
+    async def _restarts(
+        self,
+        run: AgentRunRecord,
+        attempt: AgentRunAttemptRecord,
+        lost: Literal['untouched', 'begun'],
+    ) -> bool:
+        """Forget the session the attempt lost; whether the run can start over without it."""
+        session = run.payload.get('session') if isinstance(run.payload, dict) else None
+        if run.conversation_id is None or not isinstance(session, str):
+            return False
+        await EventSessionRepository(self.session, self.guid).forget(
+            run.conversation_id,
+            run.agent,
+            attempt.executor,
+            session,
+        )
+        if lost == 'begun' or not run.resumes:
+            return False
+        steered = exists().where(
+            AgentRunSteerRecord.agent_run_id == run.id,
+            AgentRunSteerRecord.consumed_at >= attempt.started_at,
+        )
+        return not await self.session.scalar(select(steered))
 
     async def _input(
         self,

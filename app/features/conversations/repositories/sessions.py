@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -83,5 +83,22 @@ class EventSessionRepository:
                 set_={'external_session_id': external, 'through_seq': through_seq},
                 where=(EventSessionRecord.through_seq.is_(None))
                 | (EventSessionRecord.through_seq <= through_seq),
+            ),
+        )
+
+    async def forget(
+        self,
+        conversation: UUID,
+        agent: str,
+        executor: str,
+        external: str,
+    ) -> None:
+        """Drop the stored session, unless another one has taken its place."""
+        await self.session.execute(
+            delete(EventSessionRecord).where(
+                EventSessionRecord.conversation_id == conversation,
+                EventSessionRecord.agent == agent,
+                EventSessionRecord.executor == executor,
+                EventSessionRecord.external_session_id == external,
             ),
         )

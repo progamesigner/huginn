@@ -10,7 +10,7 @@ Messages, service pushes, cards, answers, steers, run results and system notices
 
 The model's history is rendered from these events with UTC timestamps and authors. The current input also carries the current UTC time, the user's local time and weekday, and elapsed time since the previous event. Service and webhook text is marked as external content. System notices use stable English code/parameter text in model history. Stored tool-call and tool-result events are excluded from replay. Compaction runs before a model call when needed and records the sequence range covered by its summary.
 
-Runner sessions track the last input sequence consumed by each agent and executor. A resumed session catches up on later events without replaying its own recorded output. Only successful reports replace the saved session. Failed or cancelled runs keep the last successful session and catch up from there on the next turn.
+Runner sessions track the last input sequence consumed by each agent and executor. A resumed session catches up on later events without replaying its own recorded output. Only successful reports replace the saved session. Failed or cancelled runs keep the last successful session and catch up from there on the next turn. When a runner reports that it no longer has the session, Huginn forgets it and starts over from the full history; see [What a runner does](runs.md#what-a-runner-does).
 
 ## What delivery promises
 

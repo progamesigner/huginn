@@ -113,7 +113,7 @@ pytestmark = pytest.mark.integration
 
 _RUNNER = {'Authorization': 'Bearer runner-key'}
 # NOTE: each test claims for its own executor, so runs other tests leave behind never match
-_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(66))
+_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(74))
 _MCP = {'accept': 'application/json, text/event-stream'}
 _WEB = {'Authorization': 'Bearer web-key'}
 _OPS = {'Authorization': 'Bearer ops-key'}

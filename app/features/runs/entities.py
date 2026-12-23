@@ -49,8 +49,8 @@ type RunRuntime = Literal['api', 'runner']
 # NOTE: shared runs of one conversation reuse its workspace; isolated runs get their own
 type SessionMode = Literal['shared', 'isolated']
 
-# NOTE: a failure that rests its executor; other failures say nothing about the account
-type FailureReason = Literal['rate_limited']
+# NOTE: rate_limited rests the executor, session_lost drops a stored session; others do neither
+type FailureReason = Literal['rate_limited', 'session_lost']
 
 # NOTE: what the origin chat hears when a run ends; success is quiet unless asked
 type RunNotify = Literal['none', 'failure', 'finish']

@@ -774,6 +774,11 @@ class RunService(RunServiceContract):
                 error,
                 scope,
             )
+        lost = None
+        if status == 'failed' and reason == 'session_lost':
+            # NOTE: work that had begun could happen twice, so only an untouched attempt repeats
+            lost = 'begun' if await self.sequence.last(attempt) else 'untouched'
+            retry_after = None
         async with self.database.transaction() as transaction:
             reported = await RunRepository(
                 transaction,
@@ -787,6 +792,7 @@ class RunService(RunServiceContract):
                 output=output,
                 error=error,
                 retry_after=retry_after,
+                lost=lost,
             )
             if reported is not None and reported[2] is not None:
                 await self._queue_controls(transaction, reported[2])

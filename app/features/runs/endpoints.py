@@ -108,7 +108,7 @@ class ResultRequest(_Body):
     error: Annotated[str | None, Field(max_length=4000)] = None
     # NOTE: a failure that may pass, such as a spent quota; omitted means final
     retry_after: Annotated[int | None, Field(ge=0, le=7 * 86400)] = None
-    # NOTE: rate_limited rests the executor for retry_after, so other runs skip it too
+    # NOTE: rate_limited rests the executor; session_lost starts over from the full history
     reason: Annotated[FailureReason | None, Field()] = None
     scope: Annotated[Literal['executor', 'model'], Field()] = 'executor'
 
