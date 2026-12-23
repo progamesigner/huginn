@@ -823,6 +823,18 @@ async def test_a_personal_command_resolves_the_sender_once() -> None:
     ]
 
 
+async def test_a_press_does_not_claim_the_message_of_its_card() -> None:
+    turns = FakeTurns()
+    processor = make_processor(turns, FakeIdentities(), FakeGateway())
+    pressed = inbound(1).model_copy(update={'callback_query_id': 'q1'})
+
+    await processor.process(channel(), (pressed,))
+    await processor.process(channel(), (inbound(2),))
+
+    [press], [typed] = (request.prompts for request in turns.requests)
+    assert (press.message_id, typed.message_id) == (None, '2')
+
+
 async def test_reply_starts_before_attachment_ingest() -> None:
     gateway = FakeGateway()
     processor = make_processor(FakeTurns(), FakeIdentities(), gateway)

@@ -610,7 +610,10 @@ class TelegramTurnProcessor:
             prompts.append(
                 _prompt(body, attachments, actors[key]).model_copy(
                     update={
-                        'message_id': message.id,
+                        # NOTE: a press names the card's message, which Huginn sent
+                        'message_id': None
+                        if message.callback_query_id is not None
+                        else message.id,
                         'language_code': message.language_code,
                         'interaction_id': answer_id,
                         'reply_to': message.reply_to,
