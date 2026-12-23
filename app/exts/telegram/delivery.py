@@ -132,6 +132,14 @@ def plan_text(
     return tuple(plans)
 
 
+def _description(error: httpx2.HTTPStatusError) -> str:
+    try:
+        body = error.response.json()
+    except ValueError:
+        return ''
+    return str(body.get('description', '')).lower() if isinstance(body, dict) else ''
+
+
 def upload_fits(kind: ArtifactKind, mime: str, size: int) -> bool:
     return size <= upload_limit(select_upload(kind, mime))
 
@@ -195,6 +203,13 @@ class TelegramDeliveryTransport:
                     request_timeout_s=request_timeout_s,
                 )
             except httpx2.HTTPStatusError as error:
+                # NOTE: the topic is gone; the main chat must not get its messages instead
+                if (
+                    error.response.status_code == 400
+                    and 'message_thread_id' in payload
+                    and 'message thread not found' in _description(error)
+                ):
+                    raise MessageNotSentError('ThreadNotFound') from error
                 if (
                     operation not in ('message', 'edit')
                     or not payload.get('entities')
@@ -213,12 +228,7 @@ class TelegramDeliveryTransport:
                 operation in ('edit', 'actions', 'delete')
                 and error.response.status_code == 400
             ):
-                try:
-                    description = str(
-                        error.response.json().get('description', ''),
-                    ).lower()
-                except ValueError:
-                    description = ''
+                description = _description(error)
                 if 'not modified' in description or (
                     operation == 'delete' and 'not found' in description
                 ):
@@ -240,5 +250,13 @@ class TelegramDeliveryTransport:
         raise MessageDeliveryUncertainError('TelegramReceiptInvalid')
 
 
-async def send_typing(client: TelegramClient, chat: str) -> None:
-    await client.send_chat_action(chat, TYPING.action)
+async def send_typing(
+    client: TelegramClient,
+    chat: str,
+    thread_key: str = '',
+) -> None:
+    await client.send_chat_action(
+        chat,
+        TYPING.action,
+        int(thread_key) if thread_key else None,
+    )

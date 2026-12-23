@@ -48,6 +48,7 @@ class InteractionServiceContract(ABC):
         delivery: MessageOptions | None = None,
         acceptance: Callable[[AsyncSession], Awaitable[Interaction | None]]
         | None = None,
+        thread_key: str = '',
     ) -> tuple[Interaction, bool]: ...
 
     @abstractmethod
@@ -90,7 +91,12 @@ class InteractionServiceContract(ABC):
     async def by_anchor(self, anchor: UUID) -> Interaction: ...
 
     @abstractmethod
-    async def pending(self, channel: str, chat: str) -> tuple[Interaction, ...]: ...
+    async def pending(
+        self,
+        channel: str,
+        chat: str,
+        thread_key: str = '',
+    ) -> tuple[Interaction, ...]: ...
 
     @abstractmethod
     async def resolve(
@@ -132,6 +138,7 @@ class InteractionServiceContract(ABC):
         text: str,
         reply_to: str | None,
         selection: SelectionPolicy | None,
+        thread_key: str = '',
     ) -> Interaction | None: ...
 
     @abstractmethod
@@ -145,7 +152,7 @@ class InteractionServiceContract(ABC):
     async def cancel_one(self, identifier: UUID) -> None: ...
 
     @abstractmethod
-    async def cancel(self, channel: str, chat: str) -> None: ...
+    async def cancel(self, channel: str, chat: str, thread_key: str = '') -> None: ...
 
     @abstractmethod
     async def retries(self, interaction: UUID) -> bool:

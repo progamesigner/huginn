@@ -415,3 +415,60 @@ def test_interaction_press_is_parsed_without_treating_it_as_legacy_text() -> Non
     assert message.interaction_id == identifier
     assert message.interaction_choice_index == 2
     assert message.command is None
+
+
+_PRIVATE = {'id': 123, 'type': 'private'}
+_FORUM = {'id': -100123, 'type': 'supergroup', 'is_forum': True}
+
+
+@pytest.mark.parametrize(
+    ('place', 'thread_key'),
+    [
+        ({}, ''),
+        ({'message_thread_id': 9, 'is_topic_message': True}, '9'),
+        ({'chat': _FORUM, 'message_thread_id': 9, 'is_topic_message': True}, '9'),
+        # NOTE: Telegram also numbers a chain of replies, and refuses sends to it
+        ({'message_thread_id': 9}, ''),
+        ({'chat': _FORUM, 'message_thread_id': 9}, ''),
+        ({'message_thread_id': 0, 'is_topic_message': True}, ''),
+    ],
+)
+def test_a_message_carries_the_topic_it_was_written_in(
+    place: dict[str, object],
+    thread_key: str,
+) -> None:
+    message = _inbound('support', body(text='hi', **place), logger=make_logger())
+
+    assert message is not None
+    assert message.thread_key == thread_key
+    assert ('thread_key' in message.model_dump()) is bool(thread_key)
+
+
+def test_a_press_carries_the_topic_of_its_card() -> None:
+    update = json.loads(press('approve'))
+    update['callback_query']['message'] |= {
+        'chat': _PRIVATE,
+        'message_thread_id': 9,
+        'is_topic_message': True,
+    }
+    message = _inbound('support', json.dumps(update).encode(), logger=make_logger())
+
+    assert message is not None
+    assert message.thread_key == '9'
+
+
+@pytest.mark.parametrize(
+    'event',
+    [
+        {'forum_topic_created': {'name': 'Trips', 'icon_color': 7322096}},
+        {'forum_topic_edited': {'name': 'Travel'}},
+        {'forum_topic_closed': {}},
+        {'forum_topic_reopened': {}},
+        {'general_forum_topic_hidden': {}},
+        {'general_forum_topic_unhidden': {}},
+    ],
+)
+def test_managing_a_topic_starts_no_turn(event: dict[str, object]) -> None:
+    update = body(message_thread_id=9, is_topic_message=True, **event)
+
+    assert _inbound('support', update, logger=make_logger()) is None

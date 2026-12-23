@@ -55,6 +55,8 @@ class People(ApprovalServiceContract):
         channel: str,
         chat: str,
         spec: ActionProposal,
+        *,
+        thread_key: str = '',
     ) -> tuple[object, bool]:
         self.cards.append(spec)
         return object(), True

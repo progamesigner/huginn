@@ -124,6 +124,7 @@ class ScheduledTurnRunner(ScheduledTurnContract):
         if turns is None:
             return False
         reply = _ScheduleReply()
+        thread_key = origin.thread_key if origin is not None else ''
         exclusive = tuple[tuple[str, str], ...]()
         if origin is not None:
             origin, exclusive = await IdentityResolutionServiceContract.reload(
@@ -141,6 +142,7 @@ class ScheduledTurnRunner(ScheduledTurnContract):
             else None,
             channel=channel,
             chat=chat,
+            thread_key=thread_key,
             policy=RoutingPolicy(agent=agent),
             denied_tools=frozenset(origin.denied_tools if origin is not None else ()),
             participants=origin.participants if origin is not None else (),
@@ -187,6 +189,7 @@ class ScheduledTurnRunner(ScheduledTurnContract):
                             chat,
                             answer,
                             MessageOptions(urgency='normal'),
+                            thread_key=thread_key,
                         )
                         if sent is not None and sent.external_id:
                             await reply.sent(sent.external_id)
@@ -201,11 +204,11 @@ class ScheduledTurnRunner(ScheduledTurnContract):
         try:
             exclusive = self.exclusive()
             if exclusive is not None and exclusive.accepts(channel):
-                await exclusive.run(channel, chat, work)
+                await exclusive.run(channel, chat, work, thread_key=thread_key)
             elif (redis := self.redis()) is not None and self.logger is not None:
                 lock = RedisLock(
                     redis,
-                    conversation_lock_key(channel, chat),
+                    conversation_lock_key(channel, chat, thread_key),
                     ttl=_LOCK_TTL,
                     logger=self.logger,
                 )

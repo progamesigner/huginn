@@ -19,8 +19,10 @@ def conversation_channel(client: ApiClient) -> str:
     return f'{user_channel_prefix(client.key)}{digest}'
 
 
-def conversation_lock_key(channel: str, chat: str) -> str:
-    return f'huginn:conv:{channel}:{chat}:lock'
+def conversation_lock_key(channel: str, chat: str, thread_key: str = '') -> str:
+    # NOTE: a chat without topics keeps the key older versions lock during a rolling update
+    thread = f':t:{thread_key}' if thread_key else ''
+    return f'huginn:conv:{channel}:{chat}{thread}:lock'
 
 
 class ReplyDelivery:

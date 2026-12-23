@@ -30,6 +30,7 @@ from app.core.config.registry import HuginnConfig, SectionRegistry
 from app.features.channels.telegram.inbox import TelegramInbox
 from app.features.channels.telegram.recovery import TelegramRecovery
 from app.features.interactions.contracts import InteractionServiceContract
+from app.features.runs.contracts import ScheduleServiceContract
 from app.features.runs.sources.sqlalchemy import AgentRunRecord
 from bin.server import build
 from lib.concurrency import TaskSupervisor, TaskSupervisorContract
@@ -172,6 +173,9 @@ class Bot:
     name: str = field(default_factory=lambda: f'crash{uuid4().hex[:10]}')
     chat: int = field(default_factory=lambda: uuid4().int % 10**9)
     sent: list[tuple[str, str | None]] = field(default_factory=list)
+    # NOTE: the topic each message of `sent` went to, and the topics someone deleted
+    places: list[int | None] = field(default_factory=list)
+    gone: set[int] = field(default_factory=set)
     told: asyncio.Condition = field(default_factory=asyncio.Condition)
     buttons: dict[int, str] = field(default_factory=dict)
     hints: list[str] = field(default_factory=list)
@@ -197,9 +201,14 @@ class Bot:
         async with self.told:
             quoted = body.get('reply_parameters', {}).get('message_id')
             self.sent.append((body['text'], None if quoted is None else str(quoted)))
+            self.places.append(topic := body.get('message_thread_id'))
             for row in body.get('reply_markup', {}).get('inline_keyboard', [])[:1]:
                 self.buttons[9000 + len(self.sent)] = row[0]['callback_data']
             self.told.notify_all()
+        if topic in self.gone:
+            error = 'Bad Request: message thread not found'
+            refused = {'ok': False, 'error_code': 400, 'description': error}
+            return httpx2.Response(400, json=refused)
         result = {
             'message_id': 9000 + len(self.sent),
             'date': 1_721_600_000,
@@ -259,6 +268,7 @@ class Bot:
                         supervisor,
                         application.resolve(TelegramRecovery),
                         application.resolve(InteractionServiceContract),
+                        application.resolve(ScheduleServiceContract),
                     )
                 finally:
                     life.over.set()
@@ -278,17 +288,27 @@ class Process:
     supervisor: TaskSupervisor
     recovery: TelegramRecovery
     interactions: InteractionServiceContract
+    schedules: ScheduleServiceContract
 
     async def receive(
         self,
         number: int,
         text: str,
         reply_to: int | None = None,
+        topic: int | None = None,
     ) -> None:
         quoted = {'reply_to_message': self.said(reply_to)} if reply_to else {}
         person = {'id': 42, 'is_bot': False, 'first_name': 'Han'}
-        message = {**self.said(number, text), 'from': person, **quoted}
+        place = {'message_thread_id': topic, 'is_topic_message': True} if topic else {}
+        message = {**self.said(number, text), 'from': person, **quoted, **place}
         await self.update(number, message=message)
+
+    async def command(self, number: int, text: str, topic: int | None = None) -> None:
+        place = {'message_thread_id': topic, 'is_topic_message': True} if topic else {}
+        entity = {'type': 'bot_command', 'offset': 0, 'length': len(text)}
+        person = {'id': 42, 'is_bot': False, 'first_name': 'Han'}
+        message = {**self.said(number, text), 'from': person, 'entities': [entity]}
+        await self.update(number, message={**message, **place})
 
     async def press(self, number: int, card: int) -> None:
         query = {
@@ -326,9 +346,9 @@ class Process:
     async def lapse(self) -> None:
         redis = RedisManager({None: self.bot.redis_url})
         async with redis.connect() as client:
-            await client.delete(
-                conversation_lock_key(self.bot.name, str(self.bot.chat)),
-            )
+            held = conversation_lock_key(self.bot.name, str(self.bot.chat))
+            topics = held.replace(':lock', ':t:*:lock')
+            await client.delete(held, *[key async for key in client.scan_iter(topics)])
         await redis.dispose()
 
     async def settled(self) -> bool:

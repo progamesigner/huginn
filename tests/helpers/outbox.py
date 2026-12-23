@@ -88,7 +88,7 @@ def memory_outbox(http: MockHTTP, bot: str = 'bot-token') -> MagicMock:
         )
         return uuid4()
 
-    async def typing(channel: str, chat: str) -> None:
+    async def typing(channel: str, chat: str, thread_key: str = '') -> None:
         await send_typing(client, chat)
 
     service.publish = AsyncMock(side_effect=publish)

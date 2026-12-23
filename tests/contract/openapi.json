@@ -2777,6 +2777,11 @@
             ],
             "title": "Run Id"
           },
+          "thread_key": {
+            "default": "",
+            "title": "Thread Key",
+            "type": "string"
+          },
           "trigger_schedule_id": {
             "anyOf": [
               {

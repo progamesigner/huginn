@@ -48,7 +48,7 @@ class TelegramRecovery:
         self.local = local
         self.runs = runs
         self.interactions = interactions
-        self.chats = set[tuple[str, str]]()
+        self.chats = set[tuple[str, str, str]]()
         self.seen = set[tuple[str, str]]()
         self.task = None
 
@@ -76,27 +76,40 @@ class TelegramRecovery:
             await asyncio.sleep(SWEEP)
 
     async def recover(self) -> None:
-        left = dict[tuple[str, str], set[str]]()
+        left = dict[tuple[str, str, str], set[str]]()
         before, self.seen = self.seen, set()
         for message in await self.actor().inbox.unfinished():
             self.seen.add((message.channel, message.event))
             # NOTE: one seen for the first time may still be on its way to its chat's lock
             if (message.channel, message.event) in before:
-                left.setdefault((message.channel, message.chat), set()).add(
-                    message.event,
-                )
+                left.setdefault(
+                    (message.channel, message.chat, message.thread_key),
+                    set(),
+                ).add(message.event)
         for chat, events in left.items():
             if chat not in self.chats:
                 self.chats.add(chat)
                 self.supervisor.spawn(self._take_up(*chat, frozenset(events)))
 
-    async def _take_up(self, channel: str, chat: str, events: frozenset[str]) -> None:
+    async def _take_up(
+        self,
+        channel: str,
+        chat: str,
+        thread_key: str,
+        events: frozenset[str],
+    ) -> None:
         try:
-            await self.actor().take_up(channel, chat, events, self._interrupted)
+            await self.actor().take_up(
+                channel,
+                chat,
+                events,
+                self._interrupted,
+                thread_key=thread_key,
+            )
         except Exception:
             self.logger.exception('Could not take up the messages of %s', channel)
         finally:
-            self.chats.discard((channel, chat))
+            self.chats.discard((channel, chat, thread_key))
 
     async def _interrupted(self, message: InboundMessage) -> None:
         """Ask for the message again, unless its answer is already on its way."""

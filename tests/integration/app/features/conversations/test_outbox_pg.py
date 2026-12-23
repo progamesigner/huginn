@@ -1143,3 +1143,48 @@ async def test_only_system_replies_quote_the_message_they_answer(
         'message_id': '9',
         'allow_sending_without_reply': True,
     }
+
+
+async def test_only_new_messages_name_the_topic_they_go_to(
+    session: AsyncSession,
+) -> None:
+    chat, repository = await _chat(session), outbox(session)
+    topic = await _events(session).open_conversation(chat, '9')
+    said, changed, file, foreign = [
+        (await _events(session).append(place.id, [draft]))[0]
+        for place, draft in (
+            (topic, EventDraft(author='agent', agent='helper')),
+            (topic, EventDraft(author='system')),
+            (topic, EventDraft(author='system')),
+            (
+                await _events(session).open_conversation(chat, 'plants'),
+                EventDraft(author='system'),
+            ),
+        )
+    ]
+
+    async def payload(event: Event, plan: DeliveryPlan) -> dict[str, JsonValue]:
+        rows = await repository.for_event(event.id) or await repository.enqueue(
+            event.id,
+            (plan,),
+        )
+        return await repository.prepare(rows[0])
+
+    text = DeliveryPlan(operation='message', payload={'text': 'hi'})
+    assert (await payload(said, text))['message_thread_id'] == 9
+    upload = DeliveryPlan(operation='artifact', payload={'name': 'a.pdf', 'size': 1})
+    assert (await payload(file, upload))['message_thread_id'] == 9
+    await session.execute(
+        update(EventMessageRecord)
+        .where(EventMessageRecord.event_id == said.id)
+        .values(status='sent', external_message_id='5'),
+    )
+    edit = DeliveryPlan(
+        operation='edit',
+        target_part=0,
+        payload={'text': 'hello', '_target_event': str(said.id)},
+    )
+    assert 'message_thread_id' not in await payload(changed, edit)
+    # NOTE: an HTTP client may name a topic Telegram cannot have
+    with pytest.raises(DeliveryError, match='ThreadInvalid'):
+        await payload(foreign, text)

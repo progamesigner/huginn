@@ -201,3 +201,52 @@ async def test_a_stalled_connect_times_out_before_the_delivery_deadline(
     timeout = route.calls.last.request.extensions['timeout']
     assert timeout['connect'] == 10
     assert timeout['read'] == 90
+
+
+@pytest.mark.parametrize(
+    ('operation', 'method'),
+    [('message', 'sendMessage'), ('artifact', 'sendDocument')],
+)
+async def test_a_missing_topic_is_final_and_never_falls_back_to_the_chat(
+    http: MockHTTP,
+    operation: str,
+    method: str,
+) -> None:
+    from uuid import uuid4
+
+    from app.contracts.channels import MessageNotSentError, ReplyArtifact
+
+    route = http.post(f'{_BASE_URL}/{method}').mock(
+        return_value=httpx2.Response(
+            400,
+            json={
+                'ok': False,
+                'error_code': 400,
+                'description': 'Bad Request: message thread not found',
+            },
+        ),
+    )
+    entities = list[JsonValue]([{'type': 'bold', 'offset': 0, 'length': 2}])
+    text = dict[str, JsonValue]({'text': 'hi', 'entities': entities})
+    with pytest.raises(MessageNotSentError, match='ThreadNotFound'):
+        await TelegramDeliveryTransport(make_client(http)).send(
+            operation,
+            {
+                'chat_id': '42',
+                'message_thread_id': 9,
+                **(text if operation == 'message' else {}),
+            },
+            artifact=ReplyArtifact(
+                blob=str(uuid4()),
+                kind='document',
+                mime='text/plain',
+                size=4,
+                data=b'data',
+                name='file',
+            )
+            if operation == 'artifact'
+            else None,
+            request_timeout_s=5,
+        )
+    assert route.call_count == 1
+    assert b'message_thread_id' in route.calls.last.request.content

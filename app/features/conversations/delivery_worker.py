@@ -137,8 +137,8 @@ class DeliveryWorker:
                 failure = DeliveryError('TelegramReceiptInvalid', ambiguous=True)
             except MessageNotSentError as error:
                 failure = DeliveryError(
-                    'ArtifactTooLarge'
-                    if str(error) == 'ArtifactTooLarge'
+                    str(error)
+                    if str(error) in ('ArtifactTooLarge', 'ThreadNotFound')
                     else type(error).__name__,
                 )
             except (

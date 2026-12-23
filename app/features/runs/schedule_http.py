@@ -372,8 +372,10 @@ class ScheduleHTTP:
                 else RunOrigin.model_validate(row.origin_scope, strict=False)
             )
             if previous is not None:
+                moved = (target.channel, target.chat) != (chat.channel, chat.chat_id)
                 origin = origin.model_copy(
                     update={
+                        'thread_key': '' if moved else previous.thread_key,
                         'denied_tools': tuple(
                             sorted({*previous.denied_tools, *origin.denied_tools}),
                         ),

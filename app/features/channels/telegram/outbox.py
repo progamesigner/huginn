@@ -274,7 +274,7 @@ class TelegramOutbox:
             5,
         )
 
-    async def typing(self, channel: str, chat: str) -> None:
+    async def typing(self, channel: str, chat: str, thread_key: str = '') -> None:
         config = self.config().section(CHANNELS).root.get(channel)
         if isinstance(config, TelegramChannelConfig):
-            await self.transport.typing(config.token, chat)
+            await self.transport.typing(config.token, chat, thread_key)

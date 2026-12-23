@@ -354,3 +354,13 @@ async def test_personal_menu_scope_and_language_payload(http: MockHTTP) -> None:
         'scope': scope,
         'language_code': 'zh',
     }
+
+
+async def test_send_chat_action_names_the_topic(http: MockHTTP) -> None:
+    route = http.post(f'{_BASE_URL}/sendChatAction').mock(
+        return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
+    )
+
+    await make_client(http).send_chat_action('123', 'typing', 9)
+
+    assert json.loads(route.calls.last.request.content)['message_thread_id'] == 9

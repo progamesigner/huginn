@@ -11,6 +11,7 @@ class CallbackSpec(AppValue):
     agent: Annotated[str, Field()]
     channel: Annotated[str, Field()]
     chat: Annotated[str, Field()]
+    thread_key: Annotated[str, Field()] = ''
     account: Annotated[UUID | None, Field()] = None
     note: Annotated[str | None, Field()] = None
     max_uses: Annotated[int, Field(ge=1)] = 1

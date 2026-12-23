@@ -77,7 +77,11 @@ class CommandHandlers:
         return Notice(code='command.nothing_running')
 
     async def compact(self, command: InboundCommand, message: InboundMessage) -> Notice:
-        folded = await self.conversations().compact(message.channel, message.chat)
+        folded = await self.conversations().compact(
+            message.channel,
+            message.chat,
+            message.thread_key,
+        )
         return Notice(code='command.compacted' if folded else 'command.nothing_to_fold')
 
     async def help(
@@ -119,8 +123,16 @@ class CommandHandlers:
 
     async def new(self, command: InboundCommand, message: InboundMessage) -> Notice:
         if (interactions := self.interactions()) is not None:
-            await interactions.cancel(message.channel, message.chat)
-        reset = await self.conversations().reset(message.channel, message.chat)
+            await interactions.cancel(
+                message.channel,
+                message.chat,
+                message.thread_key,
+            )
+        reset = await self.conversations().reset(
+            message.channel,
+            message.chat,
+            message.thread_key,
+        )
         return Notice(code='command.fresh' if reset else 'command.nothing_held')
 
     async def register(

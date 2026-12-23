@@ -8,7 +8,7 @@ Apply the database migrations before starting the service. Huginn stores schedul
 
 A schedule runs in one of two ways:
 
-- Without an `executor` it runs a native agent turn in Huginn (which follows the agent's `use` chain) and delivers the reply to the original conversation. Like any turn, it holds the chat until it answers, and a scheduled turn the chat stops posts nothing. Schedule long work with an `executor`, so the chat stays free while it runs.
+- Without an `executor` it runs a native agent turn in Huginn (which follows the agent's `use` chain) and delivers the reply to the original conversation. Like any turn, it holds the chat, or its topic, until it answers, and a scheduled turn the chat stops posts nothing. Schedule long work with an `executor`, so the chat stays free while it runs.
 - With an allowed `executor` (and `kind`) it queues a runner run carrying the originating `origin_scope`, so the run inherits the agent's scoped MCP tools and memory. See [Runs and runners](runs.md).
 
 A schedule uses the library that is linked to its creator when it runs, not the one that was linked when it was made. If the creator's account cannot be read, that turn does not run. [Configuration documents](assets.md#configuration-documents) has the details.
@@ -17,7 +17,7 @@ A schedule uses the library that is linked to its creator when it runs, not the 
 
 Add a tool with `kind: schedules` and add its name to the agent's tools (see `huginn.example.yaml`). Set `executors: []` for native schedules only. Omit the allowlist to also permit any configured runner, or list specific runner executors. In Telegram, for example, ask “Run my morning briefing every weekday at 08:00 Asia/Taipei.” The agent uses `0 8 * * 1-5` and the IANA timezone `Asia/Taipei`.
 
-The tool can create, list, replace or delete schedules in the current conversation. Updates take the full definition and recompute `next_run`. Deletion stops future runs.
+The tool can create, list, replace or delete the schedules of the current chat. A schedule made in a [Telegram topic](telegram.md#topics) wakes in that topic, also after `/new`, and an update from another topic doesn't move it. Updates take the full definition and recompute `next_run`. Deletion stops future runs.
 
 ### Schedules over HTTP
 
@@ -30,7 +30,7 @@ HTTP clients with run permission can also manage schedules:
 | `PATCH /v1/schedules/{id}` | Updates supplied fields and returns 200. |
 | `DELETE /v1/schedules/{id}` | Deletes an accessible schedule and returns 204. |
 
-Creation takes `target: {channel, chat}` (optional for a bound key), `agent`, `prompt`, and exactly one of `at`, `rrule`, or `cron`. An `rrule` whose `INTERVAL` is below 1, or that never comes due, is rejected. `timezone` defaults to `UTC`; `at` must include an offset and is rounded down to a UTC minute. Optional fields are `executor`, `kind`, `timeout_s`, and `max_attempts`. Omit `executor` for a native turn. An omitted `kind` defaults to `prompt` for a runner and `turn` for a native schedule. The key must allow the agent and any requested executor. HTTP targets use `channel: "http"` and remain isolated by key and asserted user; configured external targets share schedules by target and agent.
+Creation takes `target: {channel, chat}` (optional for a bound key), `agent`, `prompt`, and exactly one of `at`, `rrule`, or `cron`. An `rrule` whose `INTERVAL` is below 1, or that never comes due, is rejected. `timezone` defaults to `UTC`; `at` must include an offset and is rounded down to a UTC minute. Optional fields are `executor`, `kind`, `timeout_s`, and `max_attempts`. Omit `executor` for a native turn. An omitted `kind` defaults to `prompt` for a runner and `turn` for a native schedule. The key must allow the agent and any requested executor. HTTP targets use `channel: "http"` and remain isolated by key and asserted user; configured external targets share schedules by target and agent. A schedule made over HTTP wakes in the chat's default conversation, and one made in a topic stays there when it is patched, unless the patch moves it to another chat.
 
 PATCH accepts a nonempty subset of those fields. Empty patches are rejected, and only `executor` accepts null, to select native execution. A partial change preserves the schedule's timing, status and run count. Changing a completed schedule's recurrence reactivates it and resets its count.
 
@@ -63,7 +63,7 @@ Generic triggers (`kind: generic`, with a `token`) accept `POST /v1/triggers/{na
 
 ## Callback URLs
 
-An agent can also hand out its own one-off callback URL. Give it a tool with `kind: create_callback`. The agent picks a note, how long the URL lasts and how many calls it accepts, up to the tool's `max_ttl_s` (default 7 days) and `max_uses` (default 10). Each `POST /v1/callbacks/{token}` brings its body and the note back to the chat that asked, as a new turn for the same agent. That turn answers for the person whose turn handed out the URL, with that person's memory and bindings. Set `base_url` to the address callers use to reach Huginn; without it the agent gets only the path. The trigger worker also starts when any tool has this kind.
+An agent can also hand out its own one-off callback URL. Give it a tool with `kind: create_callback`. The agent picks a note, how long the URL lasts and how many calls it accepts, up to the tool's `max_ttl_s` (default 7 days) and `max_uses` (default 10). Each `POST /v1/callbacks/{token}` brings its body and the note back to the chat and topic that asked, as a new turn for the same agent. That turn answers for the person whose turn handed out the URL, with that person's memory and bindings. Set `base_url` to the address callers use to reach Huginn; without it the agent gets only the path. The trigger worker also starts when any tool has this kind.
 
 ```yaml
 tools:

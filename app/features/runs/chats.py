@@ -16,7 +16,14 @@ class ChatRuns(RunControlContract):
         self.service = service
 
     @override
-    async def cancel(self, channel: str, chat: str, run: UUID | None = None) -> int:
+    async def cancel(
+        self,
+        channel: str,
+        chat: str,
+        run: UUID | None = None,
+        *,
+        thread_key: str = '',
+    ) -> int:
         scope = _scope(channel, chat)
         service = self.service()
         if run is not None:
@@ -29,6 +36,7 @@ class ChatRuns(RunControlContract):
             except RunNotFoundError:
                 return 0
             return await _cancel(service, scope, run) if live else 0
+        scope = scope.model_copy(update={'thread_key': thread_key})
         cancelled, cursor = 0, None
         while True:
             page = await service.list(

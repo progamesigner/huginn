@@ -146,6 +146,35 @@ class Message(TelegramValue):
     document: Annotated[Document | None, Field()] = None
     reply_to_message: Annotated[Message | None, Field()] = None
     reply_markup: InlineKeyboardMarkup | None = None
+    message_thread_id: int | None = None
+    is_topic_message: bool | None = None
+    forum_topic_created: JsonValue = None
+    forum_topic_edited: JsonValue = None
+    forum_topic_closed: JsonValue = None
+    forum_topic_reopened: JsonValue = None
+    general_forum_topic_hidden: JsonValue = None
+    general_forum_topic_unhidden: JsonValue = None
+
+    @property
+    def thread_key(self) -> str:
+        # NOTE: a thread id alone marks a chain of replies, and Telegram refuses sends to it
+        if self.is_topic_message is True and (self.message_thread_id or 0) > 0:
+            return str(self.message_thread_id)
+        return ''
+
+    @property
+    def manages_topic(self) -> bool:
+        return any(
+            event is not None
+            for event in (
+                self.forum_topic_created,
+                self.forum_topic_edited,
+                self.forum_topic_closed,
+                self.forum_topic_reopened,
+                self.general_forum_topic_hidden,
+                self.general_forum_topic_unhidden,
+            )
+        )
 
 
 Message.model_rebuild()

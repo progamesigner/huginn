@@ -40,6 +40,8 @@ class CallbackService(CallbackServiceContract):
             context['denied_tools'] = list(spec.denied_tools)
         if spec.participants:
             context['participants'] = list(spec.participants)
+        if spec.thread_key:
+            context['thread_key'] = spec.thread_key
         async with self.database.transaction() as session:
             await DeliveryRepository(session).issue_callback(
                 id,
@@ -118,6 +120,7 @@ class CreateCallbackTool(TypedTool[CallbackParams]):
                 agent=self.scope.agent,
                 channel=self.scope.channel,
                 chat=self.scope.chat,
+                thread_key=self.scope.thread_key,
                 account=parse_guid(self.scope.account),
                 note=params.note,
                 denied_tools=tuple(sorted(self.scope.denied_tools)),

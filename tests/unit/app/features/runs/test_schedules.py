@@ -283,8 +283,13 @@ async def test_executor_compaction_finishes_outside_connections_before_dispatch_
         async with connection() as session:
             yield session
 
-    async def prepare(channel: str, chat: str, agent: str) -> None:
-        assert (channel, chat, agent) == ('tg', '42', 'scout')
+    async def prepare(
+        channel: str,
+        chat: str,
+        agent: str,
+        thread_key: str,
+    ) -> None:
+        assert (channel, chat, agent, thread_key) == ('tg', '42', 'scout', '')
         assert active == []
         trace.append('compact')
 
@@ -302,7 +307,7 @@ async def test_executor_compaction_finishes_outside_connections_before_dispatch_
     )
     with patch('app.features.runs.schedules.ScheduleRepository') as repository:
         repository.return_value.compaction_targets = AsyncMock(
-            return_value=[('tg', '42', 'scout')],
+            return_value=[('tg', '42', 'scout', '')],
         )
         repository.return_value.due = AsyncMock(return_value=[])
         await service.dispatch()

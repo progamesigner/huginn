@@ -96,10 +96,19 @@ class TelegramClient:
     async def get_webhook_info(self) -> WebhookInfo:
         return await self._post('getWebhookInfo', {}, WebhookInfo)
 
-    async def send_chat_action(self, chat_id: int | str, action: str) -> bool:
+    async def send_chat_action(
+        self,
+        chat_id: int | str,
+        action: str,
+        thread: int | None = None,
+    ) -> bool:
         return await self._post(
             'sendChatAction',
-            {'chat_id': chat_id, 'action': action},
+            {
+                'chat_id': chat_id,
+                'action': action,
+                **({} if thread is None else {'message_thread_id': thread}),
+            },
             bool,
         )
 

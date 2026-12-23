@@ -83,11 +83,13 @@ def _eligible() -> ColumnElement[bool]:
 def _conversation(
     chat: ConversationRecord,
     segment: EventConversationRecord | None,
+    thread_key: str = '',
 ) -> Conversation:
     return Conversation(
         id=chat.id,
         channel=chat.channel,
         chat_id=chat.chat_id,
+        thread_key=segment.thread_key if segment else thread_key,
         created_at=chat.created_at,
         updated_at=chat.updated_at,
         compact_version=chat.compact_version,
@@ -122,7 +124,12 @@ class ConversationRepository:
         self.clock = clock
         self.events = EventRepository(session, guid, clock)
 
-    async def get_or_create(self, channel: str, chat_id: str) -> Conversation:
+    async def get_or_create(
+        self,
+        channel: str,
+        chat_id: str,
+        thread_key: str = '',
+    ) -> Conversation:
         now = self.events.now()
         await self.session.execute(
             insert(ConversationRecord)
@@ -137,33 +144,40 @@ class ConversationRepository:
                 index_elements=[ConversationRecord.channel, ConversationRecord.chat_id],
             ),
         )
-        conversation = await self.find_by_chat(channel, chat_id)
+        conversation = await self.find_by_chat(channel, chat_id, thread_key)
         if conversation is None:
             raise LookupError('Chat not found')
         if conversation.event_conversation_id is None:
-            segment = await self.events.open_conversation(conversation.id)
+            segment = await self.events.open_conversation(conversation.id, thread_key)
             conversation = conversation.model_copy(
                 update={'event_conversation_id': segment.id},
             )
         return conversation
 
-    async def find_by_chat(self, channel: str, chat_id: str) -> Conversation | None:
+    async def find_by_chat(
+        self,
+        channel: str,
+        chat_id: str,
+        thread_key: str = '',
+    ) -> Conversation | None:
         chat = await self.session.scalar(
-            select(ConversationRecord).where(
+            select(ConversationRecord)
+            .where(
                 ConversationRecord.channel == channel,
                 ConversationRecord.chat_id == chat_id,
-            ),
+            )
+            .execution_options(populate_existing=True),
         )
         if chat is None:
             return None
         segment = await self.session.scalar(
             select(EventConversationRecord).where(
                 EventConversationRecord.chat_id == chat.id,
-                EventConversationRecord.thread_key == '',
+                EventConversationRecord.thread_key == thread_key,
                 EventConversationRecord.ended_at.is_(None),
             ),
         )
-        return _conversation(chat, segment)
+        return _conversation(chat, segment, thread_key)
 
     async def for_segment(
         self,
@@ -430,7 +444,11 @@ class ConversationRepository:
         history_turns: int,
     ) -> AsyncIterator[tuple[Turn, tuple[Turn, ...]]]:
         query = (
-            select(EventRecord, EventConversationRecord.chat_id)
+            select(
+                EventRecord,
+                EventConversationRecord.chat_id,
+                EventConversationRecord.thread_key,
+            )
             .join(
                 EventConversationRecord,
                 EventRecord.conversation_id == EventConversationRecord.id,
@@ -458,11 +476,15 @@ class ConversationRepository:
             rows = (await self.session.execute(page.limit(100))).all()
             if not rows:
                 break
-            chat_ids = {chat_id for _, chat_id in rows}
+            chat_ids = {chat_id for _, chat_id, _ in rows}
             all_events_rows = list(
                 (
                     await self.session.execute(
-                        select(EventRecord, EventConversationRecord.chat_id)
+                        select(
+                            EventRecord,
+                            EventConversationRecord.chat_id,
+                            EventConversationRecord.thread_key,
+                        )
                         .join(
                             EventConversationRecord,
                             EventRecord.conversation_id == EventConversationRecord.id,
@@ -476,14 +498,14 @@ class ConversationRepository:
                 ).all(),
             )
             by_conv = dict[UUID, list[Event]]()
-            by_chat_bounds = dict[UUID, list[Event]]()
-            for ev_row, cid in all_events_rows:
+            by_chat_bounds = dict[tuple[UUID, str], list[Event]]()
+            for ev_row, cid, thread in all_events_rows:
                 ev = Event.model_validate(ev_row)
                 by_conv.setdefault(ev.conversation_id, []).append(ev)
                 if ev.kind in ('message', 'card', 'answer') and (
                     not isinstance(ev.body, dict) or not ev.body.get('non_replay')
                 ):
-                    by_chat_bounds.setdefault(cid, []).append(ev)
+                    by_chat_bounds.setdefault((cid, thread), []).append(ev)
             for bounds in by_chat_bounds.values():
                 bounds.sort(key=lambda e: (e.occurred_at, e.id))
 
@@ -494,13 +516,13 @@ class ConversationRepository:
                 routed = await self._routed_many(projected, ev_tuple)
                 conv_turns[conv_id] = {t.id: t for t in routed}
 
-            for record, chat_id in rows:
+            for record, chat_id, thread in rows:
                 current_turn = conv_turns.get(record.conversation_id, {}).get(record.id)
                 if current_turn is None:
                     continue
                 prior_turns = list[Turn]()
                 if history_turns > 0:
-                    bounds = by_chat_bounds.get(chat_id, [])
+                    bounds = by_chat_bounds.get((chat_id, thread), [])
                     key = (record.occurred_at, record.id)
                     before = [
                         b
@@ -628,8 +650,12 @@ class ConversationRepository:
         if changed is None:
             return None
         await self.events.end_conversation(bound.id)
-        await self.events.open_conversation(conversation.id)
-        return await self.find_by_chat(conversation.channel, conversation.chat_id)
+        await self.events.open_conversation(conversation.id, bound.thread_key)
+        return await self.find_by_chat(
+            conversation.channel,
+            conversation.chat_id,
+            bound.thread_key,
+        )
 
     async def summary_coverage(self, conversation: UUID | None) -> int:
         rows = await self.session.scalars(

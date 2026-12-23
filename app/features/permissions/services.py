@@ -147,6 +147,7 @@ class PermissionGate(ToolGate):
             agent=scope.agent,
             channel=scope.channel,
             chat=scope.chat,
+            **({'thread_key': scope.thread_key} if scope.thread_key else {}),
             memory_scope=scope.memory_scope,
             config=change.kind,
             document=change.document,
@@ -290,7 +291,12 @@ class PermissionGate(ToolGate):
             expires_in_s=APPROVAL_TTL,
         )
         [result] = await asyncio.gather(
-            interactions.create(scope.channel, scope.chat, proposal),
+            interactions.create(
+                scope.channel,
+                scope.chat,
+                proposal,
+                thread_key=scope.thread_key,
+            ),
             return_exceptions=True,
         )
         if isinstance(result, BaseException):
@@ -331,6 +337,8 @@ class PermissionGate(ToolGate):
             agent=scope.agent,
             channel=scope.channel,
             chat=scope.chat,
+            # NOTE: left out when empty, so cards posted before topics can still be used
+            **({'thread_key': scope.thread_key} if scope.thread_key else {}),
             memory_scope=scope.memory_scope,
             server=identity.server,
             tool=identity.tool,

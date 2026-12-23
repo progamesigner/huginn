@@ -4,7 +4,7 @@ from typing import override
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, func, select, text
 
 from app.features.conversations.compaction import (
     CompactionService,
@@ -31,11 +31,19 @@ from tests.unit.app.features.conversations.test_compaction_service import (
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures('_migrated')]
 
 
-async def seed(database: DatabaseManager) -> Conversation:
+async def seed(
+    database: DatabaseManager,
+    chat: str | None = None,
+    thread_key: str = '',
+) -> Conversation:
     mapped_tables()
     async with database.transaction() as session:
         repo = ConversationRepository(session, GUIDManager(), ClockManager())
-        conversation = await repo.get_or_create('compact-before-call', uuid4().hex)
+        conversation = await repo.get_or_create(
+            'compact-before-call',
+            chat or uuid4().hex,
+            thread_key,
+        )
         assert conversation.event_conversation_id is not None
         await repo.events.append(
             conversation.event_conversation_id,
@@ -300,8 +308,14 @@ async def test_executor_schedule_compacts_before_run_creation_and_claim_only_ren
         ),
     )
 
-    async def prepare(channel: str, chat: str, agent: str) -> None:
+    async def prepare(
+        channel: str,
+        chat: str,
+        agent: str,
+        thread_key: str,
+    ) -> None:
         assert (channel, chat, agent) == (original.channel, original.chat_id, 'scout')
+        assert thread_key == ''
         await compactor.prepare(original, ModelRef(model='test'))
 
     control = MagicMock()
@@ -455,3 +469,64 @@ async def test_old_cutoff_compaction_cannot_regress_newer_global_coverage(
         release.set()
         await asyncio.gather(task, return_exceptions=True)
         await cleanup(database, original.id)
+
+
+async def test_two_topics_that_compact_at_once_do_not_block_a_reply(
+    database_url: str,
+) -> None:
+    database, guid, clock = (
+        DatabaseManager({None: database_url}),
+        GUIDManager(),
+        ClockManager(),
+    )
+    ready, arrivals = asyncio.Event(), list[bool]()
+
+    class RacingSummary(FakeLLM):
+        @override
+        async def stream(
+            self,
+            request: CompletionRequest,
+        ) -> AsyncIterator[CompletionChunk]:
+            arrivals.append(True)
+            if len(arrivals) == 2:
+                ready.set()
+            await ready.wait()
+            yield TextChunk(text='{"summary":"folded"}')
+
+    chat = uuid4().hex
+    topics = [await seed(database, chat, topic) for topic in ('1', '2')]
+    try:
+        compactor = ConversationCompactor(
+            database,
+            guid,
+            clock,
+            CompactionService(
+                FakeLLMContract(RacingSummary([])),
+                keep_turns=1,
+                token_threshold=0,
+                logger=make_logger(),
+            ),
+        )
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                *(compactor.prepare(topic, ModelRef(model='test')) for topic in topics),
+            ),
+            10,
+        )
+        # NOTE: both prepare a history to answer with, whether or not their fold landed
+        assert {result.conversation.thread_key for result in results} == {'1', '2'}
+        assert any(result.compacted for result in results)
+        async with database.session() as session:
+            for topic, result in zip(topics, results, strict=True):
+                folded = await session.scalar(
+                    select(func.count())
+                    .select_from(EventRecord)
+                    .where(
+                        EventRecord.conversation_id == topic.event_conversation_id,
+                        EventRecord.kind == 'summary',
+                    ),
+                )
+                assert folded == int(result.compacted)
+    finally:
+        ready.set()
+        await cleanup(database, topics[0].id)

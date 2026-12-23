@@ -129,6 +129,7 @@ class InteractionService(InteractionServiceContract):
         delivery: MessageOptions | None = None,
         acceptance: Callable[[AsyncSession], Awaitable[Interaction | None]]
         | None = None,
+        thread_key: str = '',
     ) -> tuple[Interaction, bool]:
         notifier = self.notifier()
         inline = notifier is not None and self.inline(channel)
@@ -154,6 +155,7 @@ class InteractionService(InteractionServiceContract):
                 now,
                 now + timedelta(seconds=spec.expires_in_s),
                 delivery=delivery,
+                thread_key=thread_key,
             )
         if acceptance is not None and notifier is not None and notifier.durable is True:
             return interaction, True
@@ -559,7 +561,12 @@ class InteractionService(InteractionServiceContract):
         return await self.get(anchors[0].interaction_id)
 
     @override
-    async def pending(self, channel: str, chat: str) -> tuple[Interaction, ...]:
+    async def pending(
+        self,
+        channel: str,
+        chat: str,
+        thread_key: str = '',
+    ) -> tuple[Interaction, ...]:
         async with self.database().session() as session:
             return await InteractionRepository(
                 session,
@@ -568,6 +575,7 @@ class InteractionService(InteractionServiceContract):
             ).pending(
                 channel,
                 chat,
+                thread_key,
             )
 
     @override
@@ -717,12 +725,13 @@ class InteractionService(InteractionServiceContract):
         text: str,
         reply_to: str | None,
         selection: SelectionPolicy | None,
+        thread_key: str = '',
     ) -> Interaction | None:
         if account is None:
             return None
         pending = tuple(
             interaction
-            for interaction in await self.pending(channel, chat)
+            for interaction in await self.pending(channel, chat, thread_key)
             if interaction.kind != 'propose_action'
             and interaction.expires_at > self.clock.now()
             and interaction.account_id in (None, account)
@@ -824,6 +833,7 @@ class InteractionService(InteractionServiceContract):
                     update={
                         'conversation_id': interaction.conversation_id,
                         'interaction_id': interaction.id,
+                        'thread_key': interaction.thread_key,
                         'denied_tools': tuple(
                             sorted(
                                 {
@@ -904,7 +914,7 @@ class InteractionService(InteractionServiceContract):
             )
 
     @override
-    async def cancel(self, channel: str, chat: str) -> None:
+    async def cancel(self, channel: str, chat: str, thread_key: str = '') -> None:
         async with self.database().transaction() as session:
             cancelled = await InteractionRepository(
                 session,
@@ -914,6 +924,7 @@ class InteractionService(InteractionServiceContract):
                 channel,
                 chat,
                 self.clock.now(),
+                thread_key,
             )
         if not self.durable:
             for interaction in cancelled:

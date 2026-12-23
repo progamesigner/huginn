@@ -1,10 +1,11 @@
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
+from operator import not_
 from types import MappingProxyType
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.notices import Notice
@@ -82,8 +83,10 @@ class ChatExclusiveContract(ABC):
         channel: str,
         chat: str,
         work: Callable[[], Awaitable[None]],
+        *,
+        thread_key: str = '',
     ) -> bool:
-        """Run work exclusively and drain the mailbox; False if the chat stays busy."""
+        """Run work exclusively and drain the mailbox; False if the topic stays busy."""
 
 
 class ContentBlock(BaseModel):
@@ -173,6 +176,8 @@ class InboundMessage(BaseModel):
     decision_label: str | None = None
     interaction_id: UUID | None = None
     interaction_choice_index: int | None = None
+    # NOTE: v0.16 refuses unknown fields, so only a message in a topic stores this one
+    thread_key: str = Field(default='', exclude_if=not_)
 
 
 class ChannelMessageHandlerContract(ABC):
@@ -319,6 +324,7 @@ class ChannelNotifierContract(ABC):
         options: MessageOptions | None = None,
         *,
         event_id: UUID | None = None,
+        thread_key: str = '',
     ) -> SentMessage | None: ...
 
     @abstractmethod
@@ -336,6 +342,8 @@ class ChannelNotifierContract(ABC):
         channel: str,
         chat: str,
         artifact: ReplyArtifact,
+        *,
+        thread_key: str = '',
     ) -> bool:
         """Send a file; False when the channel takes no file that large."""
 

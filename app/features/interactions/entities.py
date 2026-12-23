@@ -108,6 +108,7 @@ class Interaction(AppValue):
     model_config = ConfigDict(strict=False)
     chat_id: Annotated[UUID | None, Field(exclude=True)] = None
     conversation_id: Annotated[UUID | None, Field(exclude=True)] = None
+    thread_key: Annotated[str, Field(exclude=True)] = ''
     id: UUID
     status: Literal['pending', 'resolved', 'consumed', 'expired', 'cancelled']
     kind: Literal['options', 'ask_user', 'propose_action']

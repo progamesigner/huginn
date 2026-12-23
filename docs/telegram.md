@@ -48,19 +48,36 @@ Built-in commands:
 | --- | --- |
 | `/start` | Shows how to get started. |
 | `/help` | Lists the available commands, including the sender's [personal commands](assets.md#personal-commands-and-telegram-menus). |
-| `/new` | Starts a new conversation. Earlier messages leave the model's context. |
-| `/compact` | Summarises the conversation to free up context. |
-| `/cancel` | Stops the chat's queued and running runs. `/cancel <run id>` stops one. |
+| `/new` | Starts a new conversation in this [topic](#topics). Earlier messages leave the model's context. |
+| `/compact` | Summarises this topic's conversation to free up context. |
+| `/cancel` | Stops this topic's queued and running runs. `/cancel <run id>` stops one, whichever topic of the chat it belongs to. |
 | `/register`, `/iam`, `/identity`, `/invite`, `/displayname` | Manage the sender's account. See [Registering from Telegram](identities.md#registering-from-telegram). |
 | `/language`, `/timezone` | Show or change the account's language and time zone. See [Language and time zones](conversations.md#language-and-time-zones). |
 
 While an agent works, Telegram shows the typing status. Replies arrive as completed segments. When a runner does the work, a silent progress message appears; replying to it steers the run and its Cancel button stops it. [Agents that run on a runner](runs.md#agents-that-run-on-a-runner) has the details.
 
+### Topics
+
+When a chat with the bot has topics, each topic is a conversation of its own. It has its own history, its own runner session and its own [workspace](runs.md#managing-runs-over-http), and it doesn't wait for a turn in another topic. A chat without topics works as before, and so do messages outside any topic.
+
+- `/new`, `/compact` and `/cancel` act on the topic they are sent in. Settings such as `/language` and `/timezone` belong to the account and apply everywhere.
+- A reply, a notice or an approval card goes to the topic of the message it belongs to. A card's button continues the conversation the card came from, and a typed answer counts only in the same topic. An approval covers the call only in the topic that asked for it.
+- A schedule wakes in the topic it was made in, and a callback URL reports back to the topic whose agent handed it out. The `schedules` and `runs` tools still list and manage the whole chat.
+- After `/new` in a topic, runners get a fresh workspace there. Outside topics, the workspace stays the same across `/new`.
+
+Topics of a group forum work the same way.
+
+Huginn doesn't create, rename or delete topics. If a topic is gone when Huginn sends to it, Telegram refuses the message. Huginn records the delivery as failed with `ThreadNotFound`, doesn't try again, and doesn't post it to the main chat instead, so nobody in the chat is told.
+
+Huginn relies on Telegram to say which topic a message is in. If an app or Telegram leaves that out, the message is treated as sent outside any topic.
+
+Topics share the chat's delivery queue: messages go out in order across all of them, so a send that Telegram slows down in one topic can delay another topic's reply.
+
 ### Approval cards
 
 When a [permission rule](permissions.md#tool-permissions) says `ask`, the bot posts a card that shows the tool and its arguments, and the turn ends. The tool runs only after the person whose turn it was presses Approve. If the turn failed, was cancelled or was interrupted, its card no longer works, and pressing it asks the person to send the request again. An approval that is already being carried out is not undone.
 
-If the turn that follows the press fails, the bot asks the person to try again and gives the approval up, so the tool does not run later by itself. If Huginn had to start that turn by itself, because the first one was lost, it tries for 15 minutes. After that it closes the card and, if the person had approved, asks them to send the request again. This can take longer while another turn runs in the chat, or when Huginn stopped during the turn: then it waits until the turn's timeout has passed.
+If the turn that follows the press fails, the bot asks the person to try again and gives the approval up, so the tool does not run later by itself. If Huginn had to start that turn by itself, because the first one was lost, it tries for 15 minutes. After that it closes the card and, if the person had approved, asks them to send the request again. This can take longer while another turn runs in the same topic, or when Huginn stopped during the turn: then it waits until the turn's timeout has passed.
 
 ## When something goes wrong
 

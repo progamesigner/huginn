@@ -5,6 +5,38 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
+## From v0.16 to v0.17
+
+Each topic of a Telegram chat is now a conversation of its own. `huginn.yaml` stays the same and there is no database migration.
+
+### What changes
+
+- A message in a [topic](telegram.md#topics) no longer continues the chat's main conversation. That history stays with the messages outside topics, so an existing topic starts empty.
+- `/new`, `/compact` and `/cancel` act only on the topic they are sent in.
+- A message outside topics keeps its history, its runner session and its workspace.
+- An HTTP client that already opened conversations with a `thread_key` gets a workspace for each of them (`conv:<conversation id>`), where they used to share the chat's. On a Telegram channel, messages in such a conversation now go to the topic with that number. They used to go to the main chat. If the key isn't a number, they fail with `ThreadInvalid`.
+
+### Upgrade steps
+
+1. Stop every v0.16 process before starting v0.17. A v0.16 process can't read work that v0.17 started in a topic, and the two would not wait for each other there.
+2. Start v0.17.
+
+### Roll back to v0.16
+
+v0.16 can't read schedules and runs made in a topic. One such schedule that comes due stops all others that are due.
+
+1. Choose a moment when no chat turn is running, then stop every v0.17 process.
+2. Remove the topic from stored schedules and runs. The schedules then wake in the main chat.
+
+   ```sql
+   UPDATE trigger_schedule SET origin_scope = origin_scope - 'thread_key'
+   WHERE origin_scope ? 'thread_key';
+   UPDATE agent_run SET origin_scope = origin_scope - 'thread_key'
+   WHERE origin_scope ? 'thread_key';
+   ```
+
+3. Start v0.16. Topic conversations stay in the database, but v0.16 continues the main conversation in every topic and answers outside them. A topic message that v0.17 had not finished is skipped and logged until v0.17 runs again.
+
 ## From v0.15 to v0.16
 
 Change the image and the configuration together: v0.15 refuses the new settings.

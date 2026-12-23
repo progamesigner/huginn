@@ -152,6 +152,7 @@ class TurnRequest(AppValue):
     run_depth: Annotated[int, Field(ge=0, le=5)] = 0
     channel: Annotated[str, Field()]
     chat: Annotated[str, Field()]
+    thread_key: Annotated[str, Field()] = ''
     policy: Annotated[RoutingPolicy, Field()]
     prompts: Annotated[tuple[TurnPrompt, ...], Field()]
     # NOTE: runs in place of the agent's own model loop
@@ -172,6 +173,7 @@ class TurnScope(AppValue):
     agent: Annotated[str, Field()]
     channel: Annotated[str, Field()]
     chat: Annotated[str, Field()]
+    thread_key: Annotated[str, Field()] = ''
     message_id: Annotated[str | None, Field()] = None
     account: Annotated[str | None, Field()] = None
     handle: Annotated[str | None, Field()] = None
@@ -202,6 +204,7 @@ class TurnScope(AppValue):
             bindings=self.bindings,
             denied_tools=tuple(sorted(self.denied_tools)),
             participants=self.participants,
+            thread_key=self.thread_key,
         )
 
     def service_binding(self, service: str, key: str) -> str | None:

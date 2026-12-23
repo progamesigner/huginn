@@ -122,6 +122,7 @@ class ReplySegmentTool(_ModelAuthoredTool[ReplySegmentParams]):
                 self.turn.chat,
                 params.text,
                 options=options,
+                thread_key=self.turn.thread_key,
             )
             return json.dumps(
                 {
@@ -229,7 +230,12 @@ async def _present(
     spec: InteractionSpec,
 ) -> str:
     try:
-        interaction, sent = await service.create(turn.channel, turn.chat, spec)
+        interaction, sent = await service.create(
+            turn.channel,
+            turn.chat,
+            spec,
+            thread_key=turn.thread_key,
+        )
     except MessageDeliveryUncertainError:
         return 'Could not send question: delivery is uncertain. Do not retry automatically.'
     except ChannelError, MessageNotSentError:
@@ -392,6 +398,7 @@ class ProposeActionTool(_ModelAuthoredTool[ProposeActionParams]):
                 delivery=MessageOptions(
                     blocks=(ContentBlock(kind='code', language='json', body=summary),),
                 ),
+                thread_key=self.turn.thread_key,
             )
         except MessageDeliveryUncertainError:
             return 'Approval request delivery is uncertain. Do not retry automatically.'

@@ -628,7 +628,7 @@ async def test_dispatch_compaction_targets_apply_grace_after_the_same_hundred_ca
     due = await repository.due(now, (runner,))
     assert len(due) == 100
     expected = {
-        (channel, chat, row.agent)
+        (channel, chat, row.agent, '')
         for row, channel, chat in due
         if row.next_run_at is not None and row.next_run_at >= now - timedelta(minutes=5)
     }

@@ -141,6 +141,7 @@ class Notes(ChannelNotifierContract):
         options: MessageOptions | None = None,
         *,
         event_id: UUID | None = None,
+        thread_key: str = '',
     ) -> SentMessage | None:
         self.sent.append((channel, chat, text))
         self.options.append(options)
@@ -174,6 +175,8 @@ class Notes(ChannelNotifierContract):
         channel: str,
         chat: str,
         artifact: ReplyArtifact,
+        *,
+        thread_key: str = '',
     ) -> bool:
         self.files.append((channel, chat, artifact))
         return True

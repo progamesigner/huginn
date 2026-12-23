@@ -55,13 +55,18 @@ class OutboxService:
         non_replay: bool = True,
         recipient: dict[str, JsonValue] | None = None,
         help_menu: dict[str, JsonValue] | None = None,
+        thread_key: str = '',
     ) -> UUID:
         async with asyncio.timeout(10), self.database.transaction() as session:
             repository = ConversationRepository(session, self.guid, self.clock)
             conversation = (
                 await repository.for_segment(conversation_id)
                 if conversation_id is not None
-                else await repository.get_or_create(channel, chat)
+                else await repository.get_or_create(
+                    channel,
+                    chat,
+                    source.thread_key if source is not None else thread_key,
+                )
             )
             if conversation is None:
                 raise LookupError('Conversation not found')

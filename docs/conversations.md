@@ -4,7 +4,7 @@ This page says what Huginn stores for a conversation, what it promises about del
 
 ## Conversation history
 
-PostgreSQL stores an append-only event log for each conversation. A chat identifies a channel and external chat ID; a conversation is one segment of that chat's history. `/new` closes the current segment and opens another. Closing a segment preserves its events, and work already bound to it can still finish there.
+PostgreSQL stores an append-only event log for each conversation. A chat identifies a channel and external chat ID; a conversation is one segment of that chat's history. A chat can hold several threads side by side, such as the topics of a [Telegram chat](telegram.md#topics). Each thread has its own history and one open segment. Messages outside any topic share the chat's default thread, whose `thread_key` is empty. `/new` closes the current segment of its thread and opens another. Closing a segment preserves its events, and work already bound to it can still finish there.
 
 Messages, service pushes, cards, answers, steers, run results and system notices share the log. A per-conversation `seq` determines their committed order. Pushes replay where they occurred, including pushes received while a turn was running. Event UUIDs and timestamps do not determine replay order. Revisions and retractions append events instead of rewriting earlier bodies.
 
@@ -30,15 +30,15 @@ Huginn retries only when it knows nothing was sent or when repeating is harmless
 
 A text message waits up to 90 seconds for Telegram's answer. Other operations wait 30 seconds. A file waits 60 seconds plus one second for every 128 KiB.
 
-Deliveries to one chat go out in the order of their events. A later delivery waits until every earlier one for that chat has been sent or has failed.
+Deliveries to one chat go out in the order of their events. A later delivery waits until every earlier one for that chat has been sent or has failed, including those for other topics.
 
 ### Inbound Telegram updates
 
 Huginn remembers each Telegram update ID in Redis for six hours and skips an update it has already seen. This check is best effort: when Redis cannot be reached, Huginn processes the update anyway, so an update that Telegram redelivers during a Redis outage can be answered twice.
 
-One turn runs per chat at a time. Messages that arrive while a turn is running wait in a Redis mailbox and are answered together in the next turn.
+One turn runs at a time in a chat, or in each topic of a chat that has [topics](telegram.md#topics). Messages that arrive while a turn is running wait in a Redis mailbox and are answered together in that topic's next turn.
 
-Huginn keeps each Telegram message in Redis until its turn is done. If Huginn stops before that, the restarted process or another replica takes care of the message once the chat's lock has lapsed, about half a minute later. It answers a message whose turn had not started. For one whose turn had started, it ends the run as failed, cancels the runner run that turn was waiting for, and asks the person to send the message again. If a tool had already run or a runner had started, the notice also says that some actions may already be done. Nobody is told about a message that was already answered, or about an answered question whose turn Huginn will run again by itself.
+Huginn keeps each Telegram message in Redis until its turn is done. If Huginn stops before that, the restarted process or another replica takes care of the message once the lock on its chat or topic has lapsed, about half a minute later. It answers a message whose turn had not started. For one whose turn had started, it ends the run as failed, cancels the runner run that turn was waiting for, and asks the person to send the message again. If a tool had already run or a runner had started, the notice also says that some actions may already be done. Nobody is told about a message that was already answered, or about an answered question whose turn Huginn will run again by itself.
 
 This works only while Redis keeps its data. If Redis loses it, a message whose turn was interrupted gets neither an answer nor a notice.
 
@@ -59,6 +59,7 @@ Event acceptance, the idempotency reservation and the delivery plan share one tr
 | A background run failed | A notice in the originating chat that names the run kind, unless the run was queued with `notify: none`. The run resource holds the error. |
 | A file could not be sent | A system notice in the chat. When the file is too large for the channel, the notice gives its `/v1/blobs/{id}` path. |
 | A text message could not be delivered | The event's receipt shows `delivery_status: failed`. Nothing is posted to the chat, since the chat is what failed. |
+| A topic was deleted before the answer was sent | The same `failed` receipt. The answer isn't posted elsewhere in the chat. |
 | An MCP server is unreachable | `/readyz` still answers 200 and names the server in its `mcp` field. |
 
 A service that pushes messages should read the receipt after writing, because HTTP acceptance does not mean Telegram delivery. `GET /v1/events/{id}` returns the current receipt.

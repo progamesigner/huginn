@@ -130,6 +130,9 @@ def _message(channel: str, update: Update, *, logger: Logger) -> InboundMessage 
         # NOTE: an update with no message carries nothing the app can act on
         logger.info('Discarding telegram update %s without a message', update.update_id)
         return None
+    if message.manages_topic:
+        logger.info('Discarding telegram topic event %s', update.update_id)
+        return None
 
     replied = message.reply_to_message
     return InboundMessage(
@@ -148,6 +151,7 @@ def _message(channel: str, update: Update, *, logger: Logger) -> InboundMessage 
         reply_text=(
             None if replied is None else (replied.text or replied.caption or None)
         ),
+        thread_key=message.thread_key,
     )
 
 
@@ -192,6 +196,7 @@ def _pressed(
         user=str(query.from_.id),
         language_code=query.from_.language_code,
         callback_query_id=query.id,
+        thread_key=message.thread_key,
         decision_label=next(
             (
                 button.text

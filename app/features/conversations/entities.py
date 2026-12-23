@@ -20,6 +20,7 @@ class Conversation(AppEntity):
     id: Annotated[UUID, Field()]
     channel: Annotated[str, Field()]
     chat_id: Annotated[str, Field()]
+    thread_key: Annotated[str, Field()] = ''
     created_at: Annotated[datetime | None, Field()] = None
     updated_at: Annotated[datetime | None, Field()] = None
     compact_version: Annotated[int, Field()] = 0

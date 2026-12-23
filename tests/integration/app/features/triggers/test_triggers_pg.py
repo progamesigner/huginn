@@ -31,6 +31,7 @@ from app.features.agents.contracts import TurnServiceContract, current_guidance
 from app.features.agents.entities import TurnRequest, TurnScope
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.channels.config import CHANNELS, ChannelConfig, ChannelConfigList
+from app.features.conversations.sources.sqlalchemy import EventConversationRecord
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.sources.sqlalchemy import UserRecord
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, AgentRunSteerRecord
@@ -97,6 +98,7 @@ class _Notes(ChannelNotifierContract):
         options: MessageOptions | None = None,
         *,
         event_id: UUID | None = None,
+        thread_key: str = '',
     ) -> SentMessage | None:
         self.sent.append((channel, chat, text))
         return SentMessage(external_id=f'msg:{len(self.sent)}')
@@ -117,6 +119,8 @@ class _Notes(ChannelNotifierContract):
         channel: str,
         chat: str,
         artifact: ReplyArtifact,
+        *,
+        thread_key: str = '',
     ) -> bool:
         self.files.append((channel, chat, artifact))
         return True
@@ -713,3 +717,45 @@ async def _status(database: DatabaseManager, run: UUID) -> tuple[str, bool]:
         record = await session.get(AgentRunRecord, run)
     assert record is not None
     return record.status, record.finished_at is not None
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_callback_made_in_a_topic_answers_there(database_url: str) -> None:
+    async with _harness(database_url) as h:
+        database = DatabaseManager({None: database_url})
+        try:
+            tool = build_create_callback(
+                CallbackService(database, GUIDManager(), h.clock),
+                h.clock,
+                CallbackToolConfig(
+                    kind='create_callback',
+                    base_url=HttpUrl('https://huginn.example'),
+                ),
+                TurnScope(
+                    actor='u',
+                    agent='scout',
+                    channel='support_bot',
+                    chat='topics',
+                    thread_key='9',
+                ),
+            )
+            answer = await tool.run(CallbackParams())
+            path = answer.split()[2].removeprefix('https://huginn.example')
+            assert (await h.client.post(path, content=b'done')).status_code == 202
+            assert await h.worker.process() is True
+            [request] = h.turns.requests
+            assert (request.chat, request.thread_key) == ('topics', '9')
+            assert 'thread_key' not in request.prompts[0].text
+            assert await h.worker.process() is True
+            async with database.session() as session:
+                threads = await session.scalars(
+                    select(EventConversationRecord.thread_key)
+                    .join(
+                        AgentRunRecord,
+                        AgentRunRecord.conversation_id == EventConversationRecord.id,
+                    )
+                    .where(AgentRunRecord.id == request.agent_run_id),
+                )
+                assert list(threads) == ['9']
+        finally:
+            await database.dispose()

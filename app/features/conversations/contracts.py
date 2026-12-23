@@ -9,14 +9,20 @@ from .entities import ConversationAnchor, InteractionAnchor
 
 
 class ConversationServiceContract(ABC):
-    async def prepare(self, channel: str, chat: str, agent: str) -> None:
+    async def prepare(
+        self,
+        channel: str,
+        chat: str,
+        agent: str,
+        thread_key: str = '',
+    ) -> None:
         return None
 
     @abstractmethod
-    async def compact(self, channel: str, chat: str) -> bool: ...
+    async def compact(self, channel: str, chat: str, thread_key: str = '') -> bool: ...
 
     @abstractmethod
-    async def reset(self, channel: str, chat: str) -> bool: ...
+    async def reset(self, channel: str, chat: str, thread_key: str = '') -> bool: ...
 
 
 class ConversationAnchorServiceContract(ABC):

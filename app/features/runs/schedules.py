@@ -24,7 +24,7 @@ from .contracts import ScheduleServiceContract
 from .entities import RunScope, RunSpec, Schedule, ScheduleSpec, check_kind
 from .exceptions import InvalidRunError
 from .repositories import RunRepository
-from .repositories.schedules import ScheduleRepository
+from .repositories.schedules import ScheduleRepository, schedule_thread
 from .services import check_run
 
 # NOTE: schedules overdue past this window are skipped so downtime never triggers catch-up runs
@@ -222,16 +222,16 @@ class ScheduleService(ScheduleServiceContract):
         runners = list(self.config.section(RUNNERS).root)
         pending_turns = list[_PendingTurn]()
         compactor = self.compaction()
-        prepared = set[tuple[str, str, str]]()
+        prepared = set[tuple[str, str, str, str]]()
         if compactor is not None:
             async with self.database.session() as session:
                 targets = await ScheduleRepository(
                     session,
                     self.guid,
                 ).compaction_targets(now, runners, self.grace)
-            for channel, chat, agent in targets:
-                await compactor.prepare(channel, chat, agent)
-                prepared.add((channel, chat, agent))
+            for channel, chat, agent, thread_key in targets:
+                await compactor.prepare(channel, chat, agent, thread_key)
+                prepared.add((channel, chat, agent, thread_key))
         async with self.database.transaction() as session:
             due = await ScheduleRepository(session, self.guid).due(now, runners)
             due = [
@@ -240,18 +240,25 @@ class ScheduleService(ScheduleServiceContract):
                 if record.executor is None
                 or compactor is None
                 or now - (record.next_run_at or now) > self.grace
-                or (channel, chat, record.agent) in prepared
+                or (channel, chat, record.agent, schedule_thread(record.origin_scope))
+                in prepared
             ]
             targets = {
-                record.chat_id
+                (record.chat_id, schedule_thread(record.origin_scope))
                 for record, _, _ in due
                 if record.executor is not None
                 and now - (record.next_run_at or now) <= self.grace
             }
             if targets:
-                await lock_chats(session, targets)
-            for chat_id in sorted(targets):
-                await bind_conversation(session, self.guid, chat_id, now)
+                await lock_chats(session, {chat_id for chat_id, _ in targets})
+            for chat_id, thread_key in sorted(targets):
+                await bind_conversation(
+                    session,
+                    self.guid,
+                    chat_id,
+                    now,
+                    thread_key=thread_key,
+                )
             runs = RunRepository(session, self.guid)
             for record, channel, chat in due:
                 due_at = record.next_run_at or now

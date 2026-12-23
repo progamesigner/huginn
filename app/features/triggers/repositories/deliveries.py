@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.contracts.runs import RUN_CHANNEL
 from app.features.conversations.providers import (
     AnchorRepository,
+    EventConversationRecord,
     EventDraft,
     EventRepository,
     bind_conversation,
@@ -85,6 +86,7 @@ class ClaimedDelivery:
     event_id: UUID | None = None
     denied_tools: tuple[str, ...] = ()
     participants: tuple[str, ...] = ()
+    thread_key: str = ''
 
 
 def _names(value: object) -> tuple[str, ...]:
@@ -140,6 +142,7 @@ class DeliveryRepository:
         parent_run_id: UUID | None = None,
         denied_tools: tuple[str, ...] = (),
         participants: tuple[str, ...] = (),
+        thread_key: str = '',
     ) -> None:
         existing = await self.session.scalar(
             select(_AGENT_RUN.c.id).where(
@@ -155,10 +158,13 @@ class DeliveryRepository:
             chat_id,
             now,
             parent_run_id=parent_run_id,
+            thread_key=thread_key,
         )
         normalized_mode = 'shared' if session_mode == 'shared' else 'isolated'
+        # NOTE: the same key a runner's run in this topic takes, see RunRepository
+        owner = conversation.id if conversation.thread_key else chat_id
         workspace_key = (
-            f'run:{id}' if normalized_mode == 'isolated' else f'conv:{chat_id}'
+            f'run:{id}' if normalized_mode == 'isolated' else f'conv:{owner}'
         )
         await self.session.execute(
             insert(_AGENT_RUN)
@@ -327,6 +333,7 @@ class DeliveryRepository:
         context = dict(record.context) if isinstance(record.context, dict) else {}
         denied = context.pop('denied_tools', None)
         participants = context.pop('participants', None)
+        thread_key = context.pop('thread_key', None)
         if context:
             full_prompt = (
                 f'{prompt}\n\nCallback context:\n'
@@ -347,6 +354,7 @@ class DeliveryRepository:
             parent_run_id=record.parent_run_id,
             denied_tools=_names(denied),
             participants=_names(participants),
+            thread_key=thread_key if isinstance(thread_key, str) else '',
         )
         return 'accepted'
 
@@ -371,6 +379,14 @@ class DeliveryRepository:
                     _AGENT_RUN.c.status,
                     _CHAT.c.channel,
                     _CHAT.c.external_id,
+                    func.coalesce(
+                        select(EventConversationRecord.thread_key)
+                        .where(
+                            EventConversationRecord.id == _AGENT_RUN.c.conversation_id,
+                        )
+                        .scalar_subquery(),
+                        '',
+                    ).label('thread_key'),
                 )
                 .join(
                     _CHAT,
@@ -424,6 +440,7 @@ class DeliveryRepository:
             account=row.account_id,
             denied_tools=_names(payload.get('denied_tools')),
             participants=_names(payload.get('participants')),
+            thread_key=row.thread_key,
             event_id=UUID(output['event_id'])
             if isinstance(output.get('event_id'), str)
             else None,

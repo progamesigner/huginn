@@ -199,6 +199,8 @@ class RunScope(AppValue):
     channel: Annotated[str | None, Field()] = None
     channel_prefix: Annotated[str | None, Field()] = None
     chat: Annotated[str | None, Field()] = None
+    # NOTE: None sees every topic of the chat; an empty key only what is outside them
+    thread_key: Annotated[str | None, Field()] = None
 
     agents: frozenset[str] | None = None
     bound_channel: str | None = None
@@ -238,6 +240,8 @@ class RunSpec(AppValue):
     expires_after: Annotated[timedelta | None, Field()] = timedelta(days=1)
     idempotency_key: Annotated[str | None, Field()] = None
     origin: Annotated[tuple[str, str | None] | None, Field()] = None
+    # NOTE: the topic of `origin`; an `origin_scope` names its own
+    thread_key: Annotated[str, Field()] = ''
     origin_scope: Annotated[RunOrigin | None, Field()] = None
     notify: Annotated[RunNotify, Field()] = 'failure'
     session_mode: Annotated[SessionMode, Field()] = 'shared'

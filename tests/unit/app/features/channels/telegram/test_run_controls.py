@@ -28,13 +28,20 @@ _RUN = UUID('00000000-0000-7000-8000-0000000000aa')
 class Runs(RunControlContract):
     def __init__(self, *, running: bool = True) -> None:
         self.running = running
-        self.cancelled = list[tuple[str, str, UUID | None]]()
+        self.cancelled = list[tuple[str, str, str, UUID | None]]()
         self.steered = list[tuple[str, str, UUID, str]]()
         self.accounts = list[UUID | None]()
 
     @override
-    async def cancel(self, channel: str, chat: str, run: UUID | None = None) -> int:
-        self.cancelled.append((channel, chat, run))
+    async def cancel(
+        self,
+        channel: str,
+        chat: str,
+        run: UUID | None = None,
+        *,
+        thread_key: str = '',
+    ) -> int:
+        self.cancelled.append((channel, chat, thread_key, run))
         return 1 if self.running else 0
 
     @override
@@ -120,7 +127,7 @@ async def test_cancel_stops_the_chats_runs_and_says_so() -> None:
     gateway, runs = FakeGateway(), Runs()
 
     assert await _processor(gateway, runs).control(channel(), commanded(1, 'cancel'))
-    assert runs.cancelled == [('support_bot', '4242', None)]
+    assert runs.cancelled == [('support_bot', '4242', '', None)]
     assert [item.code for item in gateway.replies[0].notices] == [
         'command.run_cancelled',
     ]
@@ -139,7 +146,7 @@ async def test_the_cancel_button_stops_only_the_run_it_was_posted_for() -> None:
     )
 
     assert await _processor(gateway, runs).control(channel(), pressed)
-    assert runs.cancelled == [('support_bot', '4242', _RUN)]
+    assert runs.cancelled == [('support_bot', '4242', '', _RUN)]
     assert [item.code for item in gateway.replies[0].notices] == [
         'command.run_cancelled',
     ]

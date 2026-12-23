@@ -443,7 +443,7 @@ async def test_new_cancels_questions_even_without_existing_turns() -> None:
             text='/new',
         ),
     )
-    service.cancel.assert_awaited_once_with('primary', '42')
+    service.cancel.assert_awaited_once_with('primary', '42', '')
 
 
 async def test_ask_card_shows_exact_call() -> None:

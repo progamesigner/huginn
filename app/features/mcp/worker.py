@@ -88,6 +88,7 @@ def _scope(
         agent=origin.agent,
         channel=origin.channel,
         chat=origin.chat,
+        thread_key=origin.thread_key,
         message_id=origin.message_id,
         account=origin.account,
         handle=origin.handle,

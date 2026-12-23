@@ -55,9 +55,9 @@ class FakeIdentities(IdentityResolutionServiceContract):
 
 class FakeControl(ConversationServiceContract):
     cleared: bool
-    compactions: list[tuple[str, str]]
+    compactions: list[tuple[str, str, str]]
     folded: bool
-    resets: list[tuple[str, str]]
+    resets: list[tuple[str, str, str]]
 
     def __init__(self, *, cleared: bool = True, folded: bool = True) -> None:
         self.cleared = cleared
@@ -66,14 +66,14 @@ class FakeControl(ConversationServiceContract):
         self.resets = []
 
     @override
-    async def compact(self, channel: str, chat: str) -> bool:
-        self.compactions.append((channel, chat))
+    async def compact(self, channel: str, chat: str, thread_key: str = '') -> bool:
+        self.compactions.append((channel, chat, thread_key))
 
         return self.folded
 
     @override
-    async def reset(self, channel: str, chat: str) -> bool:
-        self.resets.append((channel, chat))
+    async def reset(self, channel: str, chat: str, thread_key: str = '') -> bool:
+        self.resets.append((channel, chat, thread_key))
 
         return self.cleared
 
@@ -248,7 +248,7 @@ async def test_new_resets_every_conversation_of_the_chat() -> None:
 
     # NOTE: a chat can hold one conversation per agent, and the user means this chat --
     # so the command names the chat and the count comes back from conversations
-    assert control.resets == [('support_bot', '4242')]
+    assert control.resets == [('support_bot', '4242', '')]
     assert answer == Notice(code='command.fresh')
 
 
@@ -266,7 +266,7 @@ async def test_compact_folds_every_conversation_of_the_chat() -> None:
 
     answer = await handlers.compact(command('compact'), inbound())
 
-    assert control.compactions == [('support_bot', '4242')]
+    assert control.compactions == [('support_bot', '4242', '')]
     assert 'Summarised' in render_notice(answer, 'en')
 
 

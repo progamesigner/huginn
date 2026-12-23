@@ -65,6 +65,7 @@ def command_scope(request: TurnRequest, agent: str) -> TurnScope:
         actor=prompt.actor,
         channel=request.channel,
         chat=request.chat,
+        thread_key=request.thread_key,
         account=prompt.account if consistent else None,
         handle=prompt.handle if consistent else None,
         memory_scope=prompt.memory_scope if consistent else None,

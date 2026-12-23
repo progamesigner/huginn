@@ -102,5 +102,9 @@ class TelegramDeliveryRepository:
             artifact=artifact,
         )
 
-    async def typing(self, token: SecretStr, chat: str) -> None:
-        await send_typing(TelegramClient(http=self.http, bot_token=token), chat)
+    async def typing(self, token: SecretStr, chat: str, thread_key: str = '') -> None:
+        await send_typing(
+            TelegramClient(http=self.http, bot_token=token),
+            chat,
+            thread_key,
+        )

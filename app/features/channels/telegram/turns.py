@@ -144,6 +144,7 @@ class TelegramTurnProcessor:
                         await interactions.pending(
                             messages[-1].channel,
                             messages[-1].chat,
+                            messages[-1].thread_key,
                         ),
                     )
                 except Exception:
@@ -200,18 +201,23 @@ class TelegramTurnProcessor:
         channel: TelegramChannelConfig,
         message: InboundMessage,
     ) -> bool:
-        """Cancel or steer the chat's runs at once, ahead of the turn that waits on them."""
+        """Cancel or steer the topic's runs at once, ahead of the turn that waits on them."""
         runs = self.runs()
         if runs is None:
             return False
         if message.command is not None and message.command.name == 'cancel':
             args = message.command.args.strip()
             run = parse_guid(args) if args else None
-            # NOTE: a mistyped id must not stop every run of the chat
+            # NOTE: a mistyped id must not stop every run of the topic
             if args and run is None:
                 await self._say(channel, message, _NOT_A_RUN)
                 return True
-            count = await runs.cancel(message.channel, message.chat, run)
+            count = await runs.cancel(
+                message.channel,
+                message.chat,
+                run,
+                thread_key=message.thread_key,
+            )
             await self._say(
                 channel,
                 message,
@@ -282,6 +288,7 @@ class TelegramTurnProcessor:
             request = TurnRequest(
                 channel=message.channel,
                 chat=message.chat,
+                thread_key=message.thread_key,
                 policy=routing_policy(channel),
                 prompts=(_prompt('', (), actors[key]),),
             )
@@ -424,6 +431,7 @@ class TelegramTurnProcessor:
                 request = TurnRequest(
                     channel=message.channel,
                     chat=message.chat,
+                    thread_key=message.thread_key,
                     policy=routing_policy(channel),
                     prompts=(_prompt('', (), principal),),
                 )
@@ -578,6 +586,7 @@ class TelegramTurnProcessor:
                             body,
                             message.reply_to,
                             routing_policy(channel).selection,
+                            message.thread_key,
                         )
                     except Exception:
                         self.logger.warning(
@@ -650,6 +659,7 @@ class TelegramTurnProcessor:
         return TurnRequest(
             channel=messages[-1].channel,
             chat=messages[-1].chat,
+            thread_key=messages[-1].thread_key,
             policy=policy,
             prompts=tuple(prompts),
             denied_tools=frozenset(denied),

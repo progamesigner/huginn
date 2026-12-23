@@ -261,12 +261,13 @@ class TriggerWorker:
             prompts=(prompt,),
             denied_tools=frozenset(claimed.denied_tools),
             participants=claimed.participants,
+            thread_key=claimed.thread_key if claimed.session_mode == 'shared' else '',
         )
         redis = self.redis()
         if claimed.session_mode == 'shared' and redis is not None:
             lock = RedisLock(
                 redis,
-                conversation_lock_key(channel, chat),
+                conversation_lock_key(channel, chat, claimed.thread_key),
                 ttl=_CONV_LOCK_TTL,
                 logger=self.logger,
             )

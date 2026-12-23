@@ -103,7 +103,7 @@ async def test_typing_pauses_for_input_and_resumes_on_running(
         AsyncMock(),
     )
     await asyncio.wait_for(reply._typing(), 1)
-    outbox.typing.assert_awaited_once_with('tg', '1')
+    outbox.typing.assert_awaited_once_with('tg', '1', '')
 
 
 async def test_extra_notice_failure_does_not_abandon_committed_answer() -> None:

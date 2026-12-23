@@ -17,6 +17,7 @@ from app.features.runs.exceptions import (
     ForbiddenRunsError,
     RunNotFoundError,
 )
+from app.features.runs.repositories.schedules import schedule_thread
 from app.features.runs.schedule_http import ScheduleHTTP
 from app.features.runs.schedule_schemas import CreateSchedule, PatchSchedule
 from app.features.runs.schedules import ScheduleService
@@ -271,3 +272,24 @@ async def test_timezone_patch_preserves_recurring_schedule_anchor(
     await session.refresh(row)
     assert row.dtstart_at == anchor
     assert changed.next_run_at == datetime(2030, 1, 2, 1, tzinfo=UTC)
+
+
+async def test_a_patch_leaves_a_schedule_in_its_topic_unless_it_changes_chats(
+    session: AsyncSession,
+) -> None:
+    http, caller = service(session), client()
+    made = await http.create(body(), caller)
+    row = await session.get(TriggerScheduleRecord, made.id)
+    assert row is not None
+    assert isinstance(row.origin_scope, dict)
+    row.origin_scope = {**row.origin_scope, 'thread_key': '9'}
+    await session.flush()
+
+    await http.patch(made.id, PatchSchedule(prompt='changed'), caller)
+    await session.refresh(row)
+    assert schedule_thread(row.origin_scope) == '9'
+
+    elsewhere = TargetRequest(channel='http', chat=uuid4().hex)
+    await http.patch(made.id, PatchSchedule(target=elsewhere), caller)
+    await session.refresh(row)
+    assert schedule_thread(row.origin_scope) == ''

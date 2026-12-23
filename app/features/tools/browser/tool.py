@@ -194,7 +194,7 @@ def build_browser(
     return BrowserTool(
         sessions,
         config.endpoint,
-        (scope.channel, scope.chat, scope.agent),
+        (scope.channel, scope.chat, scope.thread_key, scope.agent),
         timeout=config.timeout,
         idle=config.idle,
         max_chars=config.max_chars,

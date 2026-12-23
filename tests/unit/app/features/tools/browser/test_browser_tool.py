@@ -43,5 +43,5 @@ def test_each_conversation_gets_its_own_browser_session() -> None:
 
     tool = build_browser(BrowserSessions(), config, scope)
 
-    assert tool.key == ('telegram', '42', 'scout')
+    assert tool.key == ('telegram', '42', '', 'scout')
     assert (tool.timeout, tool.idle, tool.max_chars) == (30.0, 600.0, 20_000)

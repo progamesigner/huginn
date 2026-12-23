@@ -138,7 +138,11 @@ class BufferedReply(ChannelReplyContract):
                 if state in (None, 'succeeded', 'failed', 'cancelled'):
                     return
                 if state == 'running':
-                    await self.outbox.typing(self.message.channel, self.message.chat)
+                    await self.outbox.typing(
+                        self.message.channel,
+                        self.message.chat,
+                        self.message.thread_key,
+                    )
             except Exception as error:
                 logger.exception(
                     'Typing notification failed',

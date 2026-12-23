@@ -267,6 +267,7 @@ class TranscriptServiceContract(ABC):
         limit: int,
         *,
         conversation_id: UUID | None = None,
+        thread_key: str = '',
     ) -> tuple[tuple[RoutingTurn, ...], str | None]:
         return (), None
 

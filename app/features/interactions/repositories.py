@@ -23,6 +23,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute, aliased
 from sqlalchemy.sql.dml import Update
 
 from app.contracts.channels import DECISION_DONE, ActionButton, MessageOptions
@@ -30,6 +31,7 @@ from app.contracts.notices import Notice
 from app.features.conversations.contracts import InteractionAnchorServiceContract
 from app.features.conversations.providers import (
     DeliveryRepository,
+    EventConversationRecord,
     EventDraft,
     EventRepository,
     bind_conversation,
@@ -68,6 +70,7 @@ _RUN = table(
     'agent_run',
     column('id', GUID()),
     column('chat_id', GUID()),
+    column('conversation_id', GUID()),
     column('interaction_id', GUID()),
     column('runtime_kind', Text()),
     column('status', Text()),
@@ -88,6 +91,23 @@ _LAST_RUN_FAILED = (InteractionRecord.status == 'consumed') & (
     .scalar_subquery()
     .in_(('failed',))
 )
+
+
+def _in_thread(
+    thread_key: str | ColumnElement[str] | InstrumentedAttribute[str],
+) -> ColumnElement[bool]:
+    # NOTE: a card from before conversations were recorded belongs to the chat itself
+    return (
+        func.coalesce(
+            select(EventConversationRecord.thread_key)
+            .where(EventConversationRecord.id == InteractionRecord.conversation_id)
+            # NOTE: inside an exists(), it would otherwise read every interaction
+            .correlate(InteractionRecord)
+            .scalar_subquery(),
+            '',
+        )
+        == thread_key
+    )
 
 
 def _card_body(spec: InteractionSpec | ActionProposal) -> dict[str, JsonValue]:
@@ -134,6 +154,7 @@ class InteractionRepository:
         target: UUID | None = None,
         author: EventDraft | None = None,
         conversation_id: UUID | None = None,
+        thread_key: str = '',
     ) -> tuple[Interaction, tuple[Interaction, ...]]:
         if (
             isinstance(spec, InteractionSpec)
@@ -197,6 +218,7 @@ class InteractionRepository:
             now,
             parent_run_id=spec.agent_run_id,
             conversation_id=conversation_id,
+            thread_key=thread_key,
         )
         options = dict[str, JsonValue](
             choices=[choice.model_dump() for choice in spec.choices],
@@ -227,7 +249,7 @@ class InteractionRepository:
         if spec.kind == 'ask_user' and spec.agent is not None:
             previous = tuple(
                 item.id
-                for item in await self._pending(conversation)
+                for item in await self._pending(conversation, binding.thread_key)
                 if item.kind == 'ask_user' and item.agent == spec.agent
             )
             if previous:
@@ -362,12 +384,22 @@ class InteractionRepository:
         if not anchors:
             raise InteractionNotFoundError('interaction anchor not found')
         anchor = anchors[0]
+        thread_key = (
+            await self.session.scalar(
+                select(EventConversationRecord.thread_key).where(
+                    EventConversationRecord.id == record.conversation_id,
+                ),
+            )
+            if record.conversation_id is not None
+            else None
+        )
         options = record.options if isinstance(record.options, dict) else {}
         return Interaction.model_validate(
             {
                 'id': record.id,
                 'chat_id': record.chat_id,
                 'conversation_id': record.conversation_id,
+                'thread_key': thread_key or '',
                 'status': record.status,
                 'kind': record.kind,
                 'channel': anchor.channel,
@@ -658,16 +690,30 @@ class InteractionRepository:
             ),
         )
 
-    async def pending(self, channel: str, chat: str) -> tuple[Interaction, ...]:
+    async def pending(
+        self,
+        channel: str,
+        chat: str,
+        thread_key: str = '',
+    ) -> tuple[Interaction, ...]:
         conversation = await self.anchors.conversation_id(self.session, channel, chat)
-        return () if conversation is None else await self._pending(conversation)
+        return (
+            ()
+            if conversation is None
+            else await self._pending(conversation, thread_key)
+        )
 
-    async def _pending(self, conversation: UUID) -> tuple[Interaction, ...]:
+    async def _pending(
+        self,
+        conversation: UUID,
+        thread_key: str,
+    ) -> tuple[Interaction, ...]:
         ids = await self.session.scalars(
             select(InteractionRecord.id)
             .where(
                 InteractionRecord.chat_id == conversation,
                 InteractionRecord.status == 'pending',
+                _in_thread(thread_key),
             )
             .order_by(InteractionRecord.created_at.desc(), InteractionRecord.id.desc()),
         )
@@ -678,6 +724,7 @@ class InteractionRepository:
         channel: str,
         chat: str,
         now: datetime,
+        thread_key: str = '',
     ) -> tuple[Interaction, ...]:
         conversation = await self.anchors.conversation_id(self.session, channel, chat)
         if conversation is None:
@@ -689,6 +736,7 @@ class InteractionRepository:
                 .where(
                     InteractionRecord.chat_id == conversation,
                     InteractionRecord.status == 'pending',
+                    _in_thread(thread_key),
                 )
                 .order_by(InteractionRecord.conversation_id, InteractionRecord.id),
             ),
@@ -700,6 +748,7 @@ class InteractionRepository:
             .where(
                 InteractionRecord.chat_id == conversation,
                 InteractionRecord.status == 'pending',
+                _in_thread(thread_key),
             )
             .values(status='cancelled', updated_at=now)
             .returning(InteractionRecord.id),
@@ -916,6 +965,7 @@ class InteractionRepository:
 
 
 def _lapsed(before: datetime) -> ColumnElement[bool]:
+    running = aliased(EventConversationRecord)
     return and_(
         _TOOL_CALL,
         InteractionRecord.resolved_at <= before,
@@ -923,8 +973,11 @@ def _lapsed(before: datetime) -> ColumnElement[bool]:
         ~spent(InteractionRecord.id),
         # NOTE: a turn may outlive the window, and the press may still wait behind it
         ~exists(
-            select(_RUN.c.id).where(
+            select(_RUN.c.id)
+            .join(running, running.id == _RUN.c.conversation_id)
+            .where(
                 _RUN.c.chat_id == InteractionRecord.chat_id,
+                _in_thread(running.thread_key),
                 _RUN.c.runtime_kind == 'api',
                 _RUN.c.status == 'running',
             ),

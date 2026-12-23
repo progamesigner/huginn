@@ -1,3 +1,4 @@
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 from datetime import datetime
@@ -608,6 +609,17 @@ class DeliveryRepository:
                 payload['reply_markup'] = {'inline_keyboard': []}
         payload.pop('expires_at', None)
         payload['chat_id'] = delivery.external_chat_id
+        # NOTE: Telegram finds a message to change by its id alone, whatever its topic
+        if plan.operation in ('message', 'artifact'):
+            thread_key = await self.session.scalar(
+                select(EventConversationRecord.thread_key).where(
+                    EventConversationRecord.id == event.conversation_id,
+                ),
+            )
+            if thread_key:
+                if not re.fullmatch(r'[1-9][0-9]{0,18}', thread_key):
+                    raise DeliveryError('ThreadInvalid')
+                payload['message_thread_id'] = int(thread_key)
         return payload
 
     async def for_event(self, event: UUID) -> tuple[Delivery, ...]:

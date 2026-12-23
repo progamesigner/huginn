@@ -46,6 +46,7 @@ class Notes(ChannelNotifierContract):
         options: MessageOptions | None = None,
         *,
         event_id: UUID | None = None,
+        thread_key: str = '',
     ) -> SentMessage | None:
         assert options is not None
         assert options.urgency == 'normal'
@@ -62,6 +63,8 @@ class Notes(ChannelNotifierContract):
         channel: str,
         chat: str,
         artifact: ReplyArtifact,
+        *,
+        thread_key: str = '',
     ) -> bool:
         return True
 
@@ -191,6 +194,8 @@ async def test_runner_uses_chat_exclusive_only_for_supported_channel(
         channel: str,
         chat: str,
         callback: Callable[[], Awaitable[None]],
+        *,
+        thread_key: str = '',
     ) -> bool:
         await callback()
         return True

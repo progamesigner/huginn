@@ -826,6 +826,7 @@ class TurnHandler(TurnServiceContract):
             request.chat,
             selection.history_limit if selection is not None else 0,
             conversation_id=request.conversation_id,
+            thread_key=request.thread_key,
         )
         budget = _workflow_budget(request)
         agent, _, origin, timeout_s = await self._resolve_route(
@@ -1656,6 +1657,7 @@ def _turn_scope(
         agent=agent,
         channel=request.channel,
         chat=request.chat,
+        thread_key=request.thread_key,
         account=account,
         handle=handle,
         display_name=display_name,

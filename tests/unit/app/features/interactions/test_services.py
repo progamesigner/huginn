@@ -256,7 +256,7 @@ async def test_supersede_checks_only_pending_rows(
     monkeypatch.setattr(repository, 'get', AsyncMock(return_value=interaction()))
     monkeypatch.setattr(
         'app.features.interactions.repositories.bind_conversation',
-        AsyncMock(return_value=SimpleNamespace(id=uuid4())),
+        AsyncMock(return_value=SimpleNamespace(id=uuid4(), thread_key='')),
     )
     monkeypatch.setattr(
         'app.features.interactions.repositories.EventRepository.append',

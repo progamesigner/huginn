@@ -46,6 +46,7 @@ from app.core.localization import localization_defaults
 from app.features.conversations.providers import (
     ConversationRepository,
     DeliveryRepository,
+    EventConversationRecord,
     EventDraft,
     EventRecord,
     EventRepository,
@@ -307,7 +308,20 @@ def _visible(scope: RunScope) -> ColumnElement[bool]:
     seen = or_(*channels)
     if scope.chat is not None:
         seen = and_(seen, _CHAT.c.external_id == scope.chat)
+    if scope.thread_key is not None:
+        thread = (
+            select(EventConversationRecord.thread_key)
+            .where(EventConversationRecord.id == AgentRunRecord.conversation_id)
+            .scalar_subquery()
+        )
+        seen = and_(seen, func.coalesce(thread, '') == scope.thread_key)
     return seen
+
+
+def _workspace(conversation: EventConversationRecord) -> str:
+    # NOTE: a chat outside topics keeps its workspace across /new, as it always has
+    owner = conversation.id if conversation.thread_key else conversation.chat_id
+    return f'conv:{owner}'
 
 
 class RunRepository:
@@ -427,11 +441,6 @@ class RunRepository:
         )
         # NOTE: an HTTP run with no chat sits in its key's blank chat, so it is isolated too
         chat = spec.origin[1] if spec.origin else None
-        workspace_key = (
-            f'conv:{chat_id}'
-            if chat_id is not None and chat and spec.session_mode == 'shared'
-            else f'run:{run_id}'
-        )
         conversation = (
             None
             if chat_id is None
@@ -444,7 +453,15 @@ class RunRepository:
                 if spec.origin_scope
                 else None,
                 parent_run_id=spec.origin_scope.run_id if spec.origin_scope else None,
+                thread_key=spec.origin_scope.thread_key
+                if spec.origin_scope
+                else spec.thread_key,
             )
+        )
+        workspace_key = (
+            _workspace(conversation)
+            if conversation is not None and chat and spec.session_mode == 'shared'
+            else f'run:{run_id}'
         )
         input_through_seq = None
         if spec.origin_scope is not None and spec.origin_scope.run_id is not None:
@@ -1796,6 +1813,7 @@ class RunRepository:
             chat_id,
             now,
             conversation_id=origin.conversation_id,
+            thread_key=origin.thread_key,
         )
         run_id = self.guid.generate()
         self.session.add(
@@ -1814,7 +1832,7 @@ class RunRepository:
                 kind=TURN,
                 session_mode='shared',
                 status='running',
-                workspace_key=f'conv:{chat_id}',
+                workspace_key=_workspace(conversation),
                 prompt=prompt,
                 payload={},
                 origin_scope=origin.model_dump(mode='json'),

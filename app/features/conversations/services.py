@@ -60,7 +60,7 @@ from .outbox import OutboxService
 from .rendering import author_name, render_events
 from .repositories import ConversationRepository
 from .repositories.anchors import AnchorRepository
-from .repositories.bindings import bind_conversation
+from .repositories.bindings import bind_conversation, lock_chats
 from .repositories.delivery import DeliveryRepository
 from .sources.sqlalchemy import (
     EventConversationRecord,
@@ -245,10 +245,10 @@ class ConversationControl(ConversationServiceContract):
         self.llm = llm
 
     @override
-    async def compact(self, channel: str, chat: str) -> bool:
+    async def compact(self, channel: str, chat: str, thread_key: str = '') -> bool:
         async with self.database.session() as session:
             repository = ConversationRepository(session, self.guid, self.clock)
-            conversation = await repository.find_by_chat(channel, chat)
+            conversation = await repository.find_by_chat(channel, chat, thread_key)
             if conversation is None:
                 return False
             agent = await repository.latest_agent(conversation)
@@ -275,14 +275,20 @@ class ConversationControl(ConversationServiceContract):
         return result.compacted
 
     @override
-    async def prepare(self, channel: str, chat: str, agent: str) -> None:
+    async def prepare(
+        self,
+        channel: str,
+        chat: str,
+        agent: str,
+        thread_key: str = '',
+    ) -> None:
         try:
             async with self.database.session() as session:
                 conversation = await ConversationRepository(
                     session,
                     self.guid,
                     self.clock,
-                ).find_by_chat(channel, chat)
+                ).find_by_chat(channel, chat, thread_key)
             if conversation is not None:
                 ref = resolve_agent_selection(
                     self.config.section(AGENTS).root[agent],
@@ -301,10 +307,15 @@ class ConversationControl(ConversationServiceContract):
             self.logger.exception('Could not compact scheduled conversation %s', chat)
 
     @override
-    async def reset(self, channel: str, chat: str) -> bool:
+    async def reset(self, channel: str, chat: str, thread_key: str = '') -> bool:
         async with self.database.transaction() as session:
             repository = ConversationRepository(session, self.guid, self.clock)
-            conversation = await repository.find_by_chat(channel, chat)
+            conversation = await repository.find_by_chat(channel, chat, thread_key)
+            if conversation is None:
+                return False
+            # NOTE: another topic's compaction moves the chat's version, so read it locked
+            await lock_chats(session, [conversation.id])
+            conversation = await repository.find_by_chat(channel, chat, thread_key)
             if conversation is None:
                 return False
             reset = await repository.reset(conversation, conversation.compact_version)
@@ -397,6 +408,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
         limit: int,
         *,
         conversation_id: UUID | None = None,
+        thread_key: str = '',
     ) -> tuple[tuple[RoutingTurn, ...], str | None]:
         if limit <= 0:
             return (), None
@@ -405,7 +417,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             conversation = (
                 await repository.for_segment(conversation_id)
                 if conversation_id is not None
-                else await repository.find_by_chat(channel, chat)
+                else await repository.find_by_chat(channel, chat, thread_key)
             )
             if conversation is None:
                 return (), None
@@ -437,7 +449,11 @@ class ConversationTranscriptStore(TranscriptServiceContract):
         dict[UUID, Event],
     ]:
         repository = self._repository(session)
-        chat = await repository.get_or_create(request.channel, request.chat)
+        chat = await repository.get_or_create(
+            request.channel,
+            request.chat,
+            request.thread_key,
+        )
         identifiers = tuple(
             dict.fromkeys(
                 prompt.interaction_id
@@ -472,6 +488,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             parent_run_id=(request.agent_run_id or origin.run_id)
             if bound is None
             else None,
+            thread_key=request.thread_key,
         )
         inputs = {}
         if identifiers:
@@ -1016,6 +1033,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             else request.conversation_id,
             run_id=execution.run_id if execution else request.agent_run_id,
             first_seq=execution.first_seq if execution else None,
+            thread_key=request.thread_key,
             non_replay=notice.code.startswith('command.'),
             recipient={
                 'account': prompt.account if prompt and unique else None,

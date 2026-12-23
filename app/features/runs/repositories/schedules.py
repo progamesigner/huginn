@@ -35,6 +35,14 @@ _CHAT = table(
 )
 
 
+def schedule_thread(origin_scope: object) -> str:
+    """The topic a schedule was made in, and wakes in."""
+    thread_key = (
+        origin_scope.get('thread_key') if isinstance(origin_scope, dict) else None
+    )
+    return thread_key if isinstance(thread_key, str) else ''
+
+
 def _to_schedule(
     record: TriggerScheduleRecord,
     channel: str,
@@ -138,6 +146,16 @@ class ScheduleRepository:
             scope.chat,
             now,
         )
+        origin = spec.origin_scope
+        if id is not None and origin is not None:
+            # NOTE: editing a schedule from another topic does not move it there
+            stored = await self.session.scalar(
+                select(TriggerScheduleRecord.origin_scope).where(
+                    TriggerScheduleRecord.id == id,
+                    TriggerScheduleRecord.chat_id == chat_id,
+                ),
+            )
+            origin = origin.model_copy(update={'thread_key': schedule_thread(stored)})
         agent = (
             spec.origin_scope.agent
             if spec.origin_scope is not None
@@ -158,8 +176,8 @@ class ScheduleRepository:
             'prompt': spec.prompt,
             'origin_scope': (
                 None
-                if spec.origin_scope is None
-                else spec.origin_scope.model_dump(mode='json', exclude={'message_id'})
+                if origin is None
+                else origin.model_dump(mode='json', exclude={'message_id'})
             ),
             'timeout_s': spec.timeout_s,
             'max_attempts': spec.max_attempts,
@@ -225,17 +243,22 @@ class ScheduleRepository:
         now: datetime,
         runners: Sequence[str],
         grace: timedelta,
-    ) -> list[tuple[str, str, str]]:
+    ) -> list[tuple[str, str, str, str]]:
         candidates = _due_candidates(now, runners).subquery()
         rows = await self.session.execute(
-            select(candidates.c.channel, candidates.c.external_id, candidates.c.agent)
+            select(
+                candidates.c.channel,
+                candidates.c.external_id,
+                candidates.c.agent,
+                func.coalesce(candidates.c.origin_scope['thread_key'].as_string(), ''),
+            )
             .where(
                 candidates.c.executor.is_not(None),
                 candidates.c.next_run_at >= now - grace,
             )
             .distinct(),
         )
-        return [(channel, chat, agent) for channel, chat, agent in rows]
+        return [(channel, chat, agent, thread) for channel, chat, agent, thread in rows]
 
     async def due(
         self,

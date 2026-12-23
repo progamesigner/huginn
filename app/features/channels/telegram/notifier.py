@@ -56,12 +56,14 @@ class OutboxNotifier(ChannelNotifierContract):
         options: MessageOptions | None = None,
         *,
         event_id: UUID | None = None,
+        thread_key: str = '',
     ) -> SentMessage | None:
         event = event_id or await self.outbox.service().publish(
             channel,
             chat,
             text,
             options,
+            thread_key=thread_key,
         )
         return await self.outbox.receipt(channel, event)
 
@@ -151,11 +153,14 @@ class OutboxNotifier(ChannelNotifierContract):
         channel: str,
         chat: str,
         artifact: ReplyArtifact,
+        *,
+        thread_key: str = '',
     ) -> bool:
         event = await self.outbox.service().publish(
             channel,
             chat,
             '',
             artifact=artifact,
+            thread_key=thread_key,
         )
         return await self.outbox.receipt(channel, event) is not None

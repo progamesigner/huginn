@@ -44,6 +44,7 @@ class _StubNotifier(ChannelNotifierContract):
         options: MessageOptions | None = None,
         *,
         event_id: UUID | None = None,
+        thread_key: str = '',
     ) -> SentMessage | None:
         self.sent.append((channel, chat, text, options))
         return SentMessage(external_id='999')
@@ -64,6 +65,8 @@ class _StubNotifier(ChannelNotifierContract):
         channel: str,
         chat: str,
         artifact: ReplyArtifact,
+        *,
+        thread_key: str = '',
     ) -> bool:
         self.files.append((channel, chat, artifact))
         return True
