@@ -248,5 +248,6 @@ class InteractionHTTP:
                 display_name=principal.display_name,
                 memory_scope=principal.memory_scope,
                 bindings=principal.bindings,
+                exclusive_bindings=principal.exclusive_bindings,
             )
         return self.public(await self.service.continue_turn(resolved, origin))

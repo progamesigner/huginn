@@ -1,6 +1,5 @@
 import json
 import posixpath
-import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Self, override
@@ -8,6 +7,7 @@ from typing import Self, override
 from pydantic import JsonValue
 
 from app.features.agents.contracts import Tool, ToolOutput
+from app.features.mcp.entities import BRIEF_WRITERS, MEMORY_MUTATIONS
 from lib.mcp import MCPClientContract, MCPToolInfo
 
 
@@ -39,7 +39,7 @@ def library_key(host: str, port: int) -> tuple[str, int]:
 
 @dataclass(frozen=True)
 class BriefGuard:
-    """Brief paths the sources behind one host and port configure."""
+    """Brief and document paths the sources behind one host and port configure."""
 
     paths: frozenset[str] = frozenset()
     reads: frozenset[str] = frozenset()
@@ -55,9 +55,8 @@ class BriefGuard:
         # An unknown server's tool names say nothing, so only its reads pass.
         if tool in self.reads:
             return False
-        moves = tool in _MOVES or _MOVE_NAME.search(tool)
-        folders = _folders(self.paths) if moves else frozenset[str]()
-        return _targets(payload, self.paths | folders)
+        # A tool's name cannot show whether it takes a whole folder, so assume it can.
+        return _targets(payload, self.paths | _folders(self.paths))
 
 
 class MCPTool(Tool):
@@ -86,7 +85,7 @@ class MCPTool(Tool):
         # NOTE: declared per server; a tool name alone cannot reveal delegation
         if delegation:
             self.execution_policy = 'delegation'
-        self.writes_brief = info.name in {'update_agents_file', 'update_brief'}
+        self.writes_brief = info.name in BRIEF_WRITERS
         self.input_schema = info.input_schema
         self.inject = dict(inject)
 
@@ -100,10 +99,11 @@ class MCPTool(Tool):
             _BRIEF_FOLDERS if self.tool in _MOVES else frozenset[str]()
         )
         if (
-            self.tool in _MUTATIONS and _targets(payload, builtin)
+            self.tool in MEMORY_MUTATIONS and _targets(payload, builtin)
         ) or self.guard.blocks(self.tool, payload):
             return (
-                'AGENTS.md is managed; use update_brief with an explicit user request'
+                'this path is managed by Huginn; AGENTS.md changes only through'
+                ' update_brief with an explicit user request'
             )
         return await self.client.call_tool_for_model(self.server, self.tool, payload)
 
@@ -141,22 +141,6 @@ def namespaced(server: str, tool: str) -> str:
     return f'mcp__{server}__{tool}'
 
 
-_MUTATIONS = frozenset(
-    {
-        'write_memory_note',
-        'write_memory_notes',
-        'edit_memory_note',
-        'edit_memory_notes',
-        'delete_memory_note',
-        'delete_memory_notes',
-        'rename_memory_note',
-        'rename_memory_notes',
-        'evolve_core_persona',
-        'update_note_properties',
-    },
-)
-
-
 _MOVES = frozenset(
     {
         'delete_memory_note',
@@ -171,7 +155,6 @@ _BRIEF_PATHS = frozenset({'agents/@/agents.md', 'agents/agents.md'})
 # The library root as `.` and as `/`, which normalizes to nothing.
 _ROOTS = frozenset({'.', ''})
 _BRIEF_FOLDERS = frozenset({'agents/@', 'agents'}) | _ROOTS
-_MOVE_NAME = re.compile(r'delete|remove|rename|move', re.IGNORECASE)
 
 
 def _normalize(path: str) -> str:

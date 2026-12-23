@@ -3,7 +3,17 @@ from collections.abc import Mapping
 
 from pydantic import JsonValue
 
-from .entities import Asset, AssetDocument, AssetKind, AssetMeta
+from app.features.agents.entities import TurnScope
+
+from .entities import (
+    Asset,
+    AssetDocument,
+    AssetKind,
+    AssetMeta,
+    ConfigDocument,
+    ConfigName,
+    ConfigValid,
+)
 
 
 class AssetsServiceContract(ABC):
@@ -31,6 +41,25 @@ class AssetsServiceContract(ABC):
         path: str,
         scope: Mapping[str, JsonValue],
     ) -> AssetDocument | None: ...
+
+    @abstractmethod
+    async def read_config(
+        self,
+        source: str,
+        name: ConfigName,
+        turn: TurnScope,
+    ) -> ConfigDocument: ...
+
+    @abstractmethod
+    async def write_config(
+        self,
+        source: str,
+        name: ConfigName,
+        turn: TurnScope,
+        content: str,
+        *,
+        expected_version: str | None,
+    ) -> ConfigValid: ...
 
     @abstractmethod
     def invalidate(self, source: str | None = None) -> None: ...

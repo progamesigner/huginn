@@ -99,6 +99,10 @@ mcp_servers:
 
 assets:
   # Default: max_entries: 256
+  # Default: max_files: 64
+  # Default: max_file_bytes: 65536
+  # Default: max_description: 300
+  # Default: max_descriptions: 12000
   sources:
     # kind: mcp implies nothing, so name the server's tools and paths; these are
     # Muninn's. kind: filesystem reads a local folder instead.
@@ -107,6 +111,12 @@ assets:
       server: memory
       list_tool: list_memory_notes
       read_tool: read_memory_note
+      # Other tools of this server that only read, so they may name the protected paths.
+      # A wrong entry removes the protection for that tool. Default: [].
+      read_only_tools: &muninn_reads
+        - recall_memory_notes
+        - read_memory_notes
+        - read_note_properties
       # Anchor the globs so another source can share them with *muninn_globs.
       globs: &muninn_globs
         skill: Agents/@/skills/**/SKILL.md
@@ -124,12 +134,15 @@ assets:
     #   server: team_memory
     #   list_tool: list_memory_notes
     #   read_tool: read_memory_note
+    #   read_only_tools: *muninn_reads
     #   globs: *muninn_globs
     #   inject:
     #     user: team
     # local:
     #   kind: filesystem
     #   root: ./assets
+    #   shared_documents: true     # serve documents although nobody owns the folder
+    #   command_agent_field: true  # let a command file choose its agent
 
 # Shell hooks inherit only PATH, HOME and HUGINN_HOOK_* by default. bind values
 # become HUGINN_HOOK_<UPPERCASE_KEY> and override inherited values. inherit_env

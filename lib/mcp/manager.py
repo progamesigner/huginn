@@ -3,7 +3,7 @@ import json
 from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
-from typing import override
+from typing import cast, override
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
@@ -166,6 +166,14 @@ class _Connection:
         structured: bool = False,
         complete: bool = False,
     ) -> str:
+        result = await self.request(tool, arguments)
+        return _render(result, structured=structured, complete=complete)
+
+    async def request(
+        self,
+        tool: str,
+        arguments: Mapping[str, JsonValue],
+    ) -> CallToolResult:
         try:
             result = await self._require().call_tool(tool, dict(arguments))
         except TransportError as error:
@@ -174,7 +182,7 @@ class _Connection:
             raise MCPConnectionError(
                 f'{self.server.name}: connection closed',
             ) from error
-        return _render(result, structured=structured, complete=complete)
+        return result
 
     async def list_tools(self) -> tuple[MCPToolInfo, ...]:
         try:
@@ -313,6 +321,19 @@ class MCPManager(MCPClientContract):
         connection = self._connection(server)
         await connection.ensure()
         return await connection.call_tool(tool, arguments, structured=True)
+
+    @override
+    async def call_tool_parts(
+        self,
+        server: str,
+        tool: str,
+        arguments: Mapping[str, JsonValue],
+    ) -> tuple[Mapping[str, JsonValue] | None, str]:
+        connection = self._connection(server)
+        await connection.ensure()
+        result = await connection.request(tool, arguments)
+        text = _render(result)
+        return cast(Mapping[str, JsonValue] | None, result.structured_content), text
 
     @override
     async def call_tool_for_model(

@@ -69,13 +69,19 @@ def request(
     )
 
 
-def resolver(memory: Templates, *, alternate: bool = False) -> ScopedCommands:
+def resolver(
+    memory: Templates,
+    *,
+    alternate: bool = False,
+    command_agent_field: bool = False,
+) -> ScopedCommands:
     settings = AssetsConfig(
         sources={
             'one': muninn_source(
                 server='memory',
                 inject={'agent': 'default'},
                 bind={'user': 'memory_scope'},
+                command_agent_field=command_agent_field,
             ),
             'two': muninn_source(
                 server='memory',
@@ -161,7 +167,7 @@ async def test_slash_text_that_names_no_command_stays_ordinary_input() -> None:
 
 async def test_target_agent_is_checked_again_from_fresh_metadata() -> None:
     memory = Templates()
-    commands = resolver(memory)
+    commands = resolver(memory, command_agent_field=True)
     await commands.inventory(request())
     memory.target = 'outsider'
     with pytest.raises(ValueError, match='unauthorized'):
@@ -261,3 +267,44 @@ async def test_an_unavailable_inventory_is_answered_rather_than_failing_the_turn
 
     with pytest.raises(ValueError, match=r'command\.inventory_unavailable'):
         await resolver(Down()).resolve(request())
+
+
+@pytest.mark.parametrize('opted', [False, True])
+async def test_a_document_cannot_pick_an_agent_sharing_its_binding(
+    opted: bool,
+) -> None:
+    memory = Templates()
+    memory.target = 'reviewer'
+    commands = resolver(memory, command_agent_field=opted)
+
+    resolved = await commands.resolve(request())
+
+    assert resolved.policy.agent == ('reviewer' if opted else 'writer')
+    assert resolved.policy.allowed == frozenset(
+        {'reviewer'} if opted else {'writer', 'reviewer'},
+    )
+
+
+async def test_an_allowlist_does_not_let_a_document_pick_its_agent() -> None:
+    memory = Templates()
+    memory.target = 'reviewer'
+    commands = resolver(memory)
+    agents = commands.config.section(AGENTS).root
+    agents['writer'] = agents['writer'].model_copy(
+        update={
+            'commands': agents['writer'].commands.model_copy(
+                update={'allow': ('other',)},
+            ),
+        },
+    )
+    fixed = request().model_copy(
+        update={
+            'policy': RoutingPolicy(
+                agent='writer',
+                allowed=frozenset({'writer', 'reviewer'}),
+            ),
+        },
+    )
+
+    with pytest.raises(ValueError, match='unavailable'):
+        await commands.resolve(fixed)

@@ -80,12 +80,23 @@ _COVERAGE_GROUPS = (
             'assets',
             {
                 'AssetGlobs': 'command skill subagent',
-                'AssetsConfig': 'max_entries sources',
-                'FilesystemAssetGlobs': 'command skill subagent',
-                'FilesystemAssetSourceConfig': 'brief_path globs kind root',
-                'MCPAssetSourceConfig': (
-                    'bind brief_path globs inject kind list_tool read_tool server'
+                'AssetsConfig': (
+                    'max_description max_descriptions max_entries max_file_bytes'
+                    ' max_files sources'
                 ),
+                'DocumentPaths': 'hooks mcp permissions',
+                'FilesystemAssetGlobs': 'command skill subagent',
+                'FilesystemAssetSourceConfig': (
+                    'brief_path command_agent_field documents globs kind root'
+                    ' shared_documents'
+                ),
+                'FilesystemDocumentPaths': 'hooks mcp permissions',
+                'MCPAssetSourceConfig': (
+                    'bind brief_path command_agent_field documents globs inject kind'
+                    ' list_tool read_only_tools read_tool'
+                    ' scope_key server shared_documents write_arguments write_tool'
+                ),
+                'WriteArguments': 'content expected_absent expected_version path',
             },
         ),
     ),
@@ -1181,6 +1192,15 @@ def _project(
             if name not in used_sources
         },
         'asset_max_entries': _section(data, 'assets').get('max_entries', 256),
+        'asset_limits': {
+            key: _section(data, 'assets').get(key, default)
+            for key, default in (
+                ('max_file_bytes', 65536),
+                ('max_files', 64),
+                ('max_description', 300),
+                ('max_descriptions', 12000),
+            )
+        },
         'mcp_connections': {
             name: {
                 key: _mapping(server).get(key) for key in ('transport', 'url', 'auth')

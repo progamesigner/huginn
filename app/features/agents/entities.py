@@ -117,6 +117,7 @@ class TurnPrompt(AppValue):
     language_code: str | None = None
     memory_scope: Annotated[str | None, Field()] = None
     bindings: Annotated[tuple[tuple[str, str, str], ...], Field()] = ()
+    exclusive_bindings: Annotated[tuple[tuple[str, str], ...], Field()] = ()
 
     @property
     def visible(self) -> bool:
@@ -169,6 +170,7 @@ class TurnScope(AppValue):
     language_code: str | None = None
     memory_scope: Annotated[str | None, Field()] = None
     bindings: Annotated[tuple[tuple[str, str, str], ...], Field()] = ()
+    exclusive_bindings: Annotated[tuple[tuple[str, str], ...], Field()] = ()
     document_blobs: Annotated[frozenset[str], Field()] = frozenset()
 
     def run_origin(self) -> RunOrigin:
@@ -187,6 +189,7 @@ class TurnScope(AppValue):
             language_code=self.language_code,
             memory_scope=self.memory_scope,
             bindings=self.bindings,
+            exclusive_bindings=self.exclusive_bindings,
         )
 
     def service_binding(self, service: str, key: str) -> str | None:
@@ -196,6 +199,17 @@ class TurnScope(AppValue):
         if service == 'muninn' and key == 'user':
             return self.memory_scope
         return None
+
+    def private_binding(self, key: str, source: str) -> bool:
+        """Whether what `source` resolves to for `key` is known to be this person's."""
+        if source in {'account', 'account.id', 'account.handle'}:
+            return True
+        service = parse_service_binding(source)
+        if source == 'handle':
+            if key != 'user' or self.service_binding('muninn', 'user') is None:
+                return True
+            service = 'muninn', 'user'
+        return service in self.exclusive_bindings
 
 
 _SAFE_BOUND_VALUE = re.compile(r'^[A-Za-z0-9._:-]+$')

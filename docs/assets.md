@@ -21,6 +21,11 @@ assets:
       bind: {user: memory_scope}
       list_tool: list_memory_notes
       read_tool: read_memory_note
+      # A wrong entry here removes the path protection for that tool.
+      read_only_tools: &muninn_reads
+        - recall_memory_notes
+        - read_memory_notes
+        - read_note_properties
       globs: &muninn_globs
         skill: Agents/@/skills/**/SKILL.md
         command: Agents/@/commands/*.md
@@ -32,6 +37,7 @@ assets:
       inject: {user: team}
       list_tool: list_memory_notes
       read_tool: read_memory_note
+      read_only_tools: *muninn_reads
       globs: *muninn_globs
     local:
       kind: filesystem
@@ -103,6 +109,69 @@ Config interpolation and `value_from` work as elsewhere in the configuration.
 - Permission checks are repeated independently of inventory and menu caches.
 - Config changes still require a restart.
 
+### Limits
+
+`assets` bounds what a library can add to a turn: `max_files` per kind (64),
+`max_file_bytes` per file (65536), `max_description` characters per description
+or name (300), and `max_descriptions` characters per kind (12000). Files are taken
+in path order. A long description is cut; the others are skipped. Both kinds of
+skip are logged. Control and format characters are removed from descriptions, and
+frontmatter is limited to 16 KiB without YAML aliases.
+
+A frontmatter `name` must match the path: the file name for a command, and the
+folder that holds `SKILL.md` or the prompt for a skill or subagent. A file with
+another name is skipped, so it cannot replace the real one. A broken or escaping
+symlink skips only that path.
+
+### Configuration documents
+
+`AssetSource` in `app/features/assets/sources.py` is the contract for one library.
+`MCPAssetSource` and `FilesystemAssetSource` implement it, and both serve the same
+inventory rules. Besides assets, a source can serve three named documents:
+`permissions`, `hooks`, and `mcp`. Nothing in Huginn applies them yet.
+
+| Setting | Meaning |
+| --- | --- |
+| `documents` | Path of each document. A filesystem source defaults to `<name>.json` under `root`; an `mcp` source has no default. A `.json` file holds the object itself, a `.md` note holds exactly one fenced `json` block. |
+| `scope_key` | The tool argument that decides whose library an `mcp` source reads (`user` for Muninn). |
+| `shared_documents` | Read documents even from a shared library. Default `false`. |
+| `read_only_tools` | Further tools of an `mcp` source's server that only read, exempt from the path guard (see [Collaboration brief](#collaboration-brief)). Default empty. |
+| `write_tool`, `write_arguments` | The compare-and-set write tool of an `mcp` source and the names of its `path`, `content`, `expected_version` and `expected_absent` arguments. Without them the source is read-only. |
+
+Without `shared_documents`, documents are read only when the library is known to be
+the sender's alone: `scope_key` is bound to `account` or `handle`, or to
+`memory_scope` or a service binding that the identity store marks exclusive. A
+binding made with `--shared`, or one whose exclusivity is unknown, counts as
+shared. A filesystem source has no binding and needs `shared_documents: true`.
+
+```yaml
+assets:
+  sources:
+    personal:
+      # server, tools, globs and brief_path as above
+      bind: {user: memory_scope}
+      scope_key: user
+      documents:
+        permissions: Agents/@/config/permissions.md
+        hooks: Agents/@/config/hooks.md
+        mcp: Agents/@/config/mcp.md
+      write_tool: write_memory_note
+      write_arguments:
+        path: path
+        content: content
+        expected_version: expected_version
+        expected_absent: expected_absent
+```
+
+`read_config` reads the file every time and answers `absent`, `valid`, `last-valid`
+or `unavailable`. An invalid or unreadable document keeps the last valid one for
+that source and scope, held in memory only. `${VAR}` stays literal text, duplicate
+keys and non-object roots are invalid, and `max_file_bytes` (64 KiB) bounds the
+size. Only a `not_found` tool error or structured status makes an `mcp` document
+absent; the document's text is never read as a status. A filesystem source opens
+a document and every folder above it without following symlinks, so a linked or
+broken one makes the document unreadable.
+
 ### Migrating from `skills.sources`
 
 Muninn keeps private notes under `Agents/@/`; `Agents/<name>/` is a shared channel.
@@ -144,6 +213,10 @@ A personal command is a prompt template that a user stores in their own asset so
 ### Command files
 
 A command is `Agents/@/commands/<name>.md` in Muninn, or `commands/<name>.md` under a filesystem root. Its frontmatter has a required `description` and an optional `name` and `agent`. The prompt is the body.
+
+Whoever can write the library could choose the agent, so Huginn ignores a command's
+`agent` field and routes as if it had none. Set `command_agent_field: true` on the
+source to honour the field.
 
 - Only `$ARGUMENTS` is replaced, verbatim. Without it, arguments are appended after the body.
 - Built-in names are reserved.
@@ -249,7 +322,8 @@ Huginn blocks other ways of changing the file:
 
 - Raw MCP brief wrappers are blocked.
 - On every MCP server, Muninn memory mutations or property edits targeting `Agents/@/AGENTS.md` or the older `Agents/AGENTS.md` (or moving or deleting `Agents/@` or `Agents`) are blocked. Huginn assumes Muninn's default `Agents` directory.
-- Every `brief_path` a source configures is protected on its server and on every server entry with the same host and port, whatever the scheme, path or query. A tool passes only if it is the `read_tool` or `list_tool` of every source on that host. Delete, remove, rename or move tools are also blocked from naming the path's folders or the library root.
+- Every `brief_path` a source configures is protected on its server and on every server entry with the same host and port, whatever the scheme, path or query. A tool passes only if it is the `read_tool` or `list_tool` of every source on that host. Every other tool is blocked from naming a configured brief or document path, any folder above it, or the library root, because its name cannot show whether it takes a whole folder.
+- List further tools that only read in a source's `read_only_tools`. They join the exemption under the same rule: every source on that host and port must name the tool as its `list_tool`, its `read_tool` or in `read_only_tools`. For Muninn these are `recall_memory_notes`, `read_memory_notes` and `read_note_properties`; without them, a recall whose `path_prefix` or `query` is exactly a protected folder is blocked. A wrong entry removes the protection for that tool, so list only tools that cannot change anything. Loading refuses the source's `write_tool` and the mutating tools Huginn knows.
 - So a second, separate library on the same host cannot write a note at exactly that path through a generic tool. Huginn also cannot tell that two different host names reach one server, and does not protect the path across them.
 - Other memory writes remain available.
 

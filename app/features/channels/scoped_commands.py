@@ -134,10 +134,10 @@ class ScopedCommands(ScopedCommandsServiceContract):
             and self._target(command.meta, command.agents) is not False
         }
 
-    @staticmethod
-    def _target(meta: AssetMeta, agents: frozenset[str]) -> str | bool | None:
+    def _target(self, meta: AssetMeta, agents: frozenset[str]) -> str | bool | None:
         target = meta.frontmatter.get('agent')
-        if target is None:
+        # Whoever can write the library could pick the agent, so yaml must allow it.
+        if target is None or not self.settings.sources[meta.source].command_agent_field:
             return None
         return target if isinstance(target, str) and target in agents else False
 

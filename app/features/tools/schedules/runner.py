@@ -151,6 +151,9 @@ class ScheduledTurnRunner(ScheduledTurnContract):
                     display_name=origin.display_name if origin is not None else None,
                     memory_scope=origin.memory_scope if origin is not None else None,
                     bindings=origin.bindings if origin is not None else (),
+                    exclusive_bindings=origin.exclusive_bindings
+                    if origin is not None
+                    else (),
                 ),
             ),
         )

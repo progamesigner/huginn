@@ -84,6 +84,7 @@ class WorkerTools(WorkerToolsContract):
             display_name=origin.display_name,
             memory_scope=origin.memory_scope,
             bindings=origin.bindings,
+            exclusive_bindings=origin.exclusive_bindings,
         )
         tools = dict[str, Tool]()
         for source in self.sources():

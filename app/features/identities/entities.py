@@ -35,6 +35,7 @@ class User(AppEntity):
     time_zone: str | None = None
     memory_scope: Annotated[str | None, Field()] = None
     bindings: Annotated[tuple[tuple[str, str, str], ...], Field()] = ()
+    exclusive_bindings: Annotated[tuple[tuple[str, str], ...], Field()] = ()
     created_at: Annotated[datetime | None, Field()] = None
     updated_at: Annotated[datetime | None, Field()] = None
 
@@ -93,6 +94,7 @@ class LinkedPrincipal(AppValue):
     handle: Annotated[str, Field()]
     memory_scope: Annotated[str | None, Field()] = None
     bindings: Annotated[tuple[tuple[str, str, str], ...], Field()] = ()
+    exclusive_bindings: Annotated[tuple[tuple[str, str], ...], Field()] = ()
     display_name: Annotated[str | None, Field()] = None
     locale: str | None = None
     time_zone: str | None = None

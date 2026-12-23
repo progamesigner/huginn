@@ -86,6 +86,7 @@ def _prompt(
             display_name=principal.display_name,
             memory_scope=principal.memory_scope,
             bindings=principal.bindings,
+            exclusive_bindings=principal.exclusive_bindings,
         )
 
     actor = _UNATTRIBUTED if principal is None else principal.stable_key

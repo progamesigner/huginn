@@ -443,6 +443,7 @@ class EventHTTP:
             handle=linked.handle if linked is not None else None,
             memory_scope=linked.memory_scope if linked is not None else None,
             bindings=linked.bindings if linked is not None else (),
+            exclusive_bindings=linked.exclusive_bindings if linked is not None else (),
             account=account if isinstance(account, str) else None,
             display_name=name if isinstance(name, str) else None,
             attachments=carried,

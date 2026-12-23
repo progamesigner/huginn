@@ -1492,6 +1492,7 @@ def _turn_scope(
     display_name = prompt.display_name
     memory_scope = prompt.memory_scope
     bindings = prompt.bindings
+    exclusive = prompt.exclusive_bindings
     if len(accounts) > 1:
         logger.info('Withholding account-bound tools: the turn mixes accounts')
         account = None
@@ -1499,6 +1500,7 @@ def _turn_scope(
         display_name = None
         memory_scope = None
         bindings = ()
+        exclusive = ()
     return TurnScope(
         vars=vars or {},
         run_id=request.execution.run_id
@@ -1523,6 +1525,7 @@ def _turn_scope(
         else None,
         memory_scope=memory_scope,
         bindings=bindings,
+        exclusive_bindings=exclusive,
         document_blobs=document_blobs,
     )
 

@@ -183,9 +183,9 @@ async def test_another_server_with_other_names_and_paths_works() -> None:
     for path in ('docs/BRIEF.md', './docs//brief.md', 'Docs\\BRIEF.md'):
         assert await _blocked(source, 'put_doc', path)
         assert not await _blocked(source, 'cat_doc', path)
-    for tool in ('remove_doc', 'mv_rename', 'delete_memory_note'):
+    # An unknown tool may take the whole folder, whatever its name says.
+    for tool in ('remove_doc', 'mv_rename', 'delete_memory_note', 'put_doc'):
         assert await _blocked(source, tool, 'docs')
-    assert not await _blocked(source, 'put_doc', 'docs')
     assert not await _blocked(source, 'put_doc', 'docs/notes.md')
 
 

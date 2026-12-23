@@ -23,9 +23,14 @@ from app.features.agents.entities import TurnBudget, TurnInput, TurnPrompt, Turn
 from app.features.agents.execution import execution
 from app.features.agents.services import AgentRunner
 from app.features.agents.tooling import ToolSet
-from app.features.assets.config import (
-    AssetsConfig,
+from app.features.assets.config import AssetsConfig
+from app.features.assets.entities import (
+    ConfigAbsent,
+    ConfigDocument,
+    ConfigLastValid,
+    ConfigValid,
 )
+from app.features.assets.exceptions import AssetConflictError
 from app.features.assets.services import AssetsService
 from app.features.briefs.tools import BriefToolSource, UpdateBriefParams
 from lib.http import HTTPClientManager
@@ -42,6 +47,7 @@ pytestmark = pytest.mark.integration
 
 _REQUEST = 'Please update AGENTS.md with the confirmed decision.'
 _SCOPE = {'agent': 'default', 'user': 'default'}
+_DOCUMENT = 'Agents/@/config/permissions.md'
 
 
 def _port() -> int:
@@ -136,6 +142,18 @@ async def memory(tmp_path: Path) -> AsyncIterator[LocalMemory]:
                     server=name,
                     inject={'agent': 'default'},
                     bind={'user': 'memory_scope'},
+                    scope_key='user',
+                    documents={'permissions': _DOCUMENT},
+                    write_tool='write_memory_note',
+                    write_arguments={
+                        key: key
+                        for key in (
+                            'path',
+                            'content',
+                            'expected_version',
+                            'expected_absent',
+                        )
+                    },
                 )
                 for name in ['first', 'second', 'readonly']
             },
@@ -329,3 +347,59 @@ async def test_default_globs_find_assets_in_the_private_channel(
         for kind in ('skill', 'command', 'subagent')
     ]
     assert found == [['triage'], ['check'], ['review']]
+
+
+def _turn(user: str = 'default') -> TurnScope:
+    return _context(user).scope.model_copy(
+        update={
+            'bindings': (('muninn', 'user', user),),
+            'exclusive_bindings': (('muninn', 'user'),),
+        },
+    )
+
+
+def _note(body: str) -> str:
+    return f'# Permissions\n\n```json\n{body}\n```\n'
+
+
+async def test_config_documents_round_trip_and_survive_an_invalid_edit(
+    memory: LocalMemory,
+) -> None:
+    assets = memory.assets
+
+    async def read(user: str = 'default') -> ConfigDocument:
+        return await assets.read_config('first', 'permissions', _turn(user))
+
+    async def write(content: str, version: str | None) -> ConfigValid:
+        return await assets.write_config(
+            'first',
+            'permissions',
+            _turn(),
+            content,
+            expected_version=version,
+        )
+
+    assert await read() == ConfigAbsent()
+    created = await write(_note('{"deny": ["${HOME}"]}'), None)
+    assert created.value == {'deny': ['${HOME}']}
+    assert await read() == created
+    for stale in (None, 'sha256:stale'):
+        with pytest.raises(AssetConflictError):
+            await write(_note('{}'), stale)
+    updated = await write(_note('{"deny": []}'), created.version)
+    assert await read() == updated
+    # Edit behind Huginn's back, leaving the note broken.
+    await memory.client.call_tool_result(
+        'first',
+        'write_memory_note',
+        {
+            **_SCOPE,
+            'path': _DOCUMENT,
+            'content': _note('{"deny": '),
+            'expected_version': updated.version,
+        },
+    )
+    kept = await read()
+    assert isinstance(kept, ConfigLastValid)
+    assert (kept.value, kept.reason) == ({'deny': []}, 'invalid')
+    assert await read('other') == ConfigAbsent()

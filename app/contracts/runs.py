@@ -48,6 +48,8 @@ class RunOrigin(BaseModel):
     language_code: str | None = None
     memory_scope: str | None = None
     bindings: tuple[tuple[str, str, str], ...] = ()
+    # (service, key) pairs no other account holds; a missing pair counts as shared.
+    exclusive_bindings: tuple[tuple[str, str], ...] = ()
 
 
 class WorkerTool(BaseModel):

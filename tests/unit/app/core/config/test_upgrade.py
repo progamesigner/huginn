@@ -354,6 +354,8 @@ def test_v013_example_with_explicit_compaction_choice_preserves_sections(
     current = yaml.safe_load(
         (Path(__file__).resolve().parents[5] / 'huginn.example.yaml').read_text(),
     )
+    # An upgrade never widens the path guard by itself.
+    current['assets']['sources']['default'].pop('read_only_tools')
     current['providers']['openai']['models'] = {
         'gpt-5-mini': {'vision': False, 'documents': False},
     }

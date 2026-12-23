@@ -23,7 +23,7 @@ from tests.helpers.logging import make_logger
 from tests.unit.app.features.mcp.test_bridge import FakeClient
 
 _BRIEF = 'docs/BRIEF.md'
-_MANAGED = 'AGENTS.md is managed'
+_MANAGED = 'managed by Huginn'
 
 
 class Server(FakeClient):
@@ -196,3 +196,94 @@ async def test_the_library_root_cannot_be_moved_or_deleted(
 @pytest.mark.parametrize('root', ['.', '/'])
 async def test_the_built_in_brief_also_holds_the_root(root: str) -> None:
     assert not (await _invoke(BriefGuard(), 'delete_memory_note', {'path': root})).calls
+
+
+_CONFIG = 'Agents/@/config/permissions.md'
+
+
+@pytest.mark.parametrize(
+    ('tool', 'payload'),
+    [
+        ('write_memory_note', {'path': _CONFIG}),
+        ('write_memory_notes', {'notes': [{'path': _CONFIG, 'content': 'x'}]}),
+        ('edit_memory_note', {'path': 'agents/@/CONFIG/./permissions.md'}),
+        ('delete_memory_note', {'path': 'Agents/@/config'}),
+        ('rename_memory_note', {'path': _CONFIG, 'new_path': 'a.md'}),
+        ('rename_memory_note', {'path': 'a.md', 'new_path': _CONFIG}),
+        ('update_note_properties', {'path': _CONFIG}),
+        ('unknown_writer', {'target': _CONFIG}),
+    ],
+)
+async def test_config_documents_reject_raw_writes(
+    tool: str,
+    payload: dict[str, JsonValue],
+) -> None:
+    guards = _guards(
+        {'server': 'memory', 'read_tool': 'cat', 'documents': {'permissions': _CONFIG}},
+    )
+    assert not (await _invoke(guards['alias'], tool, payload)).calls
+
+
+@pytest.mark.parametrize(
+    'folder',
+    ['Agents/@/config', 'Agents/@', 'Agents', '.', '/'],
+)
+async def test_an_unknown_tool_cannot_take_a_folder_holding_a_document(
+    folder: str,
+) -> None:
+    guards = _guards(
+        {'server': 'memory', 'read_tool': 'cat', 'documents': {'permissions': _CONFIG}},
+    )
+    assert not (await _invoke(guards['alias'], 'erase_tree', {'path': folder})).calls
+    assert (await _invoke(guards['alias'], 'cat', {'path': folder})).calls
+
+
+@pytest.mark.parametrize(
+    ('others', 'passes'),
+    [
+        ((), False),
+        (({'read_only_tools': ['recall_memory_notes']},), True),
+        (({'read_tool': 'recall_memory_notes'},), True),
+        (({},), False),
+    ],
+)
+async def test_a_listed_read_only_tool_may_name_a_protected_folder(
+    others: tuple[dict[str, JsonValue], ...],
+    passes: bool,
+) -> None:
+    listed = list[JsonValue](['recall_memory_notes'] if others else [])
+    first = {
+        'server': 'memory',
+        'read_tool': 'cat',
+        'read_only_tools': listed,
+        'brief_path': 'Agents/@/AGENTS.md',
+    }
+    guards = _guards(first, *({'server': 'alias', **other} for other in others))
+    client = await _invoke(
+        guards['memory'],
+        'recall_memory_notes',
+        {'query': 'x', 'path_prefix': 'Agents/@'},
+    )
+    assert bool(client.calls) == passes
+
+
+@pytest.mark.parametrize(
+    'tool',
+    ['put_doc', 'delete_memory_note', 'update_note_properties', 'update_brief'],
+)
+def test_a_tool_that_writes_cannot_be_listed_as_read_only(tool: str) -> None:
+    with pytest.raises(ValueError, match='names tools that write'):
+        _guards(
+            {
+                'server': 'memory',
+                'read_tool': 'cat',
+                'write_tool': 'put_doc',
+                'write_arguments': {
+                    'path': 'path',
+                    'content': 'content',
+                    'expected_version': 'version',
+                    'expected_absent': 'absent',
+                },
+                'read_only_tools': [tool],
+            },
+        )

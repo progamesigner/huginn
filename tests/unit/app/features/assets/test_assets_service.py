@@ -115,7 +115,7 @@ async def test_concurrent_refresh_is_coalesced_and_capacity_is_bounded() -> None
 async def test_filesystem_containment_metadata_and_collision(tmp_path: Path) -> None:
     root = tmp_path / 'assets'
     root.mkdir()
-    (root / 'one.md').write_text('---\nname: same\n---\nhello')
+    (root / 'same.md').write_text('---\nname: same\n---\nhello')
     (root / 'bad.md').write_text('---\nname: [broken]\n---\nignored')
     assets = AssetsService(
         AssetsConfig(
@@ -123,7 +123,7 @@ async def test_filesystem_containment_metadata_and_collision(tmp_path: Path) -> 
                 'files': FilesystemAssetSourceConfig(
                     kind='filesystem',
                     root=root,
-                    globs=FilesystemAssetGlobs(command='*.md'),
+                    globs=FilesystemAssetGlobs(command='**/*.md'),
                 ),
             },
         ),
@@ -140,8 +140,9 @@ async def test_filesystem_containment_metadata_and_collision(tmp_path: Path) -> 
     (root / 'escape').symlink_to(outside)
     with pytest.raises(ValueError, match='escapes'):
         await assets.read_one('files', 'escape', {})
-    (root / 'two.md').write_text('---\nname: same\n---\ncollision')
-    (root / 'three.md').write_text('---\nname: other\n---\nfine')
+    (root / 'sub').mkdir()
+    (root / 'sub' / 'same.md').write_text('---\nname: same\n---\ncollision')
+    (root / 'other.md').write_text('---\nname: other\n---\nfine')
     assets.invalidate()
     # The duplicated name is withheld; the rest of the inventory survives.
     assert [meta.name for meta in await assets.inventory('files', 'command', {})] == [
@@ -200,8 +201,8 @@ async def test_dated_metadata_and_duplicate_skills_do_not_hide_the_inventory(
     root = tmp_path / 'assets'
     for folder, front in (
         ('dated', 'name: dated\nupdated: 2026-10-18\nseen: [2026-10-18 09:30:00]'),
-        ('first', 'name: twin'),
-        ('second', 'name: twin'),
+        ('first/twin', 'name: twin'),
+        ('second/twin', 'name: twin'),
     ):
         (root / 'skills' / folder).mkdir(parents=True)
         (root / 'skills' / folder / 'SKILL.md').write_text(

@@ -279,10 +279,16 @@ def brief_guards(
             grouped.setdefault(keys[source.server], []).append(source)
     guards = {
         key: BriefGuard.of(
-            (source.brief_path for source in sources if source.brief_path),
+            (
+                path
+                for source in sources
+                for path in (source.brief_path, *source.documents.configured())
+                if path
+            ),
             frozenset[str].intersection(
                 *(
                     frozenset(filter(None, (source.read_tool, source.list_tool)))
+                    | frozenset(source.read_only_tools)
                     for source in sources
                 ),
             ),

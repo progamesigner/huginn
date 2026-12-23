@@ -209,6 +209,7 @@ class TriggerWorker:
         display_name = None
         memory_scope = None
         bindings = tuple[tuple[str, str, str], ...]()
+        exclusive = tuple[tuple[str, str], ...]()
         cfg = self.config()
         identities = self.identities()
         trigger = (
@@ -228,6 +229,7 @@ class TriggerWorker:
             display_name = user.display_name
             memory_scope = user.memory_scope
             bindings = user.bindings
+            exclusive = user.exclusive_bindings
         return TurnPrompt(
             source='trigger',
             actor=f'trigger:{claimed.trigger_name}',
@@ -237,6 +239,7 @@ class TriggerWorker:
             display_name=display_name,
             memory_scope=memory_scope,
             bindings=bindings,
+            exclusive_bindings=exclusive,
         )
 
     async def _answer(self, claimed: ClaimedDelivery) -> str:

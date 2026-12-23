@@ -98,6 +98,7 @@ async def test_find_linked_reads_the_principal_with_its_handle(
             handle='carol',
             memory_scope='carol',
             bindings=(('muninn', 'user', 'carol'),),
+            exclusive_bindings=(('muninn', 'user'),),
             display_name='Carol',
         )
     )
@@ -200,3 +201,27 @@ async def test_observed_language_merges_profile_and_skips_unchanged_or_empty_val
     principal = await identities.find_linked('telegram', 'primary', '105')
     assert principal is not None
     assert principal.locale is None
+
+
+async def test_a_user_carries_which_bindings_are_exclusive(
+    session: AsyncSession,
+) -> None:
+    identities = repository(session)
+    user = await identities.create_user('alice', 'Alice')
+    await identities.link(user.id, 'telegram', 'primary', '42')
+    await identities.set_binding(user.id, 'muninn', 'user', 'alice')
+    await identities.set_binding(
+        user.id,
+        'team',
+        'library',
+        'shared',
+        is_exclusive=False,
+    )
+
+    for found in (
+        await identities.find_user('alice'),
+        await identities.find_user_by_id(user.id),
+        await identities.find_linked('telegram', 'primary', '42'),
+    ):
+        assert found is not None
+        assert found.exclusive_bindings == (('muninn', 'user'),)

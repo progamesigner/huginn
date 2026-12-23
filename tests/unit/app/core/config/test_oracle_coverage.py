@@ -160,20 +160,44 @@ def coverage_document(sections: SectionRegistry) -> dict[str, Any]:
         'command': 'library/*.md',
         'subagent': 'library/*/PROMPT.md',
     }
+    documents = {name: f'config/{name}.md' for name in ('permissions', 'hooks', 'mcp')}
     old['assets'] = {
         'max_entries': 256,
+        'max_file_bytes': 65536,
+        'max_files': 64,
+        'max_description': 300,
+        'max_descriptions': 12000,
         'sources': {
             'vault': {
                 'kind': 'mcp',
                 'server': 'notes',
                 'list_tool': 'list',
                 'read_tool': 'read',
+                'read_only_tools': ['search'],
                 'globs': globs,
                 'brief_path': 'library/BRIEF.md',
+                'documents': documents,
+                'write_tool': 'write',
+                'write_arguments': {
+                    'path': 'path',
+                    'content': 'content',
+                    'expected_version': 'expected_version',
+                    'expected_absent': 'expected_absent',
+                },
+                'scope_key': 'scope',
+                'shared_documents': False,
+                'command_agent_field': False,
                 'inject': {'library': 'shared'},
                 'bind': {'scope': 'handle'},
             },
-            'disk': {'kind': 'filesystem', 'root': 'assets', 'globs': globs},
+            'disk': {
+                'kind': 'filesystem',
+                'root': 'assets',
+                'globs': globs,
+                'documents': documents,
+                'shared_documents': False,
+                'command_agent_field': False,
+            },
         },
     }
     old['skills'] = {

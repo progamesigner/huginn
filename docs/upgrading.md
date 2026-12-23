@@ -13,6 +13,8 @@ Change the image and the configuration together: v0.15 refuses the new settings.
 
 - Set `list_tool`, `read_tool`, `globs` and `brief_path` on every asset source with `kind: mcp`. The built-in defaults are gone, and a source that lacks a setting an agent needs stops the configuration from loading. The error names what is missing.
 - Set `globs` and `brief_path` on every `kind: filesystem` source that keeps its files under `Agents/`. The defaults are now `skills/**/SKILL.md`, `commands/*.md`, `agents/*/PROMPT.md` and `AGENTS.md`, directly under `root`. Nothing fails without this change: the files are just no longer found.
+- Rename commands, skills and subagents whose frontmatter `name` differs from their file or folder name. They are skipped and logged.
+- Raise `assets.max_files` if a library has more than 64 files of one kind. Further files are skipped and logged.
 
 ### Configuration
 
@@ -27,12 +29,15 @@ assets:
       bind: {user: memory_scope}
       list_tool: list_memory_notes
       read_tool: read_memory_note
+      read_only_tools: [recall_memory_notes, read_memory_notes, read_note_properties]
       globs:
         skill: Agents/@/skills/**/SKILL.md
         command: Agents/@/commands/*.md
         subagent: Agents/@/agents/*/PROMPT.md
       brief_path: Agents/@/AGENTS.md
 ```
+
+Without `read_only_tools`, those three tools are blocked when a call names the brief, a personal document or a folder above them.
 
 Bind `user` on the source, not on the server: a source can't replace a value that its server sets.
 
