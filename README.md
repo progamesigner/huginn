@@ -152,11 +152,12 @@ needs ffmpeg with libopus, which Huginn checks at startup. The voices are `alloy
 
 A Realtime model can change the words it reads, so Huginn compares the returned transcript
 with the text. Punctuation, case and number formatting do not count as differences, in
-Traditional Chinese or English. A reading passes when its numbers match, at most 10% of its
-words or Chinese characters differ, and no more than four in a row differ. Huginn logs the
-number of differences without the text. If a reading fails, Huginn tries once more on a new
-connection, and a second failure is a tool error, so the agent can answer in writing. The
-agent's `tool_timeout` (60 seconds by default) covers both attempts.
+Traditional Chinese or English. A decimal point, minus sign, percent sign or boundary between
+two numbers does count. A reading passes when its numbers match, at most 10% of its words or
+Chinese characters differ, and no more than four in a row differ. Huginn logs the number of
+differences without the text. If a reading fails, Huginn tries once more on a new connection,
+and a second failure is a tool error, so the agent can answer in writing. The agent's
+`tool_timeout` (60 seconds by default) covers both attempts.
 
 Every chat or decision model reference uses `provider/model`: the prefix names a configured
 provider, and the remainder names the model. Huginn splits at the first slash,

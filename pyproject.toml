@@ -114,7 +114,7 @@ extend-select = [
     "UP",    # pyupgrade
 ]
 # Traditional Chinese text uses full-width punctuation
-allowed-confusables = ["，", "：", "？"]
+allowed-confusables = ["，", "：", "？", "−", "–", "×", "∶", "⁄"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 banned-api."__future__".msg = "__future__ has no valid use since Python 3.14 (PEP 649 replaced annotations)"

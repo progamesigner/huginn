@@ -8,6 +8,8 @@ from http import HTTPStatus
 
 from websockets.asyncio.server import Request, Response, ServerConnection, serve
 
+from lib.observability import create_muted_logger
+
 type Answer = Callable[[ServerConnection], Awaitable[None]]
 
 PCM = b'\1\0' * 2400
@@ -37,6 +39,8 @@ class FakeRealtime:
             self._handle,
             '127.0.0.1',
             0,
+            # NOTE: tests check that no log holds the text, which the server's own frames do
+            logger=create_muted_logger('tests.realtime.server'),
             process_request=self._admit,
         ) as server:
             self.port = next(iter(server.sockets)).getsockname()[1]
