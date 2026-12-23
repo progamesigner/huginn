@@ -287,3 +287,36 @@ def test_a_tool_that_writes_cannot_be_listed_as_read_only(tool: str) -> None:
                 'read_only_tools': [tool],
             },
         )
+
+
+_WRITES = {
+    'write_tool': 'notes',
+    'write_arguments': {
+        'path': 'path',
+        'content': 'content',
+        'expected_version': 'version',
+        'expected_absent': 'absent',
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ('tool', 'sources'),
+    [
+        ('notes', ({'read_tool': 'notes', **_WRITES},)),
+        ('delete_memory_note', ({'read_tool': 'delete_memory_note'},)),
+        ('notes', ({'read_tool': 'notes'}, {'read_tool': 'notes', **_WRITES})),
+    ],
+)
+async def test_a_tool_that_writes_is_never_exempt_as_a_read(
+    tool: str,
+    sources: tuple[dict[str, JsonValue], ...],
+) -> None:
+    documents = dict[str, JsonValue](permissions=_CONFIG)
+    guards = _guards(
+        *(
+            dict[str, JsonValue](server='memory', documents=documents) | item
+            for item in sources
+        ),
+    )
+    assert not (await _invoke(guards['memory'], tool, {'path': _CONFIG})).calls

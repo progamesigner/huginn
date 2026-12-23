@@ -52,6 +52,8 @@ from app.features.conversations.events import EventDraft
 from app.features.conversations.repositories.events import EventRepository
 from app.features.conversations.repositories.sessions import EventSessionRepository
 from app.features.conversations.sources.sqlalchemy import EventRecord
+from app.features.identities.contracts import IdentityResolutionServiceContract
+from app.features.identities.entities import User
 from app.features.identities.sources.sqlalchemy import UserRecord
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.entities import ResponseInput
@@ -1311,10 +1313,19 @@ async def test_schedules_dispatch_runner_runs_native_turns_and_skip_missed(
         application.use(ChannelNotifierContract, notes),
         application.use(ClockContract, clock),
     ):
+        account = uuid4()
+        identities = MagicMock(spec=IdentityResolutionServiceContract)
+        identities.find_by_id.return_value = User(
+            id=account,
+            handle='han',
+            display_name='Han',
+            memory_scope='han-vault',
+        )
         runner = ScheduledTurnRunner(
             _config,
             lambda: fake_turns,
             lambda: notes,
+            identities=lambda: identities,
         )
         service = ScheduleService(
             database,
@@ -1330,7 +1341,7 @@ async def test_schedules_dispatch_runner_runs_native_turns_and_skip_missed(
             agent='scout',
             channel='primary',
             chat='77',
-            account='acc-7',
+            account=str(account),
             handle='han',
             memory_scope='han-vault',
         )

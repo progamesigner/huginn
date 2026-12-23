@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from uuid import UUID
 
+from app.contracts.runs import RunOrigin
 from lib.result import Result
 
 from .entities import (
@@ -10,7 +11,7 @@ from .entities import (
     Principal,
     User,
 )
-from .exceptions import InvalidIdentityLinkError
+from .exceptions import IdentityUnavailableError, InvalidIdentityLinkError
 
 
 class IdentityLinkingServiceContract(ABC):
@@ -50,6 +51,40 @@ class IdentityResolutionServiceContract(ABC):
 
     async def find_by_id(self, id: UUID) -> User | None:
         return None
+
+    @staticmethod
+    async def current_user(
+        identities: IdentityResolutionServiceContract | None,
+        account: str,
+    ) -> User:
+        """The account as it is now; fails instead of leaving a caller old facts."""
+        user = None
+        if identities is not None:
+            user = await identities.find_by_id(UUID(account))
+        if user is None:
+            raise IdentityUnavailableError(f'account {account} cannot be read')
+        return user
+
+    @staticmethod
+    async def reload(
+        identities: IdentityResolutionServiceContract | None,
+        origin: RunOrigin,
+    ) -> tuple[RunOrigin, tuple[tuple[str, str], ...]]:
+        """A stored origin with today's library facts, and which bindings are exclusive."""
+        if origin.account is None:
+            return origin, ()
+        user = await IdentityResolutionServiceContract.current_user(
+            identities,
+            origin.account,
+        )
+        current = origin.model_copy(
+            update={
+                'handle': user.handle,
+                'memory_scope': user.memory_scope,
+                'bindings': user.bindings,
+            },
+        )
+        return current, user.exclusive_bindings
 
 
 class IdentityTargetServiceContract(ABC):

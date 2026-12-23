@@ -16,7 +16,7 @@ from app.features.assets.entities import (
     ConfigUnavailable,
     ConfigValid,
 )
-from app.features.assets.exceptions import AssetError
+from app.features.assets.exceptions import AssetConflictError, AssetError
 from app.features.assets.services import AssetsService
 from app.features.assets.sources import FilesystemAssetSource
 from lib.mcp import MCPToolInfo
@@ -334,3 +334,44 @@ async def test_a_structured_status_is_trusted(
 ) -> None:
     assets = _mcp(Structured(data), 'account')
     assert await assets.read_config('one', 'hooks', _turn()) == found
+
+
+def _entries(folder: Path) -> list[Path]:
+    return list(folder.iterdir())
+
+
+def _descriptors() -> int:
+    return len(os.listdir('/proc/self/fd'))
+
+
+async def test_a_stale_write_leaves_no_folders(tmp_path: Path) -> None:
+    with pytest.raises(AssetConflictError):
+        await _files(tmp_path).write_config(
+            'one',
+            'permissions',
+            _turn(),
+            _DENY,
+            expected_version='sha256:stale',
+        )
+    assert _entries(tmp_path) == []
+
+
+async def test_a_stream_that_cannot_open_leaks_no_descriptor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(*_: object, **__: object) -> None:
+        raise MemoryError
+
+    monkeypatch.setattr(os, 'fdopen', refuse)
+    open_before = _descriptors()
+    with pytest.raises(MemoryError):
+        await _files(tmp_path).write_config(
+            'one',
+            'permissions',
+            _turn(),
+            _DENY,
+            expected_version=None,
+        )
+    assert _descriptors() == open_before
+    assert list((tmp_path / 'config').iterdir()) == []

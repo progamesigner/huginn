@@ -19,6 +19,7 @@ from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AGENTS
 from app.features.agents.contracts import TurnServiceContract
 from app.features.agents.entities import RoutingPolicy, TurnPrompt, TurnRequest
+from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.tools.config import TOOLS
 from lib.observability import Logger
 from lib.redis import RedisContract, RedisLock
@@ -87,7 +88,11 @@ class ScheduledTurnRunner(ScheduledTurnContract):
         redis: Callable[[], RedisContract | None] = lambda: None,
         exclusive: Callable[[], ChatExclusiveContract | None] = lambda: None,
         logger: Logger | None = None,
+        identities: Callable[[], IdentityResolutionServiceContract | None] = (
+            lambda: None
+        ),
     ) -> None:
+        self.identities = identities
         self.exclusive = exclusive
         self.config = config
         self.turns = turns
@@ -119,6 +124,12 @@ class ScheduledTurnRunner(ScheduledTurnContract):
         if turns is None:
             return False
         reply = _ScheduleReply()
+        exclusive = tuple[tuple[str, str], ...]()
+        if origin is not None:
+            origin, exclusive = await IdentityResolutionServiceContract.reload(
+                self.identities(),
+                origin,
+            )
         request = TurnRequest(
             run_depth=origin.depth if origin is not None else 0,
             conversation_id=origin.conversation_id if origin is not None else None,
@@ -151,9 +162,7 @@ class ScheduledTurnRunner(ScheduledTurnContract):
                     display_name=origin.display_name if origin is not None else None,
                     memory_scope=origin.memory_scope if origin is not None else None,
                     bindings=origin.bindings if origin is not None else (),
-                    exclusive_bindings=origin.exclusive_bindings
-                    if origin is not None
-                    else (),
+                    exclusive_bindings=exclusive,
                 ),
             ),
         )

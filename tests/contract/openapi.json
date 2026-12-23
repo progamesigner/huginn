@@ -2690,24 +2690,6 @@
             ],
             "title": "Display Name"
           },
-          "exclusive_bindings": {
-            "default": [],
-            "items": {
-              "maxItems": 2,
-              "minItems": 2,
-              "prefixItems": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "string"
-                }
-              ],
-              "type": "array"
-            },
-            "title": "Exclusive Bindings",
-            "type": "array"
-          },
           "handle": {
             "anyOf": [
               {

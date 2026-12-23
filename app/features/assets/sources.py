@@ -608,9 +608,10 @@ class FilesystemAssetSource(AssetSource):
             raise
 
     def _replace(self, path: str, data: bytes, expected_version: str | None) -> None:
-        with self._parent(path, create=True) as found:
+        # Only a first write makes folders, so a refused update leaves none behind.
+        with self._parent(path, create=expected_version is None) as found:
             if found is None:
-                raise AssetError('asset folder disappeared')
+                raise AssetConflictError('the document changed')
             folder, name = found
             # Serializes writers that use this contract; the lock ends with the close.
             fcntl.flock(folder, fcntl.LOCK_EX)
@@ -621,12 +622,13 @@ class FilesystemAssetSource(AssetSource):
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             file = os.open(temporary, flags, 0o600, dir_fd=folder)
             try:
-                with os.fdopen(file, 'wb') as stream:
+                with os.fdopen(file, 'wb', closefd=False) as stream:
                     stream.write(data)
                     stream.flush()
-                    os.fsync(stream.fileno())
+                    os.fsync(file)
                 os.replace(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)
             finally:
+                os.close(file)
                 with suppress(FileNotFoundError):
                     os.unlink(temporary, dir_fd=folder)
 

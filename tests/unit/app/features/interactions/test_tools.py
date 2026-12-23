@@ -15,6 +15,8 @@ from app.exts.telegram.rendering import render_message
 from app.features.agents.config import AgentConfig, AgentConfigList, ToolRef
 from app.features.agents.entities import TurnScope
 from app.features.conversations.contracts import InteractionAnchorServiceContract
+from app.features.identities.contracts import IdentityResolutionServiceContract
+from app.features.identities.entities import User
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.entities import (
     ActionProposal,
@@ -275,7 +277,17 @@ async def test_action_proposal_is_opt_in_for_linked_worker_runs() -> None:
             application.resolve(ToolRegistry),
             logger=make_logger(),
         )
-        worker = WorkerTools(lambda: (source,), lambda: config)
+        identities = AsyncMock(spec=IdentityResolutionServiceContract)
+        identities.find_by_id.return_value = User(
+            id=account,
+            handle='person',
+            display_name='Person',
+        )
+        worker = WorkerTools(
+            lambda: (source,),
+            lambda: config,
+            identities=lambda: identities,
+        )
         mcp = WorkerMCP(MagicMock(), lambda: worker)
         claimed = Run.model_construct(
             id=run,

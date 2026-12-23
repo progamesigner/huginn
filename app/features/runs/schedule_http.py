@@ -146,9 +146,6 @@ class ScheduleHTTP:
             bindings=principal.bindings
             if isinstance(principal, LinkedPrincipal)
             else (),
-            exclusive_bindings=principal.exclusive_bindings
-            if isinstance(principal, LinkedPrincipal)
-            else (),
         )
 
     def run_scope(

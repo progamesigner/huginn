@@ -25,3 +25,7 @@ class IdentitySettingsError(ValueError):
             else 'display name, locale or time zone is invalid',
         )
         self.reason = reason
+
+
+class IdentityUnavailableError(LookupError):
+    """A stored account cannot be read now, so nothing made with it may run."""

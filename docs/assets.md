@@ -142,7 +142,13 @@ Without `shared_documents`, documents are read only when the library is known to
 the sender's alone: `scope_key` is bound to `account` or `handle`, or to
 `memory_scope` or a service binding that the identity store marks exclusive. A
 binding made with `--shared`, or one whose exclusivity is unknown, counts as
-shared. A filesystem source has no binding and needs `shared_documents: true`.
+shared.
+
+Ownership is read when a turn runs, never stored with a schedule or a run. A
+scheduled turn, a woken or answered run, a callback and a runner's borrowed tools
+all reload the account's handle, `memory_scope` and bindings, so a schedule follows
+its creator to a new library and loses one that becomes shared. If the account
+cannot be read, that turn does not run and runner tools are refused. A filesystem source has no binding and needs `shared_documents: true`.
 
 ```yaml
 assets:
@@ -168,7 +174,9 @@ or `unavailable`. An invalid or unreadable document keeps the last valid one for
 that source and scope, held in memory only. `${VAR}` stays literal text, duplicate
 keys and non-object roots are invalid, and `max_file_bytes` (64 KiB) bounds the
 size. Only a `not_found` tool error or structured status makes an `mcp` document
-absent; the document's text is never read as a status. A filesystem source opens
+absent; the document's text is never read as a status. The server must therefore
+report a missing file as structured content `{"code": "not_found"}`, with or without
+`isError`: the same words in a text block alone count as the document. A filesystem source opens
 a document and every folder above it without following symlinks, so a linked or
 broken one makes the document unreadable.
 
@@ -322,7 +330,7 @@ Huginn blocks other ways of changing the file:
 
 - Raw MCP brief wrappers are blocked.
 - On every MCP server, Muninn memory mutations or property edits targeting `Agents/@/AGENTS.md` or the older `Agents/AGENTS.md` (or moving or deleting `Agents/@` or `Agents`) are blocked. Huginn assumes Muninn's default `Agents` directory.
-- Every `brief_path` a source configures is protected on its server and on every server entry with the same host and port, whatever the scheme, path or query. A tool passes only if it is the `read_tool` or `list_tool` of every source on that host. Every other tool is blocked from naming a configured brief or document path, any folder above it, or the library root, because its name cannot show whether it takes a whole folder.
+- Every `brief_path` a source configures is protected on its server and on every server entry with the same host and port, whatever the scheme, path or query. A tool passes only if it is the `read_tool` or `list_tool` of every source on that host, and no source on that host writes with it. Every other tool is blocked from naming a configured brief or document path, any folder above it, or the library root, because its name cannot show whether it takes a whole folder.
 - List further tools that only read in a source's `read_only_tools`. They join the exemption under the same rule: every source on that host and port must name the tool as its `list_tool`, its `read_tool` or in `read_only_tools`. For Muninn these are `recall_memory_notes`, `read_memory_notes` and `read_note_properties`; without them, a recall whose `path_prefix` or `query` is exactly a protected folder is blocked. A wrong entry removes the protection for that tool, so list only tools that cannot change anything. Loading refuses the source's `write_tool` and the mutating tools Huginn knows.
 - So a second, separate library on the same host cannot write a note at exactly that path through a generic tool. Huginn also cannot tell that two different host names reach one server, and does not protect the path across them.
 - Other memory writes remain available.

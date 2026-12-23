@@ -220,9 +220,12 @@ class TriggerWorker:
         user = None
         if identities is not None and trigger is not None and trigger.as_handle:
             user = await identities.find_by_handle(trigger.as_handle)
-        elif identities is not None and claimed.account is not None:
+        elif claimed.account is not None:
             # NOTE: a callback answers for the person whose agent handed it out
-            user = await identities.find_by_id(claimed.account)
+            user = await IdentityResolutionServiceContract.current_user(
+                identities,
+                str(claimed.account),
+            )
         if user is not None:
             account = str(user.id)
             handle = user.handle

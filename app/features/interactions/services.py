@@ -864,7 +864,6 @@ class InteractionService(InteractionServiceContract):
                 'display_name': user.display_name,
                 'memory_scope': user.memory_scope,
                 'bindings': user.bindings,
-                'exclusive_bindings': user.exclusive_bindings,
             },
         )
 

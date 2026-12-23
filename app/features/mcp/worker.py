@@ -10,6 +10,7 @@ from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AGENTS
 from app.features.agents.contracts import Tool, ToolSource
 from app.features.agents.entities import TurnScope
+from app.features.identities.contracts import IdentityResolutionServiceContract
 
 from .bridge import MCPTool
 from .exceptions import UnknownWorkerToolError
@@ -37,7 +38,10 @@ class WorkerTools(WorkerToolsContract):
     sources: Callable[[], Sequence[ToolSource]]
     config: Callable[[], HuginnConfig]
     clock: Callable[[], float]
-    cache: dict[RunOrigin, tuple[float, dict[str, Tool]]]
+    cache: dict[
+        tuple[RunOrigin, tuple[tuple[str, str], ...]],
+        tuple[float, dict[str, Tool]],
+    ]
 
     def __init__(
         self,
@@ -45,7 +49,11 @@ class WorkerTools(WorkerToolsContract):
         config: Callable[[], HuginnConfig],
         *,
         clock: Callable[[], float] = time.monotonic,
+        identities: Callable[[], IdentityResolutionServiceContract | None] = (
+            lambda: None
+        ),
     ) -> None:
+        self.identities = identities
         self.sources = sources
         self.config = config
         self.clock = clock
@@ -58,13 +66,22 @@ class WorkerTools(WorkerToolsContract):
             for key, entry in self.cache.items()
             if now - entry[0] < TOOLS_TTL
         }
-        if (cached := self.cache.get(origin)) is not None:
+        # Read the identity first, so a cached tool set never outlives its ownership.
+        origin, exclusive = await IdentityResolutionServiceContract.reload(
+            self.identities(),
+            origin,
+        )
+        if (cached := self.cache.get((origin, exclusive))) is not None:
             return cached[1]
-        tools = await self._collect(origin)
-        self.cache[origin] = (now, tools)
+        tools = await self._collect(origin, exclusive)
+        self.cache[origin, exclusive] = (now, tools)
         return tools
 
-    async def _collect(self, origin: RunOrigin) -> dict[str, Tool]:
+    async def _collect(
+        self,
+        origin: RunOrigin,
+        exclusive: tuple[tuple[str, str], ...],
+    ) -> dict[str, Tool]:
         agent = self.config().section(AGENTS).root.get(origin.agent)
         if agent is None:
             return {}
@@ -84,7 +101,7 @@ class WorkerTools(WorkerToolsContract):
             display_name=origin.display_name,
             memory_scope=origin.memory_scope,
             bindings=origin.bindings,
-            exclusive_bindings=origin.exclusive_bindings,
+            exclusive_bindings=exclusive,
         )
         tools = dict[str, Tool]()
         for source in self.sources():

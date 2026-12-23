@@ -225,3 +225,26 @@ async def test_a_user_carries_which_bindings_are_exclusive(
     ):
         assert found is not None
         assert found.exclusive_bindings == (('muninn', 'user'),)
+
+
+async def test_bindings_and_their_exclusivity_come_from_one_query(
+    session: AsyncSession,
+) -> None:
+    identities = repository(session)
+    user = await identities.create_user('alice', 'Alice')
+    await identities.link(user.id, 'telegram', 'primary', '42')
+    statements = list[str]()
+
+    def record(*args: object) -> None:
+        statements.append(str(args[2]))
+
+    connection = (await session.connection()).sync_connection
+    assert connection is not None
+    event.listen(connection, 'before_cursor_execute', record)
+    for read in (
+        identities.find_user_by_id(user.id),
+        identities.find_linked('telegram', 'primary', '42'),
+    ):
+        statements.clear()
+        assert await read is not None
+        assert sum('FROM identity_binding' in item for item in statements) == 1

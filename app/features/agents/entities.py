@@ -189,7 +189,6 @@ class TurnScope(AppValue):
             language_code=self.language_code,
             memory_scope=self.memory_scope,
             bindings=self.bindings,
-            exclusive_bindings=self.exclusive_bindings,
         )
 
     def service_binding(self, service: str, key: str) -> str | None:

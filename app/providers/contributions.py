@@ -62,6 +62,7 @@ from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.providers import InteractionProvider
 from app.features.mcp.bridge import BriefGuard, library_key
 from app.features.mcp.config import MCP_SERVERS, MCPServerConfig
+from app.features.mcp.entities import MUTATING_TOOLS
 from app.features.mcp.providers import MCPProvider
 from app.features.mcp.sources import MCPToolSource
 from app.features.mcp.worker import WorkerTools
@@ -291,7 +292,10 @@ def brief_guards(
                     | frozenset(source.read_only_tools)
                     for source in sources
                 ),
-            ),
+            )
+            # A tool that writes for anyone here is no read, wherever it was named.
+            - MUTATING_TOOLS
+            - {source.write_tool for source in sources},
         )
         for key, sources in grouped.items()
     }
@@ -311,7 +315,7 @@ def _mcp_tool_source(container: ContainerContract) -> MCPToolSource:
 
 
 class MCPContributions(ProviderContract):
-    dependencies = (AgentProvider, MCPProvider)
+    dependencies = (AgentProvider, IdentityProvider, MCPProvider)
 
     @override
     def __call__(self, container: ContainerContract) -> None:
@@ -330,6 +334,7 @@ class MCPContributions(ProviderContract):
                     ),
                 ),
                 lambda: c.resolve(HuginnConfig),
+                identities=lambda: c.resolve(IdentityResolutionServiceContract),
             ),
             shared=True,
         )
@@ -359,6 +364,7 @@ class ToolContributions(ProviderContract):
         ToolProvider,
         InteractionProvider,
         TriggerProvider,
+        IdentityProvider,
     )
 
     @override
@@ -448,6 +454,7 @@ class ToolContributions(ProviderContract):
                     else None
                 ),
                 logger=c.resolve(Logger).bind(component='schedules'),
+                identities=lambda: c.resolve(IdentityResolutionServiceContract),
             ),
             shared=True,
         )

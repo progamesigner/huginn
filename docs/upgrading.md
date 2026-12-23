@@ -15,6 +15,7 @@ Change the image and the configuration together: v0.15 refuses the new settings.
 - Set `globs` and `brief_path` on every `kind: filesystem` source that keeps its files under `Agents/`. The defaults are now `skills/**/SKILL.md`, `commands/*.md`, `agents/*/PROMPT.md` and `AGENTS.md`, directly under `root`. Nothing fails without this change: the files are just no longer found.
 - Rename commands, skills and subagents whose frontmatter `name` differs from their file or folder name. They are skipped and logged.
 - Raise `assets.max_files` if a library has more than 64 files of one kind. Further files are skipped and logged.
+- Expect existing schedules to follow the person who created them. A schedule now uses the library linked to that person's account when it runs, not the one linked when it was made. If the account can't be read, it doesn't run.
 
 ### Configuration
 

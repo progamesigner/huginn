@@ -187,20 +187,41 @@ class IdentityRepository:
             (str(row.service), str(row.scope_key), str(row.scope_value)) for row in rows
         )
 
-    async def list_exclusive(self, account_id: UUID) -> tuple[tuple[str, str], ...]:
-        rows = await self.session.execute(
-            select(IdentityBindingRecord.service, IdentityBindingRecord.scope_key)
-            .where(
-                IdentityBindingRecord.account_id == account_id,
-                IdentityBindingRecord.is_exclusive.is_(True),
+    async def _owned(
+        self,
+        account_id: UUID,
+    ) -> tuple[tuple[tuple[str, str, str], ...], tuple[tuple[str, str], ...]]:
+        """Bindings and which are exclusive, from one query so they cannot disagree."""
+        rows = (
+            await self.session.execute(
+                select(
+                    IdentityBindingRecord.service,
+                    IdentityBindingRecord.scope_key,
+                    IdentityBindingRecord.scope_value,
+                    IdentityBindingRecord.is_exclusive,
+                )
+                .where(IdentityBindingRecord.account_id == account_id)
+                .order_by(
+                    IdentityBindingRecord.service,
+                    IdentityBindingRecord.scope_key,
+                ),
             )
-            .order_by(IdentityBindingRecord.service, IdentityBindingRecord.scope_key),
+        ).all()
+        return (
+            tuple(
+                (str(row.service), str(row.scope_key), str(row.scope_value))
+                for row in rows
+            ),
+            tuple(
+                (str(row.service), str(row.scope_key))
+                for row in rows
+                if row.is_exclusive
+            ),
         )
-        return tuple((str(row.service), str(row.scope_key)) for row in rows.all())
 
     async def _user(self, record: UserRecord) -> User:
-        user = _to_user(record, await self.list_bindings(record.id))
-        exclusive = await self.list_exclusive(record.id)
+        bindings, exclusive = await self._owned(record.id)
+        user = _to_user(record, bindings)
         return user.model_copy(update={'exclusive_bindings': exclusive})
 
     async def set_binding(
@@ -400,14 +421,14 @@ class IdentityRepository:
         row = (await self.session.execute(query)).one_or_none()
         if row is None:
             return None
-        bindings = await self.list_bindings(row.account_id)
+        bindings, exclusive = await self._owned(row.account_id)
         return LinkedPrincipal(
             user_id=row.account_id,
             external_identity_id=row.id,
             handle=row.handle,
             memory_scope=_muninn_scope(bindings),
             bindings=bindings,
-            exclusive_bindings=await self.list_exclusive(row.account_id),
+            exclusive_bindings=exclusive,
             display_name=row.display_name,
             locale=row.locale,
             time_zone=row.time_zone,

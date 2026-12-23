@@ -11,6 +11,8 @@ A schedule runs in one of two ways:
 - Without an `executor` it runs a native agent turn in Huginn (which follows the agent's `use` chain) and delivers the reply to the original conversation. Like any turn, it holds the chat until it answers, and a scheduled turn the chat stops posts nothing. Schedule long work with an `executor`, so the chat stays free while it runs.
 - With an allowed `executor` (and `kind`) it queues a runner run carrying the originating `origin_scope`, so the run inherits the agent's scoped MCP tools and memory. See [Runs and runners](runs.md).
 
+A schedule uses the library that is linked to its creator when it runs, not the one that was linked when it was made. If the creator's account cannot be read, that turn does not run. [Configuration documents](assets.md#configuration-documents) has the details.
+
 ### Letting an agent schedule
 
 Add a tool with `kind: schedules` and add its name to the agent's tools (see `huginn.example.yaml`). Set `executors: []` for native schedules only. Omit the allowlist to also permit any configured runner, or list specific runner executors. In Telegram, for example, ask “Run my morning briefing every weekday at 08:00 Asia/Taipei.” The agent uses `0 8 * * 1-5` and the IANA timezone `Asia/Taipei`.
