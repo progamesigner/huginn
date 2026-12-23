@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Sequence
 from unittest.mock import AsyncMock, MagicMock
 
@@ -17,21 +18,32 @@ class FakeScript:
         keys: Sequence[str] | None = None,
         args: Sequence[object] | None = None,
     ) -> object:
-        self.client.evaluated.append(
-            (self.script, tuple(keys or ()), tuple(args or ())),
-        )
-        return self.client.outcomes.pop(0) if self.client.outcomes else 1
+        async with self.client.recorded:
+            self.client.evaluated.append(
+                (self.script, tuple(keys or ()), tuple(args or ())),
+            )
+            self.client.recorded.notify_all()
+        outcome = self.client.outcomes.pop(0) if self.client.outcomes else 1
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
 
 class FakeClient:
     evaluated: list[tuple[str, tuple[str, ...], tuple[object, ...]]]
     outcomes: list[object]
+    recorded: asyncio.Condition
     writes: list[tuple[str, bytes, bool, int | None]]
 
     def __init__(self, outcomes: Sequence[object] = ()) -> None:
         self.evaluated = []
         self.outcomes = list(outcomes)
+        self.recorded = asyncio.Condition()
         self.writes = []
+
+    async def reached(self, count: int) -> None:
+        async with asyncio.timeout(10), self.recorded:
+            await self.recorded.wait_for(lambda: len(self.evaluated) >= count)
 
     async def set(
         self,

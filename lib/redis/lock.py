@@ -73,7 +73,13 @@ class RedisLock:
         interval = self.ttl.total_seconds() / _RENEWALS_PER_LEASE
         while True:
             await asyncio.sleep(interval)
-            if not await self.extend():
+            try:
+                held = await self.extend()
+            except Exception:
+                # NOTE: the lease outlives one failed renewal, so the next may still save it
+                self.logger.exception('Could not renew redis lock %s', self.key)
+                continue
+            if not held:
                 self.logger.warning(
                     'Lost redis lock %s before its lease renewed',
                     self.key,

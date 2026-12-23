@@ -72,10 +72,8 @@ async def test_watchdog_renews_the_lease_while_the_lock_is_held() -> None:
     lock = RedisLock(make_redis(client), 'chat:7', ttl=_TTL, logger=make_logger())
 
     async with lock.renew():
-        await asyncio.sleep(_TTL.total_seconds() * 1.5)
+        await client.reached(2)
 
-    # NOTE: renewals run at ttl/3, so a 1.5x hold must have re-leased more than once
-    assert len(client.evaluated) >= 2
     assert all(script == EXTEND for script, _, _ in client.evaluated)
 
 
@@ -84,9 +82,18 @@ async def test_watchdog_stops_once_the_lease_is_lost() -> None:
     lock = RedisLock(make_redis(client), 'chat:7', ttl=_TTL, logger=make_logger())
 
     async with lock.renew():
+        await client.reached(1)
         await asyncio.sleep(_TTL.total_seconds() * 1.5)
 
     assert len(client.evaluated) == 1
+
+
+async def test_watchdog_keeps_renewing_after_a_failed_renewal() -> None:
+    client = FakeClient(outcomes=[ConnectionError('redis went away')])
+    lock = RedisLock(make_redis(client), 'chat:7', ttl=_TTL, logger=make_logger())
+
+    async with lock.renew():
+        await client.reached(2)
 
 
 async def test_operations_target_the_configured_alias() -> None:
