@@ -80,6 +80,10 @@ tools:
   narrator:
     kind: speech
     description: Read a short answer aloud as a voice message.
+    # OpenAI shuts gpt-4o-mini-tts down on 2027-01-06. Its replacement needs ffmpeg
+    # with libopus and these two settings instead:
+    #   model: openai/gpt-realtime-2.1-mini
+    #   transport: realtime
     model: openai/gpt-4o-mini-tts
     voice: alloy
     # Default: format: opus

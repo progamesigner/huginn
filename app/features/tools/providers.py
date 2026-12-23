@@ -3,6 +3,7 @@ from typing import override
 from app.core.config.registry import HuginnConfig
 from app.core.providers.config import ConfigProvider
 from app.core.providers.http import HTTPClientProvider
+from app.core.providers.logging import LoggingProvider
 from app.features.agents.providers import AgentProvider
 from app.features.blobs.config import BLOBS
 from app.features.blobs.contracts import BlobServiceContract
@@ -44,6 +45,7 @@ class ToolProvider(ProviderContract):
         RunProvider,
         ConfigProvider,
         HTTPClientProvider,
+        LoggingProvider,
         ToolRegistryProvider,
     )
 

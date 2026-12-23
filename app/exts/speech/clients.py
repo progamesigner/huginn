@@ -55,13 +55,13 @@ class SpeechClient:
             )
             if response.is_client_error:
                 raise SpeechSynthesisError(
-                    _refusal(response.content, response.status_code),
+                    refusal(response.content, response.status_code),
                 )
 
             return response.raise_for_status().content
 
 
-def _refusal(content: bytes, status: int) -> str:
+def refusal(content: bytes, status: int) -> str:
     try:
         message = ErrorResponse.model_validate_json(content).error.message
     except ValueError:

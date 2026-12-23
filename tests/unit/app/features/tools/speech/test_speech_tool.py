@@ -38,7 +38,7 @@ def config(**overrides: object) -> SpeechToolConfig:
 
 def make_tool(http: MockHTTP, blobs: MemoryBlobs, **overrides: object) -> SpeechTool:
     return build_speech(
-        SpeechRepository(http.manager()),
+        SpeechRepository(http.manager(), logger=make_logger()),
         ArtifactWriter(blobs, _TTL),
         config(**overrides),
     )
@@ -112,7 +112,7 @@ def test_build_speech_refuses_another_tools_config(http: MockHTTP) -> None:
 
     with pytest.raises(ToolError, match='SpeechToolConfig'):
         build_speech(
-            SpeechRepository(http.manager()),
+            SpeechRepository(http.manager(), logger=make_logger()),
             ArtifactWriter(MemoryBlobs(), _TTL),
             other,
         )
@@ -171,3 +171,27 @@ def test_gemini_speech_uses_google_defaults_and_requires_opus(
             api_key=SecretStr('test'),
             format='wav',
         )
+
+
+def test_realtime_speech_requires_opus_openai_and_ffmpeg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic import ValidationError
+
+    from app.features.tools.speech import config as speech_config
+
+    monkeypatch.setattr(speech_config, 'opus_encoder', lambda: 'ffmpeg')
+    assert config().transport == 'http'
+    assert config(transport='realtime').format == 'opus'
+    with pytest.raises(ValidationError, match='realtime speech supports only opus'):
+        config(transport='realtime', format='mp3')
+    with pytest.raises(ValidationError, match='Gemini speech does not support'):
+        config(transport='realtime', vendor='gemini')
+
+    def missing() -> str:
+        raise ValueError('requires ffmpeg')
+
+    monkeypatch.setattr(speech_config, 'opus_encoder', missing)
+    with pytest.raises(ValidationError, match='requires ffmpeg'):
+        config(transport='realtime')
+    assert config(format='mp3').format == 'mp3'

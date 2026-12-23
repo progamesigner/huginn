@@ -8,7 +8,9 @@ from functools import cache
 def opus_encoder() -> str:
     executable = shutil.which('ffmpeg')
     if executable is None:
-        raise ValueError('Gemini speech requires ffmpeg with the libopus encoder')
+        raise ValueError(
+            'converting speech to opus requires ffmpeg with the libopus encoder',
+        )
     result = subprocess.run(
         [executable, '-hide_banner', '-encoders'],
         capture_output=True,
@@ -16,7 +18,9 @@ def opus_encoder() -> str:
         check=True,
     )
     if b'libopus' not in result.stdout:
-        raise ValueError('Gemini speech requires ffmpeg with the libopus encoder')
+        raise ValueError(
+            'converting speech to opus requires ffmpeg with the libopus encoder',
+        )
     return executable
 
 

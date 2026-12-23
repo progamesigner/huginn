@@ -7,6 +7,7 @@ import pytest
 from app.core.config.exceptions import ConfigError
 from app.core.config.registry import HuginnConfig
 from app.exts.speech import gemini as gemini_speech
+from app.exts.speech import realtime as realtime_speech
 from app.exts.transcription.clients import (
     GeminiTranscriptionClient,
     TranscriptionClient,
@@ -24,6 +25,8 @@ from app.features.tools.speech.config import SpeechToolConfig
 from app.features.tools.speech.repositories import SpeechRepository
 from app.providers import HuginnProvider
 from tests.helpers.http import MockHTTP
+from tests.helpers.logging import make_logger
+from tests.helpers.realtime import FakeRealtime, reading
 from tests.helpers.settings import app_with, make_settings
 
 _CONFIG = """
@@ -227,7 +230,11 @@ transcription:
     assert isinstance(image_config, ImageToolConfig)
     assert isinstance(speech_config, SpeechToolConfig)
     await ImageRepository(http.manager()).generate(image_config, 'draw', '1024x1024')
-    await SpeechRepository(http.manager()).synthesize(speech_config, 'hi', 'alloy')
+    await SpeechRepository(http.manager(), logger=make_logger()).synthesize(
+        speech_config,
+        'hi',
+        'alloy',
+    )
     transcription = config.section(TRANSCRIPTION)
     assert transcription.api_key is not None
     assert transcription.model is not None
@@ -328,7 +335,11 @@ transcription:
     speech_config = config.section(TOOLS).root['voice']
     assert isinstance(speech_config, SpeechToolConfig)
     assert (
-        await SpeechRepository(http.manager()).synthesize(speech_config, 'hi', 'Kore')
+        await SpeechRepository(http.manager(), logger=make_logger()).synthesize(
+            speech_config,
+            'hi',
+            'Kore',
+        )
         == b'encoded'
     )
     assert transcription.api_key is not None
@@ -416,3 +427,54 @@ def test_media_rejects_decision_providers(tmp_path: Path) -> None:
         match=r"transcription\.model: unknown llm provider 'decide'",
     ):
         _load(tmp_path, text)
+
+
+async def test_realtime_speech_goes_through_the_configured_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def encode(data: bytes, *, sample_rate: int = 24000) -> bytes:
+        return b'encoded'
+
+    monkeypatch.setattr(speech_settings, 'opus_encoder', lambda: 'ffmpeg')
+    monkeypatch.setattr(realtime_speech, 'encode_opus', encode)
+    async with FakeRealtime([reading('hi')]).running() as server:
+        path = tmp_path / 'config.yaml'
+        path.write_text(
+            _CONFIG.replace(
+                '    adapter: openai',
+                f'    base_url: {server.base_url}/v1\n    adapter: openai',
+            )
+            + """tools:
+  narrator:
+    kind: speech
+    model: media/openai/gpt-realtime-2.1-mini
+    transport: realtime
+    voice: alloy
+""",
+        )
+        app = app_with(make_settings(config_file=path)).build(HuginnProvider())
+        config = app.resolve(HuginnConfig).section(TOOLS).root['narrator']
+        assert isinstance(config, SpeechToolConfig)
+        audio = await app.resolve(SpeechRepository).synthesize(config, 'hi', 'alloy')
+
+    assert audio == b'encoded'
+    (request,) = server.requests
+    assert request.path == '/v1/realtime?model=openai%2Fgpt-realtime-2.1-mini'
+    assert request.headers['Authorization'] == 'Bearer provider-key'
+
+
+def test_realtime_speech_with_another_format_names_the_tool(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=r'(?s)narrator.*only opus output'):
+        _load(
+            tmp_path,
+            _CONFIG
+            + """tools:
+  narrator:
+    kind: speech
+    model: media/gpt-realtime-2.1-mini
+    transport: realtime
+    voice: alloy
+    format: mp3
+""",
+        )

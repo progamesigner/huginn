@@ -133,6 +133,31 @@ documentation and component versions live under `/usr/local/share/doc/ffmpeg`.
 Local installs need an ffmpeg build with libopus. See the commented examples in
 `huginn.example.yaml`; existing OpenAI tool settings keep their defaults.
 
+OpenAI speech uses the audio speech endpoint by default. OpenAI shuts down `gpt-4o-mini-tts`,
+`tts-1` and `tts-1-hd` on 2027-01-06, and their replacement `gpt-realtime-2.1-mini` works
+only over the Realtime API. Set `transport: realtime` on the `speech` tool to use it:
+
+```yaml
+narrator:
+  kind: speech
+  model: openai/gpt-realtime-2.1-mini
+  transport: realtime
+  voice: alloy
+```
+
+Huginn then opens a WebSocket to the Realtime endpoint under the same base URL, so a gateway
+such as Bifrost must allow WebSocket upgrades. This transport supports only `format: opus` and
+needs ffmpeg with libopus, which Huginn checks at startup. The voices are `alloy`, `ash`,
+`ballad`, `coral`, `echo`, `sage`, `shimmer`, `verse`, `marin` and `cedar`.
+
+A Realtime model can change the words it reads, so Huginn compares the returned transcript
+with the text. Punctuation, case and number formatting do not count as differences, in
+Traditional Chinese or English. A reading passes when its numbers match, at most 10% of its
+words or Chinese characters differ, and no more than four in a row differ. Huginn logs the
+number of differences without the text. If a reading fails, Huginn tries once more on a new
+connection, and a second failure is a tool error, so the agent can answer in writing. The
+agent's `tool_timeout` (60 seconds by default) covers both attempts.
+
 Every chat or decision model reference uses `provider/model`: the prefix names a configured
 provider, and the remainder names the model. Huginn splits at the first slash,
 so `bifrost/openai/gpt-5.6-sol` selects provider `bifrost` and model `openai/gpt-5.6-sol`.

@@ -69,3 +69,10 @@ def configure_logging(
 
 def create_logger(name: str) -> Logger:
     return structlog.stdlib.get_logger(name)
+
+
+# NOTE: for a library whose own log lines would hold credentials or message content
+def create_muted_logger(name: str) -> logging.Logger:
+    logger = logging.getLogger(name)
+    logger.disabled = True
+    return logger

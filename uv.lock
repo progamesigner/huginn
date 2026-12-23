@@ -542,6 +542,7 @@ dependencies = [
     { name = "typer" },
     { name = "uvicorn" },
     { name = "uvloop" },
+    { name = "websockets" },
 ]
 
 [package.optional-dependencies]
@@ -603,6 +604,7 @@ requires-dist = [
     { name = "typer", specifier = "==0.29.5" },
     { name = "uvicorn", specifier = "==0.58.0" },
     { name = "uvloop", specifier = "==0.24.0" },
+    { name = "websockets", specifier = "==17.4" },
 ]
 provides-extras = ["anthropic", "documents", "gemini", "openai"]
 

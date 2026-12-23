@@ -200,7 +200,7 @@ _COVERAGE_GROUPS = (
                 'ReplySegmentToolConfig': 'description kind',
                 'RunsToolConfig': 'description executors kind max_attempts max_chars notify timeout_s',
                 'SchedulesToolConfig': 'description executors kind max_attempts timeout_s',
-                'SpeechToolConfig': 'base_url description format kind max_chars model vendor voice',
+                'SpeechToolConfig': 'base_url description format kind max_chars model transport vendor voice',
                 'WebSearchToolConfig': 'base_url description kind timeout',
                 'WritingToolConfig': 'description kind max_bytes',
             },
