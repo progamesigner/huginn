@@ -17,7 +17,17 @@ Change the image and the configuration together: v0.15 refuses the new settings.
 - Raise `assets.max_files` if a library has more than 64 files of one kind. Further files are skipped and logged.
 - Expect existing schedules to follow the person who created them. A schedule now uses the library linked to that person's account when it runs, not the one linked when it was made. If the account can't be read, it doesn't run.
 
-### Configuration
+### Upgrade steps
+
+1. Stop every Huginn process.
+2. Back up PostgreSQL and `huginn.yaml`.
+3. Run the migration with the v0.16.0 image. It only adds the table `config_document`.
+
+   ```sh
+   alembic upgrade default@head
+   ```
+
+4. Update `huginn.yaml`, check it with `huginn config validate`, and start v0.16.0.
 
 A Muninn source now needs its tools and paths:
 
@@ -41,6 +51,23 @@ assets:
 Without `read_only_tools`, those three tools are blocked when a call names the brief, a personal document or a folder above them.
 
 Bind `user` on the source, not on the server: a source can't replace a value that its server sets.
+
+### Roll back to v0.15
+
+The order matters.
+
+1. Stop every v0.16.0 process.
+2. Run the downgrade **with the v0.16.0 image**:
+
+   ```sh
+   alembic downgrade d0e1f2a3b410
+   ```
+
+3. Restore the old `huginn.yaml` and start v0.15.0.
+
+If v0.15.0 starts before the downgrade, its Alembic reports `Can't locate revision`, and it can't read runs and schedules created for linked accounts. Stop it, run the downgrade with the v0.16.0 image, and start it again.
+
+The downgrade removes the tool limits stored with runs, schedules and callbacks. v0.15.0 runs those without the limits. The command prints how many are affected, so you can cancel them first. It also deletes the stored copies of personal documents.
 
 ## From v0.14 to v0.15
 

@@ -200,6 +200,22 @@ def _definition(
     return definition
 
 
+def storable(document: Mapping[str, object]) -> dict[str, dict[str, object]] | None:
+    """The document without entries that could hold a literal secret, or None."""
+    entries = document.get('mcpServers')
+    if not isinstance(entries, dict) or document.keys() - {'mcpServers'}:
+        return None
+    return {'mcpServers': {k: v for k, v in entries.items() if _by_reference(v)}}
+
+
+def _by_reference(entry: object) -> bool:
+    try:
+        url = URL(DocumentServer.model_validate(entry).url)
+    except ValidationError, InvalidURL:
+        return False
+    return not (url.username or url.password or url.query or url.fragment)
+
+
 def merge(
     yaml: Sequence[MCPServer],
     document: Mapping[str, object],

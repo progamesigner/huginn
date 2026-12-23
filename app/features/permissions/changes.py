@@ -2,7 +2,7 @@
 
 import json
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from difflib import SequenceMatcher
 from typing import Annotated, Literal
 
@@ -11,9 +11,7 @@ from pydantic import Field, JsonValue, ValidationError
 from app.core.schema import AppValue
 
 from .config import MAX_RULES, PermissionRule
-from .entities import Rule, strictness
-
-type ConfigKind = Literal['permissions', 'hooks', 'mcp']
+from .entities import ConfigKind, Rule, strictness
 
 _HARMLESS_EVENTS = ('turn', 'after_tool', 'after_reply')
 
@@ -57,12 +55,17 @@ def classify(old: JsonValue, new: JsonValue, kind: ConfigKind) -> Classification
     return Classification(verdict='needs_approval', changes=(whole,))
 
 
+def entries(value: Mapping[str, JsonValue], kind: ConfigKind) -> JsonValue:
+    """The part of a document that `classify` compares."""
+    return value.get('mcpServers', {}) if kind == 'mcp' else dict(value)
+
+
 def rule_diff(old: JsonValue, new: JsonValue) -> tuple[str, ...] | None:
     """Both rule lists as one ordered diff; None when either is unreadable.
 
     A count line comes first. A moved rule is removed at one place and added at another.
     """
-    before, after = _rules(old), _rules(new)
+    before, after = rules_of(old), rules_of(new)
     if before is None or after is None:
         return None
     lines = list[str]()
@@ -94,7 +97,8 @@ def _escape(char: str) -> str:
     return ''.join(f'\\u{units[i : i + 2].hex()}' for i in range(0, len(units), 2))
 
 
-def _rules(value: JsonValue) -> tuple[Rule, ...] | None:
+def rules_of(value: JsonValue) -> tuple[Rule, ...] | None:
+    """The rules of a permissions document, or None when it is not one."""
     try:
         parsed = _Permissions.model_validate_json(json.dumps(value))
     except TypeError, ValueError, ValidationError:
@@ -107,7 +111,7 @@ def _permissions(
     new: JsonValue,
     _kind: ConfigKind,
 ) -> Classification | None:
-    before, after = _rules(old), _rules(new)
+    before, after = rules_of(old), rules_of(new)
     if before is None or after is None:
         return None
     old_count, new_count = Counter(before), Counter(after)

@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from operator import not_
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -53,10 +54,11 @@ class RunOrigin(BaseModel):
     language_code: str | None = None
     memory_scope: str | None = None
     bindings: tuple[tuple[str, str, str], ...] = ()
-    # NOTE: the creator's tool denials; runs stored before this field have none
-    denied_tools: tuple[str, ...] = ()
+    # NOTE: v0.15 refuses unknown fields, so these are stored only when they say something
+    # The creator's tool denials; runs stored before this field have none.
+    denied_tools: tuple[str, ...] = Field(default=(), exclude_if=not_)
     # NOTE: every account in the turn that queued this, so their documents all apply
-    participants: tuple[str, ...] = ()
+    participants: tuple[str, ...] = Field(default=(), exclude_if=not_)
 
 
 class WorkerTool(BaseModel):

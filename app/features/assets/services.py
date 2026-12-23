@@ -34,6 +34,10 @@ type CacheKey = tuple[str, AssetKind, str]
 type DocumentKey = tuple[str, ConfigName, str]
 
 
+def _version(document: AssetDocument) -> str:
+    return document.version or digest(document.content.encode())
+
+
 def _scope_key(scope: Mapping[str, JsonValue]) -> str:
     return json.dumps(dict(scope), sort_keys=True, separators=(',', ':'))
 
@@ -167,6 +171,7 @@ class AssetsService(AssetsServiceContract):
         key: DocumentKey,
         reason: Literal['invalid', 'unreadable'],
         error: Exception,
+        current: str | None = None,
     ) -> ConfigDocument:
         # Error text can quote the document, so only its type is logged.
         self.logger.warning(
@@ -177,10 +182,11 @@ class AssetsService(AssetsServiceContract):
             type(error).__name__,
         )
         if (kept := self.documents.get(key, (0, None))[1]) is None:
-            return ConfigUnavailable(reason=reason)
+            return ConfigUnavailable(reason=reason, current=current)
         return ConfigLastValid(
             **kept.model_copy(deep=True).model_dump(),
             reason=reason,
+            current=current,
         )
 
     @override
@@ -223,7 +229,7 @@ class AssetsService(AssetsServiceContract):
         try:
             found = self._valid(path, document)
         except ValueError as error:
-            return self._fallback(key, 'invalid', error)
+            return self._fallback(key, 'invalid', error, _version(document))
         self._remember(key, read, found)
         return found.model_copy(deep=True)
 
@@ -232,8 +238,12 @@ class AssetsService(AssetsServiceContract):
         value = parse_document(path, content, max_bytes=self.config.max_file_bytes)
         return ConfigValid(
             value=value,
-            version=document.version or digest(content.encode()),
+            version=_version(document),
         )
+
+    @override
+    def parse_config(self, content: str) -> dict[str, JsonValue]:
+        return parse_document('.json', content, max_bytes=self.config.max_file_bytes)
 
     @override
     async def write_config(

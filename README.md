@@ -105,7 +105,7 @@ When you are done, stop the server with Ctrl+C and remove the databases with `do
 | Know what is stored, whether a message can be lost or sent twice, and how failures are reported | [Conversations, delivery and failures](docs/conversations.md) |
 | Send messages, read conversations and follow replies from my own program | [HTTP API](docs/http-api.md) |
 | Give an agent skills, personal commands, subagents, workflows or a shared brief | [Skills, commands, subagents, workflows and the brief](docs/assets.md) |
-| Decide which tools run freely, ask a person first or are denied, and run hooks | [Permissions, hooks and added MCP servers](docs/permissions.md) |
+| Decide which tools run freely, ask a person first or are denied, run hooks, and let people configure their own agent | [Permissions, hooks and personal settings](docs/permissions.md) |
 | Run agents on another machine, or queue and steer background work | [Runs and runners](docs/runs.md) |
 | Start turns from a schedule, a GitHub or generic webhook, or a callback URL | [Schedules, triggers and callbacks](docs/automation.md) |
 | Invite people, link their Telegram and HTTP identities, and bind their memory | [Identities](docs/identities.md) |

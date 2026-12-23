@@ -109,6 +109,8 @@ class Tool(ABC):
     execution_policy: Literal['ordinary', 'delegation'] = 'ordinary'
     writes_brief: bool = False
     inherits_to_child: bool = True
+    # NOTE: the URL and definition digest of a server that huginn.yaml does not name
+    added_server: tuple[str, str] | None = None
 
     @abstractmethod
     async def invoke(self, arguments: str) -> ToolOutput: ...

@@ -2,10 +2,17 @@ from collections.abc import Sequence
 from fnmatch import fnmatchcase
 from typing import Literal
 
+from pydantic import Field, JsonValue
+
 from app.core.schema import AppValue
 from app.features.agents.contracts import ToolIdentity
+from app.features.agents.entities import TurnScope
 
 type Action = Literal['allow', 'ask', 'deny']
+# NOTE: the tool that edits these documents, and so the way out of a broken one
+CONFIG_TOOL = 'config_documents'
+
+type ConfigKind = Literal['permissions', 'hooks', 'mcp']
 
 _STRICTNESS = {'allow': 0, 'ask': 1, 'deny': 2}
 
@@ -40,6 +47,34 @@ def _glob(pattern: str, value: str) -> bool:
 
 
 # NOTE: the four states of a policy document; an absent one adds nothing to huginn.yaml
+class DocumentKey(AppValue):
+    source: str
+    kind: ConfigKind
+    path: str
+    scope: str
+
+
+class StoredDocument(AppValue):
+    # NOTE: None records a removal that was accepted
+    value: JsonValue | None
+    version: str | None
+    revision: int
+
+
+class PersonalDocument(AppValue):
+    """One person's document as it applies now."""
+
+    key: DocumentKey
+    turn: TurnScope
+    # NOTE: `kept` applies the last valid copy in place of the current file
+    state: Literal['absent', 'valid', 'kept', 'unavailable']
+    value: dict[str, JsonValue] = Field(default_factory=dict)
+    # NOTE: of the file itself; None while there is no file or it cannot be read
+    version: str | None = None
+    problem: Literal['missing', 'invalid', 'unreadable', 'shared'] | None = None
+    revision: int = 0
+
+
 class Absent(AppValue):
     pass
 
@@ -50,10 +85,11 @@ class Valid(AppValue):
 
 class LastValid(AppValue):
     rules: tuple[Rule, ...]
+    note: str = ''
 
 
 class Unavailable(AppValue):
-    pass
+    note: str = ''
 
 
 type PolicyInput = Absent | Valid | LastValid | Unavailable
@@ -77,6 +113,10 @@ class Policy(AppValue):
         answers = [_first(self.ceiling, identities)]
         for document in self.documents:
             match document:
+                case LastValid() | Unavailable() if ToolIdentity(None, CONFIG_TOOL) in (
+                    identities
+                ):
+                    pass
                 case Valid(rules=rules) | LastValid(rules=rules):
                     answers.append(_first(rules, identities))
                 case Unavailable():
@@ -85,6 +125,13 @@ class Policy(AppValue):
                 case Absent():
                     pass
         return max(answers, key=_STRICTNESS.__getitem__)
+
+    def notes(self) -> tuple[str, ...]:
+        return tuple(
+            document.note
+            for document in self.documents
+            if isinstance(document, LastValid | Unavailable) and document.note
+        )
 
 
 def _first(rules: Sequence[Rule], identities: Sequence[ToolIdentity]) -> Action:

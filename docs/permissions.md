@@ -1,6 +1,6 @@
-# Permissions, hooks and added MCP servers
+# Permissions, hooks and personal settings
 
-This page covers what limits an agent's tools: rules in `huginn.yaml` that allow, ask or deny, hooks that run around a tool call, and the hosts from which MCP servers may be added at runtime.
+This page covers what limits an agent's tools: rules in `huginn.yaml` that allow, ask or deny, hooks that run around a tool call, and the documents with which people narrow their own agent or add MCP servers to it. `huginn.yaml` sets the limits, and nothing a person or an agent writes can widen them.
 
 ## Tool permissions
 
@@ -21,8 +21,8 @@ permissions:
 - `tool` is a built-in tool name, `mcp__server__tool`, or `mcp__server` for every tool of a server. `*` is the only wildcard. A bare name never matches an MCP tool.
 - The first matching rule wins. A tool no rule matches is allowed, so a file without `permissions` changes nothing. No tool asks by default. Set `ask` on `fetch` or `browser` yourself if you want it.
 - The same check covers chat turns, subagents, and the tools Huginn lends to runners. A denied tool is not offered to the model.
-- It does not cover a runner's own tools or its own MCP servers, or what a provider does inside a tool.
-- A permission document from a less trusted source can only make a tool stricter. `safe` names the tools that still run while such a document cannot be read and no earlier copy exists. This release does not load documents yet.
+- Permissions and hooks do not govern a runner's own native tools, such as its shell and file edits, or its own MCP servers, or what a provider does inside a tool. Restrict those on the runner.
+- A person's own [permission document](#personal-configuration-documents) can only make a tool stricter. `safe` names the tools that still run while such a document cannot be read and no earlier copy exists.
 
 With `ask`, the call does not run. Huginn sends a card with the agent, the server host, the full tool name and the arguments; those `huginn.yaml` sets are listed by name without their values. Then the turn ends. After the person presses Approve, the agent may make that exact call once within an hour. A change to the arguments, the server's configuration or the tool's schema needs a new approval. Identical calls made at the same moment can each send a card, and every card you approve runs the call once. While a card of a turn waits, its later calls to allowed tools are refused too, so it can only answer. An approval that was pressed but never continued, for example after a crash, is continued a few minutes later. The call is refused when the turn has no single linked account, as in most schedules and triggers, or when the arguments do not fit on the card.
 
@@ -55,7 +55,7 @@ document_hooks:
 - A hook written in `huginn.yaml` is the operator's own guard and is not subject to `permissions`, so denying its tool there or in a document cannot switch it off.
 - `after_reply` covers chat turns that Huginn answers itself, not turns a runner answers.
 
-An agent's own hooks document can add to these, and `huginn.yaml` wins on a name clash. This release does not load such documents yet. A document may name a `document_callable` hook as `{ref: guard}`, or define an `mcp` or `http` hook of its own:
+Hooks in `huginn.yaml` are the operator's own guard, so permission rules do not apply to them. A person's own [hooks document](#personal-configuration-documents) can add to these, and `huginn.yaml` wins on a name clash. A document may name a `document_callable` hook as `{ref: guard}`, or define an `mcp` or `http` hook of its own:
 
 - An MCP hook may call only a tool listed in `mcp_tools` that the agent's own `mcp` reference allows, and that no permission rule denies or sets to `ask`. The reference's `inject` and `bind` still apply.
 - An HTTP hook sends a `GET` with no headers to a listed HTTPS host, over a connection pinned to a public address.
@@ -64,6 +64,27 @@ An agent's own hooks document can add to these, and `huginn.yaml` wins on a name
 - A document binds only the values in `bindable`, never `vars.*` or `binding.*`. Nothing is expanded from the environment.
 - Its output enters the turn as external content, not as instructions. It gets at most 5 seconds, is cached for at most 5 minutes, and is cut to 4000 characters per hook and 8000 per turn.
 
+## Personal configuration documents
+
+Each person can keep three documents in their own library: `permissions`, `hooks` and `mcp`. Set their paths on an [asset source](assets.md#configuration-documents). An agent reads them from the source named `default`, or from the one in `agents.<name>.documents.source`.
+
+- `permissions` holds `rules` as in [Tool permissions](#tool-permissions), and can only make a tool stricter than `huginn.yaml` does.
+- `hooks` holds hooks within the limits of `document_hooks`.
+- `mcp` holds `mcpServers`. Only hosts and tools that `dynamic_mcp` allows are added. Their tools pass the same permissions, hooks and path checks as every other tool.
+
+When several people share a turn, everyone's permissions and hooks apply, and nobody's servers are added.
+
+A person who edits a document in the library changes it at once, without an approval; Huginn notices within 5 seconds. The agent can edit them only through the `config_documents` tool. Memory tools cannot write, move or delete these files or the folders above them. A change that only makes limits stricter applies at once. Any other change, including every added or changed hook or server, shows the person a card and waits for their button. Subagents, runners and unattended turns cannot make one.
+
+Huginn stores the last valid copy of each document in PostgreSQL:
+
+- **A document disappears, breaks or cannot be read:** the stored copy keeps applying, also after a restart, and the agent tells the person. They can restore or fix the file, or ask the agent to remove the document and approve that with the button.
+- **There is no stored copy, or it is damaged:** tools are refused, except those in `safe` and `config_documents`. For an `mcp` document only its servers are missing.
+- **A document that only allowed things disappears:** it counts as removed.
+- **The library is no longer known to be only this person's:** the stored copy is not used, and tools are refused until the library is theirs alone again.
+
+Documents name a credential and never contain one. One with literal headers, a query string or a password in a URL is refused or loses that entry, but Huginn cannot recognize a secret written into a hook's `arguments`. Do not list the memory library's host under a second name in `dynamic_mcp.hosts`: path checks compare host names.
+
 ## Runtime MCP servers
 
 `MCPManager.replace_scope(agent, scope, document)` replaces one scope's dynamic definitions
@@ -71,8 +92,8 @@ from an already parsed `{"mcpServers": {"name": {"url": "https://host/mcp", "all
 Use `manager.for_scope(agent, scope)` for discovery and calls; its `servers` property lists
 static and scope-local names. The caller must derive the scope from authenticated
 agent context, including the user or tenant where applicable, and must not accept a
-model-supplied scope. Document loading from Muninn or a directory is a separate integration;
-this API does not read files or add tools to agent turns automatically. `MCPProvider`
+model-supplied scope. In chat turns and for runners Huginn does this from each person's
+`mcp` document; see [Personal configuration documents](#personal-configuration-documents). `MCPProvider`
 supplies the guarded dynamic connector. A standalone `MCPManager` must be given a
 trusted `dynamic_connector` and `dynamic_url_check=lib.egress.urls.checked_url`.
 A missing URL checker is an error; a missing connector makes dynamic calls fail closed.
@@ -153,12 +174,10 @@ Dynamic `MCPToolInfo` values expose `identity` as `(server, tool)`, plus `agent`
 `scope`, `server_url`, `definition_digest` and `schema_digest`. The definition digest also binds the
 operator policy and credential configuration. Approval code can call
 `ScopedMCPClient.call_verified(info, arguments)` to recheck these bindings and the
-current schema before invoking the tool. Integration must use `call_verified` for
-approved calls; the existing `MCPTool.invoke` path does not perform this digest check.
-The full `mcp__{server}__{tool}` name can reach 103 characters (5 + 32 + 2 + 64).
-Before exposing it, enforce each LLM provider's name length limit. Double underscores
-still make a dynamic `memory` / `x__read` ambiguous with a YAML `memory__x` / `read`;
-keep `(server, tool)` as identity and resolve display-name collisions at integration.
+current schema before invoking the tool. Tools from an `mcp` document always use it.
+A name longer than 64 characters is offered shortened, with a hash at its end; permission
+rules and approval cards still use the full `mcp__server__tool` name. A tool whose name
+repeats another, or could be read as a tool of a `mcp_servers` entry, is left out.
 
 HTTPS is required unless that host has `allow_http: true`. Loopback, link-local,
 private and cluster addresses are blocked unless that exact host has

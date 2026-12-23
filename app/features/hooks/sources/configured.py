@@ -32,7 +32,7 @@ from app.features.hooks.entities import (
     DocumentMCPHook,
     EffectiveHook,
 )
-from app.features.permissions.entities import matches
+from app.features.permissions.entities import CONFIG_TOOL, matches
 from lib.concurrency import TaskSupervisor
 from lib.http import HTTPClientContract
 from lib.mcp import MCPClientContract
@@ -53,7 +53,7 @@ _REPLY_LIMIT = 64 * 1024
 _EVENT_NAMES = ('event', 'tool')
 
 type _Key = tuple[object, ...]
-# NOTE: the hooks documents of everyone in the turn; the integration step supplies them
+# NOTE: the hooks documents of everyone in the turn
 type HookDocuments = Callable[[TurnScope], Awaitable[Sequence[JsonValue]]]
 
 
@@ -306,10 +306,14 @@ class ConfiguredHookSource(HookSource, EventHooks):
         agent = self.agents(scope.agent)
         if agent is None:
             return None
+        # NOTE: or a document's own hook could stop the person from repairing it
+        repairs = ToolIdentity(None, CONFIG_TOOL) in identities
         items, unloaded = await self._effective(agent, scope, event)
-        if event == 'before_tool' and unloaded:
+        if event == 'before_tool' and unloaded and not repairs:
             return f'{unloaded[0]} could not be loaded, so this call is blocked'
         for item in items:
+            if item.from_document and repairs:
+                continue
             if identities and not any(
                 matches(pattern, identity)
                 for pattern in item.hook.tools

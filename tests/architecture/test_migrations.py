@@ -14,6 +14,7 @@ from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.sql.schema import SchemaItem
 
+from app.contracts.runs import RunOrigin
 from app.core.records import AppRecord
 from tests.helpers.records import mapped_tables
 
@@ -582,3 +583,75 @@ async def test_event_log_downgrade_refuses_after_runtime_writes(
                 text('UPDATE conversation_event_store_meta SET dirty = false'),
             )
         await _drive(engine, 'down', 'b8c9d0e1f208')
+
+
+@_integration
+async def test_v0_15_data_survives_the_document_table_and_its_removal(
+    database_url: str,
+) -> None:
+    v0_15, person = 'd0e1f2a3b410', UUID(int=92)
+    plain = RunOrigin(agent='a', actor='b', channel='c', chat='d', account=str(person))
+    origin = plain.model_copy(
+        update={
+            'denied_tools': ('fetch',),
+            'participants': (str(person),),
+            'exclusive_bindings': (('muninn', 'user'),),
+        },
+    )
+    count = text(
+        'SELECT (SELECT count(*) FROM identity_account WHERE id = :id),'
+        " (SELECT count(*) FROM message_push WHERE api_key = 'k')",
+    )
+    async with _cloned_db(database_url, v0_15) as engine:
+        before = await _public_objects(engine)
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    'INSERT INTO identity_account (id, handle, display_name, created_at, updated_at) '
+                    "VALUES (:id, 'person', 'Fictional Person', now(), now())",
+                ),
+                {'id': person},
+            )
+            await connection.execute(
+                text(
+                    'INSERT INTO message_push (id, api_key, idempotency_key,'
+                    ' request_hash, status, updated_at) '
+                    "VALUES (:id, 'k', 'i', 'h', 'pending', now())",
+                ),
+                {'id': person},
+            )
+        await _drive(engine, 'up', 'default@head')
+        # NOTE: only an added table, so v0.15 code still finds everything it knows
+        added = await _public_objects(engine) - before
+        assert {name for _, name in added} == {'config_document'}
+        assert before <= await _public_objects(engine)
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    'INSERT INTO config_document (id, source, kind, path, scope,'
+                    ' value, version, revision, updated_at) '
+                    "VALUES (:id, 's', 'mcp', 'p', 'd', '{}', 'v', 1, now())",
+                ),
+                {'id': person},
+            )
+            await connection.execute(
+                text(
+                    'INSERT INTO agent_run (id, agent, runtime_kind, kind, workspace_key,'
+                    ' prompt, timeout_s, created_by, created_at, updated_at, origin_scope)'
+                    " VALUES (:id, 'a', 'runner', 'worker', 'w', 'p', 60, 'b', now(),"
+                    ' now(), CAST(:origin AS jsonb))',
+                ),
+                {'id': person, 'origin': origin.model_dump_json()},
+            )
+            assert (await connection.execute(count, {'id': person})).one() == (1, 1)
+        await _drive(engine, 'down', v0_15)
+        assert await _public_objects(engine) == before
+        async with engine.connect() as connection:
+            assert (await connection.execute(count, {'id': person})).one() == (1, 1)
+            stored = await connection.scalar(
+                text('SELECT origin_scope FROM agent_run WHERE id = :id'),
+                {'id': person},
+            )
+        # v0.15 refuses fields it does not know, and keeps every one it does.
+        assert stored == plain.model_dump(mode='json')
+        assert not {'denied_tools', 'participants', 'exclusive_bindings'} & set(stored)

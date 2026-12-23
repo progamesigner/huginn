@@ -212,6 +212,10 @@ class TurnScope(AppValue):
             return self.memory_scope
         return None
 
+    def mixes_people(self) -> bool:
+        """Whether limits of anyone but the turn's own account apply as well."""
+        return any(person != self.account for person in self.participants)
+
     def private_binding(self, key: str, source: str) -> bool:
         """Whether what `source` resolves to for `key` is known to be this person's."""
         if source in {'account', 'account.id', 'account.handle'}:

@@ -174,6 +174,10 @@ _COVERAGE_GROUPS = (
         ),
     ),
     (
+        'excluded: Added after v0.13; a converted file names no library of documents.',
+        ('agents.AgentConfig.documents', 'agents.DocumentsConfig.source'),
+    ),
+    (
         'excluded: Added after v0.13; a converted file lets no document reach anything.',
         (
             'document_hooks',

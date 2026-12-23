@@ -174,6 +174,19 @@ assets:
       brief_path: Agents/@/AGENTS.md
       bind:
         user: memory_scope
+      # Optional. A person's own permissions, hooks and MCP servers; see "Personal
+      # configuration documents" in docs/permissions.md.
+      # scope_key: user
+      # documents:
+      #   permissions: Agents/@/config/permissions.md
+      #   hooks: Agents/@/config/hooks.md
+      #   mcp: Agents/@/config/mcp.md
+      # write_tool: write_memory_note
+      # write_arguments:
+      #   path: path
+      #   content: content
+      #   expected_version: expected_version
+      #   expected_absent: expected_absent
     # A source cannot override the user bound on its server, so a fixed user needs
     # its own server entry without that bind:
     #   mcp_servers.team_memory: {transport: http, url: "${MEMORY_MCP_URL}",

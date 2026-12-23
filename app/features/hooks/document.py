@@ -1,6 +1,5 @@
 """Merge an agent's own hooks document under huginn.yaml."""
 
-import json
 from collections.abc import Mapping, Sequence
 from urllib.parse import urlsplit
 
@@ -12,10 +11,10 @@ from .config import DocumentHooksConfig, HookConfig
 from .entities import (
     DocumentHook,
     DocumentHTTPHook,
-    DocumentMCPHook,
     DocumentRef,
     EffectiveHook,
     MergedHooks,
+    parse_hook,
 )
 
 # NOTE: the argument that carries the event, which a document may not set
@@ -52,7 +51,7 @@ def merge(
                 else:
                     effective[target] = EffectiveHook(name=target, hook=hooks[target])
                 continue
-            hook = _parse(entry)
+            hook = parse_hook(entry)
             if name in hooks or hook is None or not _permitted(hook, allowed, servers):
                 rejected.append(name)
                 # NOTE: a yaml hook of that name takes its place when attached
@@ -94,16 +93,6 @@ def _reference(hooks: Mapping[str, HookConfig], entry: JsonValue) -> str | None:
         return None
     hook = hooks.get(name)
     return name if hook is not None and hook.document_callable else None
-
-
-def _parse(entry: JsonValue) -> DocumentHook | None:
-    if not isinstance(entry, dict):
-        return None
-    model = DocumentMCPHook if entry.get('kind') == 'mcp' else DocumentHTTPHook
-    try:
-        return model.model_validate_json(json.dumps(entry))
-    except ValueError:
-        return None
 
 
 def _permitted(

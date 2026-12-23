@@ -43,10 +43,13 @@ class ConfigLastValid(AppValue):
     value: Annotated[dict[str, JsonValue], Field()]
     version: Annotated[str, Field()]
     reason: Annotated[Literal['invalid', 'unreadable'], Field()]
+    # NOTE: the version of the file that is there but cannot be used, to replace it
+    current: Annotated[str | None, Field()] = None
 
 
 class ConfigUnavailable(AppValue):
     reason: Annotated[Literal['invalid', 'unreadable'], Field()]
+    current: Annotated[str | None, Field()] = None
 
 
 type ConfigDocument = ConfigAbsent | ConfigValid | ConfigLastValid | ConfigUnavailable

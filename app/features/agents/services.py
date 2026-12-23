@@ -1585,11 +1585,15 @@ async def build_tool_set(
         unreachable.extend(harvest.unreachable)
         tools.dynamic_instructions.extend(harvest.context)
         for name, tool in harvest.tools:
-            if name in denied:
+            identities = identify(name, tool)
+            remote = {
+                f'mcp__{item.server}__{item.tool}' for item in identities if item.server
+            }
+            if denied & {name, *remote}:
                 logger.info('Tool %s is denied for this turn', name)
                 continue
 
-            if gate and await gate.decide(identify(name, tool), scope) == 'deny':
+            if gate and await gate.decide(identities, scope) == 'deny':
                 tools.refused.add(name)
             elif gate or hooks:
                 tools.add(name, GuardedTool(name, tool, gate, scope, hooks))

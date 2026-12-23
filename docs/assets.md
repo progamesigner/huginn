@@ -128,7 +128,8 @@ symlink skips only that path.
 `AssetSource` in `app/features/assets/sources.py` is the contract for one library.
 `MCPAssetSource` and `FilesystemAssetSource` implement it, and both serve the same
 inventory rules. Besides assets, a source can serve three named documents:
-`permissions`, `hooks`, and `mcp`. Nothing in Huginn applies them yet.
+`permissions`, `hooks`, and `mcp`. [Personal configuration documents](permissions.md#personal-configuration-documents)
+describes what they do in a turn.
 
 | Setting | Meaning |
 | --- | --- |
@@ -171,7 +172,7 @@ assets:
 
 `read_config` reads the file every time and answers `absent`, `valid`, `last-valid`
 or `unavailable`. An invalid or unreadable document keeps the last valid one for
-that source and scope, held in memory only. `${VAR}` stays literal text, duplicate
+that source and scope in memory; Huginn also stores that copy in PostgreSQL. `${VAR}` stays literal text, duplicate
 keys and non-object roots are invalid, and `max_file_bytes` (64 KiB) bounds the
 size. Only a `not_found` tool error or structured status makes an `mcp` document
 absent; the document's text is never read as a status. The server must therefore

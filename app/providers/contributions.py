@@ -64,12 +64,17 @@ from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.providers import InteractionProvider
 from app.features.mcp.bridge import BriefGuard, library_key
 from app.features.mcp.config import DYNAMIC_MCP, MCP_SERVERS, MCPServerConfig
+from app.features.mcp.dynamic import DynamicMCPToolSource
 from app.features.mcp.entities import MUTATING_TOOLS
 from app.features.mcp.providers import MCPProvider
 from app.features.mcp.sources import MCPToolSource
 from app.features.mcp.worker import WorkerTools
 from app.features.permissions.config import PERMISSIONS
+from app.features.permissions.contracts import DocumentServiceContract
+from app.features.permissions.documents import server_documents
 from app.features.permissions.providers import PermissionProvider
+from app.features.permissions.services import PermissionGate
+from app.features.permissions.tools import ConfigDocumentToolSource
 from app.features.runs.config import build_sections as run_sections
 from app.features.runs.contracts import RunServiceContract, ScheduleServiceContract
 from app.features.runs.providers import RunProvider
@@ -275,19 +280,15 @@ class ConversationContributions(ProviderContract):
         )
 
 
-def brief_guards(
+def library_guards(
     assets: AssetsConfig,
     servers: Mapping[str, MCPServerConfig],
-) -> dict[str, BriefGuard]:
-    keys = {
-        name: library_key(server.url.host or '', server.url.port or 0)
-        for name, server in servers.items()
-    }
+) -> dict[tuple[str, int], BriefGuard]:
     grouped = dict[tuple[str, int], list[MCPAssetSourceConfig]]()
     for source in assets.sources.values():
         if isinstance(source, MCPAssetSourceConfig):
-            grouped.setdefault(keys[source.server], []).append(source)
-    guards = {
+            grouped.setdefault(_library(servers[source.server]), []).append(source)
+    return {
         key: BriefGuard.of(
             (
                 path
@@ -308,7 +309,36 @@ def brief_guards(
         )
         for key, sources in grouped.items()
     }
-    return {name: guards[key] for name, key in keys.items() if key in guards}
+
+
+def _library(server: MCPServerConfig) -> tuple[str, int]:
+    return library_key(server.url.host or '', server.url.port or 0)
+
+
+def brief_guards(
+    assets: AssetsConfig,
+    servers: Mapping[str, MCPServerConfig],
+) -> dict[str, BriefGuard]:
+    guards = library_guards(assets, servers)
+    return {
+        name: guards[key]
+        for name, server in servers.items()
+        if (key := _library(server)) in guards
+    }
+
+
+def _dynamic_mcp_source(container: ContainerContract) -> DynamicMCPToolSource:
+    config = container.resolve(HuginnConfig)
+    return DynamicMCPToolSource(
+        container.resolve(MCPClientContract),
+        server_documents(container.resolve(DocumentServiceContract)),
+        logger=container.resolve(Logger),
+        guards=library_guards(
+            asset_settings(config),
+            config.section(MCP_SERVERS).root,
+        ),
+        reserved=lambda: _configured_tool_names(config),
+    )
 
 
 def _mcp_tool_source(container: ContainerContract) -> MCPToolSource:
@@ -324,19 +354,21 @@ def _mcp_tool_source(container: ContainerContract) -> MCPToolSource:
 
 
 class MCPContributions(ProviderContract):
-    dependencies = (AgentProvider, IdentityProvider, MCPProvider)
+    dependencies = (AgentProvider, IdentityProvider, MCPProvider, PermissionProvider)
 
     @override
     def __call__(self, container: ContainerContract) -> None:
         _section(container, MCP_SERVERS)
         _section(container, DYNAMIC_MCP)
         container.contribute(ToolSource, _mcp_tool_source)
+        container.contribute(ToolSource, _dynamic_mcp_source)
         container.bind(
             WorkerToolsContract,
             factory=lambda c: WorkerTools(
                 # NOTE: only these sources hold tools a runner may borrow
                 lambda: (
                     _mcp_tool_source(c),
+                    _dynamic_mcp_source(c),
                     ConfiguredToolSource(
                         c.resolve(HuginnConfig),
                         c.resolve(ToolRegistry),
@@ -369,6 +401,14 @@ class PermissionContributions(ProviderContract):
     @override
     def __call__(self, container: ContainerContract) -> None:
         _section(container, PERMISSIONS)
+        container.contribute(
+            ToolSource,
+            lambda c: ConfigDocumentToolSource(
+                c.resolve(DocumentServiceContract),
+                c.resolve(PermissionGate),
+                logger=c.resolve(Logger),
+            ),
+        )
 
 
 class SkillContributions(ProviderContract):

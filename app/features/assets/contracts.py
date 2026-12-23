@@ -51,6 +51,10 @@ class AssetsServiceContract(ABC):
     ) -> ConfigDocument: ...
 
     @abstractmethod
+    def parse_config(self, content: str) -> dict[str, JsonValue]:
+        """Parse new content by the rules `read_config` applies, or raise ValueError."""
+
+    @abstractmethod
     async def write_config(
         self,
         source: str,

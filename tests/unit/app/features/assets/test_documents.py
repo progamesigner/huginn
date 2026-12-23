@@ -261,7 +261,7 @@ async def test_bad_documents_are_invalid(content: str) -> None:
     client = Vault()
     client.notes['u', _path('permissions')] = content
     found = await _muninn(client).read_config('one', 'permissions', _turn())
-    assert found == ConfigUnavailable(reason='invalid')
+    assert found == ConfigUnavailable(reason='invalid', current=_hash(content))
 
 
 async def test_variables_stay_literal(monkeypatch: pytest.MonkeyPatch) -> None:

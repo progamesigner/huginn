@@ -50,7 +50,11 @@ LENT = frozenset(
     },
 )
 # NOTE: names a remote server never takes, whether or not the agent has the built-in
-_RESERVED = LENT | HARNESS_TOOLS | {'notify', 'agent', 'skill', 'update_brief'}
+_RESERVED = (
+    LENT
+    | HARNESS_TOOLS
+    | {'notify', 'agent', 'skill', 'update_brief', 'config_documents'}
+)
 
 
 class _Harness(Tool):
@@ -181,12 +185,13 @@ class WorkerTools(WorkerToolsContract):
                 elif tool.name in LENT:
                     builtins.setdefault(name, tool)
         reserved = _RESERVED | builtins.keys() | self.reserved()
-        counts = Counter(tool.tool for tool in remote)
+        counts = Counter(tool.tool for tool in remote if tool.added_server is None)
         tools = dict(builtins)
         for tool in remote:
             # NOTE: a bare name only while it can mean one thing and no built-in
             shared = (
-                counts[tool.tool] > 1
+                tool.added_server is not None
+                or counts[tool.tool] > 1
                 or tool.tool in reserved
                 or tool.tool.startswith('mcp__')
             )

@@ -1,13 +1,20 @@
+from collections.abc import Mapping
 from typing import override
+
+from pydantic import JsonValue
 
 from app.core.config.registry import HuginnConfig
 from app.core.providers.http import HTTPClientProvider
 from app.core.providers.temporal import ClockProvider
 from app.features.agents.config import AGENTS, AgentConfigList
 from app.features.agents.contracts import EventHooks, ToolGate
+from app.features.agents.entities import TurnScope
 from app.features.agents.providers import AgentProvider
 from app.features.mcp.providers import MCPProvider
-from app.features.permissions.contracts import HookDisclosureServiceContract
+from app.features.permissions.contracts import (
+    DocumentServiceContract,
+    HookDisclosureServiceContract,
+)
 from app.features.permissions.providers import PermissionProvider
 from lib.container import ContainerContract, ProviderContract
 from lib.http import HTTPClientContract
@@ -21,7 +28,8 @@ from .config import (
     DocumentHooksConfig,
     HookConfigList,
 )
-from .sources.configured import ConfiguredHookSource
+from .entities import cleaned_hooks
+from .sources.configured import ConfiguredHookSource, HookDocuments
 
 
 class _Disclosure(HookDisclosureServiceContract):
@@ -39,6 +47,10 @@ class _Disclosure(HookDisclosureServiceContract):
             f'an event hook the document defines: {events}; every hook: the values '
             'it binds; a hook of huginn.yaml: the whole event'
         )
+
+    @override
+    def cleaned(self, value: Mapping[str, JsonValue]) -> dict[str, JsonValue] | None:
+        return cleaned_hooks(value)
 
 
 def _disclosure(c: ContainerContract) -> _Disclosure:
@@ -63,8 +75,19 @@ def _source(c: ContainerContract) -> ConfiguredHookSource:
             agents.root.get(name) if isinstance(agents, AgentConfigList) else None
         ),
         allowed=allowed if isinstance(allowed, DocumentHooksConfig) else None,
+        documents=hook_documents(c.resolve(DocumentServiceContract)),
         gate=lambda: c.resolve(ToolGate) if c.bound(ToolGate) else None,
     )
+
+
+def hook_documents(documents: DocumentServiceContract) -> HookDocuments:
+    async def read(scope: TurnScope) -> tuple[JsonValue, ...]:
+        # NOTE: the permission gate refuses tools while one of these is unavailable
+        return tuple(
+            document.value for document in await documents.read('hooks', scope)
+        )
+
+    return read
 
 
 class HooksProvider(ProviderContract):

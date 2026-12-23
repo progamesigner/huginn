@@ -1,4 +1,7 @@
+import json
+from collections.abc import Mapping
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, JsonValue
 
@@ -39,6 +42,42 @@ class DocumentHTTPHook(_DocumentHook):
 
 
 type DocumentHook = DocumentMCPHook | DocumentHTTPHook
+
+
+def parse_hook(entry: JsonValue) -> DocumentHook | None:
+    if not isinstance(entry, dict):
+        return None
+    model = DocumentMCPHook if entry.get('kind') == 'mcp' else DocumentHTTPHook
+    try:
+        return model.model_validate_json(json.dumps(entry))
+    except ValueError:
+        return None
+
+
+def cleaned_hooks(value: Mapping[str, JsonValue]) -> dict[str, JsonValue] | None:
+    """The document, or None when any entry is malformed or could hold a secret.
+
+    One bad entry fails the whole document, because dropping it could drop a block.
+    """
+    return dict(value) if all(_well_formed(v) for v in value.values()) else None
+
+
+def _well_formed(entry: JsonValue) -> bool:
+    if isinstance(entry, dict) and 'ref' in entry:
+        return entry.keys() == {'ref'} and isinstance(entry['ref'], str)
+    match parse_hook(entry):
+        case None:
+            return False
+        case DocumentHTTPHook(url=url):
+            try:
+                parts = urlsplit(url)
+            except ValueError:
+                return False
+            return not (
+                parts.username or parts.password or parts.query or parts.fragment
+            )
+        case _:
+            return True
 
 
 class EffectiveHook(AppValue):

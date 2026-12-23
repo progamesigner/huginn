@@ -105,6 +105,9 @@ class MCPTool(Tool):
                 'this path is managed by Huginn; AGENTS.md changes only through'
                 ' update_brief with an explicit user request'
             )
+        return await self.send(payload)
+
+    async def send(self, payload: dict[str, JsonValue]) -> str:
         return await self.client.call_tool_for_model(self.server, self.tool, payload)
 
     @override

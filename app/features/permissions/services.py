@@ -10,6 +10,7 @@ from pydantic import JsonValue
 
 from app.core.config.registry import HuginnConfig
 from app.features.agents.contracts import (
+    Tool,
     ToolCall,
     ToolGate,
     ToolIdentity,
@@ -107,11 +108,13 @@ class PermissionGate(ToolGate):
         policy = await self._effective(call.scope)
         match policy.decide(*identities):
             case 'allow':
-                if policy.asks():
+                # NOTE: a person with documents can be asked about an edit of them
+                if policy.asks() or policy.documents:
                     await self._hold_back(call)
             case 'deny':
                 raise ToolRefusedError(
-                    f'tool {call.name!r} is denied by the permission policy',
+                    f'tool {call.name!r} is denied by the permission policy'
+                    + ''.join(f'; {text}' for text in policy.notes()),
                 )
             case 'ask':
                 await self._approve(call, identities)
@@ -317,9 +320,7 @@ class PermissionGate(ToolGate):
         arguments: dict[str, JsonValue],
     ) -> dict[str, JsonValue]:
         scope = call.scope
-        server = (
-            ServerInfo() if identity.server is None else self.servers(identity.server)
-        )
+        server = self._server(call.tool, identity)
         supplied = dict[str, JsonValue]()
         for name in ('params', 'inject'):
             # NOTE: a TypedTool keeps its argument model under `params`, not values
@@ -365,7 +366,7 @@ class PermissionGate(ToolGate):
                 'huginn.yaml' if ceiling == 'ask' else 'a permission document',
             ),
             ('Agent', call.scope.agent),
-            ('Server', self._host(identity.server)),
+            ('Server', self._host(call.tool, identity)),
             ('Tool', name),
         ]
         # NOTE: names only, since a value huginn.yaml sets may be a secret
@@ -379,16 +380,25 @@ class PermissionGate(ToolGate):
             {key: value for key, value in arguments.items() if key not in replaced},
         )
 
-    def _host(self, server: str | None) -> str:
+    def _server(self, tool: Tool, identity: ToolIdentity) -> ServerInfo:
+        if tool.added_server is not None:
+            return ServerInfo(*tool.added_server)
+        return (
+            ServerInfo() if identity.server is None else self.servers(identity.server)
+        )
+
+    def _host(self, tool: Tool, identity: ToolIdentity) -> str:
+        server = identity.server
         if server is None:
             return 'built in'
-        url = self.servers(server).url
+        url = self._server(tool, identity).url
         if url is None:
             return f'{server} (local process)'
         parts = urlsplit(url)
         # NOTE: the path and query can carry a token, so the card names the host alone
         port = f':{parts.port}' if parts.port else ''
-        return f'{server} ({parts.hostname}{port})'
+        added = ', added by the mcp document' if tool.added_server is not None else ''
+        return f'{server} ({parts.hostname}{port}{added})'
 
 
 def _digest(value: object) -> str:

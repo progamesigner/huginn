@@ -183,6 +183,11 @@ class SubagentsConfig(SkillsConfig):
     )
 
 
+class DocumentsConfig(ConfigValue):
+    # NOTE: the library whose permissions, hooks and mcp documents apply; `default` if unset
+    source: Annotated[str | None, Field(min_length=1)] = None
+
+
 class BriefConfig(ConfigValue):
     writable: Annotated[bool, Field()] = False
     source: Annotated[str | None, Field(min_length=1)] = None
@@ -231,6 +236,9 @@ class AgentConfig(ConfigValue):
         default_factory=SubagentsConfig,
     )
     brief: Annotated[BriefConfig, Field()] = Field(default_factory=BriefConfig)
+    documents: Annotated[DocumentsConfig, Field()] = Field(
+        default_factory=DocumentsConfig,
+    )
 
     @model_validator(mode='after')
     def asset_switches(self) -> Self:
