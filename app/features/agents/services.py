@@ -1370,6 +1370,7 @@ class TurnHandler(TurnServiceContract):
                 if (source := current_guidance()) is None
                 else source.take,
                 on_run=reply.on_run,
+                isolated=request.background,
             )
         except DelegatedTurnError:
             self.logger.warning('Remote agent failed for chat %s', request.chat)

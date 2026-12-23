@@ -8,10 +8,22 @@ Apply the database migrations before starting the service. Huginn stores schedul
 
 A schedule runs in one of two ways:
 
-- Without an `executor` it runs a native agent turn in Huginn (which follows the agent's `use` chain) and delivers the reply to the original conversation. Like any turn, it holds the chat, or its topic, until it answers, and a scheduled turn the chat stops posts nothing. Schedule long work with an `executor`, so the chat stays free while it runs.
+- Without an `executor` it runs a native agent turn in Huginn (which follows the agent's `use` chain) and delivers the reply to the original conversation. It works in the background, so the chat, or its topic, stays free. [Native turns](#native-turns) has the details.
 - With an allowed `executor` (and `kind`) it queues a runner run carrying the originating `origin_scope`, so the run inherits the agent's scoped MCP tools and memory. See [Runs and runners](runs.md).
 
 A schedule uses the library that is linked to its creator when it runs, not the one that was linked when it was made. If the creator's account cannot be read, that turn does not run. [Configuration documents](assets.md#configuration-documents) has the details.
+
+### Native turns
+
+When a schedule comes due, Huginn queues its turn in PostgreSQL in the same transaction that moves the schedule to its next occurrence. Each process answers up to four such turns at once.
+
+- **What the turn knows.** It reads the conversation as it stands when it starts. What people say after that reaches the next occurrence. Until the turn ends, other turns of the conversation don't see its request. Afterwards they see the request and the answer.
+- **One at a time.** An occurrence that comes due while the schedule's previous turn is still queued or running is skipped and logged.
+- **When something fails.** A turn that had not used a tool, said anything or reached a runner is tried again, up to three times in all. Any other turn is not repeated, because some of its actions may already be done. When Huginn gives up, a notice in the chat names the job and says whether some actions may be done.
+- **When Huginn stops.** A turn that a stopping process was working on is taken over by the next process at once. After a crash it takes up to about 90 seconds. The same rules decide whether it is tried again. If the answer was already saved, it is not written again.
+- **Stopping it.** `/cancel` in the same topic stops it, together with the topic's other runs. A stopped turn posts no answer, but what its tools already sent stays.
+
+A turn whose agent has runners in its `use` chain gets a workspace and a session of its own there, so it neither waits for the chat's work nor continues its session.
 
 ### Letting an agent schedule
 

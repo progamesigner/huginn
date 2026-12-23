@@ -220,10 +220,12 @@ class TurnDelegateContract(ABC):
         files: Sequence[RunFile] = (),
         guidance: Callable[[], Awaitable[Sequence[RunSteer]]] | None = None,
         on_run: Callable[[UUID], Awaitable[None]] | None = None,
+        isolated: bool = False,
     ) -> DelegatedTurn:
         """The runner's answer; `guidance` yields steers given to an outer run meanwhile.
 
-        `on_run` hears the id of the run once it is queued.
+        `on_run` hears the id of the run once it is queued. An `isolated` turn gets a
+        workspace and session of its own, so it neither waits for the chat's nor joins it.
         """
 
 
@@ -336,6 +338,10 @@ class ScheduledTurnContract(ABC):
         origin: RunOrigin | None,
     ) -> bool:
         """True when the turn ran; False when unavailable or the chat stayed busy."""
+
+    @abstractmethod
+    async def answer(self, run: UUID, prompt: str, origin: RunOrigin) -> None:
+        """Answer as `run` beside the chat, which may go on talking meanwhile."""
 
 
 class RunDeliveryContract(ABC):

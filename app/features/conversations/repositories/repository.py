@@ -31,7 +31,7 @@ from app.features.conversations.sources.sqlalchemy import (
     EventConversationRecord,
     EventRecord,
 )
-from lib.database import GUID
+from lib.database import GUID, Timestamp
 from lib.guid import GUIDContract
 from lib.temporal import ClockContract
 
@@ -42,6 +42,8 @@ _RUN = table(
     column('id', GUID()),
     column('agent', Text()),
     column('kind', Text()),
+    column('created_by', Text()),
+    column('finished_at', Timestamp()),
     schema='public',
 )
 
@@ -74,9 +76,19 @@ def _eligible() -> ColumnElement[bool]:
             ),
         ),
     )
+    # NOTE: a chat turn beside it would take the schedule's request for its own work
+    run = _RUN.alias()
+    under_way = exists(
+        select(run.c.id).where(
+            run.c.id == EventRecord.agent_run_id,
+            run.c.created_by.startswith('schedule:'),
+            run.c.finished_at.is_(None),
+        ),
+    )
     return and_(
         EventRecord.body['non_replay'].as_boolean().is_not(True),
         ~and_(EventRecord.kind == 'answer', hidden_answer),
+        ~and_(EventRecord.kind == 'trigger', under_way),
     )
 
 

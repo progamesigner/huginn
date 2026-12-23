@@ -32,6 +32,8 @@ type AttemptStatus = Literal[
 
 # NOTE: the kind of a run that answers one chat turn, whoever or whatever asked
 TURN = 'turn'
+# NOTE: starts the creator of a turn that a schedule started beside the chat
+SCHEDULED = 'schedule:'
 KIND = re.compile(r'[a-z0-9._:-]{1,64}')
 
 

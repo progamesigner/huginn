@@ -45,6 +45,7 @@ from lib.redis import RedisContract
 from lib.router import Router, RouterContract
 from lib.temporal import ClockContract
 
+from .background import BackgroundWorker
 from .chats import ChatRuns
 from .contracts import RunServiceContract, ScheduleServiceContract
 from .cooldowns import ExecutorCooldowns
@@ -154,6 +155,20 @@ def _supervisor(container: ContainerContract) -> RunSupervisor:
     )
 
 
+def _background(container: ContainerContract) -> BackgroundWorker:
+    return BackgroundWorker(
+        lambda: _has_schedules(container),
+        lambda: container.resolve(DatabaseContract),
+        lambda: container.resolve(ScheduledTurnContract),
+        lambda: container.resolve(RunServiceContract),
+        lambda: container.resolve(InteractionServiceContract),
+        container.resolve(Signals),
+        container.resolve(GUIDContract),
+        container.resolve(ClockContract),
+        container.resolve(Logger).bind(component='background'),
+    )
+
+
 class RunProvider(ProviderContract):
     dependencies = (
         ChannelProvider,
@@ -188,6 +203,7 @@ class RunProvider(ProviderContract):
             shared=True,
         )
         container.bind(RunSupervisor, factory=_supervisor, shared=True, eager=True)
+        container.bind(BackgroundWorker, factory=_background, shared=True, eager=True)
         container.bind(
             TurnDelegateContract,
             factory=lambda c: TurnDelegate(

@@ -110,6 +110,8 @@
   "runner_handover": "Runner を利用できないため、API で回答します。",
   "runner_unavailable": "現在、対応できる runner がありません。",
   "runner_unavailable_until": "現在、対応できる runner がありません。最も早い再開時刻は {retry_at} です。",
+  "schedule_failed": "スケジュールされた作業「{job}」を完了できませんでした。",
+  "schedule_failed_midway": "スケジュールされた作業「{job}」を完了できませんでした。一部の操作はすでに実行されている可能性があるため、自動では再試行していません。",
   "task.expired": "タスク「{title}」は期限を迎えたため終了しました。",
   "task.review": "このタスクは完了しましたか？\n{title}\n\n{summary}",
   "task.suggestion": "このタスクを引き受けましょうか？\n{title}\n\n目的：{goal}\n完了条件：{done_when}\n最終期限：{expires_at}",

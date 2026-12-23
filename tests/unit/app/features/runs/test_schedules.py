@@ -1,4 +1,3 @@
-import asyncio
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -85,7 +84,6 @@ async def test_one_time_schedule_rejects_past_and_dst_gap(
 async def test_a_stored_rule_that_is_now_refused_does_not_stop_the_others() -> None:
     from uuid import UUID
 
-    from app.contracts.runs import ScheduledTurnContract
     from app.features.runs.sources.sqlalchemy import TriggerScheduleRecord
 
     at = datetime(2026, 12, 14, 1, tzinfo=UTC)
@@ -112,31 +110,25 @@ async def test_a_stored_rule_that_is_now_refused_does_not_stop_the_others() -> N
     )
     clock = MagicMock()
     clock.now.return_value = at
-    runner = MagicMock(spec=ScheduledTurnContract)
-    runner.run = AsyncMock()
-    service = ScheduleService(
-        MagicMock(),
-        MagicMock(),
-        clock,
-        MagicMock(),
-        turns=lambda: runner,
-    )
-    with patch('app.features.runs.schedules.ScheduleRepository') as repository:
+    service = ScheduleService(MagicMock(), MagicMock(), clock, MagicMock())
+    with (
+        patch('app.features.runs.schedules.ScheduleRepository') as repository,
+        patch('app.features.runs.schedules.BackgroundTurnRepository') as background,
+    ):
+        background.return_value.under_way = AsyncMock(return_value=False)
+        background.return_value.queue = queue = AsyncMock()
         repository.return_value.due = AsyncMock(
             return_value=[(refused, 'tg', '42'), (valid, 'tg', '43')],
         )
         await service.dispatch()
-        await asyncio.gather(*service._tasks)
     assert (refused.status, refused.next_run_at) == ('completed', None)
     assert (valid.status, valid.next_run_at) == ('active', at + timedelta(days=1))
-    assert runner.run.await_count == 2
-    await service.dispose()
+    assert queue.await_count == 2
 
 
 async def test_one_time_schedule_completes_after_one_dispatch() -> None:
     from uuid import UUID
 
-    from app.contracts.runs import ScheduledTurnContract
     from app.features.runs.sources.sqlalchemy import TriggerScheduleRecord
 
     at = datetime(2026, 12, 14, 1, tzinfo=UTC)
@@ -157,27 +149,20 @@ async def test_one_time_schedule_completes_after_one_dispatch() -> None:
     )
     clock = MagicMock()
     clock.now.return_value = at
-    runner = MagicMock(spec=ScheduledTurnContract)
-    runner.run = AsyncMock()
-    service = ScheduleService(
-        MagicMock(),
-        MagicMock(),
-        clock,
-        MagicMock(),
-        turns=lambda: runner,
-    )
-    with patch('app.features.runs.schedules.ScheduleRepository') as repository:
+    service = ScheduleService(MagicMock(), MagicMock(), clock, MagicMock())
+    with (
+        patch('app.features.runs.schedules.ScheduleRepository') as repository,
+        patch('app.features.runs.schedules.BackgroundTurnRepository') as background,
+    ):
+        background.return_value.under_way = AsyncMock(return_value=False)
+        background.return_value.queue = queue = AsyncMock()
         repository.return_value.due = AsyncMock(return_value=[(record, 'tg', '42')])
         await service.dispatch()
-        await asyncio.gather(*service._tasks)
     assert record.status == 'completed'
     assert record.next_run_at is None
     assert record.run_count == 1
-    runner.run.assert_awaited_once_with(
-        'scout',
-        'tg',
-        '42',
-        'remind me',
+    queue.assert_awaited_once_with(
+        record,
         RunOrigin(
             agent='scout',
             actor='schedule',
@@ -185,8 +170,9 @@ async def test_one_time_schedule_completes_after_one_dispatch() -> None:
             chat='42',
             trigger_schedule_id=record.id,
         ),
+        at,
+        at,
     )
-    await service.dispose()
 
 
 async def test_dispatch_locks_all_target_conversations_before_inserting_runs(

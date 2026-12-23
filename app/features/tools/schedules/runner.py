@@ -13,11 +13,11 @@ from app.contracts.channels import (
     ToolPhase,
     TurnEnding,
 )
-from app.contracts.runs import RunOrigin, ScheduledTurnContract
+from app.contracts.runs import LocalRunsContract, RunOrigin, ScheduledTurnContract
 from app.core.channels import ReplyDelivery, conversation_lock_key
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AGENTS
-from app.features.agents.contracts import TurnServiceContract
+from app.features.agents.contracts import RunGuidance, TurnServiceContract, guided
 from app.features.agents.entities import RoutingPolicy, TurnPrompt, TurnRequest
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.tools.config import TOOLS
@@ -78,6 +78,51 @@ class _ScheduleReply(ReplyDelivery, ChannelReplyContract):
         self.stopped = self.stopped or ending == 'cancelled'
 
 
+def _request(
+    agent: str,
+    channel: str,
+    chat: str,
+    prompt: str,
+    origin: RunOrigin | None,
+    exclusive: tuple[tuple[str, str], ...],
+) -> TurnRequest:
+    return TurnRequest(
+        run_depth=origin.depth if origin is not None else 0,
+        conversation_id=origin.conversation_id if origin is not None else None,
+        agent_run_id=origin.run_id
+        if origin is not None and origin.interaction_id is None
+        else None,
+        trigger_schedule_id=origin.trigger_schedule_id if origin is not None else None,
+        channel=channel,
+        chat=chat,
+        thread_key=origin.thread_key if origin is not None else '',
+        policy=RoutingPolicy(agent=agent),
+        denied_tools=frozenset(origin.denied_tools if origin is not None else ()),
+        participants=origin.participants if origin is not None else (),
+        prompts=(
+            TurnPrompt(
+                source='trigger'
+                if origin is None or origin.interaction_id is None
+                else None,
+                origin='interaction'
+                if origin is not None and origin.interaction_id is not None
+                else 'template'
+                if origin is not None and origin.run_id is not None
+                else 'user',
+                interaction_id=origin.interaction_id if origin is not None else None,
+                actor=origin.actor if origin is not None else 'schedule',
+                text=prompt,
+                account=origin.account if origin is not None else None,
+                handle=origin.handle if origin is not None else None,
+                display_name=origin.display_name if origin is not None else None,
+                memory_scope=origin.memory_scope if origin is not None else None,
+                bindings=origin.bindings if origin is not None else (),
+                exclusive_bindings=exclusive,
+            ),
+        ),
+    )
+
+
 class ScheduledTurnRunner(ScheduledTurnContract):
     def __init__(
         self,
@@ -87,12 +132,14 @@ class ScheduledTurnRunner(ScheduledTurnContract):
         *,
         redis: Callable[[], RedisContract | None] = lambda: None,
         exclusive: Callable[[], ChatExclusiveContract | None] = lambda: None,
+        runs: Callable[[], LocalRunsContract | None] = lambda: None,
         logger: Logger | None = None,
         identities: Callable[[], IdentityResolutionServiceContract | None] = (
             lambda: None
         ),
     ) -> None:
         self.identities = identities
+        self.runs = runs
         self.exclusive = exclusive
         self.config = config
         self.turns = turns
@@ -131,45 +178,7 @@ class ScheduledTurnRunner(ScheduledTurnContract):
                 self.identities(),
                 origin,
             )
-        request = TurnRequest(
-            run_depth=origin.depth if origin is not None else 0,
-            conversation_id=origin.conversation_id if origin is not None else None,
-            agent_run_id=origin.run_id
-            if origin is not None and origin.interaction_id is None
-            else None,
-            trigger_schedule_id=origin.trigger_schedule_id
-            if origin is not None
-            else None,
-            channel=channel,
-            chat=chat,
-            thread_key=thread_key,
-            policy=RoutingPolicy(agent=agent),
-            denied_tools=frozenset(origin.denied_tools if origin is not None else ()),
-            participants=origin.participants if origin is not None else (),
-            prompts=(
-                TurnPrompt(
-                    source='trigger'
-                    if origin is None or origin.interaction_id is None
-                    else None,
-                    origin='interaction'
-                    if origin is not None and origin.interaction_id is not None
-                    else 'template'
-                    if origin is not None and origin.run_id is not None
-                    else 'user',
-                    interaction_id=origin.interaction_id
-                    if origin is not None
-                    else None,
-                    actor=origin.actor if origin is not None else 'schedule',
-                    text=prompt,
-                    account=origin.account if origin is not None else None,
-                    handle=origin.handle if origin is not None else None,
-                    display_name=origin.display_name if origin is not None else None,
-                    memory_scope=origin.memory_scope if origin is not None else None,
-                    bindings=origin.bindings if origin is not None else (),
-                    exclusive_bindings=exclusive,
-                ),
-            ),
-        )
+        request = _request(agent, channel, chat, prompt, origin, exclusive)
         ran = False
 
         async def work() -> None:
@@ -243,3 +252,24 @@ class ScheduledTurnRunner(ScheduledTurnContract):
                     chat,
                 )
         return ran
+
+    @override
+    async def answer(self, run: UUID, prompt: str, origin: RunOrigin) -> None:
+        turns, runs = self.turns(), self.runs()
+        if turns is None or runs is None:
+            raise RuntimeError('No turn service answers scheduled turns')
+        origin, exclusive = await IdentityResolutionServiceContract.reload(
+            self.identities(),
+            origin,
+        )
+        request = _request(
+            origin.agent,
+            origin.channel,
+            origin.chat,
+            prompt,
+            origin,
+            exclusive,
+        ).model_copy(update={'agent_run_id': run, 'background': True})
+        # NOTE: the saved answer is what the outbox delivers, so the reply has nothing to send
+        with guided(RunGuidance(runs, run)):
+            await turns.handle(request, _ScheduleReply())

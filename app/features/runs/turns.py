@@ -91,6 +91,7 @@ class TurnDelegate(TurnDelegateContract):
         files: Sequence[RunFile] = (),
         guidance: Callable[[], Awaitable[Sequence[RunSteer]]] | None = None,
         on_run: Callable[[UUID], Awaitable[None]] | None = None,
+        isolated: bool = False,
     ) -> DelegatedTurn:
         await self._usable(executors)
         inputs = await self._keep(origin, files)
@@ -125,7 +126,8 @@ class TurnDelegate(TurnDelegateContract):
                 timeout_s=timeout_s,
                 claim_timeout_s=claim_timeout_s,
                 inputs=inputs,
-                resumes=resume,
+                session_mode='isolated' if isolated else 'shared',
+                resumes=resume and not isolated,
                 # NOTE: one try per executor, so a rate-limited one hands on to the next
                 max_attempts=len(executors),
                 expires_after=min(timedelta(seconds=timeout_s), window),

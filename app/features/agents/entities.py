@@ -149,6 +149,8 @@ class TurnRequest(AppValue):
     conversation_id: UUID | None = None
     agent_run_id: UUID | None = None
     trigger_schedule_id: UUID | None = None
+    # NOTE: runs beside the chat's own turn, so it must not share that turn's runner session
+    background: bool = False
     run_depth: Annotated[int, Field(ge=0, le=5)] = 0
     channel: Annotated[str, Field()]
     chat: Annotated[str, Field()]

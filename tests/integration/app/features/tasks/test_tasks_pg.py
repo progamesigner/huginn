@@ -64,6 +64,7 @@ from lib.database import DatabaseContract
 from lib.llm import CompletionChunk, CompletionRequest, LLMContract
 from lib.router import Response
 from lib.temporal import ClockContract
+from tests.helpers.background import drain
 from tests.helpers.clock import FakeClock
 from tests.helpers.replies import RecordingReply
 from tests.helpers.settings import app_with, make_settings
@@ -212,8 +213,27 @@ class Chat:
         schedules = self.container.resolve(ScheduleServiceContract)
         assert isinstance(schedules, ScheduleService)
         await schedules.dispatch()
-        await asyncio.gather(*schedules._tasks)
+        await drain(self.container)
         return len(self.model.requests)
+
+    async def checked(self) -> list[object]:
+        """What the scheduled checks answered; an empty answer is never sent."""
+        async with self.database.session() as session:
+            bodies = await session.scalars(
+                select(EventRecord.body['text'].as_string())
+                .join(TriggerScheduleRecord)
+                .join(
+                    ConversationRecord,
+                    ConversationRecord.id == TriggerScheduleRecord.chat_id,
+                )
+                .where(
+                    ConversationRecord.chat_id == self.name,
+                    EventRecord.author == 'agent',
+                    EventRecord.kind == 'message',
+                )
+                .order_by(EventRecord.seq),
+            )
+            return list(bodies)
 
     async def schedule(self) -> TriggerScheduleRecord:
         async with self.database.session() as session:
@@ -380,12 +400,12 @@ async def test_a_watch_runs_until_the_task_is_done(chat: Chat) -> None:
     assert await chat.wake('') == 1
     assert 'The parcel is marked delivered' in chat.shown()
     assert 'This run is a check of the task' in chat.shown()
-    assert chat.sent == []
+    assert await chat.checked() == ['']
 
     chat.clock.advance(timedelta(days=1))
     done = _call('tasks', action='complete', id=str(task.id), summary='It came')
     await chat.wake(done, 'It came')
-    assert chat.sent == ['It came']
+    assert await chat.checked() == ['', 'It came']
     task = await chat.task()
     assert (task.status, task.summary, task.next_check_at) == ('done', 'It came', None)
     assert task.closed_at == chat.clock.now()
@@ -838,3 +858,20 @@ async def test_deleting_the_chat_removes_its_tasks(chat: Chat) -> None:
             .select_from(AgentRunRecord)
             .where(AgentRunRecord.task_id == task.id),
         )
+
+
+async def test_cancelling_a_task_stops_the_check_a_schedule_queued(chat: Chat) -> None:
+    task = await chat.make()
+    await chat.watch(task.id)
+    chat.clock.advance(timedelta(days=1))
+    await chat.container.resolve(ScheduleServiceContract).dispatch()
+    await chat.tasks.cancel(chat.origin(chat.person), task.id, 'No longer needed')
+    assert await chat.wake() == 0
+    async with chat.database.session() as session:
+        [status] = await session.scalars(
+            select(AgentRunRecord.status).where(
+                AgentRunRecord.task_id == task.id,
+                AgentRunRecord.created_by == 'schedule:scout',
+            ),
+        )
+    assert status == 'cancelled'

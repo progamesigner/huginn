@@ -30,9 +30,11 @@ from app.contracts.runs import (
     RUN_CHANNEL,
     DelegatedTurn,
     DelegatedTurnError,
+    LocalRunsContract,
     RunControlContract,
     RunnerUnavailableError,
     RunOrigin,
+    ScheduledTurnContract,
     TurnDelegateContract,
 )
 from app.core.config.registry import HuginnConfig
@@ -102,6 +104,7 @@ from lib.observability import Logger
 from lib.redis import RedisContract
 from lib.router import RouterContract
 from lib.temporal import ClockContract, Timer
+from tests.helpers.background import drain
 from tests.helpers.blobs import MemoryBlobs
 from tests.helpers.clock import FakeClock
 from tests.helpers.http_api import api_key, make_config
@@ -1329,6 +1332,7 @@ async def test_schedules_dispatch_runner_runs_native_turns_and_skip_missed(
             lambda: fake_turns,
             lambda: notes,
             identities=lambda: identities,
+            runs=lambda: application.resolve(LocalRunsContract),
         )
         service = ScheduleService(
             database,
@@ -1400,14 +1404,17 @@ async def test_schedules_dispatch_runner_runs_native_turns_and_skip_missed(
         # On-time dispatch at 09:00 Asia/Taipei (01:00 UTC)
         clock.current = datetime(2026, 12, 9, 1, 0, 10, tzinfo=UTC)
         await service.dispatch()
-        await asyncio.sleep(0)
+        with application.use(ScheduledTurnContract, runner):
+            await drain(application)
 
         assert len(fake_turns.requests) == 1
         req = fake_turns.requests[0]
         assert (req.channel, req.chat, req.policy.agent) == ('primary', '77', 'scout')
         assert req.prompts[0].text == 'Morning briefing'
         assert req.prompts[0].memory_scope == 'han-vault'
-        assert notes.sent == [('primary', '77', 'Morning briefing ready.')]
+        assert req.agent_run_id is not None
+        turn = (await runs.get(ADMIN, req.agent_run_id)).run
+        assert turn.status == 'succeeded'
 
         queued = await runs.list(ADMIN, kind='scheduled-dream')
         assert len(queued.runs) == 1

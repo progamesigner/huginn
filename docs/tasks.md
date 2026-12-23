@@ -46,7 +46,7 @@ A check is a [schedule](automation.md#schedules) that carries the task's id in `
 
 Closing a task ends its schedules. Cancelling it also cancels its queued and running background runs. When a task is completed or runs out of time, a run that already started goes on to its end. If Huginn stops in the middle of cancelling, some runs can also be left going.
 
-A check without an `executor` holds the topic until it answers, like any scheduled turn. Give the schedule an `executor` for longer work, and the chat stays free while it runs. For such a schedule the chat hears about failures. Everything else is up to the agent, which can use `notify_user`.
+The chat stays free while a check runs, with or without an `executor`, and it hears about a check that failed. A check without an `executor` posts its answer, if it has one. [Native turns](automation.md#native-turns) says when such a check is tried again. A check with an `executor` posts no answer; the agent can use `notify_user`.
 
 A run queued with the `runs` tool can carry a `task` too. Runs, schedules and questions that come out of a task's run belong to the same task.
 

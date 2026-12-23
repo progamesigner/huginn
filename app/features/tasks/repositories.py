@@ -30,7 +30,7 @@ from app.features.conversations.providers import (
     EventRecord,
 )
 from app.features.interactions.providers import InteractionRecord
-from app.features.runs.entities import TURN
+from app.features.runs.entities import SCHEDULED, TURN
 from lib.database import GUID, Timestamp
 from lib.guid import GUIDContract, parse_guid
 
@@ -63,6 +63,7 @@ _RUN = table(
     column('task_id', GUID()),
     column('agent', Text()),
     column('runtime_kind', Text()),
+    column('created_by', Text()),
     column('kind', Text()),
     column('status', Text()),
     column('error', Text()),
@@ -490,7 +491,10 @@ class TaskRepository:
         runs = await self.session.scalars(
             select(_RUN.c.id).where(
                 _RUN.c.task_id == task,
-                _RUN.c.kind != TURN,
+                or_(
+                    _RUN.c.kind != TURN,
+                    _RUN.c.created_by.startswith(SCHEDULED),
+                ),
                 _RUN.c.finished_at.is_(None),
             ),
         )

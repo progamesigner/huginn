@@ -110,6 +110,8 @@
   "runner_handover": "Runners are unavailable; answering with the API.",
   "runner_unavailable": "No runner can take this now.",
   "runner_unavailable_until": "No runner can take this now. The first executor returns at {retry_at}.",
+  "schedule_failed": "I could not finish the scheduled job “{job}”.",
+  "schedule_failed_midway": "I could not finish the scheduled job “{job}”. Some actions may already be done, so I did not try it again.",
   "task.expired": "The task “{title}” ran out of time and is now closed.",
   "task.review": "Is this task done?\n{title}\n\n{summary}",
   "task.suggestion": "Should I take on this task?\n{title}\n\nGoal: {goal}\nDone when: {done_when}\nStops at the latest: {expires_at}",

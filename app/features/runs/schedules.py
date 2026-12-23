@@ -1,6 +1,4 @@
-import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import override
 from uuid import UUID
@@ -24,6 +22,7 @@ from .contracts import ScheduleServiceContract
 from .entities import RunScope, RunSpec, Schedule, ScheduleSpec, check_kind
 from .exceptions import InvalidRunError
 from .repositories import RunRepository
+from .repositories.background import BackgroundTurnRepository
 from .repositories.schedules import ScheduleRepository, schedule_thread
 from .services import check_run
 
@@ -57,16 +56,6 @@ def _agent_name(creator: str, origin: RunOrigin | None) -> str | None:
     return None
 
 
-@dataclass(frozen=True)
-class _PendingTurn:
-    schedule_id: UUID
-    agent: str
-    channel: str
-    chat: str
-    prompt: str
-    origin: RunOrigin | None
-
-
 class ScheduleService(ScheduleServiceContract):
     def __init__(
         self,
@@ -88,50 +77,6 @@ class ScheduleService(ScheduleServiceContract):
         self.compaction = compaction
         self.logger = logger
         self.grace = grace
-        self._tasks = set[asyncio.Task[None]]()
-
-    async def dispose(self) -> None:
-        tasks = tuple(self._tasks)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._tasks.clear()
-
-    async def _run_native_turn(
-        self,
-        runner: ScheduledTurnContract,
-        item: _PendingTurn,
-    ) -> None:
-        try:
-            await runner.run(
-                item.agent,
-                item.channel,
-                item.chat,
-                item.prompt,
-                (
-                    item.origin
-                    or RunOrigin(
-                        agent=item.agent,
-                        actor='schedule',
-                        channel=item.channel,
-                        chat=item.chat,
-                    )
-                ).model_copy(
-                    update={
-                        'conversation_id': None,
-                        'run_id': None,
-                        'interaction_id': None,
-                        'trigger_schedule_id': item.schedule_id,
-                    },
-                ),
-            )
-        except Exception:
-            if self.logger is not None:
-                self.logger.exception(
-                    'Scheduled native turn %s failed',
-                    item.schedule_id,
-                )
 
     @override
     async def for_conversation(self, scope: RunScope) -> list[Schedule]:
@@ -220,7 +165,6 @@ class ScheduleService(ScheduleServiceContract):
     async def dispatch(self) -> None:
         now = self.clock.now()
         runners = list(self.config.section(RUNNERS).root)
-        pending_turns = list[_PendingTurn]()
         compactor = self.compaction()
         prepared = set[tuple[str, str, str, str]]()
         if compactor is not None:
@@ -260,6 +204,7 @@ class ScheduleService(ScheduleServiceContract):
                     thread_key=thread_key,
                 )
             runs = RunRepository(session, self.guid)
+            background = BackgroundTurnRepository(session, self.guid)
             for record, channel, chat in due:
                 due_at = record.next_run_at or now
                 try:
@@ -285,6 +230,13 @@ class ScheduleService(ScheduleServiceContract):
                             'Skipping missed schedule %s (was due at %s)',
                             record.id,
                             due_at.isoformat(),
+                        )
+                    continue
+                if record.executor is None and await background.under_way(record.id):
+                    if self.logger is not None:
+                        self.logger.info(
+                            'Skipping schedule %s: its last turn is still under way',
+                            record.id,
                         )
                     continue
                 record.run_count += 1
@@ -334,29 +286,16 @@ class ScheduleService(ScheduleServiceContract):
                         now,
                     )
                 else:
-                    agent = _agent_name(f'agent:{record.agent}', origin)
-                    if agent is None:
-                        continue
-                    pending_turns.append(
-                        _PendingTurn(
-                            schedule_id=record.id,
-                            agent=agent,
+                    await background.queue(
+                        record,
+                        origin
+                        or RunOrigin(
+                            agent=record.agent,
+                            actor='schedule',
                             channel=channel,
                             chat=chat,
-                            prompt=record.prompt,
-                            origin=origin,
+                            trigger_schedule_id=record.id,
                         ),
+                        due_at,
+                        now,
                     )
-        # NOTE: native turns run detached after commit so dispatch releases its global lock
-        runner = self.turns()
-        for item in pending_turns:
-            if runner is None:
-                if self.logger is not None:
-                    self.logger.warning(
-                        'Skipping native schedule %s: turn runner is unavailable',
-                        item.schedule_id,
-                    )
-                continue
-            task = asyncio.create_task(self._run_native_turn(runner, item))
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)

@@ -36,7 +36,7 @@ Deliveries to one chat go out in the order of their events. A later delivery wai
 
 Huginn remembers each Telegram update ID in Redis for six hours and skips an update it has already seen. This check is best effort: when Redis cannot be reached, Huginn processes the update anyway, so an update that Telegram redelivers during a Redis outage can be answered twice.
 
-One turn runs at a time in a chat, or in each topic of a chat that has [topics](telegram.md#topics). Messages that arrive while a turn is running wait in a Redis mailbox and are answered together in that topic's next turn.
+One turn runs at a time in a chat, or in each topic of a chat that has [topics](telegram.md#topics). Turns that a [schedule](automation.md#native-turns) starts run beside it. Messages that arrive while a turn is running wait in a Redis mailbox and are answered together in that topic's next turn.
 
 Huginn keeps each Telegram message in Redis until its turn is done. If Huginn stops before that, the restarted process or another replica takes care of the message once the lock on its chat or topic has lapsed, about half a minute later. It answers a message whose turn had not started. For one whose turn had started, it ends the run as failed, cancels the runner run that turn was waiting for, and asks the person to send the message again. If a tool had already run or a runner had started, the notice also says that some actions may already be done. Nobody is told about a message that was already answered, or about an answered question whose turn Huginn will run again by itself.
 
@@ -56,6 +56,7 @@ Event acceptance, the idempotency reservation and the delivery plan share one tr
 | A turn ran out of time or steps | A system notice asking the person to continue. |
 | A reply requested over HTTP failed | The run ends as `failed` with an `error`, and its stream ends with an `error` frame. No agent message is appended. |
 | No runner or model in the agent's `use` chain could answer | A reply that says no runner can take the turn and, when known, when the first executor is back. |
+| A scheduled native turn failed for good | A system notice in its topic that names the job, and says so when some actions may already be done. |
 | A background run failed | A notice in the originating chat that names the run kind, unless the run was queued with `notify: none`. The run resource holds the error. |
 | A file could not be sent | A system notice in the chat. When the file is too large for the channel, the notice gives its `/v1/blobs/{id}` path. |
 | A text message could not be delivered | The event's receipt shows `delivery_status: failed`. Nothing is posted to the chat, since the chat is what failed. |

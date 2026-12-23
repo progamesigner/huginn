@@ -4,7 +4,11 @@ from typing import override
 from pydantic import BaseModel
 
 from app.contracts.channels import ChannelNotifierContract, ChatExclusiveContract
-from app.contracts.runs import ScheduledTurnContract, WorkerToolsContract
+from app.contracts.runs import (
+    LocalRunsContract,
+    ScheduledTurnContract,
+    WorkerToolsContract,
+)
 from app.core.config.limits import LIMITS
 from app.core.config.providers import PROVIDERS
 from app.core.config.registry import HuginnConfig, SectionSpec
@@ -553,6 +557,7 @@ class ToolContributions(ProviderContract):
                     if c.bound(ChatExclusiveContract)
                     else None
                 ),
+                runs=lambda: c.resolve(LocalRunsContract),
                 logger=c.resolve(Logger).bind(component='schedules'),
                 identities=lambda: c.resolve(IdentityResolutionServiceContract),
             ),

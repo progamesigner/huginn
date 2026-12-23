@@ -61,6 +61,7 @@ from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.entities import Interaction
 from app.features.interactions.providers import InteractionApprovalRecord
 from app.features.runs.entities import (
+    SCHEDULED,
     TURN,
     Attempt,
     AttemptStatus,
@@ -1427,7 +1428,11 @@ class RunRepository:
 
     async def _sweep_local(self, now: datetime) -> list[AgentRunRecord]:
         """End the API runs whose process stopped before it could end them."""
-        triggered = AgentRunRecord.created_by.startswith('trigger:')
+        # NOTE: a worker holds these by a lease and takes them up again once it lapses
+        leased = or_(
+            AgentRunRecord.created_by.startswith('trigger:'),
+            AgentRunRecord.created_by.startswith(SCHEDULED),
+        )
         # NOTE: a chat turn outlives no turn timeout, so one still open past it was cut off
         cut_off = (
             AgentRunRecord.created_at
@@ -1442,7 +1447,6 @@ class RunRepository:
             )
             <= now
         )
-        # NOTE: a running trigger run comes back to the worker once its lease lapses
         abandoned = and_(
             AgentRunRecord.status == 'cancelled',
             AgentRunRecord.not_before_at <= now,
@@ -1454,7 +1458,7 @@ class RunRepository:
                     AgentRunRecord.runtime_kind == 'api',
                     AgentRunRecord.status.in_(('running', 'cancelled')),
                     AgentRunRecord.finished_at.is_(None),
-                    or_(and_(~triggered, cut_off), and_(triggered, abandoned)),
+                    or_(and_(~leased, cut_off), and_(leased, abandoned)),
                 )
                 .with_for_update(key_share=True, skip_locked=True),
             ),
@@ -1474,7 +1478,10 @@ class RunRepository:
             .where(
                 AgentRunRecord.runtime_kind == 'api',
                 AgentRunRecord.kind == TURN,
-                AgentRunRecord.created_by.startswith('chat:'),
+                or_(
+                    AgentRunRecord.created_by.startswith('chat:'),
+                    AgentRunRecord.created_by.startswith(SCHEDULED),
+                ),
                 AgentRunRecord.finished_at < now - TURN_RETENTION,
             )
             .limit(PRUNE_BATCH)

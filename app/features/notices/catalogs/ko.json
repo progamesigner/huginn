@@ -110,6 +110,8 @@
   "runner_handover": "Runner를 사용할 수 없어 API로 답변합니다.",
   "runner_unavailable": "지금 처리할 수 있는 runner가 없습니다.",
   "runner_unavailable_until": "지금 처리할 수 있는 runner가 없습니다. 가장 빠른 재개 시각: {retry_at}.",
+  "schedule_failed": "예약된 작업 “{job}”을(를) 완료하지 못했습니다.",
+  "schedule_failed_midway": "예약된 작업 “{job}”을(를) 완료하지 못했습니다. 일부 작업이 이미 실행되었을 수 있어 자동으로 다시 시도하지 않았습니다.",
   "task.expired": "작업 “{title}”의 기한이 지나 종료했습니다.",
   "task.review": "이 작업이 완료되었나요?\n{title}\n\n{summary}",
   "task.suggestion": "이 작업을 맡을까요?\n{title}\n\n목표: {goal}\n완료 조건: {done_when}\n최종 기한: {expires_at}",

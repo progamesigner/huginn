@@ -110,6 +110,8 @@
   "runner_handover": "Runner 目前無法接手，改由 API 回答。",
   "runner_unavailable": "目前沒有 runner 可以接手。",
   "runner_unavailable_until": "目前沒有 runner 可以接手。最早可用時間為 {retry_at}。",
+  "schedule_failed": "排程工作「{job}」沒有完成。",
+  "schedule_failed_midway": "排程工作「{job}」沒有完成。有些動作可能已經執行，所以我沒有自動重試。",
   "task.expired": "任務「{title}」已到期，不再繼續。",
   "task.review": "這個任務完成了嗎？\n{title}\n\n{summary}",
   "task.suggestion": "要我接下這個任務嗎？\n{title}\n\n目標：{goal}\n完成條件：{done_when}\n最晚到：{expires_at}",

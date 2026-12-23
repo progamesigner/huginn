@@ -5,6 +5,12 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
+## From v0.18.0 to v0.18.1
+
+Schedules without an `executor` now run beside the chat instead of holding it, and a restart no longer loses one that has started. [Native turns](automation.md#native-turns) describes the new behavior. The config and the database stay as they are, and both versions can run side by side during a rolling update.
+
+If you go back to v0.18.0, scheduled turns that are still queued wait until v0.18.1 runs again.
+
 ## From v0.17 to v0.18
 
 v0.18 adds [tasks](tasks.md). An existing `huginn.yaml` keeps working, and nothing changes for agents until you give them the `tasks` tool. The database needs a migration.
