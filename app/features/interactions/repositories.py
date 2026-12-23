@@ -42,7 +42,13 @@ from lib.database import GUID, Timestamp
 from lib.guid import GUIDContract
 
 from .approvals import payload_digest, spent
-from .entities import ActionProposal, Interaction, InteractionResponse, InteractionSpec
+from .entities import (
+    ActionProposal,
+    Interaction,
+    InteractionResponse,
+    InteractionSpec,
+    TaskReview,
+)
 from .exceptions import (
     RUN_ENDED,
     InteractionNotFoundError,
@@ -72,6 +78,7 @@ _RUN = table(
     column('chat_id', GUID()),
     column('conversation_id', GUID()),
     column('interaction_id', GUID()),
+    column('task_id', GUID()),
     column('runtime_kind', Text()),
     column('status', Text()),
     column('created_at', Timestamp()),
@@ -110,10 +117,15 @@ def _in_thread(
     )
 
 
-def _card_body(spec: InteractionSpec | ActionProposal) -> dict[str, JsonValue]:
+type _Spec = InteractionSpec | ActionProposal | TaskReview
+
+
+def _card_body(spec: _Spec) -> dict[str, JsonValue]:
     return (
         {'request': spec.request}
         if isinstance(spec, InteractionSpec) and spec.request is not None
+        else {'notice': notice_body(spec.notice)}
+        if isinstance(spec, TaskReview)
         else {}
     ) | {
         'request_fingerprint': spec.request_fingerprint
@@ -146,7 +158,7 @@ class InteractionRepository:
         self,
         channel: str,
         chat: str,
-        spec: InteractionSpec | ActionProposal,
+        spec: _Spec,
         now: datetime,
         expires_at: datetime,
         *,
@@ -273,6 +285,12 @@ class InteractionRepository:
             conversation_id=binding.id,
             account_id=spec.account,
             agent_run_id=spec.agent_run_id,
+            # NOTE: a question asked while working on a task belongs to that task
+            task_id=spec.task
+            if isinstance(spec, TaskReview)
+            else select(_RUN.c.task_id)
+            .where(_RUN.c.id == spec.agent_run_id)
+            .scalar_subquery(),
             kind=spec.kind,
             status='pending',
             prompt=spec.prompt,
@@ -400,6 +418,7 @@ class InteractionRepository:
                 'chat_id': record.chat_id,
                 'conversation_id': record.conversation_id,
                 'thread_key': thread_key or '',
+                'task_id': record.task_id,
                 'status': record.status,
                 'kind': record.kind,
                 'channel': anchor.channel,
@@ -531,7 +550,7 @@ class InteractionRepository:
             f'✓ {label}',
             now,
             label_code=('label.approve' if response.index == 0 else 'label.reject')
-            if interaction.kind == 'propose_action' and response.index is not None
+            if interaction.verdict and response.index is not None
             else None,
             chosen=True,
         )
@@ -713,6 +732,8 @@ class InteractionRepository:
             .where(
                 InteractionRecord.chat_id == conversation,
                 InteractionRecord.status == 'pending',
+                # NOTE: a review waits for its buttons, never for the next message
+                InteractionRecord.kind != 'review',
                 _in_thread(thread_key),
             )
             .order_by(InteractionRecord.created_at.desc(), InteractionRecord.id.desc()),
@@ -726,6 +747,7 @@ class InteractionRepository:
         now: datetime,
         thread_key: str = '',
     ) -> tuple[Interaction, ...]:
+        """Cancel what a conversation still asks; a task outlives it, with its card."""
         conversation = await self.anchors.conversation_id(self.session, channel, chat)
         if conversation is None:
             return ()
@@ -736,6 +758,7 @@ class InteractionRepository:
                 .where(
                     InteractionRecord.chat_id == conversation,
                     InteractionRecord.status == 'pending',
+                    InteractionRecord.kind != 'review',
                     _in_thread(thread_key),
                 )
                 .order_by(InteractionRecord.conversation_id, InteractionRecord.id),
@@ -748,6 +771,7 @@ class InteractionRepository:
             .where(
                 InteractionRecord.chat_id == conversation,
                 InteractionRecord.status == 'pending',
+                InteractionRecord.kind != 'review',
                 _in_thread(thread_key),
             )
             .values(status='cancelled', updated_at=now)

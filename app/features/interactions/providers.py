@@ -2,6 +2,7 @@ from typing import override
 
 from app.contracts.channels import ChannelCapabilitiesContract, ChannelNotifierContract
 from app.contracts.runs import ScheduledTurnContract
+from app.contracts.tasks import TaskLifecycleContract
 from app.core.providers.database import DatabaseProvider
 from app.core.providers.guid import GUIDProvider
 from app.core.providers.logging import LoggingProvider
@@ -81,6 +82,7 @@ class InteractionProvider(ProviderContract):
                     .inline_buttons
                 ),
                 logger=c.resolve(Logger),
+                tasks=lambda: c.resolve(TaskLifecycleContract),
             ),
             shared=True,
         )

@@ -46,6 +46,7 @@ LENT = frozenset(
         'react',
         'schedules',
         'runs',
+        'tasks',
         'create_callback',
     },
 )

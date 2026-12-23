@@ -18,7 +18,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.core.records import AppRecord, TimestampRecordMixin
 from lib.database import Timestamp
 
-_INTERACTION_KINDS = ('ask_user', 'options', 'propose_action')
+_INTERACTION_KINDS = ('ask_user', 'options', 'propose_action', 'review')
 _INTERACTION_STATUSES = ('cancelled', 'consumed', 'expired', 'pending', 'resolved')
 _EMPTY_JSON = text("'{}'::jsonb")
 
@@ -52,7 +52,12 @@ class InteractionRecord(TimestampRecordMixin, AppRecord):
             ['identity_account.id'],
             ondelete='RESTRICT',
         ),
+        ForeignKeyConstraint(['task_id'], ['task.id'], ondelete='CASCADE'),
         CheckConstraint(column('kind').in_(_INTERACTION_KINDS), name='kind_known'),
+        CheckConstraint(
+            "kind != 'review' OR task_id IS NOT NULL",
+            name='review_requires_task',
+        ),
         CheckConstraint(
             column('status').in_(_INTERACTION_STATUSES),
             name='status_known',
@@ -73,6 +78,17 @@ class InteractionRecord(TimestampRecordMixin, AppRecord):
             postgresql_where=text('agent_run_id IS NOT NULL'),
         ),
         Index(
+            'ix_interaction_task_id',
+            'task_id',
+            postgresql_where=text('task_id IS NOT NULL'),
+        ),
+        Index(
+            'uq_interaction_pending_review',
+            'task_id',
+            unique=True,
+            postgresql_where=text("kind = 'review' AND status = 'pending'"),
+        ),
+        Index(
             'ix_interaction_pending_expires_at',
             'expires_at',
             postgresql_where=text("status = 'pending'"),
@@ -91,6 +107,7 @@ class InteractionRecord(TimestampRecordMixin, AppRecord):
     chat_id: Mapped[UUID]
     account_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     agent_run_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
+    task_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     kind: Mapped[str]
     status: Mapped[Annotated[str, mapped_column(server_default=text("'pending'"))]]
     prompt: Mapped[str]

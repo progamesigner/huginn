@@ -26,6 +26,7 @@ from .entities import RunScope, ScheduleSpec
 from .exceptions import ForbiddenExecutorError, ForbiddenRunsError, RunNotFoundError
 from .repositories.repository import upsert_conversation
 from .repositories.schedules import ScheduleRepository
+from .repositories.tasks import check_task
 from .schedule_schemas import CreateSchedule, PatchSchedule, ScheduleView
 from .schedules import next_run
 from .sources.sqlalchemy import TriggerScheduleRecord
@@ -423,6 +424,8 @@ class ScheduleHTTP:
                 target.chat,
                 self.clock.now(),
             )
+            if row.task_id is not None:
+                await check_task(session, row.task_id, row.chat_id)
             row.agent, row.prompt, row.time_zone, row.rrule = (
                 merged.agent,
                 spec.prompt,

@@ -1,0 +1,551 @@
+from collections.abc import Callable, Collection
+from datetime import datetime, time, timedelta
+from typing import override
+from uuid import UUID
+
+from pydantic import JsonValue
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.contracts.channels import ChannelCapabilitiesContract
+from app.contracts.notices import Notice
+from app.contracts.runs import RunOrigin
+from app.core.config.registry import HuginnConfig
+from app.core.history import resolve_time_zone
+from app.core.localization import config_localization_defaults
+from app.features.conversations.contracts import InteractionAnchorServiceContract
+from app.features.conversations.providers import (
+    EventDraft,
+    EventRepository,
+    bind_conversation,
+    lock_chats,
+)
+from app.features.identities.contracts import IdentityResolutionServiceContract
+from app.features.interactions.entities import TaskReview
+from app.features.interactions.providers import InteractionRepository
+from app.features.notices.providers import notice_body
+from app.features.runs.contracts import RunServiceContract
+from app.features.runs.entities import ADMIN, TURN
+from lib.database import DatabaseContract
+from lib.guid import GUIDContract, parse_guid
+from lib.observability import Logger
+from lib.temporal import ClockContract
+
+from .briefs import task_brief
+from .config import TASKS
+from .contracts import TaskServiceContract
+from .entities import (
+    DEFAULT_LIFE,
+    MAX_LIFE,
+    Task,
+    TaskActor,
+    TaskChanges,
+    TaskDetail,
+    TaskDraft,
+    TaskEnding,
+    TaskStatus,
+    WaitingItem,
+)
+from .exceptions import InvalidTaskError, TaskConflictError, TaskNotFoundError
+from .notices import DIGEST, waiting_notice
+from .repositories import OPEN, TaskRepository
+from .sources.sqlalchemy import TaskRecord
+
+# NOTE: a process that was down at the set time still sends the digest within this
+_DIGEST_WINDOW = timedelta(hours=1)
+_PERSON_ONLY = (
+    'Only a turn that a person started may do this. Ask them first; the turn that takes'
+    ' up their answer may.'
+)
+
+
+def _check_end(until_at: datetime, created_at: datetime, now: datetime) -> None:
+    if not now < until_at <= created_at + MAX_LIFE:
+        raise InvalidTaskError(
+            f'until_at must be in the future and at most {MAX_LIFE.days} days after'
+            f' the task was created ({created_at.isoformat()}).',
+        )
+
+
+class TaskService(TaskServiceContract):
+    def __init__(
+        self,
+        database: DatabaseContract,
+        guid: GUIDContract,
+        clock: ClockContract,
+        config: HuginnConfig,
+        anchors: InteractionAnchorServiceContract,
+        identities: IdentityResolutionServiceContract,
+        runs: Callable[[], RunServiceContract],
+        channels: Callable[[], ChannelCapabilitiesContract | None],
+        logger: Logger,
+    ) -> None:
+        self.database = database
+        self.guid = guid
+        self.clock = clock
+        self.config = config
+        self.anchors = anchors
+        self.identities = identities
+        self.runs = runs
+        self.channels = channels
+        self.logger = logger
+
+    @override
+    async def create(
+        self,
+        origin: RunOrigin,
+        draft: TaskDraft,
+        *,
+        suggested: bool,
+    ) -> Task:
+        now = self.clock.now()
+        until_at = draft.until_at or now + DEFAULT_LIFE
+        _check_end(until_at, now, now)
+        async with self.database.transaction() as session:
+            tasks = TaskRepository(session, self.guid)
+            chat_id = await self._lock_chat(session, origin)
+            suggested = suggested or not await tasks.attended(origin.run_id)
+            record, created = await tasks.create(
+                chat_id,
+                origin,
+                draft,
+                'suggested' if suggested else 'active',
+                until_at,
+                now,
+            )
+            if created and suggested:
+                await self._ask(session, origin, record, now)
+            return await self._read(tasks, record.id, now)
+
+    @override
+    async def update(self, origin: RunOrigin, id: UUID, changes: TaskChanges) -> Task:
+        now = self.clock.now()
+        values = changes.model_dump(exclude_none=True)
+        async with self.database.transaction() as session:
+            tasks = TaskRepository(session, self.guid)
+            record = await self._open(session, origin, id)
+            if values.keys() - {'summary'} and not await tasks.attended(origin.run_id):
+                raise InvalidTaskError(_PERSON_ONLY)
+            if changes.until_at is not None:
+                _check_end(changes.until_at, record.created_at, now)
+                await tasks.extend_reviews(id, changes.until_at)
+                await tasks.record(
+                    id,
+                    'extended',
+                    'user',
+                    now,
+                    account=parse_guid(origin.account),
+                    detail={'until_at': changes.until_at.isoformat()},
+                )
+            for name, value in values.items():
+                setattr(record, name, value)
+            record.updated_at = now
+            if record.status == 'suggested' and values.keys() - {'summary'}:
+                await self._ask(session, origin, record, now)
+            return await self._read(tasks, id, now)
+
+    @override
+    async def complete(self, origin: RunOrigin, id: UUID, summary: str) -> Task:
+        now = self.clock.now()
+        async with self.database.transaction() as session:
+            tasks = TaskRepository(session, self.guid)
+            record = await self._open(session, origin, id)
+            if record.status == 'suggested':
+                raise TaskConflictError('The person has not accepted this task yet.')
+            record.summary, record.updated_at = summary, now
+            if record.completion == 'review':
+                await self._ask(session, origin, record, now)
+            else:
+                await self._close(session, record, 'done', 'agent', now)
+            return await self._read(tasks, id, now)
+
+    @override
+    async def answer(self, origin: RunOrigin, id: UUID, *, approved: bool) -> Task:
+        now = self.clock.now()
+        async with self.database.transaction() as session:
+            tasks = TaskRepository(session, self.guid)
+            record = await self._open(session, origin, id)
+            if not await tasks.attended(origin.run_id):
+                raise InvalidTaskError(_PERSON_ONLY)
+            if not await tasks.pending_cards(id) and record.status == 'active':
+                raise TaskConflictError('Nothing about this task waits for an answer.')
+            await self._settle(session, record, parse_guid(origin.account), approved)
+            await self._withdraw(session, id, now)
+            return await self._read(tasks, id, now)
+
+    @override
+    async def cancel(self, origin: RunOrigin, id: UUID, reason: str) -> Task:
+        now = self.clock.now()
+        async with self.database.transaction() as session:
+            tasks = TaskRepository(session, self.guid)
+            record = await self._open(session, origin, id)
+            attended = await tasks.attended(origin.run_id)
+            await self._close(
+                session,
+                record,
+                'cancelled',
+                'user' if attended else 'agent',
+                now,
+                account=parse_guid(origin.account) if attended else None,
+                detail={'reason': reason},
+            )
+            running = await tasks.background_runs(id)
+            task = await self._read(tasks, id, now)
+        # NOTE: one left by a crash here finds the task closed in its brief
+        for run in running:
+            if run != origin.run_id:
+                await self.runs().cancel(ADMIN, run)
+        return task
+
+    @override
+    async def settle(
+        self,
+        session: AsyncSession,
+        task: UUID,
+        account: UUID,
+        *,
+        approved: bool,
+    ) -> None:
+        record = await TaskRepository(session, self.guid).locked(task)
+        # NOTE: closing a task cancels its card, so an answered card has an open task
+        if record is None or record.status not in OPEN:
+            raise TaskConflictError('This task is already closed.')
+        await self._settle(session, record, account, approved)
+
+    @override
+    async def detail(self, channel: str, chat: str, id: UUID) -> TaskDetail:
+        async with self.database.session() as session:
+            tasks = TaskRepository(session, self.guid)
+            task = await tasks.get(id, self.clock.now())
+            if task is None or (task.channel, task.chat) != (channel, chat):
+                raise TaskNotFoundError(f'Task {id} does not exist in this chat.')
+            return TaskDetail(task=task, timeline=await tasks.timeline(id))
+
+    @override
+    async def page(
+        self,
+        channel: str,
+        chat: str | None,
+        *,
+        agents: Collection[str] | None = None,
+        statuses: Collection[TaskStatus] = (),
+        before: tuple[datetime, UUID] | None = None,
+        limit: int = 20,
+    ) -> tuple[Task, ...]:
+        async with self.database.session() as session:
+            return await TaskRepository(session, self.guid).page(
+                self.clock.now(),
+                channel=channel,
+                chat=chat,
+                agents=agents,
+                statuses=statuses,
+                before=before,
+                limit=limit,
+            )
+
+    @override
+    async def waiting(self, channel: str, chat: str) -> tuple[WaitingItem, ...]:
+        async with self.database.session() as session:
+            return await TaskRepository(session, self.guid).waiting(
+                channel,
+                chat,
+                self.clock.now(),
+            )
+
+    @override
+    async def brief(self, run: UUID) -> str | None:
+        now = self.clock.now()
+        async with self.database.session() as session:
+            tasks = TaskRepository(session, self.guid)
+            work = await tasks.assignment(run)
+            if work is None:
+                return None
+            task = None if work.task is None else await tasks.get(work.task, now)
+            # NOTE: a run beside the chat gets its own task only, not the chat's others
+            others = (
+                await tasks.page(
+                    now,
+                    channel=work.channel,
+                    chat=work.chat,
+                    agents=(work.agent,),
+                    statuses=OPEN,
+                )
+                if work.kind == TURN
+                else ()
+            )
+        return task_brief(
+            task,
+            [item for item in others if item.id != work.task],
+            check=work.schedule is not None,
+        )
+
+    @override
+    async def sweep(self) -> None:
+        async with self.database.session() as session:
+            overdue = await TaskRepository(session, self.guid).overdue(self.clock.now())
+        for id, chat_id in overdue:
+            # NOTE: one at a time, so that a task that cannot be closed holds up no other
+            try:
+                await self._expire(id, chat_id)
+            except Exception:
+                self.logger.exception('Could not close the overdue task %s', id)
+        await self._send_digests()
+
+    async def _expire(self, id: UUID, chat_id: UUID) -> None:
+        now = self.clock.now()
+        async with self.database.transaction() as session:
+            await lock_chats(session, [chat_id])
+            record = await TaskRepository(session, self.guid).locked(id)
+            if record is None or record.status not in OPEN or record.until_at > now:
+                return
+            # NOTE: a suggestion nobody took up ends as quietly as its card
+            if record.status == 'active':
+                await self._notify(
+                    session,
+                    chat_id,
+                    Notice(
+                        code='task.expired',
+                        params={'title': record.title},
+                        lines=(
+                            Notice(
+                                code='task.summary',
+                                params={'summary': record.summary},
+                            ),
+                        )
+                        if record.summary
+                        else (),
+                    ),
+                    record.account_id,
+                    now,
+                    thread_key=record.thread_key,
+                )
+            await self._close(session, record, 'expired', 'system', now)
+
+    async def _send_digests(self) -> None:
+        at = self.config.section(TASKS).digest
+        channels = self.channels()
+        if at is None or channels is None:
+            return
+        now = self.clock.now()
+        default_zone = config_localization_defaults(self.config)[1]
+        async with self.database.session() as session:
+            chats = await TaskRepository(session, self.guid).waiting_chats(now)
+        for chat_id, (channel, chat, account) in chats.items():
+            try:
+                if not channels.capabilities(channel).outbox_delivery:
+                    continue
+                user = (
+                    None
+                    if account is None
+                    else await self.identities.find_by_id(account)
+                )
+                zone = resolve_time_zone(user.time_zone if user else None, default_zone)
+                due = datetime.combine(
+                    now.astimezone(zone).date(),
+                    time.fromisoformat(at),
+                    zone,
+                )
+                if due <= now < due + _DIGEST_WINDOW:
+                    await self._send_digest(chat_id, channel, chat, account, due, now)
+            except Exception:
+                self.logger.exception('Could not send the digest of chat %s', chat_id)
+
+    async def _send_digest(
+        self,
+        chat_id: UUID,
+        channel: str,
+        chat: str,
+        account: UUID | None,
+        due: datetime,
+        now: datetime,
+    ) -> None:
+        async with self.database.transaction() as session:
+            await lock_chats(session, [chat_id])
+            tasks = TaskRepository(session, self.guid)
+            # NOTE: under the lock, so a second worker finds the digest of the first
+            if await tasks.noticed(chat_id, DIGEST, due):
+                return
+            items = await tasks.waiting(channel, chat, now)
+            if items:
+                await self._notify(
+                    session,
+                    chat_id,
+                    waiting_notice(DIGEST, items),
+                    account,
+                    now,
+                )
+
+    async def _lock_chat(self, session: AsyncSession, origin: RunOrigin) -> UUID:
+        chat_id = await self.anchors.prepare(session, origin.channel, origin.chat)
+        await lock_chats(session, [chat_id])
+        return chat_id
+
+    async def _open(
+        self,
+        session: AsyncSession,
+        origin: RunOrigin,
+        id: UUID,
+    ) -> TaskRecord:
+        """The open task of this chat, with the chat locked before it."""
+        chat_id = await self._lock_chat(session, origin)
+        record = await TaskRepository(session, self.guid).locked(id)
+        if record is None or record.chat_id != chat_id:
+            raise TaskNotFoundError(f'Task {id} does not exist in this chat.')
+        if record.status not in OPEN:
+            raise TaskConflictError(f'This task is already {record.status}.')
+        return record
+
+    async def _read(self, tasks: TaskRepository, id: UUID, now: datetime) -> Task:
+        task = await tasks.get(id, now)
+        if task is None:
+            raise TaskNotFoundError(f'Task {id} does not exist in this chat.')
+        return task
+
+    async def _ask(
+        self,
+        session: AsyncSession,
+        origin: RunOrigin,
+        record: TaskRecord,
+        now: datetime,
+    ) -> None:
+        """Put the decision about the task on a card, in place of an earlier one."""
+        await self._withdraw(session, record.id, now)
+        notice = (
+            Notice(
+                code='task.suggestion',
+                params={
+                    'title': record.title,
+                    'goal': record.goal,
+                    'done_when': record.done_when,
+                    'expires_at': record.until_at.isoformat(),
+                },
+            )
+            if record.status == 'suggested'
+            else Notice(
+                code='task.review',
+                params={'title': record.title, 'summary': record.summary},
+            )
+        )
+        await InteractionRepository(session, self.guid, self.anchors).create(
+            origin.channel,
+            origin.chat,
+            TaskReview(
+                task=record.id,
+                notice=notice,
+                expires_in_s=max(1, int((record.until_at - now).total_seconds())),
+                account=record.account_id,
+                agent=record.agent,
+                agent_run_id=origin.run_id,
+                denied_tools=origin.denied_tools,
+                participants=origin.participants,
+            ),
+            now,
+            record.until_at,
+            thread_key=origin.thread_key,
+        )
+
+    async def _settle(
+        self,
+        session: AsyncSession,
+        record: TaskRecord,
+        account: UUID | None,
+        approved: bool,
+    ) -> None:
+        now = self.clock.now()
+        if record.status == 'active' and approved:
+            await self._close(session, record, 'done', 'user', now, account=account)
+        elif record.status == 'suggested' and not approved:
+            await self._close(
+                session,
+                record,
+                'cancelled',
+                'user',
+                now,
+                account=account,
+            )
+        else:
+            kind = 'accepted' if approved else 'reopened'
+            record.status, record.updated_at = 'active', now
+            await TaskRepository(session, self.guid).record(
+                record.id,
+                kind,
+                'user',
+                now,
+                account=account,
+            )
+
+    async def _close(
+        self,
+        session: AsyncSession,
+        record: TaskRecord,
+        status: TaskEnding,
+        actor: TaskActor,
+        now: datetime,
+        *,
+        account: UUID | None = None,
+        detail: dict[str, JsonValue] | None = None,
+    ) -> None:
+        """End the task with everything that would still start work or ask about it."""
+        tasks = TaskRepository(session, self.guid)
+        record.status, record.closed_at, record.updated_at = status, now, now
+        await tasks.record(
+            record.id,
+            status,
+            actor,
+            now,
+            account=account,
+            detail=detail,
+        )
+        await tasks.end_schedules(record.id, now)
+        # NOTE: a finished task may leave a question behind about what comes next
+        await self._withdraw(session, record.id, now, questions=status != 'done')
+
+    async def _withdraw(
+        self,
+        session: AsyncSession,
+        task: UUID,
+        now: datetime,
+        *,
+        questions: bool = False,
+    ) -> None:
+        cards = InteractionRepository(session, self.guid, self.anchors)
+        for card in await TaskRepository(session, self.guid).pending_cards(
+            task,
+            questions=questions,
+        ):
+            await cards.cancel_one(card, now)
+
+    async def _notify(
+        self,
+        session: AsyncSession,
+        chat_id: UUID,
+        notice: Notice,
+        account: UUID | None,
+        now: datetime,
+        *,
+        thread_key: str = '',
+    ) -> None:
+        conversation = await bind_conversation(
+            session,
+            self.guid,
+            chat_id,
+            now,
+            thread_key=thread_key,
+        )
+        await EventRepository(session, self.guid, now).append(
+            conversation.id,
+            [
+                EventDraft(
+                    kind='notice',
+                    author='system',
+                    body={
+                        **notice_body(notice),
+                        'non_replay': True,
+                        'delivery': {
+                            'enabled': True,
+                            'recipient': {'account': str(account)} if account else {},
+                            'options': {'urgency': 'normal'},
+                        },
+                    },
+                ),
+            ],
+        )

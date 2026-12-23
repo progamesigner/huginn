@@ -21,3 +21,5 @@ class Notice(BaseModel):
 
     code: str = Field(min_length=1)
     params: dict[str, NoticeParam] = Field(default_factory=dict)
+    # NOTE: more lines of the same message, each rendered from a code of its own
+    lines: tuple[Notice, ...] = ()

@@ -22,6 +22,7 @@ from app.features.conversations.providers import lock_chats
 from app.features.runs.entities import RunScope, Schedule, ScheduleSpec
 from app.features.runs.exceptions import RunNotFoundError
 from app.features.runs.repositories.repository import upsert_conversation
+from app.features.runs.repositories.tasks import check_task
 from app.features.runs.sources.sqlalchemy import TriggerScheduleRecord
 from lib.database import GUID
 from lib.guid import GUIDContract
@@ -55,6 +56,7 @@ def _to_schedule(
     )
     return Schedule(
         id=record.id,
+        task_id=record.task_id,
         creator=f'agent:{record.agent}',
         channel=channel,
         chat=chat,
@@ -146,16 +148,28 @@ class ScheduleRepository:
             scope.chat,
             now,
         )
-        origin = spec.origin_scope
-        if id is not None and origin is not None:
-            # NOTE: editing a schedule from another topic does not move it there
-            stored = await self.session.scalar(
-                select(TriggerScheduleRecord.origin_scope).where(
-                    TriggerScheduleRecord.id == id,
-                    TriggerScheduleRecord.chat_id == chat_id,
-                ),
-            )
-            origin = origin.model_copy(update={'thread_key': schedule_thread(stored)})
+        origin, task_id = spec.origin_scope, spec.task_id
+        if id is not None:
+            stored = (
+                await self.session.execute(
+                    select(
+                        TriggerScheduleRecord.origin_scope,
+                        TriggerScheduleRecord.task_id,
+                    ).where(
+                        TriggerScheduleRecord.id == id,
+                        TriggerScheduleRecord.chat_id == chat_id,
+                    ),
+                )
+            ).one_or_none()
+            if stored is not None:
+                task_id = task_id or stored.task_id
+                if origin is not None:
+                    # NOTE: editing a schedule from another topic does not move it there
+                    origin = origin.model_copy(
+                        update={'thread_key': schedule_thread(stored.origin_scope)},
+                    )
+        if task_id is not None:
+            await check_task(self.session, task_id, chat_id)
         agent = (
             spec.origin_scope.agent
             if spec.origin_scope is not None
@@ -163,6 +177,7 @@ class ScheduleRepository:
         )
         values = {
             'agent': agent,
+            'task_id': task_id,
             'rrule': spec.rrule,
             'dtstart_at': spec.start or now.replace(second=0, microsecond=0),
             'time_zone': spec.timezone,

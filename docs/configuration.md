@@ -10,6 +10,7 @@ One `huginn.yaml` declares agents, MCP server connections, tool wiring, channel 
 | `channels` | [Telegram](telegram.md) |
 | `runners`, an agent's `use` chain, the `runs` tool | [Runs and runners](runs.md) |
 | `triggers`, the `schedules` and `create_callback` tools | [Schedules, triggers and callbacks](automation.md) |
+| `tasks`, the `tasks` tool | [Tasks](tasks.md) |
 | `api_keys` | [HTTP API](http-api.md#targets-and-access) |
 
 `huginn.example.yaml` at the repository root is a complete config with invented names. It is the only config file this repository holds: real agent names and instructions are treated as secrets, so `huginn.yaml` is gitignored. A unit test loads the example on every CI run, so the schema and the example cannot drift apart.

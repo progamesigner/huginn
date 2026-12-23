@@ -64,6 +64,10 @@ class RunsParams(ToolParams):
         datetime | None,
         Field(description='For create: do not start before this time (ISO 8601)'),
     ] = None
+    task: Annotated[
+        UUID | None,
+        Field(description='For create: id of the active task this run works on'),
+    ] = None
     notify: Annotated[
         RunNotify | None,
         Field(
@@ -181,6 +185,7 @@ class RunsTool(TypedTool[RunsParams]):
                 expires_after=timedelta(days=1),
                 origin=(self.scope.channel or '', self.scope.chat),
                 origin_scope=self.origin,
+                task_id=params.task,
                 notify=params.notify or self.config.notify,
                 # NOTE: work beside the chat gets its own workspace, so the chat's turns go on
                 session_mode='isolated',

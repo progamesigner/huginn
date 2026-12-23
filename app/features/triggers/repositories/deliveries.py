@@ -60,6 +60,7 @@ _AGENT_RUN = table(
     column('webhook_id', GUID()),
     column('callback_id', GUID()),
     column('parent_run_id', GUID()),
+    column('task_id', GUID()),
     column('output', Json()),
     column('created_at', Timestamp()),
     column('updated_at', Timestamp()),
@@ -166,6 +167,7 @@ class DeliveryRepository:
         workspace_key = (
             f'run:{id}' if normalized_mode == 'isolated' else f'conv:{owner}'
         )
+        parent = _AGENT_RUN.alias()
         await self.session.execute(
             insert(_AGENT_RUN)
             .values(
@@ -173,6 +175,10 @@ class DeliveryRepository:
                 chat_id=chat_id,
                 conversation_id=conversation.id,
                 parent_run_id=parent_run_id,
+                # NOTE: a callback made for a task reports back to that task
+                task_id=select(parent.c.task_id)
+                .where(parent.c.id == parent_run_id)
+                .scalar_subquery(),
                 account_id=account_id,
                 agent=agent,
                 runtime_kind='api',

@@ -57,12 +57,18 @@ class TriggerScheduleRecord(TimestampRecordMixin, AppRecord):
             ['identity_account.id'],
             ondelete='SET NULL',
         ),
+        ForeignKeyConstraint(['task_id'], ['task.id'], ondelete='CASCADE'),
         CheckConstraint(column('status').in_(_SCHEDULE_STATUSES), name='status_known'),
         CheckConstraint(
             'max_runs IS NULL OR run_count <= max_runs',
             name='run_count_bounds',
         ),
         Index('ix_trigger_schedule_chat_id', 'chat_id'),
+        Index(
+            'ix_trigger_schedule_task_id',
+            'task_id',
+            postgresql_where=text('task_id IS NOT NULL'),
+        ),
         Index(
             'ix_trigger_schedule_next_run_at',
             'next_run_at',
@@ -72,6 +78,7 @@ class TriggerScheduleRecord(TimestampRecordMixin, AppRecord):
 
     chat_id: Mapped[UUID]
     account_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
+    task_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     agent: Mapped[str]
     rrule: Mapped[str]
     dtstart_at: Mapped[
@@ -139,6 +146,7 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
             ['interaction.id'],
             ondelete='SET NULL',
         ),
+        ForeignKeyConstraint(['task_id'], ['task.id'], ondelete='SET NULL'),
         UniqueConstraint('created_by', 'idempotency_key'),
         CheckConstraint(
             column('runtime_kind').in_(_RUN_RUNTIME_KINDS),
@@ -194,6 +202,12 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
             postgresql_where=text('parent_run_id IS NOT NULL'),
         ),
         Index(
+            'ix_agent_run_task_id',
+            'task_id',
+            'created_at',
+            postgresql_where=text('task_id IS NOT NULL'),
+        ),
+        Index(
             'ix_agent_run_api_open',
             'created_at',
             postgresql_where=text("runtime_kind = 'api' AND finished_at IS NULL"),
@@ -221,6 +235,8 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
     ]
     chat_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     account_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
+    # NOTE: the task the run works on, beside whatever started it
+    task_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     agent: Mapped[str]
     runtime_kind: Mapped[str]
     kind: Mapped[str]

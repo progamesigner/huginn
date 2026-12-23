@@ -18,6 +18,7 @@ from app.contracts.channels import (
     MessageOptions,
 )
 from app.contracts.runs import RunOrigin, ScheduledTurnContract
+from app.contracts.tasks import TaskLifecycleContract
 from app.core.exceptions import InvalidRequestError
 from app.core.streaming import SIGNALS
 from app.features.agents.entities import SelectionPolicy
@@ -45,6 +46,7 @@ from .entities import (
     InteractionResponse,
     InteractionSpec,
     ResponseInput,
+    TaskReview,
 )
 from .exceptions import (
     CommittedInteractionMutationError,
@@ -80,7 +82,9 @@ class InteractionService(InteractionServiceContract):
         identities: Callable[[], IdentityResolutionServiceContract | None] = lambda: (
             None
         ),
+        tasks: Callable[[], TaskLifecycleContract] | None = None,
     ) -> None:
+        self.tasks = tasks
         self.identities = identities
         self.decisions = decisions
         self.anchors = anchors
@@ -124,7 +128,7 @@ class InteractionService(InteractionServiceContract):
         self,
         channel: str,
         chat: str,
-        spec: InteractionSpec | ActionProposal,
+        spec: InteractionSpec | ActionProposal | TaskReview,
         *,
         delivery: MessageOptions | None = None,
         acceptance: Callable[[AsyncSession], Awaitable[Interaction | None]]
@@ -219,7 +223,7 @@ class InteractionService(InteractionServiceContract):
                 interaction,
                 f'✓ {label}',
                 label_code=('label.approve' if response.index == 0 else 'label.reject')
-                if interaction.kind == 'propose_action' and response.index is not None
+                if interaction.verdict and response.index is not None
                 else None,
                 chosen=True,
             )
@@ -294,8 +298,7 @@ class InteractionService(InteractionServiceContract):
                                 },
                             },
                         )
-                        if interaction.kind == 'propose_action'
-                        and response.index is not None
+                        if interaction.verdict and response.index is not None
                         else {}
                     )
                 elif interaction.status == 'expired' or (
@@ -307,7 +310,7 @@ class InteractionService(InteractionServiceContract):
                 actions = (
                     ActionButton(label=label, kind='decision', value=DECISION_DONE),
                 )
-            if interaction.status == 'pending' and interaction.kind == 'propose_action':
+            if interaction.status == 'pending' and interaction.verdict:
                 labels = dict[str, JsonValue](
                     {'0': {'code': 'label.approve'}, '1': {'code': 'label.reject'}},
                 )
@@ -676,6 +679,15 @@ class InteractionService(InteractionServiceContract):
             )
             if replayed:
                 return resolved, True
+            if resolved.task_id is not None and resolved.kind == 'review':
+                if self.tasks is None:
+                    raise RuntimeError('A review needs the tasks feature')
+                await self.tasks().settle(
+                    session,
+                    resolved.task_id,
+                    account,
+                    approved=answer.index == 0,
+                )
             if resolved.agent is None and not resolved.chat_turn:
                 await self._answer_event(session, resolved, account)
         label = (
@@ -732,7 +744,7 @@ class InteractionService(InteractionServiceContract):
         pending = tuple(
             interaction
             for interaction in await self.pending(channel, chat, thread_key)
-            if interaction.kind != 'propose_action'
+            if not interaction.verdict
             and interaction.expires_at > self.clock.now()
             and interaction.account_id in (None, account)
         )

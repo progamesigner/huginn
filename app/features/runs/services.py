@@ -26,6 +26,7 @@ from app.contracts.runs import (
     RunStreamContract,
     ScheduledTurnContract,
 )
+from app.contracts.tasks import TaskLifecycleContract
 from app.core.config.registry import HuginnConfig
 from app.core.cursors import Cursor
 from app.core.executors import executor_selection, unique_executor_targets
@@ -198,7 +199,9 @@ class RunService(RunServiceContract):
         turns: Callable[[], ScheduledTurnContract | None] = lambda: None,
         announce_after: float = PROGRESS_DELAY,
         interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
+        tasks: Callable[[], TaskLifecycleContract | None] = lambda: None,
     ) -> None:
+        self.tasks = tasks
         self.interactions = interactions
         self.announce_after = announce_after
         self.turns = turns
@@ -507,7 +510,10 @@ class RunService(RunServiceContract):
                 claimed = claimed.model_copy(
                     update={
                         'run': claimed.run.model_copy(
-                            update={'inputs': await self._inputs(claimed.run.id)},
+                            update={
+                                'inputs': await self._inputs(claimed.run.id),
+                                'payload': await self._briefed(claimed.run),
+                            },
                         ),
                     },
                 )
@@ -532,6 +538,18 @@ class RunService(RunServiceContract):
                 return None
             with suppress(TimeoutError):
                 await asyncio.wait_for(woken.wait(), min(remaining, POLL))
+
+    async def _briefed(self, run: Run) -> JsonValue:
+        """The payload with what is true of its task now, which is never stored."""
+        tasks, payload = self.tasks(), run.payload
+        if (
+            tasks is None
+            or not isinstance(payload, dict)
+            or not isinstance(prompt := payload.get('prompt'), str)
+            or (brief := await tasks.brief(run.id)) is None
+        ):
+            return payload
+        return {**payload, 'prompt': f'{brief}\n\n{prompt}'}
 
     @override
     async def publish(

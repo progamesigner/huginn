@@ -5,8 +5,9 @@ from uuid import UUID
 from pydantic import ConfigDict, Field, JsonValue, model_validator
 
 from app.contracts.channels import ActionButton, MessageUrgency
+from app.contracts.notices import Notice
 from app.core.schema import AppValue
-from app.features.notices.providers import render_label
+from app.features.notices.providers import render_label, render_notice
 
 # NOTE: model-authored cards have this stripped, so only the server's cards open with it
 MARK = '\U0001f510'
@@ -57,6 +58,13 @@ class InteractionSpec(InteractionContent):
     participants: tuple[str, ...] = ()
 
 
+# NOTE: the server renders these two in the person's own language on delivery
+_VERDICT = (
+    Choice(label=render_label('label.approve', 'en'), value='approve'),
+    Choice(label=render_label('label.reject', 'en'), value='reject'),
+)
+
+
 class ActionProposal(AppValue):
     author_agent: str | None = None
     account: UUID
@@ -74,13 +82,41 @@ class ActionProposal(AppValue):
     tool_call: bool = False
 
     kind: ClassVar[Literal['propose_action']] = 'propose_action'
-    choices: ClassVar = (
-        Choice(label=render_label('label.approve', 'en'), value='approve'),
-        Choice(label=render_label('label.reject', 'en'), value='reject'),
-    )
+    choices: ClassVar = _VERDICT
     free_text: ClassVar = False
     links: ClassVar[tuple[ActionButton, ...]] = ()
     chat_turn: ClassVar = False
+
+
+class TaskReview(AppValue):
+    """A card on which the person accepts a task, or confirms that it is done."""
+
+    task: UUID
+    notice: Notice
+    expires_in_s: Annotated[int, Field(ge=1)]
+    account: UUID | None = None
+    # NOTE: the agent whose turn takes the answer up
+    agent: str
+    agent_run_id: UUID | None = None
+    denied_tools: tuple[str, ...] = ()
+    participants: tuple[str, ...] = ()
+
+    kind: ClassVar[Literal['review']] = 'review'
+    choices: ClassVar = _VERDICT
+    free_text: ClassVar = False
+    links: ClassVar[tuple[ActionButton, ...]] = ()
+    chat_turn: ClassVar = False
+    urgency: ClassVar[MessageUrgency] = 'normal'
+    worker_attempt: ClassVar[int | None] = None
+    context: ClassVar[dict[str, JsonValue]] = {}
+
+    @property
+    def author_agent(self) -> str:
+        return self.agent
+
+    @property
+    def prompt(self) -> str:
+        return render_notice(self.notice, 'en')
 
 
 class InteractionResponse(AppValue):
@@ -109,9 +145,10 @@ class Interaction(AppValue):
     chat_id: Annotated[UUID | None, Field(exclude=True)] = None
     conversation_id: Annotated[UUID | None, Field(exclude=True)] = None
     thread_key: Annotated[str, Field(exclude=True)] = ''
+    task_id: Annotated[UUID | None, Field(exclude=True)] = None
     id: UUID
     status: Literal['pending', 'resolved', 'consumed', 'expired', 'cancelled']
-    kind: Literal['options', 'ask_user', 'propose_action']
+    kind: Literal['options', 'ask_user', 'propose_action', 'review']
     channel: str
     chat: str
     prompt: str
@@ -133,6 +170,11 @@ class Interaction(AppValue):
     expires_at: datetime
     resolved_at: datetime | None = None
     consumed_at: datetime | None = None
+
+    @property
+    def verdict(self) -> bool:
+        """Whether the buttons are the server's own Approve and Reject."""
+        return self.kind in ('propose_action', 'review')
 
     def answer_text(self) -> str:
         if self.response is None:

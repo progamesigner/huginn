@@ -14,6 +14,7 @@ from app.features.messages.providers import MessageProvider
 from app.features.notices.catalog import load_catalogs
 from app.features.runs.providers import RunProvider
 from app.features.skills.providers import SkillsProvider
+from app.features.tasks.providers import TaskProvider
 from app.features.tools.providers import ToolProvider
 from app.features.triggers.providers import TriggerProvider
 from lib.container import ContainerContract, ProviderContract
@@ -32,6 +33,7 @@ from .contributions import (
     RunContributions,
     SkillContributions,
     SubagentContributions,
+    TaskContributions,
     ToolContributions,
     TriggerContributions,
     WorkflowContributions,
@@ -55,6 +57,7 @@ class HuginnProvider(ProviderContract):
         MCPProvider,
         MessageProvider,
         SkillsProvider,
+        TaskProvider,
         TelegramProvider,
         ToolProvider,
         TriggerProvider,
@@ -71,6 +74,7 @@ class HuginnProvider(ProviderContract):
         PermissionContributions,
         SkillContributions,
         SubagentContributions,
+        TaskContributions,
         ToolContributions,
         TriggerContributions,
         WorkflowContributions,

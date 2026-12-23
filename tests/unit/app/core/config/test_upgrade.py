@@ -366,6 +366,10 @@ def test_v013_example_with_explicit_compaction_choice_preserves_sections(
     }
     current['profiles'] = {}
     current.pop('presets')
+    # A v0.13 file has no tasks.
+    current.pop('tasks')
+    current['tools'].pop('tasks')
+    current['agents']['scout']['tools'].remove('tasks')
     current['agents']['scout'].pop('extends')
     for agent in current['agents'].values():
         agent.pop('vars', None)

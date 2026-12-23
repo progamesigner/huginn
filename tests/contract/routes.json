@@ -69,6 +69,10 @@
   ],
   [
     "GET",
+    "/v1/tasks"
+  ],
+  [
+    "GET",
     "/v1/worker/mcp"
   ],
   [

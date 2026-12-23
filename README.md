@@ -107,6 +107,7 @@ When you are done, stop the server with Ctrl+C and remove the databases with `do
 | Give an agent skills, personal commands, subagents, workflows or a shared brief | [Skills, commands, subagents, workflows and the brief](docs/assets.md) |
 | Decide which tools run freely, ask a person first or are denied, run hooks, and let people configure their own agent | [Permissions, hooks and personal settings](docs/permissions.md) |
 | Run agents on another machine, or queue and steer background work | [Runs and runners](docs/runs.md) |
+| Let an agent follow a goal until it is done, and see what waits for a person | [Tasks](docs/tasks.md) |
 | Start turns from a schedule, a GitHub or generic webhook, or a callback URL | [Schedules, triggers and callbacks](docs/automation.md) |
 | Invite people, link their Telegram and HTTP identities, and bind their memory | [Identities](docs/identities.md) |
 | Run the container image, wire config and secrets, and publish a release | [Deployment](docs/deployment.md) |
@@ -129,6 +130,7 @@ Every endpoint the server answers, and the page that describes it. A test compar
 | `GET` and `POST` `/v1/runs`, `GET /v1/runs/{id}`, `GET /v1/runs/{id}/events`, `PUT /v1/runs/{id}/cancellation`, `POST /v1/runs/{id}/steers` | [Managing runs over HTTP](docs/runs.md#managing-runs-over-http) |
 | `POST /v1/attempts`, `PUT /v1/attempts/{id}/lease`, `POST /v1/attempts/{id}/events`, `PUT /v1/attempts/{id}/result`, `POST /v1/attempts/{id}/blobs`, `GET /v1/attempts/{id}/blobs/{blob}`, `/v1/worker/mcp` | [What a runner does](docs/runs.md#what-a-runner-does) |
 | `GET` and `POST` `/v1/schedules`, `PATCH` and `DELETE` `/v1/schedules/{id}` | [Schedules over HTTP](docs/automation.md#schedules-over-http) |
+| `GET /v1/tasks` | [Tasks over HTTP](docs/tasks.md#tasks-over-http) |
 | `POST /v1/triggers/{name}`, `POST /v1/webhooks/{webhook_id}`, `POST /webhooks/github/{name}`, `POST /v1/callbacks/{token}` | [Webhook triggers](docs/automation.md#webhook-triggers) and [Callback URLs](docs/automation.md#callback-urls) |
 | `GET` and `PATCH` `/v1/identity`, `POST /v1/identity/claim`, `POST /v1/identity/link`, `POST /v1/identity/invite` | [Registering over HTTP](docs/identities.md#registering-over-http) |
 | `POST /webhooks/telegram` | [Register the webhook](docs/telegram.md#register-the-webhook) |

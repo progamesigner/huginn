@@ -322,7 +322,8 @@ class ScheduleService(ScheduleServiceContract):
                         max_attempts=record.max_attempts,
                         origin=(channel, chat),
                         origin_scope=origin,
-                        notify='finish',
+                        # NOTE: a check of a task tells the person itself when it matters
+                        notify='finish' if record.task_id is None else 'failure',
                         session_mode='isolated',
                         idempotency_key=f'schedule:{record.id}:{due_at.isoformat()}',
                     )

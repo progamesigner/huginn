@@ -8,6 +8,7 @@ The complete method-and-path inventory is [routes.json](../tests/contract/routes
 | --- | --- |
 | `/v1/runs`, `/v1/attempts`, `/v1/worker/mcp` | [Runs and runners](runs.md) |
 | `/v1/schedules`, `/v1/triggers/{name}`, `/v1/webhooks/{webhook_id}`, `/v1/callbacks/{token}`, `/webhooks/github/{name}` | [Schedules, triggers and callbacks](automation.md) |
+| `/v1/tasks` | [Tasks](tasks.md#tasks-over-http) |
 | `/v1/identity` | [Identities](identities.md#registering-over-http) |
 
 Clients moving from the v0.13 routes should read [Upgrading](upgrading.md#breaking-changes).

@@ -69,6 +69,7 @@ from app.features.mcp.entities import MUTATING_TOOLS
 from app.features.mcp.providers import MCPProvider
 from app.features.mcp.sources import MCPToolSource
 from app.features.mcp.worker import WorkerTools
+from app.features.notices.providers import render_text
 from app.features.permissions.config import PERMISSIONS
 from app.features.permissions.contracts import DocumentServiceContract
 from app.features.permissions.documents import server_documents
@@ -84,6 +85,11 @@ from app.features.skills.repositories import SkillRepositories
 from app.features.skills.tools import SkillToolSource
 from app.features.subagents.providers import SubagentsProvider
 from app.features.subagents.tools import SubagentToolSource
+from app.features.tasks.config import TASKS
+from app.features.tasks.contracts import TaskServiceContract
+from app.features.tasks.handlers import waiting_handler
+from app.features.tasks.providers import TaskProvider
+from app.features.tasks.sources.briefs import TaskBriefSource
 from app.features.tools.artifacts import ArtifactWriter
 from app.features.tools.browser.config import BrowserToolConfig
 from app.features.tools.browser.sessions import BrowserSessions
@@ -128,6 +134,7 @@ from app.features.tools.sources import ConfiguredToolSource
 from app.features.tools.speech.config import SpeechToolConfig
 from app.features.tools.speech.repositories import SpeechRepository
 from app.features.tools.speech.tool import SpeechTool, build_speech
+from app.features.tools.tasks.tool import TasksTool, TasksToolConfig, build_tasks
 from app.features.tools.websearch.config import WebSearchToolConfig
 from app.features.tools.websearch.repositories import WebSearchRepository
 from app.features.tools.websearch.tool import WebSearchTool, build_websearch
@@ -197,6 +204,27 @@ class RunContributions(ProviderContract):
     def __call__(self, container: ContainerContract) -> None:
         for spec in run_sections():
             _section(container, spec)
+
+
+class TaskContributions(ProviderContract):
+    dependencies = (AgentProvider, ChannelProvider, TaskProvider)
+
+    @override
+    def __call__(self, container: ContainerContract) -> None:
+        _section(container, TASKS)
+        container.contribute(
+            Command,
+            lambda c: Command(
+                'waiting',
+                render_text('menu.waiting', {}, 'en'),
+                waiting_handler(lambda: c.resolve(TaskServiceContract)),
+                description_code='menu.waiting',
+            ),
+        )
+        container.contribute(
+            ToolSource,
+            lambda c: TaskBriefSource(lambda: c.resolve(TaskServiceContract)),
+        )
 
 
 class BlobContributions(ProviderContract):
@@ -436,6 +464,7 @@ class ToolContributions(ProviderContract):
         InteractionProvider,
         TriggerProvider,
         IdentityProvider,
+        TaskProvider,
     )
 
     @override
@@ -536,6 +565,18 @@ class ToolContributions(ProviderContract):
                 SchedulesToolConfig,
                 builder=lambda config, scope: build_schedules(
                     c.resolve(ScheduleServiceContract),
+                    config,
+                    scope,
+                ),
+            ),
+        )
+        container.contribute(
+            ToolKind,
+            lambda c: ToolKind(
+                TasksTool,
+                TasksToolConfig,
+                builder=lambda config, scope: build_tasks(
+                    c.resolve(TaskServiceContract),
                     config,
                     scope,
                 ),

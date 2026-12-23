@@ -11,17 +11,30 @@ from .rendering import render_help, render_notice
 
 def notice_body(notice: Notice) -> dict[str, JsonValue]:
     render_notice(notice, 'en')
-    return dict[str, JsonValue](
+    return _body(notice)
+
+
+def _body(notice: Notice) -> dict[str, JsonValue]:
+    body = dict[str, JsonValue](
         code=notice.code,
         params=dict[str, JsonValue](notice.params),
     )
+    if notice.lines:
+        body['lines'] = [_body(line) for line in notice.lines]
+    return body
 
 
 def read_notice(body: Mapping[str, JsonValue], *, validate: bool = True) -> Notice:
     if 'text' in body:
         raise ValueError('New notices must not contain text')
     notice = Notice.model_validate(
-        {'code': body.get('code'), 'params': body.get('params', {})},
+        {
+            'code': body.get('code'),
+            'params': body.get('params', {}),
+            'lines': body.get('lines', []),
+        },
+        # NOTE: stored JSON has lists where the notice has tuples
+        strict=False,
     )
     if validate:
         notice_body(notice)
@@ -100,9 +113,10 @@ def public_notice_body(body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     if not isinstance(code, str) or code not in load_catalogs()['en']:
         return {'code': 'legacy_notice', 'params': {}}
     params = body.get('params')
-    return {
-        'code': code,
-        'params': {
+    lines = body.get('lines')
+    public = dict[str, JsonValue](
+        code=code,
+        params={
             key: value
             for key in _public_params(code)
             if isinstance(params, dict)
@@ -112,4 +126,9 @@ def public_notice_body(body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
                 or value is None
             )
         },
-    }
+    )
+    if isinstance(lines, list) and lines:
+        public['lines'] = [
+            public_notice_body(line) for line in lines if isinstance(line, dict)
+        ]
+    return public

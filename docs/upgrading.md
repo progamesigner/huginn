@@ -5,6 +5,42 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
+## From v0.17 to v0.18
+
+v0.18 adds [tasks](tasks.md). An existing `huginn.yaml` keeps working, and nothing changes for agents until you give them the `tasks` tool. The database needs a migration.
+
+### What changes
+
+- `/waiting` is a built-in command. A [personal command](assets.md#personal-commands-and-telegram-menus) with that name no longer runs, so rename it.
+- To use tasks, add a tool with `kind: tasks` to an agent. To get a daily list of what waits, set `tasks.digest`.
+- HTTP clients can meet two new things in the event log: cards of the kind `review`, and notices with a `lines` array of further notices. A client that shows notices should show those lines below the first one.
+
+### Upgrade steps
+
+1. Stop every v0.17 process.
+2. Back up PostgreSQL.
+3. Run the migration with the v0.18.0 image. It adds the tables `task` and `task_event`, and an empty `task_id` column on runs, schedules and interactions. Existing rows keep their values.
+
+   ```sh
+   alembic upgrade default@head
+   ```
+
+4. Start v0.18.0. Run `huginn telegram set-my-commands` to show `/waiting` in the bot's default menu.
+
+### Roll back to v0.17
+
+Rolling back deletes all tasks. Their schedules are cancelled, because v0.17 would run them without an end, and their open cards are closed.
+
+1. Stop every v0.18 process.
+2. Undo the migration with the v0.18.0 image. The v0.17.0 image doesn't know this revision.
+
+   ```sh
+   alembic downgrade e1f2a3b4c511
+   ```
+
+3. Remove the `tasks` section, and the `tasks` tool with every mention of it, from `huginn.yaml`. v0.17 refuses them.
+4. Start v0.17.0.
+
 ## From v0.16 to v0.17
 
 Each topic of a Telegram chat is now a conversation of its own. `huginn.yaml` stays the same and there is no database migration.

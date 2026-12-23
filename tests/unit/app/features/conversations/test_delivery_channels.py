@@ -66,6 +66,53 @@ async def test_notice_defaults_to_silent_and_preserves_explicit_urgency(
     )
 
 
+@pytest.mark.parametrize(
+    ('locale', 'asked', 'labels'),
+    [
+        ('en', 'Is this task done?', ['Approve', 'Reject']),
+        ('zh-TW', '這個任務完成了嗎？', ['核准', '拒絕']),
+    ],
+)
+async def test_a_task_card_speaks_the_language_of_its_reader(
+    locale: str,
+    asked: str,
+    labels: list[str],
+) -> None:
+    session = MagicMock()
+    session.info = {'outbox_delivery': lambda _: True}
+    repository = DeliveryRepository(session, GUIDManager())
+    repository._destination = AsyncMock(return_value=('tg', '42'))
+    repository.recipient = AsyncMock(return_value=(locale, 'UTC'))
+    repository.enqueue = AsyncMock(return_value=())
+    params = {'title': 'Parcel', 'summary': 'It *came* today'}
+    event = EventRecord(
+        id=uuid4(),
+        conversation_id=uuid4(),
+        interaction_id=uuid4(),
+        seq=1,
+        kind='card',
+        author='agent',
+        agent='scout',
+        body={
+            'kind': 'review',
+            'text': 'stored in English',
+            'notice': {'code': 'task.review', 'params': params},
+            'choices': [
+                {'label': 'Approve', 'value': 'approve'},
+                {'label': 'Reject', 'value': 'reject'},
+            ],
+        },
+    )
+    await repository.enqueue_event(event)
+    [plan] = repository.enqueue.call_args.args[1]
+    assert asked in plan.payload['text']
+    # NOTE: the model wrote the summary, so its markup is shown and never applied
+    assert plan.payload['text'].endswith('It *came* today')
+    assert plan.payload['entities'] == []
+    buttons = plan.payload['reply_markup']['inline_keyboard']
+    assert [button['text'] for row in buttons for button in row] == labels
+
+
 @pytest.mark.parametrize('explicit', [False, True])
 async def test_publish_defaults_system_notices_to_silent(explicit: bool) -> None:
     from collections.abc import AsyncGenerator

@@ -10,7 +10,13 @@ from app.contracts.channels import MessageOptions
 from app.contracts.runs import RunOrigin
 from app.features.agents.entities import SelectionPolicy
 
-from .entities import ActionProposal, Interaction, InteractionSpec, ResponseInput
+from .entities import (
+    ActionProposal,
+    Interaction,
+    InteractionSpec,
+    ResponseInput,
+    TaskReview,
+)
 
 
 class ApprovalServiceContract(ABC):
@@ -43,7 +49,7 @@ class InteractionServiceContract(ABC):
         self,
         channel: str,
         chat: str,
-        spec: InteractionSpec | ActionProposal,
+        spec: InteractionSpec | ActionProposal | TaskReview,
         *,
         delivery: MessageOptions | None = None,
         acceptance: Callable[[AsyncSession], Awaitable[Interaction | None]]

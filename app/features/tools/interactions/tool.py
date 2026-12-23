@@ -77,7 +77,7 @@ class ReactParams(ToolParams):
     message_id: Annotated[str | None, Field(min_length=1)] = None
 
 
-class _ModelAuthoredTool[P: ToolParams](TypedTool[P]):
+class ModelAuthoredTool[P: ToolParams](TypedTool[P]):
     """A tool that posts model text; it cannot carry the mark of an approval card."""
 
     @override
@@ -90,7 +90,7 @@ class _ModelAuthoredTool[P: ToolParams](TypedTool[P]):
         return await super().invoke(arguments.replace(MARK, ''))
 
 
-class ReplySegmentTool(_ModelAuthoredTool[ReplySegmentParams]):
+class ReplySegmentTool(ModelAuthoredTool[ReplySegmentParams]):
     name = 'reply_segment'
     params = ReplySegmentParams
     description = (
@@ -262,7 +262,7 @@ async def _present(
     )
 
 
-class PresentOptionsTool(_ModelAuthoredTool[PresentOptionsParams]):
+class PresentOptionsTool(ModelAuthoredTool[PresentOptionsParams]):
     name = 'present_options'
     params = PresentOptionsParams
     description = (
@@ -299,7 +299,7 @@ class PresentOptionsTool(_ModelAuthoredTool[PresentOptionsParams]):
         )
 
 
-class AskUserTool(_ModelAuthoredTool[AskUserParams]):
+class AskUserTool(ModelAuthoredTool[AskUserParams]):
     name = 'ask_user'
     params = AskUserParams
     description = 'Ask the person a question with choices or free text; return immediately and end the turn.'
@@ -340,7 +340,7 @@ class AskUserTool(_ModelAuthoredTool[AskUserParams]):
         )
 
 
-class ProposeActionTool(_ModelAuthoredTool[ProposeActionParams]):
+class ProposeActionTool(ModelAuthoredTool[ProposeActionParams]):
     name = 'propose_action'
     params = ProposeActionParams
     description = (

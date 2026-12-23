@@ -74,6 +74,16 @@ class ScheduleParams(ToolParams):
             description='Runner executor name or {executor, model}; omit for a native agent turn.',
         ),
     ] = None
+    task: Annotated[
+        UUID | None,
+        Field(
+            description=(
+                'For create and update: id of the active task this schedule checks on. '
+                'It stops when the task closes, and its runs stay quiet unless they fail '
+                'or message the person themselves.'
+            ),
+        ),
+    ] = None
 
 
 class SchedulesTool(TypedTool[ScheduleParams]):
@@ -162,6 +172,7 @@ class SchedulesTool(TypedTool[ScheduleParams]):
                     origin_scope=self.origin,
                     timeout_s=self.config.timeout_s,
                     max_attempts=self.config.max_attempts,
+                    task_id=params.task,
                 ),
                 id=params.id,
             )

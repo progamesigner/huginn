@@ -472,6 +472,62 @@
         "title": "Collection[ScheduleView]",
         "type": "object"
       },
+      "Collection_TaskView_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/TaskView"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "Collection[TaskView]",
+        "type": "object"
+      },
+      "Collection_WaitingView_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/WaitingView"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "Collection[WaitingView]",
+        "type": "object"
+      },
       "ContentBlock": {
         "additionalProperties": false,
         "properties": {
@@ -1709,7 +1765,8 @@
             "enum": [
               "options",
               "ask_user",
-              "propose_action"
+              "propose_action",
+              "review"
             ],
             "title": "Kind",
             "type": "string"
@@ -2992,6 +3049,126 @@
         "title": "TargetRequest",
         "type": "object"
       },
+      "TaskCompletion": {
+        "enum": [
+          "auto",
+          "review"
+        ],
+        "type": "string"
+      },
+      "TaskState": {
+        "enum": [
+          "suggested",
+          "working",
+          "needs_you",
+          "review",
+          "waiting",
+          "done",
+          "cancelled",
+          "expired"
+        ],
+        "type": "string"
+      },
+      "TaskStatus": {
+        "enum": [
+          "suggested",
+          "active",
+          "done",
+          "cancelled",
+          "expired"
+        ],
+        "type": "string"
+      },
+      "TaskView": {
+        "additionalProperties": false,
+        "properties": {
+          "agent": {
+            "title": "Agent",
+            "type": "string"
+          },
+          "closed_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UTCTimestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "completion": {
+            "$ref": "#/components/schemas/TaskCompletion"
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/UTCTimestamp"
+          },
+          "done_when": {
+            "title": "Done When",
+            "type": "string"
+          },
+          "goal": {
+            "title": "Goal",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "next_check_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UTCTimestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/TaskState"
+          },
+          "status": {
+            "$ref": "#/components/schemas/TaskStatus"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/TargetRequest-Output"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "until_at": {
+            "$ref": "#/components/schemas/UTCTimestamp"
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/UTCTimestamp"
+          }
+        },
+        "required": [
+          "id",
+          "target",
+          "agent",
+          "title",
+          "goal",
+          "done_when",
+          "status",
+          "state",
+          "completion",
+          "summary",
+          "until_at",
+          "next_check_at",
+          "closed_at",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "TaskView",
+        "type": "object"
+      },
       "TimeZoneSetting": {
         "type": "string"
       },
@@ -3076,6 +3253,76 @@
           "type"
         ],
         "title": "ValidationError",
+        "type": "object"
+      },
+      "WaitingReason": {
+        "enum": [
+          "question",
+          "approval",
+          "review",
+          "suggestion",
+          "expiring"
+        ],
+        "type": "string"
+      },
+      "WaitingView": {
+        "additionalProperties": false,
+        "properties": {
+          "agent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent"
+          },
+          "expires_at": {
+            "$ref": "#/components/schemas/UTCTimestamp"
+          },
+          "interaction_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interaction Id"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/WaitingReason"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "text",
+          "agent",
+          "expires_at",
+          "task_id",
+          "interaction_id"
+        ],
+        "title": "WaitingView",
         "type": "object"
       },
       "app__core__targets__TargetRequest": {
@@ -5299,6 +5546,154 @@
           }
         },
         "summary": "Patch"
+      }
+    },
+    "/v1/tasks": {
+      "get": {
+        "operationId": "listing_v1_tasks_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "channel",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Channel"
+            }
+          },
+          {
+            "in": "query",
+            "name": "chat",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Chat"
+            }
+          },
+          {
+            "in": "query",
+            "name": "agent",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Agent"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/components/schemas/TaskStatus"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "view",
+            "required": false,
+            "schema": {
+              "default": "tasks",
+              "enum": [
+                "tasks",
+                "waiting"
+              ],
+              "title": "View",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2048,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Collection_TaskView_"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Collection_WaitingView_"
+                    }
+                  ],
+                  "title": "Response Listing V1 Tasks Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Listing"
       }
     },
     "/v1/triggers/{name}": {

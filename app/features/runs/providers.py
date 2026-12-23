@@ -13,6 +13,7 @@ from app.contracts.runs import (
     TurnDelegateContract,
     WorkerToolsContract,
 )
+from app.contracts.tasks import TaskLifecycleContract
 from app.core.config.registry import HuginnConfig
 from app.core.providers.command import CommandProvider
 from app.core.providers.config import ConfigProvider
@@ -59,6 +60,14 @@ from .turns import TurnDelegate
 from .worker import PATH, WorkerMCP
 
 
+def _tasks(container: ContainerContract) -> TaskLifecycleContract | None:
+    return (
+        container.resolve(TaskLifecycleContract)
+        if container.bound(TaskLifecycleContract)
+        else None
+    )
+
+
 def _service(container: ContainerContract) -> RunService:
     return RunService(
         container.resolve(DatabaseContract),
@@ -90,6 +99,7 @@ def _service(container: ContainerContract) -> RunService:
             else None
         ),
         interactions=lambda: container.resolve(InteractionServiceContract),
+        tasks=lambda: _tasks(container),
         turns=lambda: (
             container.resolve(ScheduledTurnContract)
             if container.bound(ScheduledTurnContract)
@@ -139,6 +149,7 @@ def _supervisor(container: ContainerContract) -> RunSupervisor:
             if container.bound(InteractionServiceContract)
             else None
         ),
+        chores=lambda: _tasks(container),
         has_schedules=lambda: _has_schedules(container),
     )
 

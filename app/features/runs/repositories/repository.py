@@ -79,9 +79,11 @@ from app.features.runs.entities import (
 )
 from app.features.runs.exceptions import (
     AttemptConflictError,
+    InvalidRunError,
     RunConflictError,
     RunError,
 )
+from app.features.runs.repositories.tasks import check_task, inherited_task
 from app.features.runs.sources.sqlalchemy import (
     AgentRunAttemptRecord,
     AgentRunExecutorRecord,
@@ -463,6 +465,10 @@ class RunRepository:
             if conversation is not None and chat and spec.session_mode == 'shared'
             else f'run:{run_id}'
         )
+        if spec.task_id is not None:
+            if chat_id is None:
+                raise InvalidRunError('A run for a task needs the chat of the task.')
+            await check_task(self.session, spec.task_id, chat_id)
         input_through_seq = None
         if spec.origin_scope is not None and spec.origin_scope.run_id is not None:
             input_through_seq = await self.session.scalar(
@@ -472,6 +478,12 @@ class RunRepository:
             )
         values = {
             'schedule_id': spec.schedule_id,
+            'task_id': spec.task_id
+            or await inherited_task(
+                self.session,
+                schedule=spec.schedule_id,
+                parent=spec.origin_scope.run_id if spec.origin_scope else None,
+            ),
             'input_through_seq': input_through_seq,
             'parent_run_id': spec.origin_scope.run_id if spec.origin_scope else None,
             'conversation_id': None if conversation is None else conversation.id,
@@ -1816,14 +1828,21 @@ class RunRepository:
             thread_key=origin.thread_key,
         )
         run_id = self.guid.generate()
+        schedule_id = (
+            origin.trigger_schedule_id if origin.interaction_id is None else None
+        )
         self.session.add(
             AgentRunRecord(
                 id=run_id,
                 chat_id=chat_id,
                 conversation_id=conversation.id,
-                schedule_id=origin.trigger_schedule_id
-                if origin.interaction_id is None
-                else None,
+                schedule_id=schedule_id,
+                task_id=await inherited_task(
+                    self.session,
+                    schedule=schedule_id,
+                    interaction=origin.interaction_id,
+                    parent=origin.run_id,
+                ),
                 interaction_id=origin.interaction_id,
                 parent_run_id=origin.run_id,
                 account_id=parse_guid(origin.account),

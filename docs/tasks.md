@@ -1,0 +1,83 @@
+# Tasks
+
+A task keeps a goal that outlasts one reply, such as "tell me when the parcel arrives". It records what the person wants, how to tell that it is done and when to stop. The agent can check on it with a schedule, and the person can see at any time what waits for them.
+
+## Setting it up
+
+Give the agent a tool with `kind: tasks`. Add the `schedules` tool if it should check on tasks by itself, and `runs` if it should work on them in the background.
+
+```yaml
+tools:
+  tasks:
+    kind: tasks
+  schedules:
+    kind: schedules
+    executors: []
+
+tasks:
+  digest: "08:00"
+
+agents:
+  scout:
+    tools: [tasks, schedules]
+```
+
+`tasks.digest` is optional. See [The digest](#the-digest).
+
+## The life of a task
+
+| Status | Meaning |
+| --- | --- |
+| `suggested` | The agent proposed it. The person has a card to accept or reject. |
+| `active` | The agent may work on it. |
+| `done`, `cancelled`, `expired` | Closed. A closed task cannot be opened again. |
+
+- **Who can start one.** A task the person asked for is active at once. One the agent thought of itself is only suggested. Huginn checks this against its own records: in a turn that no person started, such as a scheduled check, a new task is always a suggestion. So is one made in a turn that an API key started without `X-Huginn-User`.
+- **Before it is accepted.** Huginn refuses to link a schedule or a run to a suggested task. It can't recognize work that the agent starts without naming the task.
+- **When it stops.** Every task has an end. It is 30 days after creation unless the agent sets another, and never more than 180 days after creation. An active task that runs out of time closes with a notice in the topic it was made in, which includes the last known state. A suggestion that nobody answered closes without a notice.
+- **What counts as done.** With `completion: auto`, the agent closes the task when its condition holds. With `completion: review`, the person gets a card with the result and confirms it. If they reject the result, the task and its schedules go on. The agent picks one when it creates the task and can change it while the person is there.
+- **Without a person.** A scheduled check or a background run can update the summary, complete the task or cancel it. Changing the goal, the end or the way it is confirmed takes a turn that a person started, and so does accepting or rejecting it in words.
+
+A task belongs to its chat and stays open after `/new`. Its cards still work then, and an answer continues the conversation that the card came from. Every agent of the chat that has the tool can list and change the chat's tasks.
+
+## Checking on a task
+
+A check is a [schedule](automation.md#schedules) that carries the task's id in `task`. Each check starts with the task's current state and is told to stay silent when nothing changed that the person needs to know. Huginn doesn't enforce the silence: the agent decides what is worth a message.
+
+Closing a task ends its schedules. Cancelling it also cancels its queued and running background runs. When a task is completed or runs out of time, a run that already started goes on to its end. If Huginn stops in the middle of cancelling, some runs can also be left going.
+
+A check without an `executor` holds the topic until it answers, like any scheduled turn. Give the schedule an `executor` for longer work, and the chat stays free while it runs. For such a schedule the chat hears about failures. Everything else is up to the agent, which can use `notify_user`.
+
+A run queued with the `runs` tool can carry a `task` too. Runs, schedules and questions that come out of a task's run belong to the same task.
+
+## What waits for the person
+
+`/waiting` first lists what only the person can move on, across all topics of the chat:
+
+- questions and approval cards that are still open;
+- suggested tasks, and tasks whose result needs confirming;
+- active tasks that end within 48 hours.
+
+Below that it lists the other active tasks with their latest summary and end. Each list shows at most 20 lines and says how many more there are. The text of a card marked `sensitive` is replaced by `…`.
+
+### The digest
+
+With `tasks.digest` set to a time such as `"08:00"`, Huginn sends the first of these lists once a day to each chat where something waits. The time is in the person's [time zone](conversations.md#language-and-time-zones), or in `defaults.time_zone` when the account has none. The digest goes to the chat outside any topic. Nothing is sent when nothing waits.
+
+If Huginn is down at that time, it sends the digest when it is back within an hour and otherwise skips the day. The digest works on channels that Huginn delivers to by itself, such as Telegram. HTTP clients read the list below instead.
+
+## Tasks over HTTP
+
+`GET /v1/tasks` lists tasks, newest first, as `{data, next_cursor}`. The key needs a `runs` block, as for schedules, and sees only its own agents. Tasks can't be created or changed over HTTP.
+
+| Parameter | Meaning |
+| --- | --- |
+| `channel`, `chat` | The target, as for other endpoints. External targets require `chat`. |
+| `agent` | Only the tasks of this agent. |
+| `status` | One of the statuses above; repeat it for several. |
+| `view` | `tasks` (the default), or `waiting` for what `/waiting` lists first. |
+| `limit`, `cursor` | Paging, as in [other collections](http-api.md#conversations-and-event-streams). |
+
+Each task has its `status` and a `state` that says what is going on: `suggested`, `working` (one of its runs is running), `needs_you` (a question is open), `review`, `waiting`, or how it ended. `next_check_at` is the next run of its schedules.
+
+`view=waiting` requires `chat`, is not paged and takes no `status`. Each item has a `reason` (`question`, `approval`, `suggestion`, `review` or `expiring`), a `text` that is empty for a sensitive card, and the `task_id` or `interaction_id` it is about.

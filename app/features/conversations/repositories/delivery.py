@@ -216,12 +216,15 @@ class DeliveryRepository:
             await self.recipient(event)
             if event.kind == 'notice'
             or metadata.get('action_labels')
-            or body.get('kind') == 'propose_action'
+            or body.get('kind') in ('propose_action', 'review')
             else localization_defaults(self.session.info)
         )
         if event.kind == 'notice':
             text = render_notice_body(body, locale, zone)
             options.setdefault('urgency', 'silent')
+        card_notice = body.get('notice')
+        if isinstance(card_notice, dict):
+            text = render_notice_body(card_notice, locale, zone)
         labels = metadata.get('action_labels')
         actions = options.get('actions')
         if isinstance(labels, dict) and isinstance(actions, list):
@@ -239,7 +242,7 @@ class DeliveryRepository:
                     )
         if (
             event.kind == 'card'
-            and body.get('kind') == 'propose_action'
+            and body.get('kind') in ('propose_action', 'review')
             and isinstance(actions, list)
         ):
             for action, code in zip(
@@ -389,7 +392,7 @@ class DeliveryRepository:
                 for piece in plan_text(
                     text,
                     parsed_options,
-                    plain=event.kind == 'notice',
+                    plain=event.kind == 'notice' or isinstance(card_notice, dict),
                 )
             ]
         controller = metadata.get('interaction')

@@ -51,11 +51,9 @@ def render_notice(notice: Notice, locale: str, time_zone: str = 'UTC') -> str:
     return (
         _PREFIX[resolve_locale(account_locale=locale)]
         + ' '
-        + render_text(
-            notice.code,
-            notice.params,
-            locale,
-            time_zone,
+        + '\n'.join(
+            render_text(line.code, line.params, locale, time_zone)
+            for line in (notice, *notice.lines)
         )
     )
 

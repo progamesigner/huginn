@@ -12,6 +12,8 @@ from tests.helpers.records import mapped_tables
     [
         'app.features.runs.repositories.repository',
         'app.features.runs.repositories.schedules',
+        'app.features.runs.repositories.tasks',
+        'app.features.tasks.repositories',
         'app.features.triggers.repositories.deliveries',
         'app.features.interactions.repositories',
     ],

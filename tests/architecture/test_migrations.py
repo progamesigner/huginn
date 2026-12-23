@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -9,9 +10,10 @@ from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import MetaData, text
+from sqlalchemy import MetaData, column, insert, text
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.sql import table as light_table
 from sqlalchemy.sql.schema import SchemaItem
 
 from app.contracts.runs import RunOrigin
@@ -620,7 +622,7 @@ async def test_v0_15_data_survives_the_document_table_and_its_removal(
                 ),
                 {'id': person},
             )
-        await _drive(engine, 'up', 'default@head')
+        await _drive(engine, 'up', 'e1f2a3b4c511')
         # NOTE: only an added table, so v0.15 code still finds everything it knows
         added = await _public_objects(engine) - before
         assert {name for _, name in added} == {'config_document'}
@@ -655,3 +657,104 @@ async def test_v0_15_data_survives_the_document_table_and_its_removal(
         # v0.15 refuses fields it does not know, and keeps every one it does.
         assert stored == plain.model_dump(mode='json')
         assert not {'denied_tools', 'participants', 'exclusive_bindings'} & set(stored)
+
+
+@_integration
+async def test_v0_17_data_survives_tasks_and_their_removal(database_url: str) -> None:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    chat, old, new, task = (UUID(int=n) for n in (171, 172, 173, 174))
+    times = {'created_at': now, 'updated_at': now}
+    schedule = {
+        'chat_id': chat,
+        'agent': 'a',
+        'rrule': 'FREQ=DAILY',
+        'time_zone': 'UTC',
+        'prompt': 'p',
+        'timeout_s': 60,
+        'max_attempts': 1,
+        'status': 'active',
+        'next_run_at': now,
+        **times,
+    }
+    card = {
+        'chat_id': chat,
+        'kind': 'options',
+        'prompt': 'p',
+        'status': 'pending',
+        'expires_at': now + timedelta(days=1),
+        **times,
+    }
+    run = {
+        'agent': 'a',
+        'runtime_kind': 'runner',
+        'kind': 'k',
+        'workspace_key': 'w',
+        'prompt': 'p',
+        'timeout_s': 60,
+        'created_by': 'b',
+        **times,
+    }
+
+    async def add(engine: AsyncEngine, rows: dict[str, dict[str, object]]) -> None:
+        async with engine.begin() as connection:
+            for name, row in rows.items():
+                target = light_table(name, *(column(key) for key in row))
+                await connection.execute(insert(target).values(row))
+
+    async def stored(engine: AsyncEngine) -> dict[UUID, tuple[object, ...]]:
+        query = text(
+            'SELECT s.id, s.status, s.next_run_at, i.kind, i.status, r.status'
+            ' FROM trigger_schedule s JOIN interaction i USING (id)'
+            ' JOIN agent_run r USING (id)',
+        )
+        async with engine.connect() as connection:
+            return {row[0]: tuple(row[1:]) for row in await connection.execute(query)}
+
+    async with _cloned_db(database_url, 'e1f2a3b4c511') as engine:
+        shape = await _public_objects(engine)
+        await add(
+            engine,
+            {
+                'chat': {'id': chat, 'channel': 'c', 'external_id': 'd', **times},
+                'trigger_schedule': {'id': old, **schedule},
+                'interaction': {'id': old, **card},
+                'agent_run': {'id': old, **run},
+            },
+        )
+        before = await stored(engine)
+        assert before == {old: ('active', now, 'options', 'pending', 'queued')}
+        await _drive(engine, 'up', 'head')
+        assert await stored(engine) == before
+        await add(
+            engine,
+            {
+                'task': {
+                    'id': task,
+                    'chat_id': chat,
+                    'agent': 'a',
+                    'title': 't',
+                    'goal': 'g',
+                    'done_when': 'd',
+                    'status': 'active',
+                    'completion': 'review',
+                    'until_at': now + timedelta(days=1),
+                    'created_by': 'agent:a',
+                    **times,
+                },
+                'trigger_schedule': {'id': new, 'task_id': task, **schedule},
+                'interaction': {
+                    'id': new,
+                    'task_id': task,
+                    **card,
+                    'kind': 'review',
+                },
+                'agent_run': {'id': new, 'task_id': task, **run},
+            },
+        )
+        await _drive(engine, 'down', 'e1f2a3b4c511')
+        assert await _public_objects(engine) == shape
+        # NOTE: v0.17 must neither run a check without an end nor offer a dead card
+        after = before | {new: ('cancelled', None, 'options', 'cancelled', 'queued')}
+        assert await stored(engine) == after
+        await _drive(engine, 'up', 'head')
+        assert await stored(engine) == after

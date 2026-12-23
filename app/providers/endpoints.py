@@ -4,6 +4,7 @@ from app.features.channels.providers import ChannelEndpointProvider
 from app.features.messages.providers import MessageEndpointProvider
 from app.features.probes.providers import ProbesEndpointProvider
 from app.features.runs.providers import RunEndpointProvider
+from app.features.tasks.providers import TaskEndpointProvider
 from app.features.triggers.providers import TriggerEndpointProvider
 from lib.container import ContainerContract, ProviderContract
 
@@ -16,6 +17,7 @@ class HuginnEndpointProvider(ProviderContract):
         RunEndpointProvider,
         MessageEndpointProvider,
         ProbesEndpointProvider,
+        TaskEndpointProvider,
         TelegramEndpointProvider,
         TriggerEndpointProvider,
     )

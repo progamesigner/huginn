@@ -229,6 +229,8 @@ ADMIN = RunScope(creator='cli', executors=None)
 
 class RunSpec(AppValue):
     schedule_id: Annotated[UUID | None, Field(exclude=True)] = None
+    # NOTE: a task named by the caller; a run inherits the task of whatever started it
+    task_id: Annotated[UUID | None, Field(exclude=True)] = None
     kind: Annotated[str, Field()]
     executors: Annotated[ExecutorChoices, Field()]
     payload: Annotated[JsonValue, Field()]
@@ -261,10 +263,13 @@ class ScheduleSpec(AppValue):
     origin_scope: Annotated[RunOrigin | None, Field()] = None
     timeout_s: Annotated[int, Field()] = 1800
     max_attempts: Annotated[int, Field()] = 2
+    # NOTE: the task the schedule works for; it stops when the task closes
+    task_id: Annotated[UUID | None, Field()] = None
 
 
 class Schedule(AppEntity):
     id: Annotated[UUID, Field()]
+    task_id: Annotated[UUID | None, Field()] = None
     creator: Annotated[str, Field()]
     channel: Annotated[str, Field()]
     chat: Annotated[str, Field()]

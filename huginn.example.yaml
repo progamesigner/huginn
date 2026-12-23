@@ -61,6 +61,9 @@ tools:
     # Omit for all configured runners; [] permits native agent turn schedules only.
     executors:
     - workstation/codex/main
+  # Goals that outlast one reply; the schedules and runs tools can work on them.
+  tasks:
+    kind: tasks
   browser:
     kind: browser
     # One context per conversation, closed after `idle` seconds; public addresses
@@ -87,6 +90,11 @@ tools:
     model: openai/gpt-4o-mini-tts
     voice: alloy
     # Default: format: opus
+
+# Optional. Sends each chat a daily list of what waits for the person, at HH:MM in
+# their time zone; without it no list is sent.
+tasks:
+  digest: "08:00"
 
 # Optional. Which tools run freely, ask first or are denied; see
 # "Tool permissions" in docs/permissions.md.
@@ -253,6 +261,7 @@ agents:
       params:
         max_results: 5
     - schedules
+    - tasks
     - fetch
     - browser
     - name: supersearch

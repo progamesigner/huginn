@@ -17,7 +17,7 @@ A schedule uses the library that is linked to its creator when it runs, not the 
 
 Add a tool with `kind: schedules` and add its name to the agent's tools (see `huginn.example.yaml`). Set `executors: []` for native schedules only. Omit the allowlist to also permit any configured runner, or list specific runner executors. In Telegram, for example, ask “Run my morning briefing every weekday at 08:00 Asia/Taipei.” The agent uses `0 8 * * 1-5` and the IANA timezone `Asia/Taipei`.
 
-The tool can create, list, replace or delete the schedules of the current chat. A schedule made in a [Telegram topic](telegram.md#topics) wakes in that topic, also after `/new`, and an update from another topic doesn't move it. Updates take the full definition and recompute `next_run`. Deletion stops future runs.
+The tool can create, list, replace or delete the schedules of the current chat. A schedule made in a [Telegram topic](telegram.md#topics) wakes in that topic, also after `/new`, and an update from another topic doesn't move it. Updates take the full definition and recompute `next_run`. Deletion stops future runs. A schedule that carries the id of a [task](tasks.md#checking-on-a-task) ends when the task closes, and it stays with the task when it is updated.
 
 ### Schedules over HTTP
 

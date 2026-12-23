@@ -257,6 +257,7 @@ _COVERAGE_GROUPS = (
                 'RunsToolConfig': 'description executors kind max_attempts max_chars notify timeout_s',
                 'SchedulesToolConfig': 'description executors kind max_attempts timeout_s',
                 'SpeechToolConfig': 'base_url description format kind max_chars model transport vendor voice',
+                'TasksToolConfig': 'description kind',
                 'WebSearchToolConfig': 'base_url description kind timeout',
                 'WritingToolConfig': 'description kind max_bytes',
             },
@@ -278,6 +279,10 @@ _COVERAGE_GROUPS = (
                 'GitHubTriggerConfig': 'agent as_handle channel chat events kind rate_limit_per_min repository session',
             },
         ),
+    ),
+    (
+        'excluded: Added after v0.13; a converted file sends no digest.',
+        _expand_fields('tasks', {'TasksConfig': 'digest'}),
     ),
     (
         'excluded: Added after v0.13, so no upgraded file has it; off unless agents are listed.',

@@ -10,6 +10,7 @@ from app.features.blobs.contracts import BlobServiceContract
 from app.features.blobs.providers import BlobProvider
 from app.features.interactions.providers import InteractionProvider
 from app.features.runs.providers import RunProvider
+from app.features.tasks.providers import TaskProvider
 from lib.container import ContainerContract, ProviderContract
 
 from .artifacts import ArtifactWriter
@@ -43,6 +44,7 @@ class ToolProvider(ProviderContract):
         AgentProvider,
         BlobProvider,
         RunProvider,
+        TaskProvider,
         ConfigProvider,
         HTTPClientProvider,
         LoggingProvider,
