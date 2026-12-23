@@ -14,12 +14,14 @@ from app.features.agents.contracts import (
     TypedTool,
 )
 from app.features.agents.entities import TurnPrompt, TurnScope
-from app.features.assets.config import AssetsConfig, MCPAssetSourceConfig
+from app.features.assets.config import (
+    AssetsConfig,
+    MCPAssetSourceConfig,
+)
 from app.features.assets.contracts import AssetsServiceContract
 from lib.mcp import MCPClientContract, MCPToolError
 from lib.observability import Logger
 
-_PATH = 'Agents/AGENTS.md'
 # A source binding any of these is the sender's own brief.
 _PERSONAL = frozenset(
     {
@@ -32,6 +34,8 @@ _PERSONAL = frozenset(
         'memory_scope',
     },
 )
+# The update_agents_file wrapper takes no path: it can only write this file.
+_WRAPPER_PATH = 'Agents/@/AGENTS.md'
 _POLICY = (
     'AGENTS.md is a per-scope collaboration brief: recent agreements, summaries and links. '
     'Current tasks and progress belong in HEARTBEAT; detailed decisions and durable knowledge stay in their canonical notes. '
@@ -164,10 +168,12 @@ class UpdateBriefTool(TypedTool[UpdateBriefParams]):
         messages: dict[str, TurnPrompt],
         *,
         writers: frozenset[str] | None,
+        path: str,
         write_tool: str = 'write_memory_note',
         logger: Logger,
     ) -> None:
         self.writers = writers
+        self.path = path
         self.write_tool = write_tool
         self.client = client
         self.server = server
@@ -207,7 +213,7 @@ class UpdateBriefTool(TypedTool[UpdateBriefParams]):
                 arguments = dict[str, JsonValue](
                     {
                         **self.binding,
-                        'path': _PATH,
+                        'path': self.path,
                         'content': params.content,
                         'append': False,
                         'expected_version': None if self.missing else self.version,
@@ -290,8 +296,12 @@ class BriefToolSource(ToolSource):
         binding = self.settings.binding(source, scope)
         if binding is None:
             return ToolHarvest()
+        config = self.settings.resolve_source(source)
+        path = config.brief_path
+        if path is None:
+            return ToolHarvest()
         try:
-            document = await self.assets.read_one(source, _PATH, binding)
+            document = await self.assets.read_one(source, path, binding)
         except Exception:
             self.logger.warning(
                 'Could not read the collaboration brief source=%s',
@@ -331,7 +341,6 @@ class BriefToolSource(ToolSource):
         )
         if not agent.brief.writable or context is None:
             return ToolHarvest(context=content)
-        config = self.settings.resolve_source(source)
         if not isinstance(config, MCPAssetSourceConfig):
             return ToolHarvest(context=content)
         try:
@@ -349,10 +358,14 @@ class BriefToolSource(ToolSource):
                 ),
             )
         write_tool = None
-        for candidate, required in (
+        candidates = [
             ('write_memory_note', {'path', 'expected_version', 'expected_absent'}),
-            ('update_agents_file', {'expected_version', 'expected_absent'}),
-        ):
+        ]
+        if path == _WRAPPER_PATH:
+            candidates.append(
+                ('update_agents_file', {'expected_version', 'expected_absent'}),
+            )
+        for candidate, required in candidates:
             wrapper = next((info for info in infos if info.name == candidate), None)
             properties = (
                 wrapper.input_schema.get('properties', {})
@@ -393,6 +406,7 @@ class BriefToolSource(ToolSource):
             document is None,
             messages,
             writers=None if personal else frozenset(agent.brief.writers),
+            path=path,
             write_tool=write_tool,
             logger=self.logger,
         )

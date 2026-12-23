@@ -255,7 +255,7 @@ async def test_parent_calls_share_a_semaphore_and_cancel_running_and_waiting(
 async def test_allow_config_precedence_fresh_vault_body_and_disabled(
     tmp_path: Path,
 ) -> None:
-    folder = tmp_path / 'Agents/agents/review'
+    folder = tmp_path / 'agents/review'
     folder.mkdir(parents=True)
     path = folder / 'PROMPT.md'
     path.write_text('---\ndescription: Review\n---\nvault original')
@@ -385,7 +385,7 @@ async def test_queue_and_slow_prompt_load_spend_the_parent_deadline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    folder = tmp_path / 'Agents/agents/review'
+    folder = tmp_path / 'agents/review'
     folder.mkdir(parents=True)
     (folder / 'PROMPT.md').write_text(
         '---\nname: review\ndescription: Review\n---\nreview',

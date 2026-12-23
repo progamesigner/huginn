@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import override
 
 from app.features.agents.config import AgentConfig
@@ -6,7 +7,7 @@ from app.features.agents.entities import TurnScope, resolve_bindings
 from lib.mcp import MCPClientContract, MCPError
 from lib.observability import Logger
 
-from .bridge import build_mcp_tools
+from .bridge import BriefGuard, build_mcp_tools
 
 
 class MCPToolSource(ToolSource):
@@ -18,7 +19,9 @@ class MCPToolSource(ToolSource):
         client: MCPClientContract,
         *,
         logger: Logger,
+        guards: Mapping[str, BriefGuard] | None = None,
     ) -> None:
+        self.guards = dict(guards or {})
         self.logger = logger.bind(component='mcp')
         self.client = client
 
@@ -54,6 +57,7 @@ class MCPToolSource(ToolSource):
                 ref.allow,
                 inject,
                 ref.delegate,
+                self.guards.get(server),
             )
             if not tools:
                 self.logger.warning(

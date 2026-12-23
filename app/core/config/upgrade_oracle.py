@@ -81,8 +81,11 @@ _COVERAGE_GROUPS = (
             {
                 'AssetGlobs': 'command skill subagent',
                 'AssetsConfig': 'max_entries sources',
-                'FilesystemAssetSourceConfig': 'globs kind root',
-                'MCPAssetSourceConfig': 'bind globs inject kind list_tool read_tool server',
+                'FilesystemAssetGlobs': 'command skill subagent',
+                'FilesystemAssetSourceConfig': 'brief_path globs kind root',
+                'MCPAssetSourceConfig': (
+                    'bind brief_path globs inject kind list_tool read_tool server'
+                ),
             },
         ),
     ),
@@ -488,10 +491,95 @@ def _mcp(data: Document, agent: Document, legacy: bool) -> Document:
     return result
 
 
+_MUNINN_SOURCE = {
+    'list_tool': 'list_memory_notes',
+    'read_tool': 'read_memory_note',
+}
+_V013_PATHS = {
+    'globs.skill': 'Agents/skills/**/SKILL.md',
+    'globs.command': 'Agents/commands/*.md',
+    'globs.subagent': 'Agents/agents/*/PROMPT.md',
+    'brief_path': 'Agents/AGENTS.md',
+}
+_V013_FOLDERS = ('Agents/skills/', 'Agents/commands/', 'Agents/agents/')
+
+
+def _paths(source: Document, *, skills_only: bool) -> dict[str, str | None]:
+    """The paths an MCP source states itself, None where v0.13 supplied one."""
+    if skills_only:
+        values = {'glob': source.get('glob')}
+    else:
+        globs = _section(source, 'globs')
+        values = {
+            f'globs.{kind}': globs.get(kind)
+            for kind in ('skill', 'command', 'subagent')
+        }
+        values['brief_path'] = source.get('brief_path')
+    return {
+        field: None if value is None else str(value) for field, value in values.items()
+    }
+
+
+def private_channel_migration(
+    source: Document,
+    *,
+    skills_only: bool,
+) -> dict[str, tuple[str, str]]:
+    """The one intended change: current Muninn cannot serve v0.13's implicit paths."""
+    result = dict[str, tuple[str, str]]()
+    for field, value in _paths(source, skills_only=skills_only).items():
+        if value is None:
+            old = _V013_PATHS['globs.skill' if field == 'glob' else field]
+            result[field] = (old, old.replace('Agents/', 'Agents/@/', 1))
+    return result
+
+
+def private_channel_notes(data: Document) -> tuple[str, ...]:
+    """What the operator is told about MCP paths in a v0.13 file."""
+    skills = _section(data, 'skills')
+    found = [
+        (f'assets.sources.{name}', source, False)
+        for name, source in _section(_section(data, 'assets'), 'sources').items()
+    ]
+    found += [
+        (f'skills.sources.{name}', source, True)
+        for name, source in _section(skills, 'sources').items()
+    ]
+    found.append(('skills.source', skills.get('source'), True))
+    notes = list[str]()
+    for where, source, skills_only in found:
+        if not isinstance(source, dict) or source.get('kind', 'mcp') != 'mcp':
+            continue
+        moved = private_channel_migration(source, skills_only=skills_only)
+        notes.extend(
+            f'migration muninn-private-channel (not equivalent): {where}.{field}:'
+            f' {old} -> {new}; current Muninn cannot serve the old path'
+            for field, (old, new) in moved.items()
+        )
+        notes.extend(
+            f'warning: {where}.{field} keeps {value}, which current Muninn cannot serve'
+            for field, value in _paths(source, skills_only=skills_only).items()
+            if value is not None
+            and (value == _V013_PATHS['brief_path'] or value.startswith(_V013_FOLDERS))
+        )
+    return tuple(notes)
+
+
+def _globs(prefix: str, source: Document) -> Document:
+    return {
+        'skill': f'{prefix}skills/**/SKILL.md',
+        'command': f'{prefix}commands/*.md',
+        'subagent': f'{prefix}agents/*/PROMPT.md',
+        **_section(source, 'globs'),
+    }
+
+
 def _source(
     data: Document,
     name: JsonValue,
     variables: Document | None = None,
+    *,
+    legacy: bool,
 ) -> JsonValue:
     assets = _section(data, 'assets')
     sources = _section(assets, 'sources')
@@ -505,22 +593,30 @@ def _source(
         return source
     source = dict(source)
     source.setdefault('kind', 'mcp')
-    if legacy_source:
-        source.setdefault(
-            'glob',
-            '**/SKILL.md'
-            if source['kind'] == 'filesystem'
-            else 'Agents/skills/**/SKILL.md',
-        )
-    source['globs'] = {
-        'skill': 'Agents/skills/**/SKILL.md',
-        'command': 'Agents/commands/*.md',
-        'subagent': 'Agents/agents/*/PROMPT.md',
-        **_section(source, 'globs'),
-    }
-    if source['kind'] == 'mcp':
-        source.setdefault('list_tool', 'list_memory_notes')
-        source.setdefault('read_tool', 'read_memory_note')
+    if source['kind'] == 'filesystem':
+        if legacy_source:
+            source.setdefault('glob', '**/SKILL.md')
+            source['globs'] = _globs('', source)
+        else:
+            source['globs'] = _globs('Agents/' if legacy else '', source)
+            source.setdefault(
+                'brief_path',
+                _V013_PATHS['brief_path'] if legacy else 'AGENTS.md',
+            )
+    else:
+        # A v0.13 MCP source meant Muninn's tools wherever it said nothing.
+        if legacy and source['kind'] == 'mcp':
+            for key, value in _MUNINN_SOURCE.items():
+                source.setdefault(key, value)
+            moved = private_channel_migration(source, skills_only=legacy_source)
+            globs = dict(_section(source, 'globs'))
+            for field, (_, new) in moved.items():
+                if field.startswith('globs.'):
+                    globs[field.removeprefix('globs.')] = new
+                else:
+                    source[field] = new
+            if not legacy_source:
+                source['globs'] = globs
         server = _mapping(
             _section(data, 'mcp_servers').get(str(source.get('server')), {}),
         )
@@ -549,7 +645,7 @@ def _assets(
             continue
         name = setting.get('source') or 'default'
         entry = dict[str, JsonValue](
-            source_config=_source(data, name, _section(agent, 'vars')),
+            source_config=_source(data, name, _section(agent, 'vars'), legacy=legacy),
             max_entries=_section(data, 'assets').get('max_entries', 256),
         )
         if kind == 'brief':
@@ -924,13 +1020,13 @@ def _api_access(data: Document) -> Document:
     return result
 
 
-def _global_sources(data: Document) -> Document:
+def _global_sources(data: Document, legacy: bool) -> Document:
     names = set(_section(_section(data, 'assets'), 'sources')) | set(
         _section(_section(data, 'skills'), 'sources'),
     )
     if isinstance(_section(data, 'skills').get('source'), dict):
         names.add('default')
-    return {name: _source(data, name) for name in sorted(names)}
+    return {name: _source(data, name, legacy=legacy) for name in sorted(names)}
 
 
 def _project(
@@ -1081,7 +1177,7 @@ def _project(
         'unused_hooks': unused_hooks,
         'asset_sources': {
             name: source
-            for name, source in _global_sources(data).items()
+            for name, source in _global_sources(data, legacy).items()
             if name not in used_sources
         },
         'asset_max_entries': _section(data, 'assets').get('max_entries', 256),

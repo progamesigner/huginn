@@ -1,7 +1,9 @@
 import json
 import posixpath
+import re
 from collections.abc import Iterable, Mapping, Sequence
-from typing import override
+from dataclasses import dataclass
+from typing import Self, override
 
 from pydantic import JsonValue
 
@@ -29,6 +31,35 @@ def _without(schema: JsonValue, keys: Iterable[str]) -> JsonValue:
     return result
 
 
+def library_key(host: str, port: int) -> tuple[str, int]:
+    """Servers with equal keys share protected paths."""
+    # Only the server knows which path or query selects a library, so compare neither.
+    return host.casefold().rstrip('.'), port
+
+
+@dataclass(frozen=True)
+class BriefGuard:
+    """Brief paths the sources behind one host and port configure."""
+
+    paths: frozenset[str] = frozenset()
+    reads: frozenset[str] = frozenset()
+
+    @classmethod
+    def of(cls, paths: Iterable[str], reads: Iterable[str]) -> Self:
+        return cls(
+            frozenset(_normalize(path) for path in paths),
+            frozenset(reads),
+        )
+
+    def blocks(self, tool: str, payload: JsonValue) -> bool:
+        # An unknown server's tool names say nothing, so only its reads pass.
+        if tool in self.reads:
+            return False
+        moves = tool in _MOVES or _MOVE_NAME.search(tool)
+        folders = _folders(self.paths) if moves else frozenset[str]()
+        return _targets(payload, self.paths | folders)
+
+
 class MCPTool(Tool):
     client: MCPClientContract
     server: str
@@ -44,7 +75,9 @@ class MCPTool(Tool):
         inject: Mapping[str, JsonValue],
         *,
         delegation: bool = False,
+        guard: BriefGuard | None = None,
     ) -> None:
+        self.guard = guard or BriefGuard()
         self.name = namespaced(server, info.name)
         self.description = info.description
         self.client = client
@@ -63,10 +96,12 @@ class MCPTool(Tool):
         payload = {**provided, **self.inject}
         if self.writes_brief:
             return 'brief updates require the managed update_brief tool and an explicit user request'
-        if self.tool in _MUTATIONS and _targets_brief(
-            payload,
-            folder=self.tool in _MOVES,
-        ):
+        builtin = _BRIEF_PATHS | (
+            _BRIEF_FOLDERS if self.tool in _MOVES else frozenset[str]()
+        )
+        if (
+            self.tool in _MUTATIONS and _targets(payload, builtin)
+        ) or self.guard.blocks(self.tool, payload):
             return (
                 'AGENTS.md is managed; use update_brief with an explicit user request'
             )
@@ -85,10 +120,18 @@ def build_mcp_tools(
     allow: Sequence[str],
     inject: Mapping[str, JsonValue],
     delegate: Sequence[str] = (),
+    guard: BriefGuard | None = None,
 ) -> list[MCPTool]:
     # NOTE: deny by default
     return [
-        MCPTool(client, server, info, inject, delegation=info.name in delegate)
+        MCPTool(
+            client,
+            server,
+            info,
+            inject,
+            delegation=info.name in delegate,
+            guard=guard,
+        )
         for info in infos
         if info.name in allow
     ]
@@ -124,32 +167,52 @@ _MOVES = frozenset(
 )
 
 
-def _targets_brief(value: JsonValue, *, folder: bool) -> bool:
+_BRIEF_PATHS = frozenset({'agents/@/agents.md', 'agents/agents.md'})
+# The library root as `.` and as `/`, which normalizes to nothing.
+_ROOTS = frozenset({'.', ''})
+_BRIEF_FOLDERS = frozenset({'agents/@', 'agents'}) | _ROOTS
+_MOVE_NAME = re.compile(r'delete|remove|rename|move', re.IGNORECASE)
+
+
+def _normalize(path: str) -> str:
+    return posixpath.normpath(path.strip().replace('\\', '/')).lstrip('/').casefold()
+
+
+_TEXT_KEYS = frozenset(
+    {
+        'content',
+        'body',
+        'text',
+        'replacement',
+        'old_string',
+        'new_string',
+        'search_string',
+        'replace_string',
+        'agent',
+        'user',
+        'description',
+    },
+)
+
+
+def _folders(paths: frozenset[str]) -> frozenset[str]:
+    parents = (
+        '/'.join(parts[:end])
+        for parts in (path.split('/') for path in paths)
+        for end in range(1, len(parts))
+    )
+    return frozenset(parents) | (_ROOTS if paths else frozenset[str]())
+
+
+def _targets(value: JsonValue, protected: frozenset[str]) -> bool:
     if isinstance(value, dict):
         return any(
-            _targets_brief(item, folder=folder)
+            _targets(item, protected)
             for key, item in value.items()
-            if key
-            not in {
-                'content',
-                'body',
-                'text',
-                'replacement',
-                'old_string',
-                'new_string',
-                'search_string',
-                'replace_string',
-                'agent',
-                'user',
-                'description',
-            }
+            if not (key in _TEXT_KEYS and isinstance(item, str))
         )
     if isinstance(value, list):
-        return any(_targets_brief(item, folder=folder) for item in value)
+        return any(_targets(item, protected) for item in value)
     if isinstance(value, str) and value.strip():
-        # Only the scope's root brief is managed; moving its folder moves it too.
-        path = posixpath.normpath(value.strip().replace('\\', '/')).lstrip('/')
-        return path.casefold() == 'agents/agents.md' or (
-            folder and path.casefold() == 'agents'
-        )
+        return _normalize(value) in protected
     return False

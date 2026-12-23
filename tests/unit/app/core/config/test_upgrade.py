@@ -376,6 +376,10 @@ def test_v013_example_with_explicit_compaction_choice_preserves_sections(
     ]
     for kind in ('subagents', 'brief'):
         current['agents']['scout'].pop(kind)
+    # The upgrade keeps the globs the v0.13 file spelled out, so they still win.
+    current['assets']['sources']['default']['globs'] = legacy['assets']['sources'][
+        'default'
+    ]['globs']
     for name in ('read_document', 'write_document', 'fetch'):
         current['tools'][name] = legacy['tools'][name]
     for tool in ('runs', 'schedules'):
@@ -398,8 +402,8 @@ def test_v013_example_with_explicit_compaction_choice_preserves_sections(
     compressed = compress_runtime_defaults(compressed, registry)
     verify_equivalence(legacy, compressed, rename_executors=True, registry=registry)
     counts = {section: leaf_count(value) for section, value in compressed.items()}
-    # 92 is the measured baseline before MCP permission hoisting.
-    assert leaf_count(compressed) <= 92, counts
+    # 97 counts the fixture's old globs and the spelled-out MCP tools and brief path.
+    assert leaf_count(compressed) <= 97, counts
 
 
 @pytest.mark.parametrize(

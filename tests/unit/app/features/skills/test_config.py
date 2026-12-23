@@ -15,8 +15,9 @@ from app.features.mcp.config import MCP_SERVERS
 from app.features.mcp.exceptions import UnknownMCPServerReferenceError
 from app.features.skills.config import SKILLS, MCPSkillSourceConfig, SkillsConfig
 from app.features.skills.exceptions import SkillsNotConfiguredError
+from tests.helpers.muninn import SKILL_SOURCE
 
-_SOURCE = {'kind': 'mcp', 'server': 'memory'}
+_SOURCE = SKILL_SOURCE
 
 
 def load(
@@ -266,6 +267,8 @@ async def test_migrated_asset_sources_preserve_effective_role_bindings(
     original = {
         'kind': 'mcp',
         'server': 'memory',
+        'list_tool': 'list_memory_notes',
+        'read_tool': 'read_memory_note',
         'glob': 'Agents/custom/**/SKILL.md',
         'inject': {'agent': 'advisor'},
         'bind': {'user': 'handle'},

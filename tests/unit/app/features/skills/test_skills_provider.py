@@ -37,6 +37,8 @@ mcp_servers:
 skills:
   source:
     kind: mcp
+    list_tool: list_memory_notes
+    read_tool: read_memory_note
     server: memory
     inject:
       agent: default
@@ -161,6 +163,8 @@ async def test_agents_keep_inventory_load_and_cache_in_their_selected_source(
     sources = {
         name: {
             'kind': 'mcp',
+            'list_tool': 'list_memory_notes',
+            'read_tool': 'read_memory_note',
             'server': name if mode == 'servers' else 'memory',
             'glob': f'Agents/{name}/**/SKILL.md',
             'inject': {
@@ -176,7 +180,10 @@ async def test_agents_keep_inventory_load_and_cache_in_their_selected_source(
         sources = {
             'shared': {
                 'kind': 'mcp',
+                'list_tool': 'list_memory_notes',
+                'read_tool': 'read_memory_note',
                 'server': 'memory',
+                'glob': 'Agents/skills/**/SKILL.md',
                 'inject': {'user': 'alice'},
                 'bind': {'agent': 'agent'},
             },

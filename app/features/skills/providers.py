@@ -6,6 +6,7 @@ from app.core.providers.temporal import ClockProvider
 from app.features.assets.config import (
     AssetGlobs,
     AssetsConfig,
+    FilesystemAssetGlobs,
     FilesystemAssetSourceConfig,
     MCPAssetSourceConfig,
     asset_settings,
@@ -18,7 +19,11 @@ from lib.mcp import MCPClientContract
 from lib.observability import Logger
 from lib.temporal import ClockContract
 
-from .config import FilesystemSkillSourceConfig, MCPSkillSourceConfig, effective_skills
+from .config import (
+    FilesystemSkillSourceConfig,
+    MCPSkillSourceConfig,
+    effective_skills,
+)
 from .repositories import SkillRepositories, SkillRepository
 from .sources.assets import AssetSkillSource
 
@@ -45,7 +50,7 @@ def _repository(container: ContainerContract, name: str) -> SkillRepository:
             source = FilesystemAssetSourceConfig(
                 kind='filesystem',
                 root=config.root,
-                globs=AssetGlobs(skill=config.glob),
+                globs=FilesystemAssetGlobs(skill=config.glob),
             )
     assets = build_assets(
         AssetsConfig(sources={name: source}),

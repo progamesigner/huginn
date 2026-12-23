@@ -156,9 +156,9 @@ def coverage_document(sections: SectionRegistry) -> dict[str, Any]:
         },
     }
     globs = {
-        'skill': 'skills/**/SKILL.md',
-        'command': 'commands/*.md',
-        'subagent': 'agents/*/PROMPT.md',
+        'skill': 'library/**/SKILL.md',
+        'command': 'library/*.md',
+        'subagent': 'library/*/PROMPT.md',
     }
     old['assets'] = {
         'max_entries': 256,
@@ -169,6 +169,7 @@ def coverage_document(sections: SectionRegistry) -> dict[str, Any]:
                 'list_tool': 'list',
                 'read_tool': 'read',
                 'globs': globs,
+                'brief_path': 'library/BRIEF.md',
                 'inject': {'library': 'shared'},
                 'bind': {'scope': 'handle'},
             },

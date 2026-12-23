@@ -13,11 +13,12 @@ from app.features.agents.entities import (
     TurnPrompt,
     TurnRequest,
 )
-from app.features.assets.config import AssetsConfig, MCPAssetSourceConfig
+from app.features.assets.config import AssetsConfig
 from app.features.assets.services import AssetsService
 from app.features.channels.scoped_commands import ScopedCommands
 from tests.helpers.clock import FakeClock
 from tests.helpers.logging import make_logger
+from tests.helpers.muninn import muninn_source
 from tests.unit.app.features.assets.test_assets_service import Memory
 
 
@@ -71,12 +72,12 @@ def request(
 def resolver(memory: Templates, *, alternate: bool = False) -> ScopedCommands:
     settings = AssetsConfig(
         sources={
-            'one': MCPAssetSourceConfig(
+            'one': muninn_source(
                 server='memory',
                 inject={'agent': 'default'},
                 bind={'user': 'memory_scope'},
             ),
-            'two': MCPAssetSourceConfig(
+            'two': muninn_source(
                 server='memory',
                 inject={'agent': 'reviewer'},
                 bind={'user': 'memory_scope'},

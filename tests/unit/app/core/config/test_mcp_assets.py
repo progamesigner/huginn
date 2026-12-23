@@ -16,6 +16,7 @@ from app.features.mcp.worker import WorkerTools
 from app.providers import HuginnProvider
 from lib.mcp import MCPToolInfo
 from tests.helpers.logging import make_logger
+from tests.helpers.muninn import SOURCE as MUNINN
 from tests.helpers.settings import app_with, make_settings
 from tests.unit.app.features.mcp.test_sources import FakeClient
 
@@ -47,8 +48,7 @@ def _load(
                 'assets': {
                     'sources': {
                         'default': {
-                            'kind': 'mcp',
-                            'server': 'memory',
+                            **MUNINN,
                             **(source or {}),
                         },
                     },

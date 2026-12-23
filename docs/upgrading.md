@@ -5,6 +5,37 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
+## From v0.15 to v0.16
+
+Change the image and the configuration together: v0.15 refuses the new settings.
+
+### Breaking changes
+
+- Set `list_tool`, `read_tool`, `globs` and `brief_path` on every asset source with `kind: mcp`. The built-in defaults are gone, and a source that lacks a setting an agent needs stops the configuration from loading. The error names what is missing.
+- Set `globs` and `brief_path` on every `kind: filesystem` source that keeps its files under `Agents/`. The defaults are now `skills/**/SKILL.md`, `commands/*.md`, `agents/*/PROMPT.md` and `AGENTS.md`, directly under `root`. Nothing fails without this change: the files are just no longer found.
+
+### Configuration
+
+A Muninn source now needs its tools and paths:
+
+```yaml
+assets:
+  sources:
+    default:
+      kind: mcp
+      server: memory
+      bind: {user: memory_scope}
+      list_tool: list_memory_notes
+      read_tool: read_memory_note
+      globs:
+        skill: Agents/@/skills/**/SKILL.md
+        command: Agents/@/commands/*.md
+        subagent: Agents/@/agents/*/PROMPT.md
+      brief_path: Agents/@/AGENTS.md
+```
+
+Bind `user` on the source, not on the server: a source can't replace a value that its server sets.
+
 ## From v0.14 to v0.15
 
 No migration, config change or HTTP change is needed. Two behaviors differ from v0.14.0:

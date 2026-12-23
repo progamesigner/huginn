@@ -18,7 +18,12 @@ from .loader import (
 )
 from .registry import SectionRegistry
 from .types import DurationSeconds
-from .upgrade_oracle import compare_projections, project_current, project_legacy
+from .upgrade_oracle import (
+    compare_projections,
+    private_channel_notes,
+    project_current,
+    project_legacy,
+)
 from .variables import consolidate_variables
 
 type Document = dict[str, JsonValue]
@@ -796,6 +801,45 @@ def upgrade_assets(document: Document) -> Document:
     return data
 
 
+def upgrade_sources(document: Document) -> Document:
+    """Spell out what a v0.13 MCP source left to built-in Muninn defaults."""
+    data = copy.deepcopy(document)
+    tools = {'list_tool': 'list_memory_notes', 'read_tool': 'read_memory_note'}
+    asset_sources = _section(data, 'assets').get('sources', {})
+    for source in _mapping(asset_sources, 'assets.sources').values():
+        if not isinstance(source, dict):
+            continue
+        if source.setdefault('kind', 'mcp') == 'filesystem':
+            # v0.13 read these below `root`, so keep reading them.
+            source['globs'] = {
+                'skill': 'Agents/skills/**/SKILL.md',
+                'command': 'Agents/commands/*.md',
+                'subagent': 'Agents/agents/*/PROMPT.md',
+                **_mapping(source.get('globs', {}), 'assets.sources.globs'),
+            }
+            source.setdefault('brief_path', 'Agents/AGENTS.md')
+        if source['kind'] != 'mcp':
+            continue
+        for key, value in tools.items():
+            source.setdefault(key, value)
+        source['globs'] = {
+            'skill': 'Agents/@/skills/**/SKILL.md',
+            'command': 'Agents/@/commands/*.md',
+            'subagent': 'Agents/@/agents/*/PROMPT.md',
+            **_mapping(source.get('globs', {}), 'assets.sources.globs'),
+        }
+        source.setdefault('brief_path', 'Agents/@/AGENTS.md')
+    skills = _section(data, 'skills')
+    legacy = list(_mapping(skills.get('sources', {}), 'skills.sources').values())
+    legacy.append(skills.get('source'))
+    for source in legacy:
+        if isinstance(source, dict) and source.setdefault('kind', 'mcp') == 'mcp':
+            for key, value in tools.items():
+                source.setdefault(key, value)
+            source.setdefault('glob', 'Agents/@/skills/**/SKILL.md')
+    return data
+
+
 def upgrade_executors(document: Document, *, rename: bool = False) -> Document:
     data = copy.deepcopy(document)
     runners = _section(data, 'runners')
@@ -1110,6 +1154,7 @@ def upgrade_config(
     data = upgrade_tools(data)
     data = upgrade_mcp(data)
     data = upgrade_assets(data)
+    data = upgrade_sources(data)
     data = upgrade_executors(data, rename=rename_executors)
     data = upgrade_chains(data, profiles=profiles)
     data = upgrade_routers(data)
@@ -1127,6 +1172,10 @@ def upgrade_config(
         if data == previous:
             break
     return data
+
+
+def migration_notes(old: Document) -> tuple[str, ...]:
+    return private_channel_notes(_v013_normalize_v2(copy.deepcopy(old)))
 
 
 def verify_equivalence(

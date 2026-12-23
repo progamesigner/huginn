@@ -17,6 +17,8 @@ from .exceptions import AssetError
 
 _NAME = re.compile(r'^[^\s/\\]+$')
 _JSON = TypeAdapter(JsonValue)
+MAX_FRONTMATTER = 16 * 1024
+MAX_DEPTH = 32
 
 
 def _scalars(value: object) -> object:
@@ -32,6 +34,19 @@ def _scalars(value: object) -> object:
     return value
 
 
+def _load_frontmatter(block: str) -> object:
+    # Aliases and deep nesting let a few bytes cost seconds or exhaust the stack.
+    depth = 0
+    for event in yaml.parse(block):
+        if isinstance(event, yaml.CollectionStartEvent):
+            depth += 1
+        elif isinstance(event, yaml.CollectionEndEvent):
+            depth -= 1
+        if isinstance(event, yaml.AliasEvent) or depth > MAX_DEPTH:
+            raise yaml.YAMLError('aliases and deep nesting are not allowed')
+    return yaml.safe_load(block)
+
+
 def parse(source: str, kind: AssetKind, path: str, content: str) -> Asset:
     lines = content.splitlines(keepends=True)
     front = dict[str, JsonValue]()
@@ -40,11 +55,15 @@ def parse(source: str, kind: AssetKind, path: str, content: str) -> Asset:
         end = next((i for i in range(1, len(lines)) if lines[i].strip() == '---'), None)
         if end is None:
             raise ValueError('unterminated frontmatter')
+        block = ''.join(lines[1:end])
+        if len(block.encode()) > MAX_FRONTMATTER:
+            raise ValueError('frontmatter is too large')
         try:
             parsed = _JSON.validate_python(
-                _scalars(yaml.safe_load(''.join(lines[1:end])) or {}),
+                _scalars(_load_frontmatter(block) or {}),
             )
-        except (ValueError, yaml.YAMLError) as error:
+        # PyYAML raises KeyError, IndexError and others on malformed tags.
+        except Exception as error:
             raise ValueError('invalid frontmatter') from error
         if not isinstance(parsed, dict):
             raise ValueError('frontmatter must be a mapping')
@@ -107,6 +126,11 @@ class AssetSource:
         self.client = client
         self.logger = logger.bind(component='assets', source=name)
 
+    def _required(self, value: str | None, field: str) -> str:
+        if value is None:
+            raise AssetError(f'asset source {self.name!r} has no {field}')
+        return value
+
     def _client(self) -> MCPClientContract:
         if self.client is None:
             raise AssetError('MCP asset source has no client')
@@ -133,8 +157,9 @@ class AssetSource:
                 )
             except FileNotFoundError:
                 return None
+        read_tool = self._required(self.config.read_tool, 'read_tool')
         arguments = {**scope, 'path': path}
-        if path == 'Agents/AGENTS.md':
+        if path == self.config.brief_path:
             # Older memory services can still supply a read-only brief. Request
             # versions only when the read schema advertises the opt-in field.
             try:
@@ -142,7 +167,7 @@ class AssetSource:
             except MCPError:
                 infos = ()
             for info in infos:
-                if info.name != self.config.read_tool or not isinstance(
+                if info.name != read_tool or not isinstance(
                     info.input_schema,
                     dict,
                 ):
@@ -159,7 +184,7 @@ class AssetSource:
             raw = _payload(
                 await read(
                     self.config.server,
-                    self.config.read_tool,
+                    read_tool,
                     arguments,
                 ),
             )
@@ -194,9 +219,11 @@ class AssetSource:
             root = self.config.root.resolve(strict=True)
             return tuple(
                 self._path(str(path)).relative_to(root).as_posix()
-                for path in sorted(root.glob(glob))
+                for path in sorted(root.glob(self._required(glob, f'globs.{kind}')))
                 if path.is_file()
             )
+        list_tool = self._required(self.config.list_tool, 'list_tool')
+        glob = self._required(glob, f'globs.{kind}')
         paths = list[str]()
         cursor = None
         seen = set()
@@ -207,7 +234,7 @@ class AssetSource:
             data = _payload(
                 await self._client().call_tool(
                     self.config.server,
-                    self.config.list_tool,
+                    list_tool,
                     args,
                 ),
             )
@@ -233,7 +260,11 @@ class AssetSource:
         duplicates = set[str]()
         # Sorted, so a duplicate skill always resolves to the same path.
         for path in sorted(await self.paths(kind, scope)):
-            document = await self.read(path, scope)
+            try:
+                document = await self.read(path, scope)
+            except UnicodeDecodeError:
+                self.logger.warning('Skipping undecodable %s at %s', kind, path)
+                continue
             if document is None:
                 continue
             try:

@@ -9,7 +9,7 @@ from pydantic import JsonValue
 from app.features.agents.config import AgentConfig, BriefConfig
 from app.features.agents.entities import TurnPrompt
 from app.features.agents.execution import execution
-from app.features.assets.config import AssetsConfig, MCPAssetSourceConfig
+from app.features.assets.config import AssetsConfig
 from app.features.assets.services import AssetsService
 from app.features.briefs.tools import (
     BriefToolSource,
@@ -19,6 +19,7 @@ from app.features.mcp.bridge import MCPTool
 from lib.mcp import MCPToolInfo
 from tests.helpers.clock import FakeClock
 from tests.helpers.logging import make_logger
+from tests.helpers.muninn import muninn_source
 from tests.unit.app.features.assets.test_assets_service import Memory
 from tests.unit.app.features.subagents.test_subagents import context
 
@@ -82,12 +83,12 @@ def source(memory: VersionedMemory, *, shared: bool = False) -> BriefToolSource:
     settings = AssetsConfig(
         sources={
             'default': (
-                MCPAssetSourceConfig(
+                muninn_source(
                     server='memory',
                     inject={'agent': 'default', 'user': 'existing-user'},
                 )
                 if shared
-                else MCPAssetSourceConfig(
+                else muninn_source(
                     server='memory',
                     inject={'agent': 'default'},
                     bind={'user': 'memory_scope'},
@@ -449,7 +450,7 @@ class _WriteMemoryNoteMemory(VersionedMemory):
     ) -> str:
         if tool == 'write_memory_note':
             self.calls.append((tool, dict(arguments)))
-            assert arguments.get('path') == 'Agents/AGENTS.md'
+            assert arguments.get('path') == 'Agents/@/AGENTS.md'
             assert arguments.get('append') is False
             user = str(arguments['user'])
             if arguments.get('expected_absent') is True:
@@ -475,7 +476,7 @@ async def test_brief_updates_prefer_write_memory_note_cas() -> None:
         tool = harvest.tools[0][1]
         assert await tool.invoke(params().model_dump_json()) == 'Brief updated.'
     assert memory.calls[-1][0] == 'write_memory_note'
-    assert memory.calls[-1][1]['path'] == 'Agents/AGENTS.md'
+    assert memory.calls[-1][1]['path'] == 'Agents/@/AGENTS.md'
     assert memory.calls[-1][1]['append'] is False
     assert memory.calls[-1][1]['expected_version'] == 'v1'
     assert memory.calls[-1][1]['expected_absent'] is None

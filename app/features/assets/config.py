@@ -13,19 +13,24 @@ from app.features.mcp.config import MCP_SERVERS
 from .entities import AssetKind
 
 
+def _contained(value: str) -> None:
+    if Path(value).is_absolute() or '..' in Path(value).parts:
+        raise ValueError('asset glob must stay within its root')
+
+
 class AssetGlobs(ConfigValue):
-    skill: Annotated[str, Field(min_length=1)] = 'Agents/skills/**/SKILL.md'
-    command: Annotated[str, Field(min_length=1)] = 'Agents/commands/*.md'
-    subagent: Annotated[str, Field(min_length=1)] = 'Agents/agents/*/PROMPT.md'
+    skill: Annotated[str | None, Field(min_length=1)] = None
+    command: Annotated[str | None, Field(min_length=1)] = None
+    subagent: Annotated[str | None, Field(min_length=1)] = None
 
     @model_validator(mode='after')
     def contained(self) -> Self:
         for value in (self.skill, self.command, self.subagent):
-            if Path(value).is_absolute() or '..' in Path(value).parts:
-                raise ValueError('asset glob must stay within its root')
+            if value is not None:
+                _contained(value)
         return self
 
-    def for_kind(self, kind: AssetKind) -> str:
+    def for_kind(self, kind: AssetKind) -> str | None:
         return {
             'skill': self.skill,
             'command': self.command,
@@ -33,18 +38,59 @@ class AssetGlobs(ConfigValue):
         }[kind]
 
 
+class FilesystemAssetGlobs(AssetGlobs):
+    skill: Annotated[str, Field(min_length=1)] = 'skills/**/SKILL.md'
+    command: Annotated[str, Field(min_length=1)] = 'commands/*.md'
+    subagent: Annotated[str, Field(min_length=1)] = 'agents/*/PROMPT.md'
+
+
 class MCPAssetSourceConfig(InjectionConfig):
+    """A library read over MCP; what an enabled kind needs is checked separately."""
+
     kind: Annotated[Literal['mcp'], Field()] = 'mcp'
     server: Annotated[str, Field(min_length=1)]
-    list_tool: Annotated[str, Field(min_length=1)] = 'list_memory_notes'
-    read_tool: Annotated[str, Field(min_length=1)] = 'read_memory_note'
+    list_tool: Annotated[str | None, Field(min_length=1)] = None
+    read_tool: Annotated[str | None, Field(min_length=1)] = None
     globs: Annotated[AssetGlobs, Field()] = Field(default_factory=AssetGlobs)
+    brief_path: Annotated[str | None, Field(min_length=1)] = None
+
+
+def missing_settings(
+    source: MCPAssetSourceConfig,
+    kind: AssetKind | Literal['brief'],
+) -> list[str]:
+    if kind == 'brief':
+        needed = {'read_tool': source.read_tool, 'brief_path': source.brief_path}
+    else:
+        needed = {
+            'list_tool': source.list_tool,
+            'read_tool': source.read_tool,
+            f'globs.{kind}': source.globs.for_kind(kind),
+        }
+    return [name for name, value in needed.items() if value is None]
+
+
+def require_settings(agent: str, enabled: str, path: str, missing: list[str]) -> None:
+    if missing:
+        raise ConfigError(
+            f'agents.{agent}.assets includes {enabled}: {path} is missing'
+            f' {", ".join(missing)}',
+        )
 
 
 class FilesystemAssetSourceConfig(ConfigValue):
+    brief_path: Annotated[str, Field(min_length=1)] = 'AGENTS.md'
+
     kind: Annotated[Literal['filesystem'], Field()]
     root: Annotated[Path, Field()]
-    globs: Annotated[AssetGlobs, Field()] = Field(default_factory=AssetGlobs)
+    globs: Annotated[FilesystemAssetGlobs, Field()] = Field(
+        default_factory=FilesystemAssetGlobs,
+    )
+
+    @model_validator(mode='after')
+    def contained_brief(self) -> Self:
+        _contained(self.brief_path)
+        return self
 
 
 type AssetSourceConfig = Annotated[
@@ -53,11 +99,29 @@ type AssetSourceConfig = Annotated[
 ]
 
 
+def require_kind(name: str, source: object) -> None:
+    if isinstance(source, dict) and 'kind' not in source:
+        raise ValueError(
+            f'{name}: set kind to mcp or filesystem',
+        )
+
+
 class AssetsConfig(ConfigValue):
     sources: Annotated[dict[str, AssetSourceConfig], Field()] = Field(
         default_factory=dict,
     )
     max_entries: Annotated[int, Field(gt=0)] = 256
+
+    @model_validator(mode='before')
+    @classmethod
+    def tagged(cls, value: object) -> object:
+        if isinstance(value, dict) and isinstance(
+            sources := value.get('sources'),
+            dict,
+        ):
+            for name, source in sources.items():
+                require_kind(f'sources.{name}', source)
+        return value
 
     @model_validator(mode='after')
     def named(self) -> Self:
@@ -105,7 +169,22 @@ def _validate(config: HuginnConfig) -> None:
                     and 'default' not in assets.sources
                 ):
                     continue
-                source = assets.resolve_source(setting.source or 'default')
+                source_name = setting.source or 'default'
+                source = assets.resolve_source(source_name)
+                if kind in agent.assets and isinstance(source, MCPAssetSourceConfig):
+                    asset_kind = (
+                        'command'
+                        if kind == 'commands'
+                        else 'subagent'
+                        if kind == 'subagents'
+                        else 'brief'
+                    )
+                    require_settings(
+                        name,
+                        kind,
+                        f'assets.sources.{source_name}',
+                        missing_settings(source, asset_kind),
+                    )
                 if (
                     kind == 'brief'
                     and setting.writable

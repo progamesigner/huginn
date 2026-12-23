@@ -10,7 +10,11 @@ from app.core.config import commands
 from app.core.config import upgrade as converter
 from app.core.config.exceptions import ConfigError
 from app.core.config.loader import _expand_presets, _merge_agent_dict, load_config
-from app.core.config.upgrade import _v013_expand_presets, verify_equivalence
+from app.core.config.upgrade import (
+    _v013_expand_presets,
+    migration_notes,
+    verify_equivalence,
+)
 from tests.unit.app.core.config.test_command import invoke_cli
 from tests.unit.app.core.config.test_compression import registry
 from tests.unit.app.core.config.test_upgrade import document, upgrade_config
@@ -868,3 +872,64 @@ def test_subagent_timeout_uses_its_runtime_float_type_in_both_projections() -> N
         ]['child']['turn_timeout']
         assert type(timeout) is float
         assert timeout == 30.0
+
+
+_V013_GLOBS = {
+    'skill': 'Agents/skills/**/SKILL.md',
+    'command': 'Agents/commands/*.md',
+    'subagent': 'Agents/agents/*/PROMPT.md',
+}
+
+
+def _spare(source: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    old = rich_document()
+    old['assets'] = {'sources': {'spare': dict(source)}}
+    return old, upgrade_config(old)
+
+
+def test_a_filesystem_source_keeps_the_v013_paths() -> None:
+    old, new = _spare({'kind': 'filesystem', 'root': 'assets'})
+    converted = new['assets']['sources']['spare']
+    assert converted['globs'] == _V013_GLOBS
+    assert converted['brief_path'] == 'Agents/AGENTS.md'
+    assert migration_notes(old) == ()
+    for field in ('globs', 'brief_path'):
+        broken = deepcopy(new)
+        del broken['assets']['sources']['spare'][field]
+        with pytest.raises(ConfigError, match='asset_sources'):
+            verify_equivalence(old, broken)
+
+
+def test_implicit_mcp_paths_move_to_the_private_channel_and_say_so() -> None:
+    old, new = _spare({'kind': 'mcp', 'server': 'memory'})
+    converted = new['assets']['sources']['spare']
+    assert converted['globs']['command'] == 'Agents/@/commands/*.md'
+    assert converted['brief_path'] == 'Agents/@/AGENTS.md'
+    notes = '\n'.join(migration_notes(old))
+    assert 'muninn-private-channel' in notes
+    assert 'assets.sources.spare.brief_path' in notes
+    assert 'Agents/commands/*.md -> Agents/@/commands/*.md' in notes
+    converted['globs']['command'] = 'Agents/commands/*.md'
+    with pytest.raises(ConfigError, match='asset_sources'):
+        verify_equivalence(old, new)
+
+
+def test_explicit_v013_paths_stay_and_are_warned_about() -> None:
+    old, new = _spare(
+        {'kind': 'mcp', 'server': 'memory', 'globs': dict(_V013_GLOBS)},
+    )
+    assert new['assets']['sources']['spare']['globs'] == _V013_GLOBS
+    notes = migration_notes(old)
+    warnings = [note for note in notes if note.startswith('warning:')]
+    assert len(warnings) == 3
+    assert not any('-> Agents/@/commands' in note for note in notes)
+    new['assets']['sources']['spare']['globs']['command'] = 'Agents/@/commands/*.md'
+    with pytest.raises(ConfigError, match='asset_sources'):
+        verify_equivalence(old, new)
+
+
+def test_a_shared_channel_path_is_not_warned_about() -> None:
+    old, _ = _spare(
+        {'kind': 'mcp', 'server': 'memory', 'globs': {'command': 'Agents/x/*.md'}},
+    )
+    assert not any(note.startswith('warning:') for note in migration_notes(old))

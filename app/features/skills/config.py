@@ -7,7 +7,13 @@ from app.core.config.exceptions import ConfigError
 from app.core.config.registry import HuginnConfig, SectionSpec
 from app.core.config.schema import ConfigValue
 from app.features.agents.config import AGENTS, InjectionConfig
-from app.features.assets.config import ASSETS, MCPAssetSourceConfig
+from app.features.assets.config import (
+    ASSETS,
+    MCPAssetSourceConfig,
+    missing_settings,
+    require_kind,
+    require_settings,
+)
 from app.features.mcp.config import MCP_SERVERS
 from app.features.mcp.exceptions import UnknownMCPServerReferenceError
 
@@ -17,9 +23,9 @@ from .exceptions import SkillsNotConfiguredError
 class MCPSkillSourceConfig(InjectionConfig):
     kind: Annotated[Literal['mcp'], Field()] = 'mcp'
     server: Annotated[str, Field(min_length=1)]
-    list_tool: Annotated[str, Field(min_length=1)] = 'list_memory_notes'
-    read_tool: Annotated[str, Field(min_length=1)] = 'read_memory_note'
-    glob: Annotated[str, Field()] = 'Agents/skills/**/SKILL.md'
+    list_tool: Annotated[str | None, Field(min_length=1)] = None
+    read_tool: Annotated[str | None, Field(min_length=1)] = None
+    glob: Annotated[str | None, Field()] = None
 
 
 class FilesystemSkillSourceConfig(ConfigValue):
@@ -58,6 +64,11 @@ class SkillsConfig(ConfigValue):
             raise ValueError(
                 'move skill source fields under skills.source and set kind: mcp',
             )
+        if isinstance(value, dict):
+            require_kind('source', value.get('source'))
+            if isinstance(sources := value.get('sources'), dict):
+                for name, source in sources.items():
+                    require_kind(f'sources.{name}', source)
         return value
 
     @model_validator(mode='after')
@@ -96,6 +107,7 @@ def _describe_skills(config: HuginnConfig) -> list[str]:
 
 def _validate_skill_refs(config: HuginnConfig) -> None:
     sources = effective_skills(config).named_sources
+    assets = config.section(ASSETS).sources if ASSETS.key in config.sections else {}
     for name, source in sources.items():
         if (
             isinstance(source, MCPSkillSourceConfig)
@@ -107,6 +119,8 @@ def _validate_skill_refs(config: HuginnConfig) -> None:
     for agent_name, agent in config.section(AGENTS).root.items():
         name = agent.skills.source or 'default'
         if name in sources:
+            if 'skills' in agent.assets:
+                _require_skill_settings(agent_name, name, assets.get(name), sources)
             continue
         if agent.skills.source is not None:
             raise ConfigError(
@@ -119,6 +133,27 @@ def _validate_skill_refs(config: HuginnConfig) -> None:
                 f' {name!r} is not configured; set skills.sources.default'
                 ' or select a named source with skills.source on the agent',
             )
+
+
+def _require_skill_settings(
+    agent: str,
+    name: str,
+    asset: object,
+    sources: dict[str, SkillSourceConfig],
+) -> None:
+    source = sources[name]
+    if isinstance(asset, MCPAssetSourceConfig):
+        path, missing = f'assets.sources.{name}', missing_settings(asset, 'skill')
+    elif isinstance(source, MCPSkillSourceConfig):
+        path = f'skills.sources.{name}'
+        missing = [
+            field
+            for field in ('list_tool', 'read_tool', 'glob')
+            if getattr(source, field) is None
+        ]
+    else:
+        return
+    require_settings(agent, 'skills', path, missing)
 
 
 def effective_skills(config: HuginnConfig) -> SkillsConfig:

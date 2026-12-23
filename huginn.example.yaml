@@ -100,15 +100,36 @@ mcp_servers:
 assets:
   # Default: max_entries: 256
   sources:
+    # kind: mcp implies nothing, so name the server's tools and paths; these are
+    # Muninn's. kind: filesystem reads a local folder instead.
     default:
       kind: mcp
       server: memory
-      # Default: globs:
-        # Default: skill: Agents/skills/**/SKILL.md
-        # Default: command: Agents/commands/*.md
-        # Default: subagent: Agents/agents/*/PROMPT.md
+      list_tool: list_memory_notes
+      read_tool: read_memory_note
+      # Anchor the globs so another source can share them with *muninn_globs.
+      globs: &muninn_globs
+        skill: Agents/@/skills/**/SKILL.md
+        command: Agents/@/commands/*.md
+        subagent: Agents/@/agents/*/PROMPT.md
+      brief_path: Agents/@/AGENTS.md
       bind:
         user: memory_scope
+    # A source cannot override the user bound on its server, so a fixed user needs
+    # its own server entry without that bind:
+    #   mcp_servers.team_memory: {transport: http, url: "${MEMORY_MCP_URL}",
+    #                             auth: "${MEMORY_MCP_TOKEN}", inject: {agent: default}}
+    # team:
+    #   kind: mcp
+    #   server: team_memory
+    #   list_tool: list_memory_notes
+    #   read_tool: read_memory_note
+    #   globs: *muninn_globs
+    #   inject:
+    #     user: team
+    # local:
+    #   kind: filesystem
+    #   root: ./assets
 
 # Shell hooks inherit only PATH, HOME and HUGINN_HOOK_* by default. bind values
 # become HUGINN_HOOK_<UPPERCASE_KEY> and override inherited values. inherit_env

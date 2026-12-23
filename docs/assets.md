@@ -12,16 +12,31 @@ mcp_servers:
     transport: http
     url: https://memory.example/mcp
     inject: {agent: default}
-    bind: {user: memory_scope}
 assets:
   max_entries: 256
   sources:
     personal:
       kind: mcp
       server: memory
+      bind: {user: memory_scope}
+      list_tool: list_memory_notes
+      read_tool: read_memory_note
+      globs: &muninn_globs
+        skill: Agents/@/skills/**/SKILL.md
+        command: Agents/@/commands/*.md
+        subagent: Agents/@/agents/*/PROMPT.md
+      brief_path: Agents/@/AGENTS.md
+    team:
+      kind: mcp
+      server: memory
+      inject: {user: team}
+      list_tool: list_memory_notes
+      read_tool: read_memory_note
+      globs: *muninn_globs
     local:
       kind: filesystem
       root: /opt/huginn/assets
+      # These are the filesystem defaults; omit globs to use them.
       globs:
         skill: skills/**/SKILL.md
         command: commands/*.md
@@ -49,8 +64,27 @@ agents:
 
 | Kind | Fields | Notes |
 | --- | --- | --- |
-| `mcp` | `server`, `list_tool` (default `list_memory_notes`), `read_tool` (default `read_memory_note`), `globs`, `inject`, and `bind` | Default globs are `Agents/skills/**/SKILL.md`, `Agents/commands/*.md`, and `Agents/agents/*/PROMPT.md`. |
-| `filesystem` | `root` and `globs` | Neither glob traversal nor symlink escapes are allowed. |
+| `mcp` | `server`, `list_tool`, `read_tool`, `globs`, `brief_path`, `inject`, and `bind` | Works with any MCP server and has no defaults. |
+| `filesystem` | `root`, `globs`, and `brief_path` | Default globs are `skills/**/SKILL.md`, `commands/*.md`, and `agents/*/PROMPT.md` under `root`; `brief_path` defaults to `AGENTS.md`. Neither glob traversal nor symlink escapes are allowed. |
+
+The `personal` source above is a complete Muninn source. An `mcp` source has no
+defaults, so another server needs its own tool names and paths. A YAML anchor and
+alias, as with `muninn_globs`, lets sources share one set of globs.
+
+A source adds to its server's `inject` and `bind` but cannot turn a bound key into a
+fixed one. That is why `user` is set on each source above and not on the server.
+
+An `mcp` source needs a setting only for the kinds an agent enables. Config loading
+fails and names what is missing.
+
+| Enabled kind | Required on the source |
+| --- | --- |
+| `skills`, `commands`, `subagents` | `list_tool`, `read_tool`, and that kind's `globs` entry (`skill`, `command`, `subagent`) |
+| `brief` | `read_tool`, `brief_path` |
+
+The list tool must accept `glob` (and `cursor` when it pages) and return paths as a
+list or as `{items, next_cursor}`. The read tool must accept `path` and return the
+text or `{content, version}`.
 
 Rules for MCP sources:
 
@@ -64,12 +98,27 @@ Config interpolation and `value_from` work as elsewhere in the configuration.
 
 - Discovery caches are keyed by source, kind, and the complete resolved binding. They have a 15-minute TTL and a bounded entry count.
 - Concurrent refreshes share a read. Cancelling the last reader reclaims that work.
-- Bodies and the fixed `Agents/AGENTS.md` path are read each time they are used.
+- Bodies and the source's brief path are read each time they are used.
 - The public asset service's `invalidate(source)` permits controlled refresh. Inventory changes appear on the next interaction after refresh or expiry.
 - Permission checks are repeated independently of inventory and menu caches.
 - Config changes still require a restart.
 
 ### Migrating from `skills.sources`
+
+Muninn keeps private notes under `Agents/@/`; `Agents/<name>/` is a shared channel.
+An MCP source no longer has built-in tool names or paths. Spell them out as in the
+`personal` source above, in every such entry of `assets.sources`, `skills.sources`
+(which takes `glob` instead of `globs`) and `skills.source`, and add `kind: mcp`
+where it is missing. Delete old `Agents/skills`, `Agents/commands` or
+`Agents/agents` globs. A filesystem source that still uses that layout under its
+`root` must now set those globs and `brief_path: Agents/AGENTS.md` explicitly.
+
+When it converts a v0.13 file, `huginn config upgrade` keeps every explicit value.
+A filesystem source gets the v0.13 paths spelled out, so it behaves as before. An
+MCP source gets Muninn's tools and the private-channel paths where it said nothing.
+Those paths differ from v0.13 on purpose, because current Muninn cannot serve the
+old ones, and the command prints each moved setting. It also warns about an explicit
+setting that still names an old path. It does not rewrite current-format files.
 
 Existing `skills.sources` and legacy `skills.source` remain supported. Migrate one source at a time, preserving each name, role selector, injection, binding, and allowlist:
 
@@ -94,7 +143,7 @@ A personal command is a prompt template that a user stores in their own asset so
 
 ### Command files
 
-A command is `Agents/commands/<name>.md`. Its frontmatter has a required `description` and an optional `name` and `agent`. The prompt is the body.
+A command is `Agents/@/commands/<name>.md` in Muninn, or `commands/<name>.md` under a filesystem root. Its frontmatter has a required `description` and an optional `name` and `agent`. The prompt is the body.
 
 - Only `$ARGUMENTS` is replaced, verbatim. Without it, arguments are appended after the body.
 - Built-in names are reserved.
@@ -133,7 +182,7 @@ A subagent is a child agent that the parent agent calls as a tool to handle one 
 
 ### Defining a subagent
 
-`agent(name, task)` loads `Agents/agents/<name>/PROMPT.md`. That file has a required `description`, optional `model` and `tools`, and the instructions in the body.
+`agent(name, task)` loads `Agents/@/agents/<name>/PROMPT.md` in Muninn, or `agents/<name>/PROMPT.md` under a filesystem root. That file has a required `description`, optional `model` and `tools`, and the instructions in the body.
 
 - Additional descriptive metadata is retained by the asset layer.
 - Execution limits, provider and MCP settings cannot come from vault frontmatter.
@@ -166,13 +215,13 @@ A subagent is a child agent that the parent agent calls as a tool to handle one 
 
 ## Collaboration brief
 
-The collaboration brief is a short shared note, `Agents/AGENTS.md`, that the agent reads at the start of every turn. Enable it when the agent should carry recent agreements with the user from one conversation to the next.
+The collaboration brief is a short shared note, `Agents/@/AGENTS.md` in Muninn or `AGENTS.md` under a filesystem root, that the agent reads at the start of every turn. Enable it when the agent should carry recent agreements with the user from one conversation to the next.
 
 The brief contains recent agreements, summaries and links. Current task progress belongs elsewhere, such as Muninn's per-scope `HEARTBEAT.md`. Detailed decisions and durable knowledge remain in their canonical notes.
 
 ### Reading the brief
 
-- Listing `brief` in `assets` reads the selected scope's `Agents/AGENTS.md` afresh each turn.
+- Listing `brief` in `assets` reads the selected scope's brief afresh each turn.
 - The brief is disabled until listed in `assets`. `brief.writable` defaults to `false`,
   `brief.source` defaults to `default`, and `brief.writers` defaults to an empty list.
   `brief.writable` requires `brief` in `assets`; a config that sets only `writable` is rejected.
@@ -199,7 +248,9 @@ This language check is a conservative policy aid, not an infallible natural-lang
 Huginn blocks other ways of changing the file:
 
 - Raw MCP brief wrappers are blocked.
-- Generic memory mutations or property edits targeting the root `Agents/AGENTS.md` (or moving `Agents`) are blocked. Huginn assumes Muninn's default `Agents` directory.
+- On every MCP server, Muninn memory mutations or property edits targeting `Agents/@/AGENTS.md` or the older `Agents/AGENTS.md` (or moving or deleting `Agents/@` or `Agents`) are blocked. Huginn assumes Muninn's default `Agents` directory.
+- Every `brief_path` a source configures is protected on its server and on every server entry with the same host and port, whatever the scheme, path or query. A tool passes only if it is the `read_tool` or `list_tool` of every source on that host. Delete, remove, rename or move tools are also blocked from naming the path's folders or the library root.
+- So a second, separate library on the same host cannot write a note at exactly that path through a generic tool. Huginn also cannot tell that two different host names reach one server, and does not protect the path across them.
 - Other memory writes remain available.
 
 ### Who may ask for a change
@@ -213,7 +264,7 @@ Who may ask for a change depends on the source binding.
 
 ### Write requirements
 
-- Writes need a memory server with versioned, compare-and-set writes. Huginn looks at the server's tool list each turn and uses `write_memory_note` when it accepts `path`, `expected_version` and `expected_absent`. Otherwise it uses an `update_agents_file` tool that accepts `expected_version` and `expected_absent`. [Muninn](https://github.com/progamesigner/muninn) provides the first.
+- Writes need a memory server with versioned, compare-and-set writes. Huginn looks at the server's tool list each turn and uses `write_memory_note` when it accepts `path`, `expected_version` and `expected_absent`. Each write returns the new `version`. For Muninn's own brief path only, Huginn otherwise uses an `update_agents_file` tool of an older service that accepts `expected_version` and `expected_absent`. [Muninn](https://github.com/progamesigner/muninn) provides the first.
 - Existing reads must return a `version` when requested with `include_version: true`. Huginn negotiates this field through the read tool schema and preserves structured MCP metadata and error codes.
 - Updates replace the entire file. Conflicts preserve it.
 - The client rejects more than 200 lines or 65,536 UTF-8 bytes without truncation.
@@ -238,3 +289,4 @@ MUNINN_TEST_BINARY=/absolute/path/to/muninn/target/debug/muninn \
 - Without that variable the test skips. It never falls back to a remote server.
 - The test clears the server environment.
 - It checks creation, next-turn reads, approved memory bindings, read-only enforcement, managed-path protection, and conflicting updates/initial creations across independent servers.
+- Build the binary from Muninn 1.10.2 or later before running it.

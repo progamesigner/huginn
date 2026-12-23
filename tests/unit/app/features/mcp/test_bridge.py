@@ -1,6 +1,8 @@
+import json
 from collections.abc import Mapping
 from typing import override
 
+import pytest
 from pydantic import JsonValue
 
 from app.features.mcp.bridge import MCPTool, build_mcp_tools, namespaced
@@ -159,6 +161,66 @@ async def test_brief_properties_are_managed_but_replacement_text_is_content() ->
         )
         == 'called'
     )
+
+
+@pytest.mark.parametrize(
+    'path',
+    [
+        'Agents/@/AGENTS.md',
+        'agents/@/agents.md',
+        './Agents//@/./AGENTS.md',
+        'Agents\\@\\AGENTS.md',
+        '/Agents/@/AGENTS.md',
+        'Agents/@/notes/../AGENTS.md',
+        ' Agents/@/AGENTS.md ',
+        'Agents/AGENTS.md',
+    ],
+)
+@pytest.mark.parametrize(
+    ('name', 'payload'),
+    [
+        ('write_memory_note', '{"path": $}'),
+        ('write_memory_notes', '{"notes": [{"path": $, "content": "x"}]}'),
+        ('edit_memory_note', '{"path": $}'),
+        ('update_note_properties', '{"path": $, "properties_json": "{}"}'),
+        ('delete_memory_note', '{"path": $}'),
+        ('rename_memory_note', '{"path": "Agents/@/notes/a.md", "new_path": $}'),
+    ],
+)
+async def test_the_private_brief_is_managed(
+    name: str,
+    payload: str,
+    path: str,
+) -> None:
+    client = FakeClient()
+    tool = MCPTool(client, 'memory', _info(name), {})
+
+    assert 'managed' in str(await tool.invoke(payload.replace('$', json.dumps(path))))
+    assert not client.calls
+
+
+@pytest.mark.parametrize(
+    'folder',
+    ['Agents', 'Agents/@', 'agents/@/', './Agents//@', 'Agents\\@'],
+)
+@pytest.mark.parametrize('name', ['delete_memory_note', 'rename_memory_note'])
+async def test_folders_holding_the_brief_cannot_be_moved_or_deleted(
+    name: str,
+    folder: str,
+) -> None:
+    client = FakeClient()
+    tool = MCPTool(client, 'memory', _info(name), {})
+
+    assert 'managed' in str(await tool.invoke(json.dumps({'path': folder})))
+    assert not client.calls
+
+
+async def test_notes_beside_the_private_brief_stay_writable() -> None:
+    client = FakeClient()
+    write = MCPTool(client, 'memory', _info('write_memory_note'), {})
+
+    for path in ('Agents/@/topics/AGENTS.md', 'Agents/@/HEARTBEAT.md', 'Agents/@'):
+        assert await write.invoke(json.dumps({'path': path})) == 'called'
 
 
 async def test_invoke_gives_the_model_the_full_tool_result() -> None:

@@ -13,7 +13,12 @@ from .compression import compress_defaults
 from .exceptions import ConfigError, InvalidConfigError
 from .loader import _safe_load_yaml, load_config
 from .registry import SectionRegistry
-from .upgrade import leaf_count, upgrade_config, verify_equivalence
+from .upgrade import (
+    leaf_count,
+    migration_notes,
+    upgrade_config,
+    verify_equivalence,
+)
 from .upgrade_oracle import compress_runtime_defaults
 
 cli = Typer(no_args_is_help=True, help='Inspect and validate huginn.yaml.')
@@ -126,6 +131,8 @@ def upgrade(
         before = leaf_count(raw)
         after = leaf_count(upgraded)
         echo(f'setting values: {before} -> {after}', err=True)
+        for note in migration_notes(raw):
+            echo(note, err=True)
         for line in lines:
             echo(line, err=True)
     except (ConfigError, ValidationError, yaml.YAMLError, OSError) as error:

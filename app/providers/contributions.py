@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import override
 
 from pydantic import BaseModel
@@ -18,7 +19,12 @@ from app.features.agents.contracts import (
     TurnServiceContract,
 )
 from app.features.agents.providers import AgentProvider
-from app.features.assets.config import ASSETS, asset_settings
+from app.features.assets.config import (
+    ASSETS,
+    AssetsConfig,
+    MCPAssetSourceConfig,
+    asset_settings,
+)
 from app.features.assets.contracts import AssetsServiceContract
 from app.features.assets.providers import AssetsProvider
 from app.features.auth.config import build_sections as auth_sections
@@ -54,7 +60,8 @@ from app.features.identities.contracts import (
 from app.features.identities.providers import IdentityProvider
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.providers import InteractionProvider
-from app.features.mcp.config import MCP_SERVERS
+from app.features.mcp.bridge import BriefGuard, library_key
+from app.features.mcp.config import MCP_SERVERS, MCPServerConfig
 from app.features.mcp.providers import MCPProvider
 from app.features.mcp.sources import MCPToolSource
 from app.features.mcp.worker import WorkerTools
@@ -258,28 +265,58 @@ class ConversationContributions(ProviderContract):
         )
 
 
+def brief_guards(
+    assets: AssetsConfig,
+    servers: Mapping[str, MCPServerConfig],
+) -> dict[str, BriefGuard]:
+    keys = {
+        name: library_key(server.url.host or '', server.url.port or 0)
+        for name, server in servers.items()
+    }
+    grouped = dict[tuple[str, int], list[MCPAssetSourceConfig]]()
+    for source in assets.sources.values():
+        if isinstance(source, MCPAssetSourceConfig):
+            grouped.setdefault(keys[source.server], []).append(source)
+    guards = {
+        key: BriefGuard.of(
+            (source.brief_path for source in sources if source.brief_path),
+            frozenset[str].intersection(
+                *(
+                    frozenset(filter(None, (source.read_tool, source.list_tool)))
+                    for source in sources
+                ),
+            ),
+        )
+        for key, sources in grouped.items()
+    }
+    return {name: guards[key] for name, key in keys.items() if key in guards}
+
+
+def _mcp_tool_source(container: ContainerContract) -> MCPToolSource:
+    config = container.resolve(HuginnConfig)
+    return MCPToolSource(
+        container.resolve(MCPClientContract),
+        logger=container.resolve(Logger),
+        guards=brief_guards(
+            asset_settings(config),
+            config.section(MCP_SERVERS).root,
+        ),
+    )
+
+
 class MCPContributions(ProviderContract):
     dependencies = (AgentProvider, MCPProvider)
 
     @override
     def __call__(self, container: ContainerContract) -> None:
         _section(container, MCP_SERVERS)
-        container.contribute(
-            ToolSource,
-            lambda c: MCPToolSource(
-                c.resolve(MCPClientContract),
-                logger=c.resolve(Logger),
-            ),
-        )
+        container.contribute(ToolSource, _mcp_tool_source)
         container.bind(
             WorkerToolsContract,
             factory=lambda c: WorkerTools(
                 # NOTE: only these sources hold tools a runner may borrow
                 lambda: (
-                    MCPToolSource(
-                        c.resolve(MCPClientContract),
-                        logger=c.resolve(Logger),
-                    ),
+                    _mcp_tool_source(c),
                     ConfiguredToolSource(
                         c.resolve(HuginnConfig),
                         c.resolve(ToolRegistry),

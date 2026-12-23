@@ -9,16 +9,16 @@ import pytest
 from pydantic import JsonValue
 
 from app.features.assets.config import (
-    AssetGlobs,
     AssetsConfig,
+    FilesystemAssetGlobs,
     FilesystemAssetSourceConfig,
-    MCPAssetSourceConfig,
 )
 from app.features.assets.exceptions import AssetError
 from app.features.assets.services import AssetsService
 from lib.mcp import MCPClientContract, MCPToolInfo
 from tests.helpers.clock import FakeClock
 from tests.helpers.logging import make_logger
+from tests.helpers.muninn import muninn_source
 
 
 class Memory(MCPClientContract):
@@ -66,9 +66,7 @@ class Memory(MCPClientContract):
 def service(memory: Memory, clock: FakeClock, max_entries: int = 256) -> AssetsService:
     return AssetsService(
         AssetsConfig(
-            sources={
-                name: MCPAssetSourceConfig(server=name) for name in ('one', 'two')
-            },
+            sources={name: muninn_source(server=name) for name in ('one', 'two')},
             max_entries=max_entries,
         ),
         memory,
@@ -125,7 +123,7 @@ async def test_filesystem_containment_metadata_and_collision(tmp_path: Path) -> 
                 'files': FilesystemAssetSourceConfig(
                     kind='filesystem',
                     root=root,
-                    globs=AssetGlobs(command='*.md'),
+                    globs=FilesystemAssetGlobs(command='*.md'),
                 ),
             },
         ),
@@ -205,8 +203,8 @@ async def test_dated_metadata_and_duplicate_skills_do_not_hide_the_inventory(
         ('first', 'name: twin'),
         ('second', 'name: twin'),
     ):
-        (root / 'Agents/skills' / folder).mkdir(parents=True)
-        (root / 'Agents/skills' / folder / 'SKILL.md').write_text(
+        (root / 'skills' / folder).mkdir(parents=True)
+        (root / 'skills' / folder / 'SKILL.md').write_text(
             f'---\n{front}\ndescription: {folder}\n---\nbody',
         )
     assets = AssetsService(
@@ -224,7 +222,7 @@ async def test_dated_metadata_and_duplicate_skills_do_not_hide_the_inventory(
     assert metas['dated'].frontmatter['updated'] == '2026-10-18'
     assert metas['dated'].frontmatter['seen'] == ['2026-10-18T09:30:00']
     with pytest.raises(FileNotFoundError):
-        await AssetSkillSource(assets, 'files').load('Agents/skills/gone/SKILL.md', {})
+        await AssetSkillSource(assets, 'files').load('skills/gone/SKILL.md', {})
 
 
 def test_non_string_frontmatter_keys_remain_invalid() -> None:
