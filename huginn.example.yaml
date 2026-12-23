@@ -53,7 +53,7 @@ tools:
     api_key: ${FELO_API_KEY}
   runs:
     kind: runs
-    # Where this agent may queue work; see "Runs for runners" in the README.
+    # Where this agent may queue work: executors are named runner/harness/account.
     executors:
     - workstation/codex/main
   schedules:
@@ -195,7 +195,7 @@ agents:
     mcp:
       memory: {}
 
-# Runners that claim queued runs; see "Runs for runners" in the README.
+# Runners that claim queued runs. Each runner pulls work with its own token.
 runners:
   workstation:
     token: ${HUGINN_RUNNER_WORKSTATION}
@@ -235,7 +235,7 @@ channels:
       model: openai/gpt-5-mini
       fallback: concierge
 
-# Event-driven triggers (e.g. POST /notify/github/<name>).
+# Event-driven triggers (e.g. POST /webhooks/github/<name>).
 # triggers:
 #   huginn_push:
 #     kind: github
