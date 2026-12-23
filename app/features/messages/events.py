@@ -378,10 +378,17 @@ class EventHTTP:
         if replay is not None:
             return replay, True
         identity, linked = await self.author(principal)
+        thread_key = body.target.thread_key if body.target else ''
+        if body.respond and body.target and body.target.conversation_id is not None:
+            async with self.database.session() as session:
+                segment, _ = await self.history(session, client)._record(
+                    body.target.conversation_id,
+                )
+                thread_key = segment.thread_key
         lock = (
             RedisLock(
                 self.redis,
-                conversation_lock_key(target.channel, target.chat),
+                conversation_lock_key(target.channel, target.chat, thread_key),
                 ttl=timedelta(seconds=30),
                 logger=self.logger,
             )
@@ -409,6 +416,7 @@ class EventHTTP:
                     identity,
                     lock,
                     linked,
+                    thread_key,
                 )
         finally:
             if lock is not None and lock not in self.locks:
@@ -426,6 +434,7 @@ class EventHTTP:
         identity: dict[str, JsonValue],
         lock: RedisLock | None,
         linked: LinkedPrincipal | None,
+        thread_key: str = '',
     ) -> tuple[EventReceipt, bool]:
         carried = await self.intake.take(principal.client, body.attachments)
         if not isinstance(carried, tuple):
@@ -451,6 +460,7 @@ class EventHTTP:
         request = TurnRequest(
             channel=channel,
             chat=chat,
+            thread_key=thread_key,
             policy=routing_policy(
                 body.agent or principal.client.agent,
                 principal.client,
@@ -480,7 +490,7 @@ class EventHTTP:
                         .where(
                             ConversationRecord.channel == channel,
                             ConversationRecord.chat_id == chat,
-                            EventConversationRecord.thread_key == '',
+                            EventConversationRecord.thread_key == thread_key,
                             EventConversationRecord.ended_at.is_(None),
                         ),
                     )
@@ -511,6 +521,7 @@ class EventHTTP:
                     self.guid,
                     chat_id,
                     self.clock.now(),
+                    thread_key=thread_key,
                 )
             if segment.ended_at is not None and principal.run is None:
                 raise InvalidRequestError('Conversation is closed')

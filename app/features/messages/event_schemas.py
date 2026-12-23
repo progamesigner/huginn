@@ -1,3 +1,4 @@
+from operator import not_
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
@@ -13,6 +14,8 @@ from .schemas import AttachmentInput, EditMessageRequest
 
 class EventTarget(TargetRequest):
     conversation_id: UUID | None = None
+    # NOTE: left out when empty, so idempotency keys from before this field still match
+    thread_key: Annotated[str, Field(max_length=256, exclude_if=not_)] = ''
 
 
 class CreateEvent(BaseModel):

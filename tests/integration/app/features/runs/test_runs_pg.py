@@ -1870,3 +1870,29 @@ async def test_claim_snapshot_excludes_a_new_cooled_model(
         else:
             assert response.json()['run']['id'] == str(known.id)
             assert response.json()['attempt']['model'] == 'sonnet'
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_topic_of_a_conversation_has_a_workspace_of_its_own(
+    database_url: str,
+) -> None:
+    executor = _EXECUTORS[51]
+    async with _harness(database_url) as h:
+        chat = uuid4().hex
+
+        async def queue(**extra: object) -> httpx2.Response:
+            spec = {'kind': 'dev', 'executors': [executor], **extra}
+            return await h.client.post('/v1/runs', headers=_ALICE, json=spec)
+
+        runs = [
+            (await queue(conversation=chat, thread_key=topic)).json()
+            for topic in ('', 'plants', 'plants', 'trips')
+        ]
+        keys = [run['workspace_key'] for run in runs]
+        assert keys[1] == keys[2]
+        assert len(set(keys)) == 3
+        assert (await queue(thread_key='plants')).status_code == 422
+
+        # NOTE: the second run of a topic waits for the first, other topics do not
+        claimed = [await h.claim(executor) for _ in range(4)]
+        assert [answer.status_code for answer in claimed] == [201, 201, 201, 204]

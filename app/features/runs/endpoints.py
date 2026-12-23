@@ -1,9 +1,16 @@
 from datetime import datetime, timedelta
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from urllib.parse import quote, unquote
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    model_validator,
+)
 
 from app.contracts.auth import ApiClient
 from app.contracts.channels import ATTACHMENT_LIMITS
@@ -78,10 +85,18 @@ class CreateRunRequest(_Body):
     expires_after_s: Annotated[int | None, Field(ge=1)] = 86400
     # NOTE: lets the agents in this conversation see and cancel the run too
     conversation: Annotated[str | None, Field(min_length=1, max_length=256)] = None
+    # NOTE: a topic of that conversation, with its own history and workspace
+    thread_key: Annotated[str, Field(max_length=256)] = ''
     notify: Annotated[RunNotify, Field()] = 'failure'
     session: Annotated[SessionMode, Field()] = 'shared'
     # NOTE: blobs this caller uploaded, handed to the runner to read
     inputs: Annotated[list[UUID], Field(max_length=20)] = []
+
+    @model_validator(mode='after')
+    def thread_has_conversation(self) -> Self:
+        if self.thread_key and self.conversation is None:
+            raise ValueError('thread_key needs the conversation it belongs to')
+        return self
 
 
 class SteerRequest(_Body):
@@ -188,6 +203,7 @@ async def create(
             else timedelta(seconds=body.expires_after_s),
             idempotency_key=idempotency_key,
             origin=(scope.channel or '', body.conversation),
+            thread_key=body.thread_key,
             notify=body.notify,
             session_mode=body.session,
             inputs=tuple(body.inputs),

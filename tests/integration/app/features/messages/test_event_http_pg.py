@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Literal
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import func, select
@@ -1301,3 +1301,37 @@ async def test_concurrent_responders_recheck_the_key_inside_acceptance(
         await asyncio.gather(*requests, return_exceptions=True)
         for service in services:
             await service.dispose()
+
+
+async def test_a_topic_is_a_conversation_of_its_own_and_a_conversation_id_wins(
+    session: AsyncSession,
+) -> None:
+    service, caller, chat = http_service(session), principal('alice'), uuid4().hex
+
+    async def say(respond: bool = False, **place: object) -> UUID:
+        target = EventTarget.model_validate(
+            {'channel': 'http', 'chat': chat, **place},
+        )
+        body = CreateEvent(text='hi', respond=respond, target=target)
+        receipt, _ = await service.create(body, caller, None)
+        return receipt.event.conversation_id
+
+    try:
+        outside, plants = await say(), await say(thread_key='plants')
+        assert outside != plants
+        assert await say(thread_key='plants', respond=True) == plants
+        assert await say(conversation_id=plants, respond=True) == plants
+        assert await say(conversation_id=outside, thread_key='plants') == outside
+        assert isinstance(service.turns, MagicMock)
+        planned = [call.args[0] for call in service.turns.plan.await_args_list]
+        assert [request.thread_key for request in planned] == ['plants', 'plants']
+    finally:
+        await service.dispose()
+
+
+def test_a_request_outside_topics_keeps_its_idempotency_fingerprint() -> None:
+    from app.features.messages.interactions import CreateInteraction
+
+    assert 'thread_key' not in EventTarget(channel='http', chat='c').model_dump()
+    asked = CreateInteraction(kind='ask_user', prompt='Why?')
+    assert 'thread_key' not in asked.model_dump(mode='json')

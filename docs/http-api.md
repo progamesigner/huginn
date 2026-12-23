@@ -34,6 +34,10 @@ Telegram sends channel updates to `POST /webhooks/telegram`.
 
 Requests use `target: {channel, chat}`. The public channel `http` selects the caller's own namespace. Each API key and asserted user has a separate namespace. An external channel must be configured and must name a chat. An API key bound with `messages: {channel, chat}` may omit its target; an explicit target must match the binding. Agent and executor allowlists still apply.
 
+A chat can hold several conversations side by side, each under its own `thread_key` of up to 256 characters. `POST /v1/events` takes it in `target`, and `POST /v1/interactions`, `POST /v1/runs` and `POST /v1/conversations` take it at the top level. It is optional, and leaving it out means the chat's default conversation. For a run it needs `conversation` as well. When an event's `target` also has a `conversation_id`, that conversation is used and `thread_key` is ignored.
+
+On a Telegram channel the `thread_key` is the number of a [topic](telegram.md#topics). Huginn accepts a key that isn't a number, but its deliveries fail with `ThreadInvalid`.
+
 A foreign resource UUID and a missing UUID both return 404. Conversation and event reads enforce target binding and agent access. Run reads also enforce run permissions and executor access. Attempt credentials can access only their run's conversation; they cannot create schedules, manage conversation lifecycle, or change service-owned cards.
 
 ## Writing events and starting replies
@@ -94,7 +98,7 @@ curl -X PUT "$HUGINN_URL/v1/events/$EVENT_ID/retraction" \
 
 | Request | Result |
 | --- | --- |
-| `POST /v1/conversations` | Open a conversation segment for the target, closing the prior open segment; return 201. |
+| `POST /v1/conversations` | Open a conversation segment for the target and `thread_key`, closing that thread's prior open segment; return 201. |
 | `GET /v1/conversations` | List visible segments, including empty and closed segments. |
 | `GET /v1/conversations/{id}` | Read its target, thread key, agent, timestamps, last sequence, and preview. |
 | `PUT /v1/conversations/{id}/closure` | Close the segment and cancel its pending interactions; repeated closure keeps the first end time. |

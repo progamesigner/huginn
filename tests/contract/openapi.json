@@ -860,6 +860,12 @@
             "title": "Prompt",
             "type": "string"
           },
+          "thread_key": {
+            "default": "",
+            "maxLength": 256,
+            "title": "Thread Key",
+            "type": "string"
+          },
           "urgency": {
             "$ref": "#/components/schemas/MessageUrgency",
             "default": "normal"
@@ -975,6 +981,12 @@
           "session": {
             "$ref": "#/components/schemas/SessionMode",
             "default": "shared"
+          },
+          "thread_key": {
+            "default": "",
+            "maxLength": 256,
+            "title": "Thread Key",
+            "type": "string"
           },
           "timeout_s": {
             "default": 1800,
@@ -1249,6 +1261,12 @@
               }
             ],
             "title": "Conversation Id"
+          },
+          "thread_key": {
+            "default": "",
+            "maxLength": 256,
+            "title": "Thread Key",
+            "type": "string"
           }
         },
         "required": [

@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+from operator import not_
 from typing import Annotated
 from uuid import UUID
 
@@ -37,6 +38,8 @@ class CreateInteraction(InteractionContent):
     channel: str | None = None
     chat: str | None = None
     account: Annotated[str | None, Field(min_length=1)] = None
+    # NOTE: left out when empty, so idempotency keys from before this field still match
+    thread_key: Annotated[str, Field(max_length=256, exclude_if=not_)] = ''
 
 
 class InteractionHTTP:
@@ -95,7 +98,7 @@ class InteractionHTTP:
             account = user.id
         spec = InteractionSpec.model_validate(
             {
-                **body.model_dump(exclude={'channel', 'chat', 'account'}),
+                **body.model_dump(exclude={'channel', 'chat', 'account', 'thread_key'}),
                 'account': account,
                 'api_key': client.key,
                 'denied_tools': tuple(sorted(client.denied_tools)),
@@ -161,6 +164,7 @@ class InteractionHTTP:
                 chat,
                 spec,
                 acceptance=accept,
+                thread_key=body.thread_key,
             )
             if replayed:
                 return self.public(interaction), True
