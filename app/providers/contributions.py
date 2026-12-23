@@ -61,7 +61,7 @@ from app.features.identities.providers import IdentityProvider
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.providers import InteractionProvider
 from app.features.mcp.bridge import BriefGuard, library_key
-from app.features.mcp.config import MCP_SERVERS, MCPServerConfig
+from app.features.mcp.config import DYNAMIC_MCP, MCP_SERVERS, MCPServerConfig
 from app.features.mcp.entities import MUTATING_TOOLS
 from app.features.mcp.providers import MCPProvider
 from app.features.mcp.sources import MCPToolSource
@@ -324,6 +324,7 @@ class MCPContributions(ProviderContract):
     @override
     def __call__(self, container: ContainerContract) -> None:
         _section(container, MCP_SERVERS)
+        _section(container, DYNAMIC_MCP)
         container.contribute(ToolSource, _mcp_tool_source)
         container.bind(
             WorkerToolsContract,

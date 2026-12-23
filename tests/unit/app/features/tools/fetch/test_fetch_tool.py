@@ -62,6 +62,9 @@ def test_pages_keep_readable_text_and_absolute_links() -> None:
         ('0.1.2.3', False),
         ('::1', False),
         ('::ffff:10.0.0.1', False),
+        ('64:ff9b::a9fe:a9fe', False),
+        ('64:ff9b::a00:1', False),
+        ('::10.0.0.1', False),
         ('fe80::1%eth0', False),
         ('fd00::1', False),
     ],
@@ -148,3 +151,9 @@ def test_build_fetch_reads_its_limits_from_config() -> None:
     tool = build_fetch(MockHTTP().manager(), config)
 
     assert (tool.max_chars, tool.timeout) == (100, 20.0)
+
+
+def test_fetch_uses_the_shared_address_policy() -> None:
+    from lib.egress import is_public as shared
+
+    assert is_public is shared

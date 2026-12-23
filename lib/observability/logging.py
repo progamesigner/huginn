@@ -1,6 +1,9 @@
 import logging
 import sys
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import override
 
 import structlog
 from structlog.stdlib import BoundLogger as Logger
@@ -42,6 +45,7 @@ def configure_logging(
     )
 
     handler = logging.StreamHandler(sys.stderr)
+    handler.addFilter(_OPAQUE_FILTER)
     handler.setFormatter(
         RedactingFormatter(
             foreign_pre_chain=processors,
@@ -69,6 +73,37 @@ def configure_logging(
 
 def create_logger(name: str) -> Logger:
     return structlog.stdlib.get_logger(name)
+
+
+_OPAQUE_LOGS = ContextVar[tuple[str, ...]]('opaque_log_prefixes', default=())
+
+
+class _OpaqueLogFilter(logging.Filter):
+    @override
+    def filter(self, record: logging.LogRecord) -> bool:
+        if any(
+            record.name == name or record.name.startswith(name + '.')
+            for name in _OPAQUE_LOGS.get()
+        ):
+            record.msg = 'Remote SDK event; payload omitted'
+            record.args = ()
+            record.exc_info = None
+            record.exc_text = None
+            record.stack_info = None
+        return True
+
+
+_OPAQUE_FILTER = _OpaqueLogFilter()
+
+
+@contextmanager
+def opaque_logs(prefixes: tuple[str, ...]) -> Generator[None]:
+    """Hide vendor payloads only in this task and its children, preserving other callers."""
+    token = _OPAQUE_LOGS.set(prefixes)
+    try:
+        yield
+    finally:
+        _OPAQUE_LOGS.reset(token)
 
 
 # NOTE: for a library whose own log lines would hold credentials or message content

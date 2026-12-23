@@ -4,6 +4,7 @@ from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
 from httpx2 import URL, AsyncClient
+from mcp.types import CallToolResult, ListToolsResult
 from pydantic import JsonValue
 
 from .types import MCPToolInfo
@@ -59,3 +60,23 @@ class HTTPConnector(Protocol):
         base_url: URL | str = '',
         headers: Mapping[str, str] | None = None,
     ) -> AbstractAsyncContextManager[AsyncClient]: ...
+
+
+class URLChecker(Protocol):
+    def __call__(
+        self,
+        value: str,
+        *,
+        allow_http: bool = False,
+        path_prefix: str = '/',
+    ) -> URL: ...
+
+
+class MCPSession(Protocol):
+    async def list_tools(self) -> ListToolsResult: ...
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, JsonValue],
+    ) -> CallToolResult: ...

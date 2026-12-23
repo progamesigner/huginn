@@ -120,6 +120,9 @@ allowed-confusables = ["，", "：", "？", "−", "–", "×", "∶", "⁄"]
 banned-api."__future__".msg = "__future__ has no valid use since Python 3.14 (PEP 649 replaced annotations)"
 
 [tool.ruff.lint.per-file-ignores]
+# Seeded MCP invariant tests must reproduce message mixes and cancellation schedules.
+"tests/unit/app/features/mcp/test_dynamic_transport.py" = ["S311"]
+"tests/unit/lib/mcp/test_connection_invariants.py" = ["S311"]
 # Seeded Unicode property tests must reproduce the same failing input.
 "tests/unit/app/features/agents/test_budget.py" = ["S311"]
 "tests/unit/app/features/conversations/test_delivery.py" = ["S311"]

@@ -105,6 +105,7 @@ When you are done, stop the server with Ctrl+C and remove the databases with `do
 | Know what is stored, whether a message can be lost or sent twice, and how failures are reported | [Conversations, delivery and failures](docs/conversations.md) |
 | Send messages, read conversations and follow replies from my own program | [HTTP API](docs/http-api.md) |
 | Give an agent skills, personal commands, subagents, workflows or a shared brief | [Skills, commands, subagents, workflows and the brief](docs/assets.md) |
+| Allow hosts whose MCP servers can be added at runtime | [MCP servers added at runtime](docs/permissions.md) |
 | Run agents on another machine, or queue and steer background work | [Runs and runners](docs/runs.md) |
 | Start turns from a schedule, a GitHub or generic webhook, or a callback URL | [Schedules, triggers and callbacks](docs/automation.md) |
 | Invite people, link their Telegram and HTTP identities, and bind their memory | [Identities](docs/identities.md) |

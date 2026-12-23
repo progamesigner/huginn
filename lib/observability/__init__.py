@@ -3,6 +3,7 @@ from .logging import (
     configure_logging,
     create_logger,
     create_muted_logger,
+    opaque_logs,
 )
 from .redaction import redact
 
@@ -11,5 +12,6 @@ __all__ = [
     'configure_logging',
     'create_logger',
     'create_muted_logger',
+    'opaque_logs',
     'redact',
 ]

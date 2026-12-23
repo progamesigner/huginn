@@ -1,22 +1,45 @@
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
+import re
+from collections.abc import (
+    AsyncGenerator,
+    Callable,
+    Generator,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    asynccontextmanager,
+    contextmanager,
+    suppress,
+)
 from dataclasses import dataclass
 from typing import cast, override
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import ConnectionClosedError, SessionNotFoundError
 from mcp.shared.exceptions import MCPError as TransportError
 from mcp.types import CONNECTION_CLOSED, CallToolResult, TextContent
 from pydantic import JsonValue
 from structlog.stdlib import BoundLogger
 
-from .contracts import HTTPConnector, MCPClientContract
-from .exceptions import MCPConnectionError, MCPToolError, UnknownMCPServerError
+from .contracts import HTTPConnector, MCPClientContract, MCPSession, URLChecker
+from .dynamic import DynamicMCPPolicy, MergeResult, validate_policy
+from .exceptions import (
+    DynamicMCPFailure,
+    MCPConnectionError,
+    MCPConnectionRetired,
+    MCPToolError,
+    UnknownMCPServerError,
+)
+from .runtime import DynamicRuntime, ScopedMCPClient
 from .types import MCPServer, MCPToolInfo
 
-type Connector = Callable[[MCPServer], AbstractAsyncContextManager[ClientSession]]
+type Connector = Callable[[MCPServer], AbstractAsyncContextManager[MCPSession]]
 
 _RECONNECT_COOLDOWN = 30.0
 _HEARTBEAT_INTERVAL = 30.0
@@ -96,7 +119,7 @@ class _Connection:
     server: MCPServer
     connector: Connector
     cooldown: float
-    session: ClientSession | None
+    session: MCPSession | None
     task: asyncio.Task[None] | None
     ready: asyncio.Event
     stop: asyncio.Event
@@ -112,7 +135,12 @@ class _Connection:
         connector: Connector,
         logger: BoundLogger,
         cooldown: float = _RECONNECT_COOLDOWN,
+        timeout: float | None = None,
+        dynamic: bool = False,
     ) -> None:
+        self.started = False
+        self.dynamic = dynamic
+        self.timeout = timeout
         self.logger = logger
         self.server = server
         self.connector = connector
@@ -128,15 +156,60 @@ class _Connection:
 
     @property
     def connected(self) -> bool:
+        if self.dynamic:
+            return (
+                self.session is not None
+                and self.ready.is_set()
+                and not self.stop.is_set()
+            )
         return self.session is not None
 
-    async def aclose(self) -> None:
+    def request_stop(self) -> None:
         self.stop.set()
+        if self.dynamic:
+            self.ready.set()
+            if self.session is None and self.task is not None:
+                self.task.cancel()
+
+    async def aclose(self) -> None:
+        self.request_stop()
         if self.task is not None:
-            await self.task
+            await asyncio.gather(self.task, return_exceptions=True)
             self.task = None
 
+    @contextmanager
+    def _boundary(self) -> Generator[None]:
+        try:
+            yield
+        except MCPConnectionRetired:
+            raise
+        except MCPToolError as error:
+            if not self.dynamic:
+                raise
+            code = error.code
+            if code is not None and not re.fullmatch(r'[A-Za-z0-9_.:-]{1,64}', code):
+                code = None
+            raise MCPToolError(code) from None
+        except TransportError as error:
+            if not self.dynamic:
+                raise
+            if isinstance(error, (ConnectionClosedError, SessionNotFoundError)):
+                raise DynamicMCPFailure() from None
+            code = str(error.code) if -(10**32) < error.code < 10**32 else None
+            raise MCPToolError(code) from None
+        except Exception:
+            if not self.dynamic:
+                raise
+            raise DynamicMCPFailure() from None
+
     async def ensure(self) -> None:
+        with self._boundary():
+            await self._ensure()
+
+    async def _ensure(self) -> None:
+        if self.dynamic:
+            await self._ensure_dynamic()
+            return
         if self.connected:
             return
 
@@ -158,6 +231,20 @@ class _Connection:
 
             self._recovered()
 
+    async def _ensure_dynamic(self) -> None:
+        async with self.lock:
+            if self.connected:
+                return
+            if self.stop.is_set():
+                raise MCPConnectionRetired()
+            if not self.started:
+                await self._launch()
+            else:
+                await self.ready.wait()
+            if self.stop.is_set():
+                raise MCPConnectionRetired()
+            self._require()
+
     async def call_tool(
         self,
         tool: str,
@@ -166,8 +253,9 @@ class _Connection:
         structured: bool = False,
         complete: bool = False,
     ) -> str:
-        result = await self.request(tool, arguments)
-        return _render(result, structured=structured, complete=complete)
+        with self._boundary():
+            result = await self.request(tool, arguments)
+            return _render(result, structured=structured, complete=complete)
 
     async def request(
         self,
@@ -177,6 +265,8 @@ class _Connection:
         try:
             result = await self._require().call_tool(tool, dict(arguments))
         except TransportError as error:
+            if self.dynamic:
+                raise
             # NOTE: never replayed, since the server may already have run the tool
             await self._discard(error)
             raise MCPConnectionError(
@@ -185,9 +275,15 @@ class _Connection:
         return result
 
     async def list_tools(self) -> tuple[MCPToolInfo, ...]:
+        with self._boundary():
+            return await self._list_tools()
+
+    async def _list_tools(self) -> tuple[MCPToolInfo, ...]:
         try:
             result = await self._require().list_tools()
         except TransportError as error:
+            if self.dynamic:
+                raise
             await self._discard(error)
             await self.ensure()
             result = await self._require().list_tools()
@@ -225,36 +321,63 @@ class _Connection:
         self.logger.info('MCP server %s answered again', self.server.name)
 
     async def _launch(self) -> None:
+        self.started = True
         self.error = None
         self.ready = asyncio.Event()
         self.stop = asyncio.Event()
         self.task = asyncio.create_task(self._serve())
-        await self.ready.wait()
+        try:
+            async with asyncio.timeout(self.timeout):
+                await self.ready.wait()
+        except TimeoutError:
+            if self.dynamic:
+                if self.stop.is_set():
+                    raise MCPConnectionRetired() from None
+                self.request_stop()
+                raise MCPConnectionError('dynamic MCP connection timed out') from None
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+            self.task = None
+            raise MCPConnectionError('dynamic MCP connection timed out') from None
+        if self.dynamic and self.stop.is_set():
+            raise MCPConnectionRetired()
         if self.session is None:
             raise MCPConnectionError(
                 f'{self.server.name}: {_describe(self.error)}',
             ) from self.error
 
-    def _require(self) -> ClientSession:
-        if self.session is None:
+    def _require(self) -> MCPSession:
+        if not self.connected or self.session is None:
             raise MCPConnectionError(f'{self.server.name}: not connected')
         return self.session
 
     async def _serve(self) -> None:
         try:
-            async with self.connector(self.server) as session:
+            async with AsyncExitStack() as stack:
+                async with asyncio.timeout(self.timeout if self.dynamic else None):
+                    session = await stack.enter_async_context(
+                        self.connector(self.server),
+                    )
+                if self.dynamic and self.stop.is_set():
+                    return
                 self.session = session
                 self.ready.set()
                 await self.stop.wait()
         except Exception as error:
             # The failure is reported to callers through `self.error`.
-            self.logger.debug(
-                'MCP connection to %s ended',
-                self.server.name,
-                exc_info=True,
-            )
-            self.error = error
+            if self.dynamic:
+                self.error = DynamicMCPFailure()
+                self.logger.debug('Dynamic MCP connection ended')
+            else:
+                self.logger.debug(
+                    'MCP connection to %s ended',
+                    self.server.name,
+                    exc_info=True,
+                )
+                self.error = error
         finally:
+            if self.dynamic and self.session is not None:
+                self.stop.set()
             self.session = None
             self.ready.set()
 
@@ -273,7 +396,23 @@ class MCPManager(MCPClientContract):
         logger: BoundLogger,
         cooldown: float = _RECONNECT_COOLDOWN,
         interval: float = _HEARTBEAT_INTERVAL,
+        *,
+        dynamic_policy: DynamicMCPPolicy | None = None,
+        dynamic_connector: Connector | None = None,
+        dynamic_url_check: URLChecker | None = None,
     ) -> None:
+        if dynamic_policy is not None and dynamic_url_check is None:
+            raise ValueError('dynamic MCP URL checker is required')
+        if dynamic_policy is not None and dynamic_url_check is not None:
+            validate_policy(dynamic_policy, dynamic_url_check)
+        policy = (dynamic_policy or DynamicMCPPolicy()).model_copy(deep=True)
+        self.dynamic = DynamicRuntime(
+            self,
+            policy,
+            dynamic_connector,
+            logger,
+            dynamic_url_check,
+        )
         self.connector = connector
         self.servers = tuple(servers)
         self.interval = interval
@@ -283,7 +422,19 @@ class MCPManager(MCPClientContract):
             for server in self.servers
         }
 
+    async def replace_scope(
+        self,
+        agent: str,
+        scope: str,
+        document: Mapping[str, object],
+    ) -> MergeResult:
+        return await self.dynamic.replace(agent, scope, document)
+
+    def for_scope(self, agent: str, scope: str) -> ScopedMCPClient:
+        return ScopedMCPClient(self.dynamic, agent, scope)
+
     async def dispose(self) -> None:
+        await self.dynamic.dispose()
         await self._stop_beating()
         await asyncio.gather(
             *(connection.aclose() for connection in self.connections.values()),

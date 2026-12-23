@@ -7,6 +7,7 @@ from app.core.providers.http import HTTPClientProvider
 from app.features.agents.providers import AgentProvider
 from app.features.identities.providers import IdentityProvider
 from lib.container import ContainerContract, ProviderContract
+from lib.egress.urls import checked_url
 from lib.http import HTTPClientContract
 from lib.mcp import (
     MCPClientContract,
@@ -17,7 +18,8 @@ from lib.mcp import (
 )
 from lib.observability import Logger
 
-from .config import MCP_SERVERS, MCPServerConfig, MCPServerConfigList
+from .config import DYNAMIC_MCP, MCP_SERVERS, MCPServerConfig, MCPServerConfigList
+from .transport import dynamic_connector
 
 
 def _build_servers(config: MCPServerConfigList) -> list[MCPServer]:
@@ -71,5 +73,8 @@ class MCPProvider(ProviderContract):
         return MCPManager(
             _build_servers(config.section(MCP_SERVERS)),
             connector,
+            dynamic_policy=config.section(DYNAMIC_MCP),
+            dynamic_url_check=checked_url,
+            dynamic_connector=dynamic_connector(config.section(DYNAMIC_MCP)),
             logger=container.resolve(Logger).bind(component='mcp'),
         )

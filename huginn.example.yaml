@@ -97,6 +97,36 @@ mcp_servers:
     # Default: delegate: []
     bind: {agent: vars.agent, user: handle}
 
+# Runtime MCP definitions are disabled until an operator allows exact hosts.
+# Default: dynamic_mcp:
+  # Default: hosts: {}
+  # hosts:
+  #   tools.example.com:
+  #     ports: [443]
+  #     allow: [search_*, read_item]
+  #     max_tools: 32
+  #     allow_http: false
+  #     allow_private: false
+  # credentials:
+  #   tools_reader:
+  #     agents: [scout]
+  #     origin: https://tools.example.com
+  #     path_prefix: /tenant-a
+  #     header: Authorization
+  #     value:
+  #       value_from: {env: TOOLS_READER_AUTHORIZATION}
+  # Default: max_connections: 32
+  # Default: max_scopes: 128
+  # Default: max_servers_per_scope: 4
+  # Default: idle_timeout: 300.0
+  # Default: connect_timeout: 3.0
+  # Default: discovery_timeout: 5.0
+  # Default: call_timeout: 30.0
+  # Default: cooldown: 30.0
+  # Default: close_timeout: 5.0
+  # Default: shutdown_timeout: 5.0
+  # Default: max_document_entries: 64
+
 assets:
   # Default: max_entries: 256
   # Default: max_files: 64

@@ -37,6 +37,24 @@ def _expand_fields(section: str, models: dict[str, str]) -> tuple[str, ...]:
 _REDACTED_POLICY = 'projected: Secret references compare as text; literal secrets are redacted in reports.'
 _COVERAGE_GROUPS = (
     (
+        'excluded: Runtime MCP is opt-in and has no v0.13 definitions to migrate.',
+        _expand_fields(
+            'dynamic_mcp',
+            {
+                'DynamicMCPPolicy': (
+                    'hosts credentials max_connections max_scopes max_servers_per_scope '
+                    'idle_timeout connect_timeout discovery_timeout call_timeout cooldown '
+                    'close_timeout shutdown_timeout max_document_entries'
+                ),
+                'HostPolicy': (
+                    'ports allow_http allow_private allow max_tools max_description '
+                    'max_schema_bytes max_schema_depth max_result_bytes max_tools_response_bytes'
+                ),
+                'MCPCredential': 'agents origin path_prefix header value',
+            },
+        ),
+    ),
+    (
         'projected: Effective agent execution, instructions, tools, MCP and delegation settings.',
         _expand_fields(
             'agents',

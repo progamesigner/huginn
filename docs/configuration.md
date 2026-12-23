@@ -6,6 +6,7 @@ One `huginn.yaml` declares agents, MCP server connections, tool wiring, channel 
 | --- | --- |
 | `providers`, `profiles`, `defaults.model`, media tools, `transcription` | [Models and media tools](models.md) |
 | `assets`, `skills`, `workflows`, and an agent's `commands`, `subagents` and `brief` | [Skills, commands, subagents, workflows and the brief](assets.md) |
+| `dynamic_mcp` | [MCP servers added at runtime](permissions.md) |
 | `channels` | [Telegram](telegram.md) |
 | `runners`, an agent's `use` chain, the `runs` tool | [Runs and runners](runs.md) |
 | `triggers`, the `schedules` and `create_callback` tools | [Schedules, triggers and callbacks](automation.md) |
@@ -130,3 +131,5 @@ MCP references are keyed by server name. Use `mcp: {memory: [recall_memory_notes
 Server declarations under `mcp_servers` accept default `allow` and `delegate` lists. An agent must still list the server, for example `mcp: {memory: {}}`, to inherit its tools. An explicit `allow` or `delegate` replaces that entire default list; use `{allow: [], delegate: []}` to clear both. The list shorthand replaces `allow` and inherits `delegate`. Delegated tools must be in the effective allowlist.
 
 Server `inject` and `bind` defaults apply to agent references and MCP asset sources; local values override individual keys. A key shared by the effective `inject` and `bind` is rejected. Local turns and worker MCP lending use the same effective permissions and bindings.
+
+Servers from other hosts can also be added while Huginn runs, if `dynamic_mcp` allows the host. No host is allowed by default. See [Runtime MCP servers](permissions.md#runtime-mcp-servers).
