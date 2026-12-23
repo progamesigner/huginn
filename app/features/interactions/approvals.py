@@ -142,7 +142,7 @@ class ApprovalService(ApprovalServiceContract):
                     InteractionRecord.status.in_(('resolved', 'consumed')),
                     InteractionRecord.resolved_by_account_id == account,
                     InteractionRecord.expires_at > self.clock.now(),
-                    ~_spent(InteractionRecord.id),
+                    ~spent(InteractionRecord.id),
                 )
                 .order_by(InteractionRecord.resolved_at, InteractionRecord.id),
             )
@@ -157,9 +157,10 @@ class ApprovalService(ApprovalServiceContract):
                 # NOTE: asked again under the lock; a rival may have spent it meanwhile
                 if (
                     interaction is None
+                    or interaction.status not in {'resolved', 'consumed'}
                     or interaction.expires_at <= now
                     or not _approved(interaction.response)
-                    or await session.scalar(select(_spent(identifier)))
+                    or await session.scalar(select(spent(identifier)))
                 ):
                     continue
                 session.add(
@@ -274,5 +275,5 @@ def _approved(response: JsonValue) -> bool:
     )
 
 
-def _spent(interaction: UUID | InstrumentedAttribute[UUID]) -> Exists:
+def spent(interaction: UUID | InstrumentedAttribute[UUID]) -> Exists:
     return exists().where(InteractionApprovalRecord.interaction_id == interaction)

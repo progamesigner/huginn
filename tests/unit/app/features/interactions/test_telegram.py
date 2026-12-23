@@ -1,4 +1,4 @@
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -274,3 +274,44 @@ async def test_answer_without_agent_reaches_the_chat_only_for_pushed_messages(
     assert request.prompts[0].text == (
         '[Answer to "Continue?": Yes]' if press else 'Yes please'
     )
+
+
+async def test_a_press_the_chat_could_not_take_is_given_up_before_the_notice() -> None:
+    steps = Mock()
+    steps.actor.handle = AsyncMock(side_effect=ConnectionError('the chat is lost'))
+    steps.service = AsyncMock(spec=InteractionServiceContract)
+    steps.service.resolve.return_value = interaction()
+    steps.gateway = AsyncMock(spec=ChannelGatewayContract)
+    identities = AsyncMock(spec=IdentityResolutionServiceContract)
+    identities.resolve.return_value = None
+    supervisor = TaskSupervisor(logger=make_logger())
+    handler = TelegramMessageHandler(
+        HuginnConfig(sections={'channels': ChannelConfigList({'primary': channel()})}),
+        make_redis(set()),
+        Mock(gateway=Mock(return_value=steps.gateway)),
+        FakeClock(),
+        steps.actor,
+        supervisor,
+        logger=make_logger(),
+        identities=lambda: identities,
+        interactions=lambda: steps.service,
+    )
+    card = uuid4()
+    await handler.handle(
+        InboundMessage(
+            channel='primary',
+            chat='42',
+            event='1',
+            id='7',
+            kind='telegram',
+            text='x',
+            user='person',
+            callback_query_id='query',
+            interaction_id=card,
+            interaction_choice_index=0,
+        ),
+    )
+    await supervisor.drain()
+    told = [name for name, _, _ in steps.mock_calls]
+    assert told.index('service.give_up') < told.index('gateway.abandon')
+    steps.service.give_up.assert_awaited_once_with(card)

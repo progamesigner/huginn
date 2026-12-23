@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.auth import ApiClient
 from app.contracts.channels import CommandPrivacyContract, MessageOptions
-from app.contracts.runs import LocalRunsContract, RunStreamContract
+from app.contracts.runs import STOPPED, LocalRunsContract, RunStreamContract
 from app.core.channels import conversation_channel, conversation_lock_key
 from app.core.config.registry import HuginnConfig
 from app.core.exceptions import InvalidRequestError, UnauthorizedError
@@ -744,7 +744,7 @@ class EventHTTP:
             async with lock.renew():
                 await self.turns.handle(request, reply)
         except asyncio.CancelledError:
-            await asyncio.shield(self.runs.finish(run, 'cancelled'))
+            await asyncio.shield(self.runs.finish(run, 'failed', STOPPED))
             await reply.unfinished('cancelled')
             await reply.finish()
             raise

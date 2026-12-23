@@ -29,9 +29,8 @@ from lib.temporal import ClockContract, Timer
 
 from .actor import TelegramChatActor
 from .config import TelegramChannelConfig
+from .inbox import TelegramInbox
 from .menus import TelegramMenuService
-
-_DEDUPE_TTL = 6 * 60 * 60
 
 
 class TelegramMessageHandler(ChannelMessageHandlerContract):
@@ -40,7 +39,7 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
     clock: ClockContract
     config: HuginnConfig
     gateways: ChannelGatewayFactoryContract
-    redis: RedisContract
+    inbox: TelegramInbox
     supervisor: TaskSupervisorContract
 
     def __init__(
@@ -67,7 +66,7 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
         self.clock = clock
         self.config = config
         self.gateways = gateways
-        self.redis = redis
+        self.inbox = TelegramInbox(redis, logger=self.logger)
         self.supervisor = supervisor
 
     def gateway(self, channel: TelegramChannelConfig) -> ChannelGatewayContract:
@@ -124,6 +123,7 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             self.gateway(channel),
             message,
         ):
+            await self.inbox.settle((message,))
             return
 
         self.supervisor.spawn(self._process(message, channel))
@@ -243,6 +243,10 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
         message: InboundMessage,
     ) -> None:
         try:
+            interactions = self.interactions()
+            # NOTE: first, or the sweep would still run what the person sends again
+            if message.interaction_id is not None and interactions is not None:
+                await interactions.give_up(message.interaction_id)
             await gateway.abandon(message)
         except Exception:
             self.logger.exception('Could not report the failed turn')
@@ -285,12 +289,11 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             except Exception:
                 self.logger.exception('Turn failed for %s', message.channel)
                 await self._abandon(gateway, message)
+                await self.inbox.settle((message,))
 
     async def _reserve(self, message: InboundMessage) -> bool:
-        key = f'telegram:{message.channel}:{message.event}'
         try:
-            async with self.redis.connect() as client:
-                return bool(await client.set(key, b'1', nx=True, ex=_DEDUPE_TTL))
+            return await self.inbox.accept(message)
         except Exception as error:
             # NOTE: dedupe is best-effort; availability beats exactly-once here
             self.logger.warning(

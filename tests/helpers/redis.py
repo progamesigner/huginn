@@ -52,9 +52,14 @@ class FakeClient:
         *,
         nx: bool = False,
         px: int | None = None,
+        ex: int | None = None,
+        get: bool = False,
     ) -> bool | None:
         self.writes.append((key, value, nx, px))
-        return True
+        return None if get else True
+
+    async def hdel(self, key: str, *fields: str) -> int:
+        return len(fields)
 
     async def get(self, key: str) -> bytes | None:
         return None

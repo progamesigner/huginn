@@ -26,6 +26,9 @@ _TTL = timedelta(seconds=5)
 async def redis(redis_url: str) -> AsyncIterator[RedisManager]:
     manager = RedisManager({None: redis_url})
     try:
+        async with manager.connect() as client:
+            # NOTE: a bot never reuses an update id, so forget the ones earlier tests took
+            await client.delete(*(f'telegram:support_bot:{id}' for id in range(1, 6)))
         yield manager
     finally:
         await manager.dispose()

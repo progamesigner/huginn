@@ -110,13 +110,16 @@ def make_redis(store: set[str], *, fail: bool = False) -> MagicMock:
         nx: bool = False,
         ex: int | None = None,
     ) -> bool | None:
-        if key in store:
+        if nx and key in store:
             return None
         store.add(key)
         return True
 
     client = MagicMock()
     client.set = _set
+    client.get = AsyncMock(return_value=None)
+    client.hsetnx = AsyncMock(return_value=1)
+    client.hdel = AsyncMock(return_value=1)
     connection = MagicMock()
     if fail:
         connection.__aenter__ = AsyncMock(side_effect=RuntimeError('redis unavailable'))

@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import timedelta
 from typing import Literal, override
 from uuid import UUID
@@ -57,8 +57,9 @@ _lock_deadline = asyncio.timeout
 _LOCK_TIMEOUT = 5
 # NOTE: longer than the chat lock wait plus a turn, so queued presses keep their own turn
 _RETRY_AFTER = timedelta(minutes=5)
-# NOTE: past this an answer whose turn keeps failing stays resolved instead of looping
+# NOTE: past this no sweep continues an answer; an unspent approval is given up
 _RETRY_WINDOW = timedelta(minutes=15)
+_SWEEP_MARGIN = timedelta(minutes=1)
 
 
 class InteractionService(InteractionServiceContract):
@@ -919,6 +920,37 @@ class InteractionService(InteractionServiceContract):
                 await self.lock(interaction, '', label_code='label.cancelled')
 
     @override
+    async def retries(self, interaction: UUID) -> bool:
+        now = self.clock.now()
+        async with self.database().transaction() as session:
+            return await InteractionRepository(
+                session,
+                self.guid,
+                self.anchors,
+                # NOTE: too close to the end of the window, no sweep may come in time
+            ).retries(
+                interaction,
+                now - (_RETRY_WINDOW - _SWEEP_MARGIN),
+                now + _RETRY_AFTER + _SWEEP_MARGIN,
+                now,
+            )
+
+    @override
+    async def give_up(self, interaction: UUID) -> None:
+        async with self.database().transaction() as session:
+            await InteractionRepository(session, self.guid, self.anchors).give_up(
+                interaction,
+                self.clock.now(),
+            )
+
+    @override
+    async def release(self, session: AsyncSession, runs: Sequence[UUID]) -> bool:
+        return await InteractionRepository(session, self.guid, self.anchors).release(
+            runs,
+            self.clock.now(),
+        )
+
+    @override
     async def sweep(self) -> None:
         async with self.database().transaction() as session:
             expired = await InteractionRepository(
@@ -931,6 +963,7 @@ class InteractionService(InteractionServiceContract):
         if not self.durable:
             for interaction in expired:
                 await self.lock(interaction, '', label_code='label.expired')
+        await self._lapse()
         async with self.database().session() as session:
             retryable = await InteractionRepository(
                 session,
@@ -939,6 +972,7 @@ class InteractionService(InteractionServiceContract):
             ).retryable(
                 self.clock.now() - _RETRY_WINDOW,
                 self.clock.now() - _RETRY_AFTER,
+                self.clock.now(),
             )
         for interaction in retryable:
             try:
@@ -947,6 +981,30 @@ class InteractionService(InteractionServiceContract):
                 continue
             except Exception:
                 self.logger.exception('Could not retry interaction %s', interaction.id)
+
+    async def _lapse(self) -> None:
+        now = self.clock.now()
+        try:
+            async with self.database().session() as session:
+                cards = await InteractionRepository(
+                    session,
+                    self.guid,
+                    self.anchors,
+                ).lapsed(now - _RETRY_WINDOW)
+        except Exception:
+            self.logger.exception('Could not look for answers that no turn took up')
+            return
+        for card in cards:
+            # NOTE: one at a time, so that a card that cannot be closed holds up no other
+            try:
+                async with self.database().transaction() as session:
+                    await InteractionRepository(
+                        session,
+                        self.guid,
+                        self.anchors,
+                    ).lapse(card, now - _RETRY_WINDOW, now)
+            except Exception:
+                self.logger.exception('Could not close interaction %s', card)
 
     @override
     async def lock(

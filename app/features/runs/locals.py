@@ -1,10 +1,17 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import override
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.contracts.runs import LocalOutcome, LocalRunsContract, RunOrigin, RunSteer
+from app.contracts.runs import (
+    Interruption,
+    LocalOutcome,
+    LocalRunsContract,
+    RunOrigin,
+    RunSteer,
+)
+from app.features.interactions.contracts import InteractionServiceContract
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.temporal import ClockContract
@@ -22,7 +29,9 @@ class LocalRuns(LocalRunsContract):
         database: DatabaseContract,
         guid: GUIDContract,
         clock: ClockContract,
+        interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
     ) -> None:
+        self.interactions = interactions
         self.database = database
         self.guid = guid
         self.clock = clock
@@ -75,9 +84,34 @@ class LocalRuns(LocalRunsContract):
         error: str | None = None,
     ) -> None:
         async with self.database.transaction() as session:
-            await RunRepository(session, self.guid).finish_local(
+            await RunRepository(
+                session,
+                self.guid,
+                self.interactions(),
+            ).finish_local(
                 run,
                 outcome,
                 error,
+                self.clock.now(),
+            )
+
+    @override
+    async def interrupted(
+        self,
+        channel: str,
+        chat: str,
+        message: str,
+        interaction: UUID | None = None,
+    ) -> Interruption:
+        async with self.database.transaction() as session:
+            return await RunRepository(
+                session,
+                self.guid,
+                self.interactions(),
+            ).interrupted(
+                channel,
+                chat,
+                message,
+                interaction,
                 self.clock.now(),
             )

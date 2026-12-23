@@ -19,7 +19,7 @@ Change the image and the configuration together: v0.15 refuses the new settings.
 
 ### Upgrade steps
 
-1. Stop every Huginn process.
+1. Choose a moment when no chat turn is running, then stop every Huginn process. A turn that v0.15.0 is still working on is lost without a notice.
 2. Back up PostgreSQL and `huginn.yaml`.
 3. Run the migration with the v0.16.0 image. It only adds the table `config_document`.
 
@@ -52,18 +52,26 @@ Without `read_only_tools`, those three tools are blocked when a call names the b
 
 Bind `user` on the source, not on the server: a source can't replace a value that its server sets.
 
+Messages in progress during the upgrade itself are not covered by the notice about interrupted messages.
+
 ### Roll back to v0.15
 
 The order matters.
 
-1. Stop every v0.16.0 process.
-2. Run the downgrade **with the v0.16.0 image**:
+1. Choose a moment when no chat turn is running, then stop every v0.16.0 process.
+2. Delete the Redis hash `telegram:open`. v0.15.0 never empties it, and a later upgrade would ask people to resend messages that were answered long ago.
+
+   ```sh
+   redis-cli DEL telegram:open
+   ```
+
+3. Run the downgrade **with the v0.16.0 image**:
 
    ```sh
    alembic downgrade d0e1f2a3b410
    ```
 
-3. Restore the old `huginn.yaml` and start v0.15.0.
+4. Restore the old `huginn.yaml` and start v0.15.0.
 
 If v0.15.0 starts before the downgrade, its Alembic reports `Can't locate revision`, and it can't read runs and schedules created for linked accounts. Stop it, run the downgrade with the v0.16.0 image, and start it again.
 

@@ -38,6 +38,10 @@ Huginn remembers each Telegram update ID in Redis for six hours and skips an upd
 
 One turn runs per chat at a time. Messages that arrive while a turn is running wait in a Redis mailbox and are answered together in the next turn.
 
+Huginn keeps each Telegram message in Redis until its turn is done. If Huginn stops before that, the restarted process or another replica takes care of the message once the chat's lock has lapsed, about half a minute later. It answers a message whose turn had not started. For one whose turn had started, it ends the run as failed, cancels the runner run that turn was waiting for, and asks the person to send the message again. If a tool had already run or a runner had started, the notice also says that some actions may already be done. Nobody is told about a message that was already answered, or about an answered question whose turn Huginn will run again by itself.
+
+This works only while Redis keeps its data. If Redis loses it, a message whose turn was interrupted gets neither an answer nor a notice.
+
 ### HTTP writes
 
 Event acceptance, the idempotency reservation and the delivery plan share one transaction. A failure before acceptance rolls all three back. A client that retries with the same `Idempotency-Key` gets the original event and run back, with no second event and no second model call. [Idempotency and delivery](http-api.md#idempotency-and-delivery) has the rules.
@@ -47,6 +51,8 @@ Event acceptance, the idempotency reservation and the delivery plan share one tr
 | What failed | What the chat or caller sees |
 | --- | --- |
 | A Telegram turn raised an error | A system notice in the chat: "I could not finish processing this message. Please try again." |
+| Huginn stopped while it worked on a Telegram message | A system notice, after about 30 to 60 seconds, that asks the person to send the message again. It says so when some actions may already be done. |
+| No turn could carry out an approval within 15 minutes of the press | The card closes, and a system notice asks the person to send the request again. If a tool had already used the approval, there is no notice. |
 | A turn ran out of time or steps | A system notice asking the person to continue. |
 | A reply requested over HTTP failed | The run ends as `failed` with an `error`, and its stream ends with an `error` frame. No agent message is appended. |
 | No runner or model in the agent's `use` chain could answer | A reply that says no runner can take the turn and, when known, when the first executor is back. |

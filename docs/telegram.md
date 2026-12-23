@@ -58,8 +58,12 @@ While an agent works, Telegram shows the typing status. Replies arrive as comple
 
 ### Approval cards
 
-When a [permission rule](permissions.md#tool-permissions) says `ask`, the bot posts a card that shows the tool and its arguments, and the turn ends. The tool runs only after the person whose turn it was presses Approve.
+When a [permission rule](permissions.md#tool-permissions) says `ask`, the bot posts a card that shows the tool and its arguments, and the turn ends. The tool runs only after the person whose turn it was presses Approve. If the turn failed, was cancelled or was interrupted, its card no longer works, and pressing it asks the person to send the request again. An approval that is already being carried out is not undone.
+
+If the turn that follows the press fails, the bot asks the person to try again and gives the approval up, so the tool does not run later by itself. If Huginn had to start that turn by itself, because the first one was lost, it tries for 15 minutes. After that it closes the card and, if the person had approved, asks them to send the request again. This can take longer while another turn runs in the chat, or when Huginn stopped during the turn: then it waits until the turn's timeout has passed.
 
 ## When something goes wrong
+
+If Huginn stops or restarts while it works on a message, the person is asked to send it again. A message whose turn had not started is answered as usual. [Inbound Telegram updates](conversations.md#inbound-telegram-updates) has the exceptions.
 
 A failed turn posts a system notice in the chat, and a message that Telegram did not confirm is recorded as failed and never sent twice. [Conversations, delivery and failures](conversations.md#how-a-failure-reaches-you) lists each case.

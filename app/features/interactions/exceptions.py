@@ -4,6 +4,9 @@ from app.core.exceptions import AppError
 
 from .entities import Interaction
 
+# NOTE: the turn that sent the card failed or was cancelled, so its button does nothing
+RUN_ENDED = 'run_ended'
+
 
 class InteractionNotFoundError(AppError):
     status = 404

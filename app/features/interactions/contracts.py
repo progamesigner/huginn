@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal
 from uuid import UUID
 
@@ -146,6 +146,18 @@ class InteractionServiceContract(ABC):
 
     @abstractmethod
     async def cancel(self, channel: str, chat: str) -> None: ...
+
+    @abstractmethod
+    async def retries(self, interaction: UUID) -> bool:
+        """Whether the turn of an answer needs no new request, or give the answer up."""
+
+    @abstractmethod
+    async def give_up(self, interaction: UUID) -> None:
+        """Close an approval whose turn failed, before the person is asked to try again."""
+
+    @abstractmethod
+    async def release(self, session: AsyncSession, runs: Sequence[UUID]) -> bool:
+        """Close the tool cards of runs that ended badly; True if one is carried out."""
 
     @abstractmethod
     async def sweep(self) -> None: ...

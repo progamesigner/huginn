@@ -14,6 +14,7 @@ from lib.observability import Logger
 from lib.redis import RedisContract, RedisLock, RedisMailbox
 
 from .config import TelegramChannelConfig
+from .inbox import TelegramInbox
 
 _LOCK_TTL = timedelta(seconds=30)
 _LOCK_WAIT_ATTEMPTS = 60
@@ -28,6 +29,7 @@ Control = Callable[[TelegramChannelConfig, InboundMessage], Awaitable[bool]]
 
 
 class TelegramChatActor(ChatExclusiveContract):
+    inbox: TelegramInbox
     logger: Logger
     redis: RedisContract
     process: TurnProcessor
@@ -46,6 +48,8 @@ class TelegramChatActor(ChatExclusiveContract):
     ) -> None:
         self.config = config
         self.logger = logger.bind(component='telegram')
+        self.inbox = TelegramInbox(redis, logger=self.logger)
+        self.working = set[tuple[str, str]]()
         self.redis = redis
         self.process = process
         self.control = control
@@ -57,6 +61,7 @@ class TelegramChatActor(ChatExclusiveContract):
         message: InboundMessage,
     ) -> None:
         if self.control is not None and await self.control(channel, message):
+            await self.inbox.settle((message,))
             return
         lock = RedisLock(
             self.redis,
@@ -75,8 +80,27 @@ class TelegramChatActor(ChatExclusiveContract):
             return
 
         async with lock.renew():
-            await self.process(channel, (message,))
+            await self._round(channel, (message,))
             await self._drain(message.channel, channel, mailbox)
+
+    async def _round(
+        self,
+        channel: TelegramChannelConfig,
+        messages: tuple[InboundMessage, ...],
+    ) -> None:
+        # NOTE: whoever takes up a stopped owner's messages may have begun one of these
+        fresh = tuple(
+            [item for item in messages if await self.inbox.begin(item) != 'started'],
+        )
+        if not fresh:
+            return
+        events = {(item.channel, item.event) for item in fresh}
+        self.working |= events
+        try:
+            await self.process(channel, fresh)
+        finally:
+            self.working -= events
+        await self.inbox.settle(fresh)
 
     def _channel(self, name: str) -> TelegramChannelConfig | None:
         if self.config is None:
@@ -101,6 +125,46 @@ class TelegramChatActor(ChatExclusiveContract):
         configured = self._channel(channel)
         if configured is None:
             return False
+        return await self._hold(configured, channel, chat, work, _LOCK_WAIT_ATTEMPTS)
+
+    async def take_up(
+        self,
+        channel: str,
+        chat: str,
+        events: frozenset[str],
+        interrupted: Callable[[InboundMessage], Awaitable[None]],
+    ) -> bool:
+        """Finish what a stopped owner left; False while the chat still has an owner."""
+        configured = self._channel(channel)
+        if configured is None:
+            return False
+
+        async def work() -> None:
+            for message in await self.inbox.unfinished():
+                # NOTE: a lock lost to a Redis outage must not end this process's own turn
+                if (
+                    (message.channel, message.chat) != (channel, chat)
+                    or message.event not in events
+                    or (channel, message.event) in self.working
+                ):
+                    continue
+                before = await self.inbox.begin(message)
+                if before == 'waiting' and message.interaction_id is None:
+                    await self.process(configured, (message,))
+                else:
+                    await interrupted(message)
+                await self.inbox.settle((message,))
+
+        return await self._hold(configured, channel, chat, work, 1)
+
+    async def _hold(
+        self,
+        configured: TelegramChannelConfig,
+        channel: str,
+        chat: str,
+        work: Callable[[], Awaitable[None]],
+        attempts: int,
+    ) -> bool:
         lock = RedisLock(
             self.redis,
             conversation_lock_key(channel, chat),
@@ -108,10 +172,11 @@ class TelegramChatActor(ChatExclusiveContract):
             logger=self.logger,
         )
         mailbox = RedisMailbox[bytes](lock, self._key(channel, chat, 'mailbox'))
-        for _ in range(_LOCK_WAIT_ATTEMPTS):
+        for attempt in range(attempts):
+            if attempt:
+                await asyncio.sleep(_LOCK_WAIT_INTERVAL)
             if await lock.acquire():
                 break
-            await asyncio.sleep(_LOCK_WAIT_INTERVAL)
         else:
             return False
         try:
@@ -134,7 +199,7 @@ class TelegramChatActor(ChatExclusiveContract):
         mailbox: RedisMailbox[bytes],
     ) -> None:
         while batch := await mailbox.drain():
-            await self.process(channel, _parse(name, batch, logger=self.logger))
+            await self._round(channel, _parse(name, batch, logger=self.logger))
 
     def _key(self, channel: str, chat: str, kind: str) -> str:
         return f'telegram:{channel}:{kind}:{chat}'

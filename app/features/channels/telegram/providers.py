@@ -8,7 +8,11 @@ from app.contracts.channels import (
     ChannelNotifierContract,
     ChatExclusiveContract,
 )
-from app.contracts.runs import RunControlContract, RunDeliveryContract
+from app.contracts.runs import (
+    LocalRunsContract,
+    RunControlContract,
+    RunDeliveryContract,
+)
 from app.core.config.registry import HuginnConfig
 from app.core.providers.command import CommandProvider
 from app.core.providers.config import ConfigProvider
@@ -46,6 +50,7 @@ from .actor import TelegramChatActor
 from .menus import TelegramMenuService
 from .notifier import OutboxNotifier, TelegramCapabilities
 from .outbox import TelegramOutbox
+from .recovery import TelegramRecovery
 from .repositories import TelegramDeliveryRepository
 from .service import TelegramMessageHandler
 from .turns import TelegramTurnProcessor
@@ -90,6 +95,31 @@ def _turns(container: ContainerContract) -> TelegramTurnProcessor:
         runs=lambda: (
             container.resolve(RunControlContract)
             if container.bound(RunControlContract)
+            else None
+        ),
+    )
+
+
+def _recovery(container: ContainerContract) -> TelegramRecovery:
+    return TelegramRecovery(
+        lambda: container.resolve(HuginnConfig),
+        lambda: container.resolve(TelegramChatActor),
+        container.resolve(TelegramOutbox),
+        container.resolve(TaskSupervisorContract),
+        logger=container.resolve(Logger),
+        local=lambda: (
+            container.resolve(LocalRunsContract)
+            if container.bound(LocalRunsContract)
+            else None
+        ),
+        runs=lambda: (
+            container.resolve(RunControlContract)
+            if container.bound(RunControlContract)
+            else None
+        ),
+        interactions=lambda: (
+            container.resolve(InteractionServiceContract)
+            if container.bound(InteractionServiceContract)
             else None
         ),
     )
@@ -188,6 +218,7 @@ class TelegramProvider(ProviderContract):
             shared=True,
             eager=True,
         )
+        container.bind(TelegramRecovery, factory=_recovery, shared=True, eager=True)
         container.bind(
             ChannelNotifierContract,
             factory=lambda c: OutboxNotifier(

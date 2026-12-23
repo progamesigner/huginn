@@ -201,6 +201,11 @@ class RunProvider(ProviderContract):
                 c.resolve(DatabaseContract),
                 c.resolve(GUIDContract),
                 c.resolve(ClockContract),
+                lambda: (
+                    c.resolve(InteractionServiceContract)
+                    if c.bound(InteractionServiceContract)
+                    else None
+                ),
             ),
             shared=True,
         )

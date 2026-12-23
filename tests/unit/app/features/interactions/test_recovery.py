@@ -65,6 +65,7 @@ async def test_sweep_retries_old_answer_with_answerer_identity(
     ready.assert_awaited_once_with(
         instance.clock.now() - timedelta(minutes=15),
         instance.clock.now() - timedelta(minutes=5),
+        instance.clock.now(),
     )
     resumed.assert_awaited_once()
     assert resumed.call_args.args[0] == asked

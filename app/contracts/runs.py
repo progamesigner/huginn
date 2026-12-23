@@ -251,7 +251,21 @@ class RunControlContract(ABC):
 # NOTE: the PostgreSQL channel whose `queued` and `finished` notices wake run waiters
 RUN_CHANNEL = 'huginn_runs'
 
+# NOTE: the error of a run that no person ended and no failure of its own
+STOPPED = 'Huginn stopped before the turn ended'
+
 type LocalOutcome = Literal['succeeded', 'failed', 'cancelled']
+
+
+class Interruption(BaseModel):
+    """How far a turn got before its process stopped, and the runs still working for it."""
+
+    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
+
+    progress: Literal['untouched', 'acted', 'answered']
+    delegated: tuple[UUID, ...] = ()
+    # NOTE: the question whose answer the turn was working on
+    interaction: UUID | None = None
 
 
 class LocalRunsContract(ABC):
@@ -284,6 +298,16 @@ class LocalRunsContract(ABC):
         error: str | None = None,
     ) -> None:
         """End the run; one cancelled meanwhile stays cancelled whatever the turn did."""
+
+    @abstractmethod
+    async def interrupted(
+        self,
+        channel: str,
+        chat: str,
+        message: str,
+        interaction: UUID | None = None,
+    ) -> Interruption:
+        """End the turn a stopped process left for the message, and say how far it got."""
 
 
 class ScheduledTurnContract(ABC):

@@ -7,6 +7,7 @@ import pytest
 from starlette.types import Message
 
 from app.contracts.channels import ChannelReplyContract
+from app.contracts.runs import STOPPED
 from app.features.agents.entities import TranscriptExecution, TurnRequest
 from tests.helpers.event_execution import execution, run_client
 from tests.helpers.http_api import StreamingTurns, events
@@ -52,7 +53,7 @@ async def test_accepted_run_streams_its_lifecycle_and_partial_failures(
             )
 
 
-async def test_shutdown_cancels_an_accepted_run_and_publishes_its_terminal_frame() -> (
+async def test_shutdown_fails_an_accepted_run_and_publishes_its_terminal_frame() -> (
     None
 ):
     started = asyncio.Event()
@@ -74,7 +75,7 @@ async def test_shutdown_cancels_an_accepted_run_and_publishes_its_terminal_frame
         assert task.cancelled()
         assert stopped.is_set()
         assert isinstance(service.runs, MagicMock)
-        service.runs.finish.assert_awaited_once_with(run.id, 'cancelled')
+        service.runs.finish.assert_awaited_once_with(run.id, 'failed', STOPPED)
         lock.release.assert_awaited_once()
         assert service.locks == set()
         async with run_client(service, run) as (_, client):

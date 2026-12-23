@@ -26,6 +26,7 @@ from app.contracts.channels import (
 )
 from app.contracts.notices import Notice
 from app.contracts.runs import (
+    STOPPED,
     DelegatedTurn,
     DelegatedTurnError,
     ExecutorSelection,
@@ -942,7 +943,8 @@ class TurnHandler(TurnServiceContract):
             )
             raise
         except asyncio.CancelledError:
-            await asyncio.shield(runs.finish(execution.run_id, 'cancelled'))
+            # NOTE: a person's cancel arrives through the run; this is Huginn stopping
+            await asyncio.shield(runs.finish(execution.run_id, 'failed', STOPPED))
             raise
         await runs.finish(execution.run_id, outcome, error)
 

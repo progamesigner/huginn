@@ -307,8 +307,12 @@ class TelegramTurnProcessor:
         except Exception:
             self.logger.exception('Could not finish the partial reply')
 
+        interactions = self.interactions()
         for message in messages:
             try:
+                # NOTE: first, or the sweep would still run what the person sends again
+                if message.interaction_id is not None and interactions is not None:
+                    await interactions.give_up(message.interaction_id)
                 await gateway.abandon(message)
             except Exception:
                 self.logger.exception(

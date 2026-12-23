@@ -32,8 +32,10 @@ from sqlalchemy.orm import aliased
 
 from app.contracts.runs import (
     RUN_CHANNEL,
+    STOPPED,
     ExecutorSelection,
     ExecutorTarget,
+    Interruption,
     LocalOutcome,
     RunOrigin,
     RunSteer,
@@ -43,7 +45,9 @@ from app.core.history import now_line, resolve_time_zone
 from app.core.localization import localization_defaults
 from app.features.conversations.providers import (
     ConversationRepository,
+    DeliveryRepository,
     EventDraft,
+    EventRecord,
     EventRepository,
     EventSessionRepository,
     ResumeIdentity,
@@ -54,6 +58,7 @@ from app.features.conversations.providers import (
 )
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.entities import Interaction
+from app.features.interactions.providers import InteractionApprovalRecord
 from app.features.runs.entities import (
     TURN,
     Attempt,
@@ -1394,7 +1399,7 @@ class RunRepository:
         for record in records:
             if record.status == 'running':
                 record.status = 'failed'
-                record.error = 'Huginn stopped before the turn ended'
+                record.error = STOPPED
             record.finished_at = now
             record.updated_at = now
         return records
@@ -1823,12 +1828,12 @@ class RunRepository:
         error: str | None,
         now: datetime,
     ) -> None:
-        record = await self.session.get(
-            AgentRunRecord,
-            run,
-            with_for_update={'key_share': True},
-        )
-        if record is None or record.finished_at is not None:
+        record = await self._ending(run, now)
+        if record is None:
+            return
+        if outcome != 'succeeded' and record.status != 'succeeded':
+            await self._release(run)
+        if record.finished_at is not None:
             return
         if record.status != 'cancelled':
             record.status = outcome
@@ -1836,6 +1841,133 @@ class RunRepository:
         record.finished_at = now
         record.updated_at = now
         await self.wake('finished')
+
+    async def _ending(self, run: UUID, now: datetime) -> AgentRunRecord | None:
+        """The run's row, locked after its conversation like a press locks its card."""
+        place = (
+            await self.session.execute(
+                select(AgentRunRecord.chat_id, AgentRunRecord.conversation_id).where(
+                    AgentRunRecord.id == run,
+                ),
+            )
+        ).one_or_none()
+        if place is None:
+            return None
+        if place.chat_id is not None and place.conversation_id is not None:
+            await bind_conversation(
+                self.session,
+                self.guid,
+                place.chat_id,
+                now,
+                conversation_id=place.conversation_id,
+            )
+        return await self.session.get(
+            AgentRunRecord,
+            run,
+            populate_existing=True,
+            with_for_update={'key_share': True},
+        )
+
+    async def _spent(self, run: AgentRunRecord) -> bool:
+        return run.interaction_id is not None and bool(
+            await self.session.scalar(
+                select(
+                    exists().where(
+                        InteractionApprovalRecord.interaction_id == run.interaction_id,
+                    ),
+                ),
+            ),
+        )
+
+    async def _release(self, run: UUID) -> bool:
+        """Settle the approval cards of a turn that ended badly and of its helpers."""
+        if self.interactions is None:
+            return False
+        family = select(AgentRunRecord.id).where(AgentRunRecord.id == run)
+        turns = family.cte('family', recursive=True)
+        turns = turns.union(
+            select(AgentRunRecord.id).where(
+                AgentRunRecord.parent_run_id == turns.c.id,
+                AgentRunRecord.kind == TURN,
+            ),
+        )
+        return await self.interactions.release(
+            self.session,
+            tuple(await self.session.scalars(select(turns.c.id))),
+        )
+
+    async def interrupted(
+        self,
+        channel: str,
+        chat: str,
+        message: str,
+        interaction: UUID | None,
+        now: datetime,
+    ) -> Interruption:
+        """End the turn a stopped process left for the message, and say how far it got."""
+        events = EventRepository(self.session, self.guid, now)
+        asked = None
+        if interaction is None:
+            mapping = await DeliveryRepository(self.session, self.guid).lookup(
+                channel,
+                chat,
+                message,
+            )
+            if mapping is not None:
+                asked = await self.session.get(EventRecord, mapping.event_id)
+            if asked is None:
+                return Interruption(progress='untouched')
+        found = await self.session.scalar(
+            select(AgentRunRecord.id)
+            .where(
+                AgentRunRecord.interaction_id == interaction
+                if asked is None
+                else AgentRunRecord.id == asked.agent_run_id,
+            )
+            .order_by(AgentRunRecord.created_at.desc(), AgentRunRecord.id.desc())
+            .limit(1),
+        )
+        run = None if found is None else await self._ending(found, now)
+        told = asked is not None and await events.told(asked.id)
+        if run is None:
+            return Interruption(progress='answered' if told else 'untouched')
+        done = run.status in {'succeeded', 'cancelled'} or (
+            await events.completed_output([run.id]) is not None
+        )
+        if run.finished_at is None:
+            if run.status == 'running':
+                run.status = 'succeeded' if done else 'failed'
+                run.error = None if done else STOPPED
+            run.finished_at = now
+            run.updated_at = now
+            await self.wake('finished')
+        # NOTE: an approval already being carried out is answered by the turn that does it
+        carried = run.status != 'succeeded' and await self._release(run.id)
+        if told or done:
+            return Interruption(progress='answered')
+        delegated = (
+            await self.session.execute(
+                select(
+                    AgentRunRecord.id,
+                    AgentRunRecord.attempt_count,
+                    AgentRunRecord.finished_at,
+                ).where(
+                    AgentRunRecord.parent_run_id == run.id,
+                    AgentRunRecord.kind == TURN,
+                    AgentRunRecord.runtime_kind == 'runner',
+                ),
+            )
+        ).all()
+        claimed = any(row.attempt_count for row in delegated)
+        return Interruption(
+            progress='answered'
+            if carried
+            else 'acted'
+            if claimed or await events.acted(run.id) or await self._spent(run)
+            else 'untouched',
+            interaction=run.interaction_id,
+            delegated=tuple(row.id for row in delegated if row.finished_at is None),
+        )
 
     @staticmethod
     def _end(
