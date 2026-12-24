@@ -34,6 +34,7 @@ from .rendering import RenderContext, ResumeIdentity, render_events
 from .repositories import ConversationRepository
 from .repositories.anchors import AnchorRepository
 from .repositories.bindings import bind_conversation, lock_chats, try_lock_conversation
+from .repositories.claims import check_claim
 from .repositories.delivery import DeliveryRepository
 from .repositories.events import EventRepository
 from .repositories.ownership import EventOwnershipRepository, OwnedMessage
@@ -74,6 +75,7 @@ __all__ = (
     'ResumeIdentity',
     'ResumedSession',
     'bind_conversation',
+    'check_claim',
     'failure_diagnostic',
     'lock_chats',
     'render_events',

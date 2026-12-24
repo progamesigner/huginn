@@ -196,6 +196,7 @@ class TriggerWorker:
             lambda: runs.cancelled(claimed.id),
             self.watch,
             logger=self.logger,
+            woken=runs.stopping,
         )
         if not stopped:
             return turn.result()

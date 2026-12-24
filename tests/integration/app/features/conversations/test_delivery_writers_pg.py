@@ -1,3 +1,4 @@
+from datetime import timedelta
 from uuid import UUID, uuid4
 
 import pytest
@@ -376,6 +377,7 @@ async def test_closed_run_strips_inflight_buttons_and_queues_clear(
         'input',
         creator='test',
         timeout_s=60,
+        lease=timedelta(seconds=30),
         now=clock.now(),
     )
     detail = await runs.detail(ADMIN, run)

@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.runs import ExecutorSelection, RunOrigin
 from app.core.executors import executor_selection
-from app.features.conversations.providers import lock_chats
+from app.features.conversations.providers import check_claim, lock_chats
 from app.features.runs.entities import RunScope, Schedule, ScheduleSpec
 from app.features.runs.exceptions import RunNotFoundError
 from app.features.runs.repositories.repository import upsert_conversation
@@ -170,6 +170,9 @@ class ScheduleRepository:
                     )
         if task_id is not None:
             await check_task(self.session, task_id, chat_id)
+        if origin is not None:
+            await lock_chats(self.session, [chat_id])
+            await check_claim(self.session, origin.run_id, 'work')
         agent = (
             spec.origin_scope.agent
             if spec.origin_scope is not None

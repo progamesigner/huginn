@@ -50,6 +50,7 @@ async def test_create_paths_bind_once_and_keep_parents_across_reset(
         'hello',
         creator='test',
         timeout_s=60,
+        lease=timedelta(seconds=30),
         now=clock.now(),
     )
     spec = RunSpec(
@@ -113,6 +114,7 @@ async def test_create_paths_bind_once_and_keep_parents_across_reset(
                 'new',
                 creator='test',
                 timeout_s=60,
+                lease=timedelta(seconds=30),
                 now=clock.now(),
             )
             parent = fresh
@@ -306,6 +308,7 @@ async def test_tool_child_run_keeps_its_parent_conversation_after_new(
         'input',
         creator='test',
         timeout_s=60,
+        lease=timedelta(seconds=30),
         now=clock.now(),
     )
     reset = await conversations.reset(chat, chat.compact_version)

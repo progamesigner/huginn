@@ -40,6 +40,7 @@ from app.contracts.runs import (
     RunOrigin,
     RunSteer,
 )
+from app.core.exceptions import RunCancelledError
 from app.core.executors import executor_selection
 from app.core.history import now_line, resolve_time_zone
 from app.core.localization import localization_defaults
@@ -54,6 +55,7 @@ from app.features.conversations.providers import (
     ResumedSession,
     ResumeIdentity,
     bind_conversation,
+    check_claim,
     lock_chats,
     render_events,
     try_lock_conversation,
@@ -82,7 +84,6 @@ from app.features.runs.entities import (
 from app.features.runs.exceptions import (
     AttemptConflictError,
     InvalidRunError,
-    RunCancelledError,
     RunConflictError,
     RunError,
 )
@@ -101,7 +102,7 @@ from app.features.runs.sources.sqlalchemy import (
 from lib.database import GUID, Timestamp
 from lib.guid import GUIDContract, parse_guid
 
-type Signal = Literal['queued', 'finished']
+type Signal = Literal['queued', 'finished', 'cancelled']
 # NOTE: past its timeout a turn still records and tidies its chat before it ends its run
 LOCAL_GRACE_S = 60
 _SESSION_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}')
@@ -475,6 +476,8 @@ class RunRepository:
             if chat_id is None:
                 raise InvalidRunError('A run for a task needs the chat of the task.')
             await check_task(self.session, spec.task_id, chat_id)
+        if spec.origin_scope is not None:
+            await check_claim(self.session, spec.origin_scope.run_id, 'work')
         task_id = spec.task_id or await inherited_task(
             self.session,
             schedule=spec.schedule_id,
@@ -765,6 +768,7 @@ class RunRepository:
         elif record.status == 'running':
             # NOTE: finished once the runner reports or its attempt ends
             record.status = 'cancelled'
+            await self.wake('cancelled')
         await self.session.flush()
         return await self._hydrate_one(record)
 
@@ -1063,8 +1067,10 @@ class RunRepository:
             raise AttemptConflictError(
                 f'attempt {id} already ended as {attempt.status}',
             )
-        # NOTE: never past the deadline, so a stuck run times out even while it beats
-        attempt.lease_until = min(now + lease, attempt.deadline_at)
+        # NOTE: a cancelled run gets one last lease to report in, then frees its workspace
+        if run.status != 'cancelled':
+            # NOTE: never past the deadline, so a stuck run times out even while it beats
+            attempt.lease_until = min(now + lease, attempt.deadline_at)
         if consumed:
             # NOTE: scoped to this run, so one run's token cannot ack another's steers
             await self.session.execute(
@@ -1505,13 +1511,14 @@ class RunRepository:
 
     async def _sweep_local(self, now: datetime) -> list[AgentRunRecord]:
         """End the API runs whose process stopped before it could end them."""
-        # NOTE: a worker holds these by a lease and takes them up again once it lapses
-        leased = or_(
+        # NOTE: a worker takes these up again once their lease lapses
+        resumed = or_(
             AgentRunRecord.created_by.startswith('trigger:'),
             AgentRunRecord.created_by.startswith(SCHEDULED),
         )
-        # NOTE: a chat turn outlives no turn timeout, so one still open past it was cut off
-        cut_off = (
+        # NOTE: a process of v0.18 renews no lease, so only its timeout tells it was cut off
+        unleased = AgentRunRecord.not_before_at <= AgentRunRecord.created_at
+        overdue = (
             AgentRunRecord.created_at
             + func.make_interval(
                 0,
@@ -1524,10 +1531,6 @@ class RunRepository:
             )
             <= now
         )
-        abandoned = and_(
-            AgentRunRecord.status == 'cancelled',
-            AgentRunRecord.not_before_at <= now,
-        )
         records = list(
             await self.session.scalars(
                 select(AgentRunRecord)
@@ -1535,7 +1538,11 @@ class RunRepository:
                     AgentRunRecord.runtime_kind == 'api',
                     AgentRunRecord.status.in_(('running', 'cancelled')),
                     AgentRunRecord.finished_at.is_(None),
-                    or_(and_(~leased, cut_off), and_(leased, abandoned)),
+                    AgentRunRecord.not_before_at <= now,
+                    or_(
+                        and_(resumed, AgentRunRecord.status == 'cancelled'),
+                        and_(~resumed, or_(~unleased, overdue)),
+                    ),
                 )
                 .with_for_update(key_share=True, skip_locked=True),
             ),
@@ -1946,6 +1953,7 @@ class RunRepository:
         *,
         creator: str,
         timeout_s: int,
+        lease: timedelta,
         now: datetime,
     ) -> UUID:
         """A running API run for a turn this process answers now."""
@@ -1997,7 +2005,7 @@ class RunRepository:
                 timeout_s=timeout_s,
                 attempt_count=1,
                 max_attempts=1,
-                not_before_at=now,
+                not_before_at=now + lease,
                 created_by=creator,
                 created_at=now,
                 updated_at=now,
@@ -2023,6 +2031,17 @@ class RunRepository:
         return [
             RunSteer(text=record.text, account=record.account_id) for record in records
         ]
+
+    async def hold_local(self, run: UUID, until: datetime, now: datetime) -> bool:
+        return (
+            await self.session.scalar(
+                update(AgentRunRecord)
+                .where(AgentRunRecord.id == run, AgentRunRecord.status == 'running')
+                .values(not_before_at=until, updated_at=now)
+                .returning(AgentRunRecord.id),
+            )
+            is not None
+        )
 
     async def status(self, run: UUID) -> str | None:
         return await self.session.scalar(

@@ -148,6 +148,8 @@ class TurnRequest(AppValue):
     execution: TranscriptExecution | None = None
     conversation_id: UUID | None = None
     agent_run_id: UUID | None = None
+    # NOTE: names the claim on that run, so a worker that lost it can write nothing more
+    agent_run_attempt: int | None = None
     trigger_schedule_id: UUID | None = None
     # NOTE: runs beside the chat's own turn, so it must not share that turn's runner session
     background: bool = False
@@ -371,6 +373,7 @@ class TranscriptExecution(AppValue):
     conversation_id: UUID
     first_seq: int
     run_id: UUID | None = None
+    attempt: int | None = None
     history: tuple[Message, ...] = ()
     document_blobs: frozenset[str] = frozenset()
 

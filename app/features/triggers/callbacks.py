@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field, HttpUrl, JsonValue
 
 from app.features.agents.contracts import ToolParams, TypedTool
 from app.features.agents.entities import TurnScope
+from app.features.conversations.providers import check_claim
 from app.features.tools.config import ToolConfig
 from app.features.tools.exceptions import ToolError
 from lib.database import DatabaseContract
@@ -43,6 +44,7 @@ class CallbackService(CallbackServiceContract):
         if spec.thread_key:
             context['thread_key'] = spec.thread_key
         async with self.database.transaction() as session:
+            await check_claim(session, spec.run, 'work')
             await DeliveryRepository(session).issue_callback(
                 id,
                 token,
@@ -122,6 +124,7 @@ class CreateCallbackTool(TypedTool[CallbackParams]):
                 chat=self.scope.chat,
                 thread_key=self.scope.thread_key,
                 account=parse_guid(self.scope.account),
+                run=self.scope.run_id,
                 note=params.note,
                 denied_tools=tuple(sorted(self.scope.denied_tools)),
                 participants=self.scope.participants,

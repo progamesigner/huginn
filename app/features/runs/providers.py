@@ -233,6 +233,7 @@ class RunProvider(ProviderContract):
                     if c.bound(InteractionServiceContract)
                     else None
                 ),
+                c.resolve(Signals),
             ),
             shared=True,
         )

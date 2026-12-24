@@ -61,6 +61,7 @@ from .rendering import author_name, render_events
 from .repositories import ConversationRepository
 from .repositories.anchors import AnchorRepository
 from .repositories.bindings import bind_conversation, lock_chats
+from .repositories.claims import check_claim
 from .repositories.delivery import DeliveryRepository
 from .sources.sqlalchemy import (
     EventConversationRecord,
@@ -944,6 +945,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             first_seq=first_seq,
             last_input_seq=last_input_seq,
             run_id=run_id,
+            attempt=request.agent_run_attempt,
             trigger_schedule_id=request.trigger_schedule_id,
             interaction_id=interaction_ids[0] if interaction_ids else None,
             history=history,
@@ -1013,6 +1015,12 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                 execution.conversation_id,
                 drafts,
             )
+            await check_claim(
+                session,
+                execution.run_id,
+                'write',
+                attempt=execution.attempt,
+            )
             has_text = bool(answer or complete)
             return TranscriptOutput(
                 text=events[0].id if has_text else None,
@@ -1055,6 +1063,12 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             await self._repository(session).events.append(
                 execution.conversation_id,
                 drafts,
+            )
+            await check_claim(
+                session,
+                execution.run_id,
+                'write' if results is None else 'result',
+                attempt=execution.attempt,
             )
 
     @override

@@ -254,7 +254,13 @@ class ScheduledTurnRunner(ScheduledTurnContract):
         return ran
 
     @override
-    async def answer(self, run: UUID, prompt: str, origin: RunOrigin) -> None:
+    async def answer(
+        self,
+        run: UUID,
+        attempt: int,
+        prompt: str,
+        origin: RunOrigin,
+    ) -> None:
         turns, runs = self.turns(), self.runs()
         if turns is None or runs is None:
             raise RuntimeError('No turn service answers scheduled turns')
@@ -269,7 +275,13 @@ class ScheduledTurnRunner(ScheduledTurnContract):
             prompt,
             origin,
             exclusive,
-        ).model_copy(update={'agent_run_id': run, 'background': True})
+        ).model_copy(
+            update={
+                'agent_run_id': run,
+                'agent_run_attempt': attempt,
+                'background': True,
+            },
+        )
         # NOTE: the saved answer is what the outbox delivers, so the reply has nothing to send
         with guided(RunGuidance(runs, run)):
             await turns.handle(request, _ScheduleReply())

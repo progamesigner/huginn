@@ -136,6 +136,10 @@ async def test_repository_records_attempt_only_for_linked_runs(
         'app.features.interactions.repositories.bind_conversation',
         AsyncMock(return_value=SimpleNamespace(id=uuid4())),
     )
+    monkeypatch.setattr(
+        'app.features.interactions.repositories.check_claim',
+        AsyncMock(),
+    )
     anchors = AsyncMock(spec=InteractionAnchorServiceContract)
     anchors.prepare.return_value = uuid4()
     session = AsyncMock(spec=AsyncSession)
@@ -185,6 +189,10 @@ async def test_attempt_already_has_a_blocking_interaction(
     monkeypatch.setattr(
         'app.features.interactions.repositories.bind_conversation',
         AsyncMock(return_value=SimpleNamespace(id=uuid4())),
+    )
+    monkeypatch.setattr(
+        'app.features.interactions.repositories.check_claim',
+        AsyncMock(),
     )
     anchors = AsyncMock(spec=InteractionAnchorServiceContract)
     session = AsyncMock(spec=AsyncSession)

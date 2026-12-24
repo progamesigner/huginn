@@ -120,6 +120,7 @@ from .exceptions import (
     MalformedToolCallError,
     ScopedCommandError,
     ToolRecordingError,
+    TurnLostError,
     UnservableModelError,
 )
 from .execution import current_execution, execution
@@ -1029,15 +1030,22 @@ class TurnHandler(TurnServiceContract):
         request: TurnRequest,
     ) -> tuple[LocalOutcome, str | None]:
         """How the turn ended; one whose run was cancelled is stopped and says so."""
+
+        async def lost() -> bool:
+            return not await runs.hold(run)
+
         stopped = await stop_when(
             turn,
-            lambda: runs.cancelled(run),
+            lost,
             self.watch,
             logger=self.logger,
+            woken=runs.stopping,
         )
         if not stopped:
             turn.result()
             return 'succeeded', None
+        if not await runs.cancelled(run):
+            raise TurnLostError('The lease of the turn lapsed before it was renewed')
         self.logger.info('Stopped the turn of cancelled run %s', run)
         await self._ending(request, reply, 'cancelled')
         await reply.finish()

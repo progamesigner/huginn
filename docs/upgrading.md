@@ -5,6 +5,14 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
+## From v0.18.3 to v0.19.0
+
+A cancelled or lost turn can no longer write to its chat or start new work; [Runs](runs.md) has the rules. The config and the database stay as they are.
+
+- A cancelled runner run used to keep its workspace for as long as its runner renewed the lease. It now has at most 90 seconds to report. A runner that needs longer to stop loses that report.
+- When a process dies during a turn, the turn's run fails within 45 seconds instead of a minute after its timeout. HTTP clients that wait for the run hear of the failure sooner.
+- Both versions can run side by side during a rolling update. A turn that v0.18.3 is answering keeps the old time limit.
+
 ## From v0.18.2 to v0.18.3
 
 The runs of a task now [continue from each other](tasks.md#continuing-the-work). The config and the database stay as they are.

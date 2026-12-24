@@ -113,10 +113,12 @@ class Wakeup:
 class Signals:
     queued: Wakeup
     finished: Wakeup
+    cancelled: Wakeup
 
     def __init__(self) -> None:
         self.queued = Wakeup()
         self.finished = Wakeup()
+        self.cancelled = Wakeup()
 
 
 def _owner(run: UUID) -> str:

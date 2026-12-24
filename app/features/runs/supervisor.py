@@ -91,12 +91,15 @@ class RunSupervisor:
                     # NOTE: notifications sent while disconnected are gone; look once
                     self.signals.queued.fire()
                     self.signals.finished.fire()
+                    self.signals.cancelled.fire()
                     while not listener.closed:
                         payloads = await listener.wait(POLL)
                         if 'queued' in payloads:
                             self.signals.queued.fire()
                         if 'finished' in payloads:
                             self.signals.finished.fire()
+                        if 'cancelled' in payloads:
+                            self.signals.cancelled.fire()
             except Exception:
                 self.logger.exception('Run listener lost its connection; retrying')
             await asyncio.sleep(POLL)

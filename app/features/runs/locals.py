@@ -1,4 +1,6 @@
+import asyncio
 from collections.abc import Callable, Sequence
+from datetime import timedelta
 from typing import override
 from uuid import UUID
 
@@ -17,6 +19,10 @@ from lib.guid import GUIDContract
 from lib.temporal import ClockContract
 
 from .repositories import RunRepository
+from .services import Signals
+
+# NOTE: a live process renews it every 2 s, so a chat waits this long only for a dead one
+TURN_LEASE = timedelta(seconds=30)
 
 
 class LocalRuns(LocalRunsContract):
@@ -30,7 +36,9 @@ class LocalRuns(LocalRunsContract):
         guid: GUIDContract,
         clock: ClockContract,
         interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
+        signals: Signals | None = None,
     ) -> None:
+        self.signals = signals or Signals()
         self.interactions = interactions
         self.database = database
         self.guid = guid
@@ -52,6 +60,7 @@ class LocalRuns(LocalRunsContract):
                 prompt,
                 creator=f'{source}:{origin.channel}',
                 timeout_s=timeout_s,
+                lease=TURN_LEASE,
                 now=self.clock.now(),
             )
         async with self.database.transaction() as transaction:
@@ -60,6 +69,7 @@ class LocalRuns(LocalRunsContract):
                 prompt,
                 creator=f'{source}:{origin.channel}',
                 timeout_s=timeout_s,
+                lease=TURN_LEASE,
                 now=self.clock.now(),
             )
 
@@ -75,6 +85,20 @@ class LocalRuns(LocalRunsContract):
     async def cancelled(self, run: UUID) -> bool:
         async with self.database.session() as session:
             return await RunRepository(session, self.guid).status(run) == 'cancelled'
+
+    @override
+    async def hold(self, run: UUID) -> bool:
+        now = self.clock.now()
+        async with self.database.transaction() as session:
+            return await RunRepository(session, self.guid).hold_local(
+                run,
+                now + TURN_LEASE,
+                now,
+            )
+
+    @override
+    def stopping(self) -> asyncio.Event:
+        return self.signals.cancelled.current()
 
     @override
     async def finish(

@@ -1544,16 +1544,18 @@ async def test_the_sweep_ends_a_chat_turn_its_process_left_open(
         h = live.h
         local = LocalRuns(h.database, GUIDManager(), live.clock)
         origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='l2')
-        lost = await local.start(origin, 'hello', source='chat', timeout_s=1)
-        stopped = await local.start(origin, 'again', source='chat', timeout_s=1)
+        lost = await local.start(origin, 'hello', source='chat', timeout_s=600)
+        stopped = await local.start(origin, 'again', source='chat', timeout_s=600)
+        alive = await local.start(origin, 'and now', source='chat', timeout_s=1)
         assert await h.chats.cancel('doraemon', 'l2', stopped) == 1
+        assert not await local.hold(stopped)
 
-        # NOTE: still within the grace a turn gets to record its answer
-        live.clock.instant += timedelta(seconds=30)
+        live.clock.instant += timedelta(seconds=20)
+        assert await local.hold(alive)
         await h.service.sweep()
         assert await h.state(lost) == ('running', None, False)
 
-        live.clock.instant += timedelta(seconds=60)
+        live.clock.instant += timedelta(seconds=20)
         await h.service.sweep()
         assert await h.state(lost) == (
             'failed',
@@ -1561,6 +1563,10 @@ async def test_the_sweep_ends_a_chat_turn_its_process_left_open(
             True,
         )
         assert await h.state(stopped) == ('cancelled', None, True)
+        # NOTE: a turn that renews its lease goes on, whatever its timeout
+        assert await h.state(alive) == ('running', None, False)
+        assert not await local.hold(lost)
+        await local.finish(alive, 'succeeded')
 
         # NOTE: a week on, the finished turns are pruned; a runner's run would stay
         kept = await h.create(_EXECUTORS[2], origin=('doraemon', 'l2'))
@@ -1571,6 +1577,56 @@ async def test_the_sweep_ends_a_chat_turn_its_process_left_open(
             with pytest.raises(RunNotFoundError):
                 await h.state(gone)
         assert (await h.state(kept.id))[0] == 'cancelled'
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_the_sweep_leaves_a_turn_of_the_previous_release_its_whole_timeout(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        local = LocalRuns(h.database, GUIDManager(), live.clock)
+        origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='l3')
+        old = await local.start(origin, 'hello', source='chat', timeout_s=300)
+        async with h.database.transaction() as session:
+            await session.execute(
+                update(AgentRunRecord)
+                .where(AgentRunRecord.id == old)
+                .values(not_before_at=AgentRunRecord.created_at),
+            )
+        live.clock.instant += timedelta(seconds=350)
+        await h.service.sweep()
+        assert await h.state(old) == ('running', None, False)
+        live.clock.instant += timedelta(seconds=20)
+        await h.service.sweep()
+        assert (await h.state(old))[0] == 'failed'
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_cancelled_run_frees_its_workspace_while_its_runner_still_renews(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    executor = _EXECUTORS[74]
+    async with _live(database_url, redis_url) as live:
+        h, chat = live.h, uuid4().hex
+        first = await h.create(executor, origin=('doraemon', chat), timeout_s=3600)
+        live.sync(first)
+        claimed = (await h.claim(executor)).json()
+        following = await h.create(executor, origin=('doraemon', chat))
+        await h.service.cancel(ADMIN, first.id)
+        for _ in range(4):
+            live.clock.instant += timedelta(seconds=22)
+            lease = await h.renew(claimed['attempt']['id'], claimed['token'])
+            assert lease.json()['cancelled'] is True
+            await h.service.sweep()
+        assert await h.state(first.id) == ('cancelled', None, False)
+
+        live.clock.instant += timedelta(seconds=17)
+        await h.service.sweep()
+        assert (await h.state(first.id))[2] is True
+        assert (await h.claim(executor)).json()['run']['id'] == str(following.id)
 
 
 _ENDINGS = {

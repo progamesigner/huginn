@@ -195,6 +195,7 @@ async def test_a_schedule_reads_documents_as_its_owner_stands_now(
         assert not mine
         return
     (request,) = mine
+    assert request.agent_run_attempt == 1
     scope = _turn_scope(request, 'scout', logger=MagicMock())
     found = await _assets(vault).read_config('one', 'hooks', scope)
     assert scope.account == str(alice.id)

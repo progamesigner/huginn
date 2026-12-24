@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import override
@@ -52,6 +53,7 @@ from app.features.agents.entities import (
 )
 from app.features.agents.exceptions import (
     MalformedToolCallError,
+    TurnLostError,
     UnservableModelError,
 )
 from app.features.agents.router import Router
@@ -1448,6 +1450,7 @@ class FakeLocalRuns(LocalRunsContract):
         self.started = list[tuple[RunOrigin, str, str]]()
         self.steers = list(steers)
         self.cancel = cancel
+        self.lapsed = False
         self.ended = list[tuple[LocalOutcome, str | None]]()
 
     @override
@@ -1472,6 +1475,14 @@ class FakeLocalRuns(LocalRunsContract):
     @override
     async def cancelled(self, run: UUID) -> bool:
         return self.cancel
+
+    @override
+    async def hold(self, run: UUID) -> bool:
+        return not self.cancel and not self.lapsed
+
+    @override
+    def stopping(self) -> asyncio.Event:
+        return asyncio.Event()
 
     @override
     async def finish(
@@ -1535,6 +1546,21 @@ async def test_cancelling_a_native_turns_run_stops_the_turn() -> None:
     assert runs.ended == [('cancelled', None)]
     assert reply.endings == ['cancelled']
     assert reply.finished
+
+
+async def test_a_turn_whose_lease_lapsed_stops_and_fails() -> None:
+    runs = FakeLocalRuns()
+    runs.lapsed = True
+    reply = RecordingReply()
+
+    with pytest.raises(TurnLostError):
+        await tracked_handler(StallingLLM('half '), runs).handle(
+            request('hello'),
+            reply,
+        )
+
+    assert runs.ended[0][0] == 'failed'
+    assert reply.endings == []
 
 
 async def test_a_native_turn_that_fails_fails_its_run() -> None:

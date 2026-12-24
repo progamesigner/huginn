@@ -1,3 +1,4 @@
+import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -272,7 +273,7 @@ class RunControlContract(ABC):
         """Queue the next run of the ended run's task; False when there is none to carry on."""
 
 
-# NOTE: the PostgreSQL channel whose `queued` and `finished` notices wake run waiters
+# NOTE: its `queued`, `finished` and `cancelled` notices wake whoever waits for a run
 RUN_CHANNEL = 'huginn_runs'
 
 # NOTE: the error of a run that no person ended and no failure of its own
@@ -315,6 +316,14 @@ class LocalRunsContract(ABC):
     async def cancelled(self, run: UUID) -> bool: ...
 
     @abstractmethod
+    async def hold(self, run: UUID) -> bool:
+        """Renew the lease of a turn `start` began; False once it was stopped or ended."""
+
+    @abstractmethod
+    def stopping(self) -> asyncio.Event:
+        """Set when some run is cancelled, here or in another process."""
+
+    @abstractmethod
     async def finish(
         self,
         run: UUID,
@@ -353,7 +362,13 @@ class ScheduledTurnContract(ABC):
         """True when the turn ran; False when unavailable or the chat stayed busy."""
 
     @abstractmethod
-    async def answer(self, run: UUID, prompt: str, origin: RunOrigin) -> None:
+    async def answer(
+        self,
+        run: UUID,
+        attempt: int,
+        prompt: str,
+        origin: RunOrigin,
+    ) -> None:
         """Answer as `run` beside the chat, which may go on talking meanwhile."""
 
 

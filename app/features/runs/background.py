@@ -96,7 +96,7 @@ class BackgroundWorker:
     async def _answer(self, turn: BackgroundTurn) -> str | None:
         """What went wrong, or None once the answer is saved or the turn was stopped."""
         answering = asyncio.create_task(
-            self.turns().answer(turn.id, turn.prompt, turn.origin),
+            self.turns().answer(turn.id, turn.attempt, turn.prompt, turn.origin),
         )
         try:
             stopped = await stop_when(
@@ -104,6 +104,7 @@ class BackgroundWorker:
                 lambda: self._lost(turn),
                 self.watch,
                 logger=self.logger,
+                woken=self.signals.cancelled.current,
             )
             if not stopped:
                 answering.result()

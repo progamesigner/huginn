@@ -18,6 +18,7 @@ from app.features.conversations.providers import (
     EventDraft,
     EventRepository,
     bind_conversation,
+    check_claim,
     lock_chats,
 )
 from app.features.identities.contracts import IdentityResolutionServiceContract
@@ -105,6 +106,7 @@ class TaskService(TaskServiceContract):
         async with self.database.transaction() as session:
             tasks = TaskRepository(session, self.guid)
             chat_id = await self._lock_chat(session, origin)
+            await check_claim(session, origin.run_id, 'work')
             suggested = suggested or not await tasks.attended(origin.run_id)
             record, created = await tasks.create(
                 chat_id,
