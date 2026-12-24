@@ -1,7 +1,7 @@
 """A stop holds whatever the turn does, and a turn that ignores it does not keep its chat."""
 
 import asyncio
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from typing import override
 from unittest.mock import patch
 
@@ -15,7 +15,7 @@ from app.features.conversations.sources.sqlalchemy import (
     EventConversationRecord,
     EventRecord,
 )
-from lib.llm import CompletionChunk, ToolCallChunk
+from lib.llm import CompletionChunk, CompletionRequest, ToolCallChunk
 from lib.mcp import MCPToolInfo
 from tests.unit.app.features.mcp.test_bridge import FakeClient
 
@@ -23,6 +23,8 @@ from .test_crash_recovery_pg import _CONFIG, Bot, Model, Process, eventually, sa
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures('_migrated')]
 
+# NOTE: seconds from a stop to the next answer, for a turn that ignores the stop
+_LIMIT = 7
 _LAB = """
   lab: {{transport: http, url: 'https://lab.example/mcp'}}
 permissions:"""
@@ -99,28 +101,41 @@ async def written(process: Process) -> list[tuple[str, str]]:
         return [(kind, author) for kind, author in rows]
 
 
-async def in_time(process: Process, happened: Callable[[], bool]) -> None:
-    """Within 80 looks at the database: 8 s, or longer where the machine is that slow."""
+async def ready(happened: asyncio.Event) -> None:
+    """Getting there proves nothing about speed, so a slow machine may take its time."""
+    await asyncio.wait_for(happened.wait(), 60)
 
-    async def look() -> bool:
-        await process.runs()
-        return happened()
 
-    await eventually(look)
+class Timed(Model):
+    """Notes when each request reaches the model."""
+
+    def __init__(self, *rounds: Sequence[CompletionChunk]) -> None:
+        super().__init__(*rounds)
+        self.asked, self.again = list[float](), asyncio.Event()
+
+    @override
+    def stream(self, request: CompletionRequest) -> AsyncIterator[CompletionChunk]:
+        self.asked.append(asyncio.get_running_loop().time())
+        if len(self.asked) > 1:
+            self.again.set()
+        return super().stream(request)
 
 
 async def test_a_tool_that_never_returns_does_not_keep_the_chat(
     bot: Bot,
     lab: Lab,
 ) -> None:
-    async with bot.running(model := Model(waits(), says('Hello.'))) as process:
+    async with bot.running(model := Timed(waits(), says('Hello.'))) as process:
         try:
             await process.receive(1, 'Start the experiment')
-            await in_time(process, lab.reached.is_set)
+            await ready(lab.reached)
+            stopped = asyncio.get_running_loop().time()
             await process.command(2, '/cancel')
             await process.receive(3, 'How are you?')
+            await ready(model.again)
             # NOTE: at most 2 s to notice the stop and 5 s to give up on the tool
-            await in_time(process, lambda: 'Hello.' in str(bot.sent))
+            assert model.asked[1] - stopped < _LIMIT
+            await eventually(lambda: _said(bot, 'Hello.'))
             assert not lab.free.is_set()
             assert lab.refusals == 1
             ended = [('api', 'cancelled', True), ('api', 'succeeded', True)]
@@ -134,6 +149,10 @@ async def test_a_tool_that_never_returns_does_not_keep_the_chat(
         assert (len(bot.sent), len(model.requests)) == (told, 2)
 
 
+async def _said(bot: Bot, text: str) -> bool:
+    return text in str(bot.sent)
+
+
 async def _is(process: Process, runs: list[tuple[str, str, bool]]) -> bool:
     return await process.runs() == runs
 
@@ -145,6 +164,6 @@ async def test_a_stop_reaches_the_turn_without_waiting_for_the_next_look(
     with patch.object(TurnHandler.__init__, '__kwdefaults__', slow):
         async with bot.running(model := Model()) as process:
             await process.receive(1, 'Tell me a story')
-            await in_time(process, model.stuck.is_set)
+            await ready(model.stuck)
             await process.command(2, '/cancel')
             await eventually(lambda: _is(process, [('api', 'cancelled', True)]))
