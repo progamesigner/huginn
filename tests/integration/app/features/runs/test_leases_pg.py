@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select, text, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.contracts.runs import RunOrigin
@@ -286,6 +286,13 @@ async def databases(
     with patch(_POOL, single):
         await database.ping()
     yield database, outside
+    async with outside.transaction() as session:
+        # NOTE: a worker of a later test would take over the turns whose lease is long over
+        await session.execute(
+            delete(AgentRunRecord).where(
+                AgentRunRecord.created_at < datetime(2010, 1, 1, tzinfo=UTC),
+            ),
+        )
     await database.dispose()
     await outside.dispose()
 
