@@ -252,6 +252,8 @@ class RunSpec(AppValue):
     inputs: Annotated[tuple[UUID, ...], Field()] = ()
     # NOTE: a delegated turn picks its sessions up at claim, from the workspace's last run
     resumes: Annotated[bool, Field()] = False
+    # NOTE: goes on in the workspace and session of its task, when its creator owns the task
+    continues: Annotated[bool, Field()] = False
 
 
 class ScheduleSpec(AppValue):

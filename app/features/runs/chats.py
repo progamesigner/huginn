@@ -6,7 +6,7 @@ from app.contracts.runs import RunControlContract
 
 from .contracts import RunServiceContract
 from .entities import RunScope
-from .exceptions import RunConflictError, RunNotFoundError
+from .exceptions import InvalidRunError, RunConflictError, RunNotFoundError
 
 
 class ChatRuns(RunControlContract):
@@ -63,6 +63,29 @@ class ChatRuns(RunControlContract):
         try:
             await self.service().steer(_scope(channel, chat), run, text, account)
         except RunNotFoundError, RunConflictError:
+            return False
+        return True
+
+    @override
+    async def follow_up(
+        self,
+        channel: str,
+        chat: str,
+        run: UUID,
+        text: str,
+        *,
+        account: UUID,
+        message_id: str,
+    ) -> bool:
+        try:
+            await self.service().follow_up(
+                _scope(channel, chat),
+                run,
+                text,
+                account,
+                message_id,
+            )
+        except InvalidRunError, RunNotFoundError, RunConflictError:
             return False
         return True
 

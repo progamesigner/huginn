@@ -755,6 +755,52 @@ class RunService(RunServiceContract):
         return steer
 
     @override
+    async def follow_up(
+        self,
+        scope: RunScope,
+        id: UUID,
+        text: str,
+        account: UUID,
+        message_id: str,
+    ) -> Run:
+        now = self.clock.now()
+        async with self.database.transaction() as transaction:
+            repository = RunRepository(transaction, self.guid)
+            spec = await repository.follow_up(scope, id, text, account, message_id)
+            if spec is None or spec.origin_scope is None:
+                raise RunNotFoundError(f'run {id} leaves no task to carry on')
+            # NOTE: the executors were allowed when the run was queued; they must still exist
+            self._check(scope.model_copy(update={'executors': None}), spec)
+            run, created = await repository.create(
+                spec,
+                f'agent:{spec.origin_scope.agent}',
+                now + timedelta(days=1),
+                now,
+            )
+            if created and run.conversation_id is not None:
+                [said] = await EventRepository(
+                    transaction,
+                    self.guid,
+                    self.clock,
+                ).append(
+                    run.conversation_id,
+                    [
+                        EventDraft(
+                            kind='steer',
+                            author='user',
+                            account_id=account,
+                            agent_run_id=run.id,
+                            body={'text': text},
+                        ),
+                    ],
+                )
+                # NOTE: the reply is the run's prompt already, so its history stops before it
+                await repository.covers(run.id, said.seq - 1)
+        if created and run.origin_channel is not None:
+            await self._keep(run.id, run.origin_channel)
+        return run
+
+    @override
     async def renew(
         self,
         attempt: UUID,

@@ -23,6 +23,7 @@
   "command.agents_mixed": "这批命令指定了不同的 agent。",
   "command.anonymous": "此聊天尚未关联账号。请发送 /register 加上邀请码。",
   "command.compacted": "已总结，保留要点并省略细节。",
+  "command.continued": "已为同一个任务开始新的工作。",
   "command.digest_invalid": "请使用 /digest HH:MM，例如 /digest 08:00，或用 /digest off 关闭。",
   "command.digest_off": "每日待办汇总：关闭。用法：/digest HH:MM，例如 /digest 08:00。",
   "command.digest_on": "每日待办汇总：{at}（{time_zone}）。用 /digest HH:MM 更改时间，/digest off 关闭，/timezone 更改时区。",

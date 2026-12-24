@@ -23,6 +23,7 @@
   "command.agents_mixed": "Commands in this batch select different agents.",
   "command.anonymous": "This chat is not linked to an account. Send /register with your code.",
   "command.compacted": "Summarised. I kept the gist and dropped the detail.",
+  "command.continued": "Started another run for the same task.",
   "command.digest_invalid": "Use /digest HH:MM, e.g. /digest 08:00, or /digest off.",
   "command.digest_off": "Daily list of what waits for you: off. Use /digest HH:MM, e.g. /digest 08:00.",
   "command.digest_on": "Daily list of what waits for you: {at} ({time_zone}). Use /digest HH:MM to change it, /digest off to stop it, or /timezone to change the time zone.",

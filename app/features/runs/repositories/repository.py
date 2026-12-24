@@ -51,6 +51,7 @@ from app.features.conversations.providers import (
     EventRecord,
     EventRepository,
     EventSessionRepository,
+    ResumedSession,
     ResumeIdentity,
     bind_conversation,
     lock_chats,
@@ -84,7 +85,12 @@ from app.features.runs.exceptions import (
     RunConflictError,
     RunError,
 )
-from app.features.runs.repositories.tasks import check_task, inherited_task
+from app.features.runs.repositories.tasks import (
+    carries_task,
+    check_task,
+    inherited_task,
+    task_workspace,
+)
 from app.features.runs.sources.sqlalchemy import (
     AgentRunAttemptRecord,
     AgentRunExecutorRecord,
@@ -97,6 +103,7 @@ from lib.guid import GUIDContract, parse_guid
 type Signal = Literal['queued', 'finished']
 # NOTE: past its timeout a turn still records and tidies its chat before it ends its run
 LOCAL_GRACE_S = 60
+_SESSION_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}')
 _NO_SESSION = 'cannot resume worker input without a valid session'
 # NOTE: a finished chat turn is only worth listing for a while; its words live in the chat
 TURN_RETENTION = timedelta(days=7)
@@ -463,15 +470,25 @@ class RunRepository:
                 else spec.thread_key,
             )
         )
+        if spec.task_id is not None:
+            if chat_id is None:
+                raise InvalidRunError('A run for a task needs the chat of the task.')
+            await check_task(self.session, spec.task_id, chat_id)
+        task_id = spec.task_id or await inherited_task(
+            self.session,
+            schedule=spec.schedule_id,
+            parent=spec.origin_scope.run_id if spec.origin_scope else None,
+        )
         workspace_key = (
             _workspace(conversation)
             if conversation is not None and chat and spec.session_mode == 'shared'
             else f'run:{run_id}'
         )
-        if spec.task_id is not None:
-            if chat_id is None:
-                raise InvalidRunError('A run for a task needs the chat of the task.')
-            await check_task(self.session, spec.task_id, chat_id)
+        carries = False
+        if spec.continues and task_id is not None:
+            carries = await carries_task(self.session, task_id, spec.origin_scope)
+            if carries:
+                workspace_key = task_workspace(task_id)
         input_through_seq = None
         if spec.origin_scope is not None and spec.origin_scope.run_id is not None:
             input_through_seq = await self.session.scalar(
@@ -481,12 +498,7 @@ class RunRepository:
             )
         values = {
             'schedule_id': spec.schedule_id,
-            'task_id': spec.task_id
-            or await inherited_task(
-                self.session,
-                schedule=spec.schedule_id,
-                parent=spec.origin_scope.run_id if spec.origin_scope else None,
-            ),
+            'task_id': task_id,
             'input_through_seq': input_through_seq,
             'parent_run_id': spec.origin_scope.run_id if spec.origin_scope else None,
             'conversation_id': None if conversation is None else conversation.id,
@@ -495,8 +507,8 @@ class RunRepository:
             'agent': agent,
             'runtime_kind': 'runner',
             'kind': spec.kind,
-            'session_mode': spec.session_mode,
-            'resumes': spec.resumes,
+            'session_mode': 'shared' if carries else spec.session_mode,
+            'resumes': spec.resumes or carries,
             'priority': spec.priority,
             'workspace_key': workspace_key,
             'prompt': _prompt(spec.payload),
@@ -671,6 +683,70 @@ class RunRepository:
             )
             .where(AgentRunRecord.id == id, _visible(scope))
             .with_for_update(key_share=True, of=AgentRunRecord),
+        )
+
+    async def follow_up(
+        self,
+        scope: RunScope,
+        id: UUID,
+        text: str,
+        account: UUID,
+        message_id: str,
+    ) -> RunSpec | None:
+        """What carries on the task of an ended run, unless it is not this person's."""
+        record = await self.session.scalar(
+            select(AgentRunRecord)
+            .outerjoin(_CHAT, AgentRunRecord.chat_id == _CHAT.c.id)
+            .where(AgentRunRecord.id == id, _visible(scope)),
+        )
+        if (
+            record is None
+            or record.kind == TURN
+            or record.finished_at is None
+            or record.task_id is None
+            or record.origin_scope is None
+        ):
+            return None
+        origin = RunOrigin.model_validate(record.origin_scope, strict=False)
+        origin = origin.model_copy(
+            update={
+                'conversation_id': None,
+                'depth': 0,
+                'interaction_id': None,
+                'message_id': message_id,
+                'run_id': None,
+                'trigger_schedule_id': None,
+            },
+        )
+        if parse_guid(origin.account) != account or not await carries_task(
+            self.session,
+            record.task_id,
+            origin,
+        ):
+            return None
+        return RunSpec(
+            task_id=record.task_id,
+            continues=True,
+            kind=record.kind,
+            executors=tuple((await self._executors_for([id])).get(id, ())),
+            payload={'prompt': text},
+            timeout_s=record.timeout_s,
+            claim_timeout_s=record.claim_timeout_s,
+            max_attempts=record.max_attempts,
+            idempotency_key=f'reply:{record.chat_id}:{message_id}',
+            origin=(origin.channel, origin.chat),
+            origin_scope=origin,
+            # NOTE: a person asked for this one, so its end is news whatever the last one was
+            notify='finish',
+            session_mode='isolated',
+        )
+
+    async def covers(self, id: UUID, through: int) -> None:
+        """Note how far into the chat the run reads before its own prompt."""
+        await self.session.execute(
+            update(AgentRunRecord)
+            .where(AgentRunRecord.id == id)
+            .values(input_through_seq=through),
         )
 
     async def cancel(self, scope: RunScope, id: UUID, now: datetime) -> Run | None:
@@ -1110,10 +1186,7 @@ class RunRepository:
         )
         if item is not None and record.status == 'running' and status == 'succeeded':
             session_id = output.get('session') if isinstance(output, dict) else None
-            if isinstance(session_id, str) and re.fullmatch(
-                r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}',
-                session_id,
-            ):
+            if isinstance(session_id, str) and _SESSION_ID.fullmatch(session_id):
                 status = 'waiting_for_input'
             else:
                 await self._input(record, 'cancel')
@@ -1204,7 +1277,7 @@ class RunRepository:
             and record.session_mode == 'shared'
             and record.conversation_id is not None
             and isinstance(external, str)
-            and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}', external)
+            and _SESSION_ID.fullmatch(external)
         ):
             coverage = record.input_through_seq
             if coverage is not None:
@@ -1494,6 +1567,44 @@ class RunRepository:
             delete(AgentRunRecord).where(AgentRunRecord.id.in_(old.scalar_subquery())),
         )
 
+    async def _task_session(
+        self,
+        run: AgentRunRecord,
+        executor: str,
+    ) -> ResumedSession | None:
+        """The session that the task's last run in this workspace left on the executor."""
+        row = (
+            await self.session.execute(
+                select(
+                    AgentRunRecord.output['session'].as_string(),
+                    AgentRunRecord.input_through_seq,
+                    AgentRunRecord.conversation_id,
+                )
+                .join(
+                    AgentRunAttemptRecord,
+                    and_(
+                        AgentRunAttemptRecord.agent_run_id == AgentRunRecord.id,
+                        AgentRunAttemptRecord.number == AgentRunRecord.attempt_count,
+                    ),
+                )
+                .where(
+                    AgentRunRecord.task_id == run.task_id,
+                    AgentRunRecord.workspace_key == run.workspace_key,
+                    AgentRunRecord.agent == run.agent,
+                    AgentRunRecord.status == 'succeeded',
+                    AgentRunRecord.output['session'].as_string().is_not(None),
+                    AgentRunAttemptRecord.executor == executor,
+                )
+                .order_by(AgentRunRecord.finished_at.desc(), AgentRunRecord.id.desc())
+                .limit(1),
+            )
+        ).one_or_none()
+        if row is None or _SESSION_ID.fullmatch(row[0]) is None:
+            return None
+        # NOTE: after /new the session has read nothing of the conversation there is now
+        read = row[1] if row[2] == run.conversation_id else None
+        return ResumedSession(row[0], read or 0)
+
     async def _resumed(
         self,
         run: AgentRunRecord,
@@ -1505,6 +1616,9 @@ class RunRepository:
         payload = dict(run.payload) if isinstance(run.payload, dict) else {}
         sessions = dict[str, JsonValue]()
         states = {}
+        carries = run.task_id is not None and run.workspace_key == task_workspace(
+            run.task_id,
+        )
         if (
             run.resumes
             and run.conversation_id is not None
@@ -1512,10 +1626,14 @@ class RunRepository:
         ):
             for value in executors:
                 executor = executor_selection(value).executor
-                state = await EventSessionRepository(self.session, self.guid).read(
-                    run.conversation_id,
-                    run.agent,
-                    executor,
+                state = (
+                    await self._task_session(run, executor)
+                    if carries
+                    else await EventSessionRepository(self.session, self.guid).read(
+                        run.conversation_id,
+                        run.agent,
+                        executor,
+                    )
                 )
                 states[executor] = state
                 sessions[executor] = state.external_session_id if state else None
@@ -1530,7 +1648,7 @@ class RunRepository:
             cursor = payload.get('session_through_seq')
             through = cursor if isinstance(cursor, int) else 0
             sessions = dict[str, JsonValue]({selected: external})
-        if run.kind == TURN or run.resumes or pinned:
+        if run.kind == TURN or run.resumes or carries or pinned:
             payload['sessions'] = sessions or {
                 executor_selection(value).executor: None for value in executors
             }
@@ -1601,6 +1719,9 @@ class RunRepository:
                 (first - 1) if first is not None else snapshot.last_seq
             )
         context = await repository.render_context(history)
+        if carries and first is not None:
+            # NOTE: a run of the task may have read further than the turn that queued this one
+            through = min(through, first - 1)
         if external is not None and (
             through < 0
             or through > snapshot.last_seq

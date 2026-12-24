@@ -4,7 +4,7 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
-from app.contracts.channels import InboundCommand, InboundMessage
+from app.contracts.channels import InboundAttachment, InboundCommand, InboundMessage
 from app.contracts.runs import ANCHOR, RunControlContract
 from app.features.channels.telegram.turns import TelegramTurnProcessor
 from app.features.conversations.contracts import ConversationAnchorServiceContract
@@ -26,8 +26,10 @@ _RUN = UUID('00000000-0000-7000-8000-0000000000aa')
 
 
 class Runs(RunControlContract):
-    def __init__(self, *, running: bool = True) -> None:
+    def __init__(self, *, running: bool = True, task: bool = False) -> None:
         self.running = running
+        self.task = task
+        self.continued = list[tuple[str, str, UUID, str, UUID, str]]()
         self.cancelled = list[tuple[str, str, str, UUID | None]]()
         self.steered = list[tuple[str, str, UUID, str]]()
         self.accounts = list[UUID | None]()
@@ -56,6 +58,20 @@ class Runs(RunControlContract):
         self.steered.append((channel, chat, run, text))
         self.accounts.append(account)
         return self.running
+
+    @override
+    async def follow_up(
+        self,
+        channel: str,
+        chat: str,
+        run: UUID,
+        text: str,
+        *,
+        account: UUID,
+        message_id: str,
+    ) -> bool:
+        self.continued.append((channel, chat, run, text, account, message_id))
+        return self.task
 
 
 class Anchors(ConversationAnchorServiceContract):
@@ -172,6 +188,42 @@ async def test_a_reply_to_the_progress_message_steers_its_run() -> None:
     # NOTE: the steer remembers who in the chat gave it
     assert runs.accounts == [_LINKED]
     assert [item.code for item in gateway.replies[0].notices] == ['command.steered']
+
+
+async def test_a_reply_to_an_ended_run_carries_its_task_on() -> None:
+    gateway, runs = FakeGateway(), Runs(running=False, task=True)
+    identities = FakeIdentities(linked=frozenset({'77'}))
+    processor = _processor(gateway, runs, identities)
+
+    assert await processor.control(channel(), _reply('p1'))
+    assert runs.continued == [
+        ('support_bot', '4242', _RUN, 'use the v2 API', _LINKED, _reply('p1').id),
+    ]
+    assert [item.code for item in gateway.replies[0].notices] == ['command.continued']
+
+
+async def test_a_reply_that_no_run_can_take_starts_an_ordinary_turn() -> None:
+    gateway, runs = FakeGateway(), Runs(running=False, task=True)
+    identities = FakeIdentities(linked=frozenset({'77'}))
+    photo = InboundAttachment(
+        kind='image',
+        mime='image/jpeg',
+        reference='f',
+        unique='u',
+    )
+
+    # NOTE: a run started from the chat takes no files, so the turn has to
+    assert not await _processor(gateway, runs, identities).control(
+        channel(),
+        _reply('p1').model_copy(update={'attachments': (photo,)}),
+    )
+    assert not await _processor(gateway, runs).control(channel(), _reply('p1'))
+    assert runs.continued == []
+    assert not await _processor(gateway, Runs(running=False), identities).control(
+        channel(),
+        _reply('p1'),
+    )
+    assert gateway.replies == []
 
 
 async def test_other_messages_wait_their_turn() -> None:

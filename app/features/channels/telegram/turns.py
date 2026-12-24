@@ -238,16 +238,30 @@ class TelegramTurnProcessor:
             return False
         principal = await self._actor(channel, message)
         account = principal.user_id if isinstance(principal, LinkedPrincipal) else None
-        # NOTE: once the run has ended the reply is an ordinary message for a new turn
-        if not await runs.steer(
+        if await runs.steer(
             message.channel,
             message.chat,
             UUID(run),
             message.text,
             account,
         ):
+            await self._say(channel, message, Notice(code='command.steered'))
+            return True
+        # NOTE: without a task to carry on, or with files, the reply is an ordinary message
+        if (
+            account is None
+            or message.attachments
+            or not await runs.follow_up(
+                message.channel,
+                message.chat,
+                UUID(run),
+                message.text,
+                account=account,
+                message_id=message.id,
+            )
+        ):
             return False
-        await self._say(channel, message, Notice(code='command.steered'))
+        await self._say(channel, message, Notice(code='command.continued'))
         return True
 
     async def _say(

@@ -258,6 +258,19 @@ class RunControlContract(ABC):
     ) -> bool:
         """Hand a running run of the chat more guidance; False once it has ended."""
 
+    @abstractmethod
+    async def follow_up(
+        self,
+        channel: str,
+        chat: str,
+        run: UUID,
+        text: str,
+        *,
+        account: UUID,
+        message_id: str,
+    ) -> bool:
+        """Queue the next run of the ended run's task; False when there is none to carry on."""
+
 
 # NOTE: the PostgreSQL channel whose `queued` and `finished` notices wake run waiters
 RUN_CHANNEL = 'huginn_runs'

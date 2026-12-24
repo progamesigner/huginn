@@ -37,7 +37,7 @@ from .repositories.bindings import bind_conversation, lock_chats, try_lock_conve
 from .repositories.delivery import DeliveryRepository
 from .repositories.events import EventRepository
 from .repositories.ownership import EventOwnershipRepository, OwnedMessage
-from .repositories.sessions import EventSessionRepository
+from .repositories.sessions import EventSessionRepository, ResumedSession
 from .services import (
     ConversationAnchorService,
     ConversationControl,
@@ -72,6 +72,7 @@ __all__ = (
     'OwnedMessage',
     'RenderContext',
     'ResumeIdentity',
+    'ResumedSession',
     'bind_conversation',
     'failure_diagnostic',
     'lock_chats',

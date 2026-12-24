@@ -56,7 +56,7 @@ Built-in commands:
 | `/register`, `/iam`, `/identity`, `/invite`, `/displayname` | Manage the sender's account. See [Registering from Telegram](identities.md#registering-from-telegram). |
 | `/language`, `/timezone` | Show or change the account's language and time zone. See [Language and time zones](conversations.md#language-and-time-zones). |
 
-While an agent works, Telegram shows the typing status. Replies arrive as completed segments. When a runner does the work, a silent progress message appears; replying to it steers the run and its Cancel button stops it. [Agents that run on a runner](runs.md#agents-that-run-on-a-runner) has the details.
+While an agent works, Telegram shows the typing status. Replies arrive as completed segments. When a runner does the work, a silent progress message appears; replying to it steers the run and its Cancel button stops it. After the run has ended, a reply can [continue its task](tasks.md#continuing-the-work). [Agents that run on a runner](runs.md#agents-that-run-on-a-runner) has the details.
 
 ### Topics
 

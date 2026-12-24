@@ -88,6 +88,17 @@ class RunServiceContract(ABC):
     ) -> Steer: ...
 
     @abstractmethod
+    async def follow_up(
+        self,
+        scope: RunScope,
+        id: UUID,
+        text: str,
+        account: UUID,
+        message_id: str,
+    ) -> Run:
+        """Carry the task of an ended run on, for the person that both belong to."""
+
+    @abstractmethod
     async def renew(
         self,
         attempt: UUID,

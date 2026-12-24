@@ -1,16 +1,19 @@
 from uuid import UUID
 
-from sqlalchemy import Text, column, func, select, table
+from sqlalchemy import Text, column, exists, func, select, table
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.contracts.runs import RunOrigin
 from app.features.conversations.providers import lock_chats
 from app.features.runs.exceptions import InvalidRunError
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, TriggerScheduleRecord
 from lib.database import GUID
+from lib.guid import parse_guid
 
 _TASK = table(
     'task',
     column('id', GUID()),
+    column('account_id', GUID()),
     column('chat_id', GUID()),
     column('status', Text()),
     schema='public',
@@ -36,6 +39,32 @@ async def check_task(session: AsyncSession, task: UUID, chat_id: UUID) -> None:
         raise InvalidRunError(
             f'Task {task} is {status}; only an active task gets work.',
         )
+
+
+def task_workspace(task: UUID) -> str:
+    return f'task:{task}'
+
+
+async def carries_task(
+    session: AsyncSession,
+    task: UUID,
+    origin: RunOrigin | None,
+) -> bool:
+    """Whether a run may take up the files and session that the task's runs share."""
+    if origin is None or (account := parse_guid(origin.account)) is None:
+        return False
+    owner = await session.scalar(select(_TASK.c.account_id).where(_TASK.c.id == task))
+    if owner != account:
+        return False
+    # NOTE: a run cannot wait for the workspace that the run asking for it holds
+    return origin.run_id is None or not await session.scalar(
+        select(
+            exists().where(
+                AgentRunRecord.id == origin.run_id,
+                AgentRunRecord.workspace_key == task_workspace(task),
+            ),
+        ),
+    )
 
 
 async def inherited_task(

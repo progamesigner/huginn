@@ -50,6 +50,16 @@ The chat stays free while a check runs, with or without an `executor`, and it he
 
 A run queued with the `runs` tool can carry a `task` too. Runs, schedules and questions that come out of a task's run belong to the same task.
 
+## Continuing the work
+
+The runs that an agent queues for a task with the `runs` tool go on from each other. They share one workspace, `task:<task id>`, and each resumes the session that the last successful run of the same agent left on the same executor. They take turns: the next one waits until the one before it ends.
+
+- **By replying.** In Telegram, reply with text to the progress message of a run that has ended, and Huginn queues another run for the same task with your text as its instruction. It keeps the agent, the `kind` and the executors of the run you replied to, reports its end in the chat, and starts once a runner is free. While a run is still going, a reply steers it instead.
+- **When a reply is an ordinary message.** This is the case when the run had no task, when the task is closed, when the reply carries a file, or when the person replying is not the linked account that both the task and the run belong to.
+- **Starting over.** The agent can queue a run with `fresh`. It gets an empty workspace of its own and no session, and can work beside the task's other runs. Nothing continues from it: a reply to its progress message goes on in the workspace of the task.
+- **What stays separate.** Scheduled checks, a run that one of these runs queues itself, and the runs of a person the task does not belong to each get a workspace of their own.
+- **What is not guaranteed.** Another executor cannot resume the session, so it starts from the task's summary and the chat. The runner decides how long it keeps the files, and a different machine does not have them. A run that waits for an answer lets the next one of the task use the workspace. If the harness has lost the session, the run [starts again without it](runs.md#what-a-runner-does).
+
 ## What waits for the person
 
 `/waiting` first lists what only the person can move on, across all topics of the chat:

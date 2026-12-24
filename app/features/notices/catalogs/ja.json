@@ -23,6 +23,7 @@
   "command.agents_mixed": "複数のコマンドが異なる agent を指定しています。",
   "command.anonymous": "このチャットはアカウントに連携されていません。/register とコードを送信してください。",
   "command.compacted": "要約しました。要点を残し、詳細を省きました。",
+  "command.continued": "同じタスクの続きの作業を始めました。",
   "command.digest_invalid": "/digest HH:MM（例：/digest 08:00）または /digest off を使ってください。",
   "command.digest_off": "対応待ちの毎日のまとめ：オフ。/digest HH:MM（例：/digest 08:00）で指定できます。",
   "command.digest_on": "対応待ちの毎日のまとめ：{at}（{time_zone}）。時刻は /digest HH:MM、停止は /digest off、タイムゾーンは /timezone で変更できます。",

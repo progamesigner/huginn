@@ -66,8 +66,22 @@ class RunsParams(ToolParams):
     ] = None
     task: Annotated[
         UUID | None,
-        Field(description='For create: id of the active task this run works on'),
+        Field(
+            description=(
+                'For create: id of the active task this run works on. The run continues'
+                ' in the files and session of the last one, once that has ended'
+            ),
+        ),
     ] = None
+    fresh: Annotated[
+        bool,
+        Field(
+            description=(
+                'For create with a task: true starts in an empty workspace with no'
+                ' session, so the run can work beside the other runs of the task'
+            ),
+        ),
+    ] = False
     notify: Annotated[
         RunNotify | None,
         Field(
@@ -189,9 +203,13 @@ class RunsTool(TypedTool[RunsParams]):
                 notify=params.notify or self.config.notify,
                 # NOTE: work beside the chat gets its own workspace, so the chat's turns go on
                 session_mode='isolated',
+                continues=not params.fresh,
             ),
         )
-        return f'Queued run {run.id} ({run.kind}) for {executor_selection(executor).executor}.'
+        queued = f'Queued run {run.id} ({run.kind}) for {executor_selection(executor).executor}.'
+        if run.session_mode == 'shared':
+            queued += ' It continues the earlier work on its task, one run at a time.'
+        return queued
 
     def _detail(self, detail: RunDetail, recent: Sequence[RunFrame]) -> str:
         lines = [_line(detail.run)]

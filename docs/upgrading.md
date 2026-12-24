@@ -5,6 +5,16 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
+## From v0.18.2 to v0.18.3
+
+The runs of a task now [continue from each other](tasks.md#continuing-the-work). The config and the database stay as they are.
+
+- A run that the `runs` tool queues with a `task` used to get an empty workspace. It now shares the workspace `task:<task id>` with the task's other runs, resumes their session, and waits for the one before it. An agent that wants the runs of a task to work side by side has to ask for `fresh` ones.
+- A reply to the progress message of an ended run used to start an ordinary turn. If the run belongs to an open task of the person replying, it now queues the task's next run.
+- Runners need no change. Runs that ended before the upgrade had their own workspaces, so the first run of each task after it starts without a session.
+
+Let the task runs queued by v0.18.3 end before you go back to v0.18.2, which would hand them the session of the chat.
+
 ## From v0.18.1 to v0.18.2
 
 Each person can now choose when the [digest](tasks.md#the-digest) comes. `tasks.digest` keeps working as the time for everyone who has not chosen one.
