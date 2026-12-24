@@ -259,7 +259,7 @@ async def test_what_a_call_came_to_is_kept_until_the_stopped_run_ends(
     assert await turn.written() == before
 
 
-@pytest.mark.parametrize('act', (*_WRITES, Turn.result), ids=lambda act: act.__name__)
+@pytest.mark.parametrize('act', [*_WRITES, Turn.result], ids=lambda act: act.__name__)
 async def test_a_worker_that_lost_its_claim_writes_nothing(
     turn: Turn,
     act: Callable[[Turn], Awaitable[None]],

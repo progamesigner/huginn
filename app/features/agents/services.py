@@ -40,6 +40,7 @@ from app.contracts.runs import (
 )
 from app.contracts.workflows import WorkflowStart
 from app.core.config.types import ScalarValue
+from app.core.exceptions import RunCancelledError
 from app.core.history import external_content, header, now_line, resolve_time_zone
 from app.core.watching import stop_when
 from lib.llm import (
@@ -1539,6 +1540,8 @@ class TurnHandler(TurnServiceContract):
                     complete=False,
                 )
                 await self._bind_delivery(request, reply, output, agent)
+        except RunCancelledError:
+            self.logger.info('Kept nothing more of the stopped turn')
         except Exception:
             self.logger.exception(
                 'Could not record the failed turn for %s',
