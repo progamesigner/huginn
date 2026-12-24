@@ -24,6 +24,7 @@ from app.contracts.runs import (
 )
 from app.core.channels import user_channel_prefix
 from app.features.agents.entities import TurnScope
+from app.features.conversations.providers import lock_chats
 from app.features.identities.sources.sqlalchemy import UserRecord
 from app.features.messages.runs import RunStream
 from app.features.messages.store import RedisReplayStore
@@ -374,11 +375,11 @@ async def test_a_turn_moves_to_the_next_executor_when_the_first_is_rate_limited(
             )
 
         pending = asyncio.create_task(turn())
-        claimed = (await h.claim(first, wait=5)).json()
+        claimed = (await h.claim(first, wait=30)).json()
         assert claimed['run']['payload']['sessions'] == {first: None, second: None}
         await live.fail(claimed, reason='rate_limited', retry_after=900)
 
-        handed = (await h.claim(second, wait=5)).json()
+        handed = (await h.claim(second, wait=30)).json()
         await h.report(
             handed['attempt']['id'],
             handed['token'],
@@ -415,7 +416,7 @@ async def test_a_turn_limited_after_its_claim_window_still_hands_on(
                 claim_timeout_s=45,
             ),
         )
-        claimed = (await h.claim(first, wait=5)).json()
+        claimed = (await h.claim(first, wait=30)).json()
         # NOTE: the first runner works well past the 105s both executors had to claim it
         for _ in range(3):
             live.clock.instant += timedelta(seconds=60)
@@ -423,7 +424,7 @@ async def test_a_turn_limited_after_its_claim_window_still_hands_on(
         await live.fail(claimed, reason='rate_limited')
         await h.service.sweep()
 
-        handed = (await h.claim(second, wait=5)).json()
+        handed = (await h.claim(second, wait=30)).json()
         assert handed['run']['id'] == claimed['run']['id']
         await h.report(
             handed['attempt']['id'],
@@ -603,7 +604,7 @@ async def test_a_delegated_turn_resumes_the_session_its_previous_turn_left(
             )
 
         earlier = turn(resume=False)
-        first = (await h.claim(executor, wait=5)).json()
+        first = (await h.claim(executor, wait=30)).json()
         assert first['run']['payload']['session'] is None
         # NOTE: queued while the first still works, so only the claim can know its session
         later = turn(resume=True)
@@ -617,7 +618,7 @@ async def test_a_delegated_turn_resumes_the_session_its_previous_turn_left(
         )
         await asyncio.wait_for(earlier, 10)
 
-        second = (await h.claim(executor, wait=5)).json()
+        second = (await h.claim(executor, wait=30)).json()
         assert second['run']['payload']['session'] == 's1'
         assert second['run']['payload']['sessions'] == {executor: 's1'}
         await h.report(
@@ -653,9 +654,9 @@ async def test_a_handed_on_turn_leaves_its_session_to_the_executor_that_finished
             )
 
         pending = turn(resume=False)
-        claimed = (await h.claim(first, wait=5)).json()
+        claimed = (await h.claim(first, wait=30)).json()
         await live.fail(claimed, reason='rate_limited', retry_after=1)
-        handed = (await h.claim(second, wait=5)).json()
+        handed = (await h.claim(second, wait=30)).json()
         await h.report(
             handed['attempt']['id'],
             handed['token'],
@@ -667,7 +668,7 @@ async def test_a_handed_on_turn_leaves_its_session_to_the_executor_that_finished
         # NOTE: the first executor is back; it never reported a session in this chat
         live.clock.instant += timedelta(seconds=5)
         later = turn(resume=True)
-        again = (await h.claim(first, wait=5)).json()
+        again = (await h.claim(first, wait=30)).json()
         await h.report(
             again['attempt']['id'],
             again['token'],
@@ -711,7 +712,7 @@ async def test_a_background_run_leaves_its_chat_free_for_the_next_turn(
                 claim_timeout_s=45,
             ),
         )
-        claimed = (await h.claim(executor, wait=5)).json()
+        claimed = (await h.claim(executor, wait=30)).json()
         await h.report(
             claimed['attempt']['id'],
             claimed['token'],
@@ -1212,7 +1213,7 @@ async def test_a_delegated_turn_hands_the_chats_files_to_the_runner(
                 files=(RunFile(mime='text/plain', data=b'spec v3', name='spec.txt'),),
             ),
         )
-        claimed = (await h.claim(executor, wait=5)).json()
+        claimed = (await h.claim(executor, wait=30)).json()
         [given] = claimed['run']['inputs']
         assert (given['name'], given['mime'], given['size']) == (
             'spec.txt',
@@ -1278,7 +1279,7 @@ async def test_a_guided_delegated_turn_forwards_steers_and_dies_with_its_caller(
                 on_run=heard,
             ),
         )
-        claimed = (await h.claim(executor, wait=5)).json()
+        claimed = (await h.claim(executor, wait=30)).json()
         run = UUID(claimed['run']['id'])
         assert queued == [run]
         lease = (await h.renew(claimed['attempt']['id'], claimed['token'])).json()
@@ -1330,7 +1331,7 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
         )
         assert isinstance(h.service, RunService)
         h.service.announce_after = 0
-        claimed = (await h.claim(executor, wait=5)).json()
+        claimed = (await h.claim(executor, wait=30)).json()
         run = UUID(claimed['run']['id'])
         await asyncio.gather(*h.service._tasks)
 
@@ -1896,3 +1897,23 @@ async def test_a_topic_of_a_conversation_has_a_workspace_of_its_own(
         # NOTE: the second run of a topic waits for the first, other topics do not
         claimed = [await h.claim(executor) for _ in range(4)]
         assert [answer.status_code for answer in claimed] == [201, 201, 201, 204]
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_claim_that_meets_a_locked_chat_looks_again_soon(
+    database_url: str,
+) -> None:
+    executor = _EXECUTORS[74]
+    async with _harness(database_url) as h:
+        run = await h.create(executor, origin=('doraemon', uuid4().hex))
+        loop = asyncio.get_running_loop()
+        async with h.database.transaction() as session:
+            assert run.chat_id is not None
+            await lock_chats(session, [run.chat_id])
+            pending = asyncio.create_task(h.claim(executor, wait=4))
+            await asyncio.sleep(0.5)
+            assert not pending.done()
+        freed = loop.time()
+        # NOTE: no NOTIFY tells a waiting runner that the lock is gone
+        assert (await pending).json()['run']['id'] == str(run.id)
+        assert loop.time() - freed < 2

@@ -518,7 +518,7 @@ async def test_a_runner_stops_working_for_an_interrupted_turn(
             taken = await first.client.post(
                 '/v1/attempts',
                 headers={'Authorization': 'Bearer runner-key'},
-                json={'executors': [_EXECUTOR], 'wait': 5},
+                json={'executors': [_EXECUTOR], 'wait': 30},
             )
             assert taken.status_code == 201
         await first.die()

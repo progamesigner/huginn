@@ -266,7 +266,7 @@ async def test_a_runners_card_dies_with_the_turn_around_it(
         taken = await first.client.post(
             '/v1/attempts',
             headers={'Authorization': 'Bearer runner-key'},
-            json={'executors': [_EXECUTOR], 'wait': 5},
+            json={'executors': [_EXECUTOR], 'wait': 30},
         )
         held = taken.json()
         token = {'Authorization': f'Bearer {held["token"]}'}

@@ -88,6 +88,8 @@ LEASE = timedelta(seconds=90)
 COOLDOWN = timedelta(minutes=5)
 # NOTE: a missed NOTIFY or a run whose not_before just passed waits at most this long
 POLL = 5.0
+# NOTE: nothing tells a waiting runner that a lock is gone, so it looks again this soon
+RETRY = 0.2
 # NOTE: channel operations must not hold a run API call indefinitely
 ANNOUNCE = 5.0
 CANCEL = 'Cancel'
@@ -536,8 +538,9 @@ class RunService(RunServiceContract):
                 return claimed
             if remaining <= 0:
                 return None
+            pause = RETRY if repository.contended else POLL
             with suppress(TimeoutError):
-                await asyncio.wait_for(woken.wait(), min(remaining, POLL))
+                await asyncio.wait_for(woken.wait(), min(remaining, pause))
 
     async def _briefed(self, run: Run) -> JsonValue:
         """The payload with what is true of its task now, which is never stored."""

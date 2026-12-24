@@ -340,6 +340,8 @@ class RunRepository:
         self.interactions = interactions
         self.session = session
         self.guid = guid
+        # NOTE: whether the last claim passed over a run that someone held locked
+        self.contended = False
 
     async def _executor_choices_for(
         self,
@@ -829,6 +831,7 @@ class RunRepository:
                     ).execution_options(populate_existing=True),
                 )
                 if run is None:
+                    self.contended = bool(skipped)
                     return None
                 identifier = run.id
                 chat_id, conversation_id = run.chat_id, run.conversation_id

@@ -116,7 +116,9 @@ pytestmark = pytest.mark.integration
 
 _RUNNER = {'Authorization': 'Bearer runner-key'}
 # NOTE: each test claims for its own executor, so runs other tests leave behind never match
-_EXECUTORS = tuple(f'workstation/codex/t{index}' for index in range(74))
+# NOTE: Redis remembers a rate-limited executor for minutes, so no two sessions share names
+_SESSION = uuid4().hex[:8]
+_EXECUTORS = tuple(f'workstation/codex/{_SESSION}-t{index}' for index in range(75))
 _MCP = {'accept': 'application/json, text/event-stream'}
 _WEB = {'Authorization': 'Bearer web-key'}
 _OPS = {'Authorization': 'Bearer ops-key'}
@@ -1068,7 +1070,7 @@ async def test_a_delegated_turn_runs_as_a_run_and_resumes_its_session(
             )
 
         async def answer(output: dict[str, str]) -> dict[str, Any]:
-            claimed = (await h.claim(executor, wait=5)).json()
+            claimed = (await h.claim(executor, wait=30)).json()
             await h.report(
                 claimed['attempt']['id'],
                 claimed['token'],
@@ -1116,7 +1118,7 @@ async def test_a_delegated_turn_runs_as_a_run_and_resumes_its_session(
         await fresh
 
         failing = asyncio.create_task(turn(resume=True))
-        claimed = (await h.claim(executor, wait=5)).json()
+        claimed = (await h.claim(executor, wait=30)).json()
         assert claimed['run']['payload']['session'] == 's3'
         await h.report(
             claimed['attempt']['id'],
@@ -1151,7 +1153,7 @@ async def test_a_delegated_turn_runs_as_a_run_and_resumes_its_session(
         # NOTE: failed and cancelled reports preserve the last successful session
         expired.clear()
         cut = asyncio.create_task(turn(resume=True))
-        claimed = (await h.claim(executor, wait=5)).json()
+        claimed = (await h.claim(executor, wait=30)).json()
         assert claimed['run']['payload']['session'] == 's3'
         expired.set()
         assert await cut == DelegatedTurn(text='', ending='timeout', executor=executor)

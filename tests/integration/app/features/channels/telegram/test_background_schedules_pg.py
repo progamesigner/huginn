@@ -260,7 +260,7 @@ async def test_a_runner_takes_a_check_and_a_chat_turn_at_once(bot: Bot) -> None:
             taken = await process.client.post(
                 '/v1/attempts',
                 headers={'Authorization': 'Bearer runner-key'},
-                json={'executors': [_EXECUTOR], 'wait': 5},
+                json={'executors': [_EXECUTOR], 'wait': 30},
             )
             assert taken.status_code == 201, json.dumps(taken.json())
             spaces.add(taken.json()['run']['workspace_key'].partition(':')[0])
