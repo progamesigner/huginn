@@ -18,6 +18,7 @@ from app.contracts.runs import (
     Interruption,
     LocalOutcome,
     LocalRunsContract,
+    RunClaim,
     RunFile,
     RunnerUnavailableError,
     RunOrigin,
@@ -182,9 +183,9 @@ class FakeStore(TranscriptServiceContract):
         identifier = UUID(int=len(self.inputs) + 1)
         self.inputs[identifier] = request.prompts
         self.targets[identifier] = (request.channel, request.chat)
-        run_id = None
+        claim = None
         if runs is not None:
-            run_id = await runs.start(
+            claim = await runs.start(
                 origin,
                 '\n\n'.join(prompt.text for prompt in request.prompts),
                 source='chat',
@@ -194,7 +195,7 @@ class FakeStore(TranscriptServiceContract):
         return TranscriptExecution(
             conversation_id=identifier,
             first_seq=1,
-            run_id=run_id,
+            claim=claim,
             history=history,
         )
 
@@ -1446,7 +1447,7 @@ class FakeLocalRuns(LocalRunsContract):
         raise NotImplementedError
 
     def __init__(self, *steers: str, cancel: bool = False) -> None:
-        self.run = UUID(int=7)
+        self.claim = RunClaim(run=UUID(int=7), number=1)
         self.started = list[tuple[RunOrigin, str, str]]()
         self.steers = list(steers)
         self.cancel = cancel
@@ -1462,9 +1463,9 @@ class FakeLocalRuns(LocalRunsContract):
         source: str,
         timeout_s: int,
         session: AsyncSession | None = None,
-    ) -> UUID:
+    ) -> RunClaim:
         self.started.append((origin, prompt, source))
-        return self.run
+        return self.claim
 
     @override
     async def take_steers(self, run: UUID) -> Sequence[RunSteer]:
@@ -1477,7 +1478,7 @@ class FakeLocalRuns(LocalRunsContract):
         return self.cancel
 
     @override
-    async def hold(self, run: UUID) -> bool:
+    async def hold(self, claim: RunClaim) -> bool:
         return not self.cancel and not self.lapsed
 
     @override
@@ -1487,7 +1488,7 @@ class FakeLocalRuns(LocalRunsContract):
     @override
     async def finish(
         self,
-        run: UUID,
+        claim: RunClaim,
         outcome: LocalOutcome,
         error: str | None = None,
     ) -> None:

@@ -8,6 +8,7 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
+from app.core.claims import acting_claim
 from app.core.config.registry import HuginnConfig
 from app.features.agents.contracts import (
     Tool,
@@ -282,8 +283,7 @@ class PermissionGate(ToolGate):
             author_agent=scope.agent,
             agent=scope.agent,
             account=account,
-            agent_run_id=scope.run_id,
-            agent_run_claim=scope.run_claim,
+            run_claim=acting_claim(scope),
             denied_tools=tuple(sorted(scope.denied_tools)),
             participants=scope.participants,
             tool_call=True,

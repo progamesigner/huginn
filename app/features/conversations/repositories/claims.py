@@ -1,19 +1,23 @@
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import Integer, Text, column, select, table
+from sqlalchemy import BigInteger, Integer, Text, and_, column, literal, select, table
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.contracts.runs import NO_CLAIM, RunClaim
+from app.contracts.runs import RunClaim
 from app.core.exceptions import RunCancelledError
 from lib.database import GUID, Timestamp
+
+type Purpose = Literal['write', 'result', 'work']
 
 _RUN = table(
     'agent_run',
     column('id', GUID()),
     column('runtime_kind', Text()),
     column('status', Text()),
-    column('attempt_count', Integer()),
+    column('claim', BigInteger()),
+    column('parent_run_id', GUID()),
+    column('parent_claim', BigInteger()),
     column('finished_at', Timestamp()),
     schema='public',
 )
@@ -21,45 +25,91 @@ _RUN = table(
 
 async def check_claim(
     session: AsyncSession,
-    run: UUID | None,
     claim: RunClaim | None,
-    purpose: Literal['write', 'result', 'work'],
+    purpose: Purpose,
 ) -> None:
     """Refuse a write of a run that was stopped or that another worker took over.
 
     `write` is a tool call or an answer, `result` what a call already begun came to, and
-    `work` something new that outlives the turn. A run always comes with the claim that
-    writes for it, or with NO_CLAIM where none can. Lock the chat and conversation first.
+    `work` something new that outlives the turn. A turn the run works inside must still
+    be held too. Lock the chat and conversation first.
     """
-    if run is None:
-        return
     if claim is None:
-        raise ValueError('A write for a run has to name its claim')
-    # NOTE: a stop locks the same row, so it comes wholly before or after this transaction
-    row = (
+        return
+    if not await _held(session, claim.run, claim.number, purpose, above=0):
+        raise RunCancelledError(f'run {claim.run} was stopped')
+
+
+async def enclosing_held(session: AsyncSession, run: UUID) -> bool:
+    """Whether the turns the run works inside may still write; locks them, not the run."""
+    return await _held(session, run, None, 'write', above=1)
+
+
+async def _held(
+    session: AsyncSession,
+    run: UUID,
+    number: int | None,
+    purpose: Purpose,
+    *,
+    above: int,
+) -> bool:
+    chain = (
+        select(
+            _RUN.c.id,
+            literal(number, BigInteger()).label('claim'),
+            _RUN.c.parent_run_id,
+            _RUN.c.parent_claim,
+            literal(0, Integer()).label('level'),
+        )
+        .where(_RUN.c.id == run)
+        .cte('chain', recursive=True)
+    )
+    chain = chain.union_all(
+        select(
+            _RUN.c.id,
+            chain.c.parent_claim,
+            _RUN.c.parent_run_id,
+            _RUN.c.parent_claim,
+            chain.c.level + 1,
+        ).where(
+            _RUN.c.id == chain.c.parent_run_id,
+            chain.c.parent_claim.is_not(None),
+        ),
+    )
+    # NOTE: oldest first, as a stop and a takeover lock them; never shared locks, which starve
+    rows = (
         await session.execute(
             select(
+                chain.c.claim.label('expected'),
+                _RUN.c.claim,
                 _RUN.c.runtime_kind,
                 _RUN.c.status,
-                _RUN.c.attempt_count,
                 _RUN.c.finished_at,
+                _RUN.c.parent_claim,
             )
-            .where(_RUN.c.id == run)
-            .with_for_update(key_share=True),
+            .join(chain, and_(_RUN.c.id == chain.c.id, chain.c.level >= above))
+            .order_by(chain.c.level.desc())
+            .with_for_update(key_share=True, of=_RUN),
         )
-    ).one_or_none()
-    if row is not None and claim in (NO_CLAIM, row.attempt_count):
-        match purpose:
-            case 'write':
-                held = row.status == 'running'
-            case 'result':
-                held = row.finished_at is None and row.status != 'queued'
-            case 'work':
-                # NOTE: an approval may carry out a call of a runner's run that waits or ended
-                held = row.status != 'cancelled' and (
-                    row.runtime_kind == 'runner'
-                    or row.status not in {'queued', 'failed'}
-                )
-        if held:
-            return
-    raise RunCancelledError(f'run {run} was stopped')
+    ).all()
+    if not rows:
+        return above > 0
+    # NOTE: a parent that is gone ended long ago
+    return rows[0].parent_claim is None and all(
+        row.claim == row.expected
+        and _writes(row.runtime_kind, row.status, row.finished_at is None, purpose)
+        for row in rows
+    )
+
+
+def _writes(kind: str, status: str, unfinished: bool, purpose: Purpose) -> bool:
+    match purpose:
+        case 'write':
+            return status == 'running'
+        case 'result':
+            return unfinished and status != 'queued'
+        case 'work':
+            # NOTE: an approval may carry out a call of a runner's run that waits or ended
+            return status != 'cancelled' and (
+                kind == 'runner' or status not in {'queued', 'failed'}
+            )

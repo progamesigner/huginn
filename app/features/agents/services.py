@@ -13,7 +13,7 @@ from collections.abc import (
 from contextlib import aclosing
 from itertools import groupby
 from typing import override
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from structlog.contextvars import bound_contextvars, get_contextvars
 
@@ -32,6 +32,7 @@ from app.contracts.runs import (
     ExecutorSelection,
     LocalOutcome,
     LocalRunsContract,
+    RunClaim,
     RunFile,
     RunnerUnavailableError,
     RunOrigin,
@@ -918,13 +919,14 @@ class TurnHandler(TurnServiceContract):
             execution is None
             or self.runs is None
             or current_guidance() is not None
-            or execution.run_id is None
+            or execution.claim is None
         ):
             await self._execute(request, reply, agent, initial_client)
             return
         runs = self.runs
-        await reply.on_run(execution.run_id)
-        with guided(RunGuidance(runs, execution.run_id)):
+        claim = execution.claim
+        await reply.on_run(claim.run)
+        with guided(RunGuidance(runs, claim)):
             turn = asyncio.create_task(
                 self._execute(request, reply, agent, initial_client),
             )
@@ -932,14 +934,14 @@ class TurnHandler(TurnServiceContract):
             outcome, error = await self._watched(
                 turn,
                 runs,
-                execution.run_id,
+                claim,
                 reply,
                 request,
             )
         except Exception as failure:
             await asyncio.shield(
                 runs.finish(
-                    execution.run_id,
+                    claim,
                     'failed',
                     str(failure) or type(failure).__name__,
                 ),
@@ -947,9 +949,9 @@ class TurnHandler(TurnServiceContract):
             raise
         except asyncio.CancelledError:
             # NOTE: a person's cancel arrives through the run; this is Huginn stopping
-            await asyncio.shield(runs.finish(execution.run_id, 'failed', STOPPED))
+            await asyncio.shield(runs.finish(claim, 'failed', STOPPED))
             raise
-        await runs.finish(execution.run_id, outcome, error)
+        await runs.finish(claim, outcome, error)
 
     async def _execute(
         self,
@@ -1026,14 +1028,14 @@ class TurnHandler(TurnServiceContract):
         self,
         turn: asyncio.Task[None],
         runs: LocalRunsContract,
-        run: UUID,
+        claim: RunClaim,
         reply: ChannelReplyContract,
         request: TurnRequest,
     ) -> tuple[LocalOutcome, str | None]:
         """How the turn ended; one whose run was cancelled is stopped and says so."""
 
         async def lost() -> bool:
-            return not await runs.hold(run)
+            return not await runs.hold(claim)
 
         stopped = await stop_when(
             turn,
@@ -1045,9 +1047,9 @@ class TurnHandler(TurnServiceContract):
         if not stopped:
             turn.result()
             return 'succeeded', None
-        if not await runs.cancelled(run):
+        if not await runs.cancelled(claim.run):
             raise TurnLostError('The lease of the turn lapsed before it was renewed')
-        self.logger.info('Stopped the turn of cancelled run %s', run)
+        self.logger.info('Stopped the turn of cancelled run %s', claim.run)
         await self._ending(request, reply, 'cancelled')
         await reply.finish()
         return 'cancelled', None
@@ -1653,19 +1655,15 @@ def _turn_scope(
         memory_scope = None
         bindings = ()
         exclusive = ()
+    claim = request.claim if request.execution is None else request.execution.claim
     return TurnScope(
         vars=vars or {},
-        run_id=request.execution.run_id
-        if request.execution is not None
+        run_id=claim.run
+        if claim is not None
         else request.agent_run_id
-        or (
-            source.run
-            if isinstance((source := current_guidance()), RunGuidance)
-            else None
-        ),
-        run_claim=request.execution.attempt
-        if request.execution is not None
-        else request.agent_run_attempt,
+        if request.execution is None
+        else None,
+        run_claim=claim,
         run_depth=request.run_depth,
         message_id=prompt.message_id,
         actor=prompt.actor,

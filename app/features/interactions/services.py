@@ -392,7 +392,7 @@ class InteractionService(InteractionServiceContract):
                     self.guid,
                     chat_id,
                     now,
-                    parent_run_id=spec.agent_run_id,
+                    parent_run_id=spec.run_claim.run if spec.run_claim else None,
                 )
             target = await OutboxService(self.database(), self.guid, self.clock).target(
                 session,

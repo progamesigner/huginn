@@ -263,6 +263,8 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
     # NOTE: how long each executor in order waits unclaimed before the next may claim
     claim_timeout_s: Mapped[Annotated[int, mapped_column(server_default=text('45'))]]
     attempt_count: Mapped[Annotated[int, mapped_column(server_default=text('0'))]]
+    # NOTE: a database trigger raises it when a worker claims the run; never write it here
+    claim: Mapped[Annotated[int, mapped_column(BigInteger, server_default=text('1'))]]
     max_attempts: Mapped[Annotated[int, mapped_column(server_default=text('1'))]]
     not_before_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
     expires_at: Mapped[
@@ -271,6 +273,8 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
     idempotency_key: Mapped[Annotated[str | None, mapped_column(default=None)]]
     created_by: Mapped[str]
     parent_run_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
+    # NOTE: the parent's claim, only when the run answers inside that turn
+    parent_claim: Mapped[Annotated[int | None, mapped_column(BigInteger, default=None)]]
     schedule_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     webhook_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     callback_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]

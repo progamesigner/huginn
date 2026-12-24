@@ -144,12 +144,14 @@ class RoutingContext(AppValue):
 
 class TurnRequest(AppValue):
     input_events: tuple[UUID, ...] = ()
-    parent_run_id: UUID | None = None
+    # NOTE: the turn this one works inside, which it must not outlive
+    parent: RunClaim | None = None
     execution: TranscriptExecution | None = None
     conversation_id: UUID | None = None
+    # NOTE: the run to answer as; without it the turn starts one of its own
+    claim: RunClaim | None = None
+    # NOTE: a run that ended and whose result this turn takes up
     agent_run_id: UUID | None = None
-    # NOTE: names the claim on that run, so a worker that lost it can write nothing more
-    agent_run_attempt: int | None = None
     trigger_schedule_id: UUID | None = None
     # NOTE: runs beside the chat's own turn, so it must not share that turn's runner session
     background: bool = False
@@ -165,6 +167,10 @@ class TurnRequest(AppValue):
     # NOTE: accounts of the turn that led to this one; their limits still apply
     participants: Annotated[tuple[str, ...], Field()] = ()
     max_completion_tokens: Annotated[int | None, Field()] = None
+
+    @property
+    def run_id(self) -> UUID | None:
+        return self.claim.run if self.claim is not None else self.agent_run_id
 
 
 class TurnScope(AppValue):
@@ -374,10 +380,13 @@ class TranscriptExecution(AppValue):
     interaction_id: UUID | None = None
     conversation_id: UUID
     first_seq: int
-    run_id: UUID | None = None
-    attempt: int | None = None
+    claim: RunClaim | None = None
     history: tuple[Message, ...] = ()
     document_blobs: frozenset[str] = frozenset()
+
+    @property
+    def run_id(self) -> UUID | None:
+        return None if self.claim is None else self.claim.run
 
 
 class TranscriptOutput(AppValue):

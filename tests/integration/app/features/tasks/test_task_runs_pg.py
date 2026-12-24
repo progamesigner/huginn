@@ -8,7 +8,7 @@ import pytest
 from pydantic import JsonValue
 from sqlalchemy import func, select
 
-from app.contracts.runs import RunControlContract, WorkerToolsContract
+from app.contracts.runs import RunClaim, RunControlContract, WorkerToolsContract
 from app.features.conversations.contracts import ConversationServiceContract
 from app.features.conversations.sources.sqlalchemy import EventRecord
 from app.features.runs.entities import ClaimedAttempt
@@ -149,7 +149,7 @@ async def test_a_run_queued_by_the_tasks_own_run_does_not_wait_for_it(
     await _queue(chat, task.id, 'Write the script')
     parent = await _claim(chat)
     told = await chat.container.resolve(WorkerToolsContract).call(
-        chat.origin(parent.run.id),
+        chat.origin(RunClaim(run=parent.run.id, number=parent.run.claim)),
         'runs',
         {'action': 'create', 'kind': 'build', 'prompt': 'Help', 'task': str(task.id)},
     )

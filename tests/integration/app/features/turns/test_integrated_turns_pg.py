@@ -377,7 +377,7 @@ class Stage:
             TurnRequest(
                 channel='assistant',
                 chat=str(self.account),
-                agent_run_id=run,
+                claim=run,
                 policy=RoutingPolicy(agent='scout'),
                 prompts=(self.prompt(text),),
                 participants=self.others,

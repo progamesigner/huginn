@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from app.contracts.runs import RunOrigin
+from app.contracts.runs import RunClaim, RunOrigin
 from app.features.agents.config import AGENTS, AgentConfig, AgentConfigList
 from app.features.agents.contracts import ToolSource
 from app.features.agents.entities import TurnScope
@@ -138,7 +138,7 @@ async def test_an_origin_without_an_account_keeps_its_values_as_shared() -> None
 
 def _callback(account: UUID) -> ClaimedDelivery:
     return ClaimedDelivery(
-        id=uuid4(),
+        claim=RunClaim(run=uuid4(), number=2),
         trigger_name='callback',
         delivery=uuid4(),
         agent='scout',

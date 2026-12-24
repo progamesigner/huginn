@@ -12,7 +12,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.auth import ApiClient
 from app.contracts.channels import CommandPrivacyContract, MessageOptions
-from app.contracts.runs import STOPPED, LocalRunsContract, RunStreamContract
+from app.contracts.runs import (
+    STOPPED,
+    LocalRunsContract,
+    RunClaim,
+    RunStreamContract,
+)
 from app.core.channels import conversation_channel, conversation_lock_key
 from app.core.config.registry import HuginnConfig
 from app.core.exceptions import InvalidRequestError, UnauthorizedError
@@ -550,14 +555,16 @@ class EventHTTP:
                 )
                 blobs.append(blob.id)
             run = principal.run.id if principal.run else None
+            claim = None
             if plan is not None:
-                run = await self.runs.start(
+                claim = await self.runs.start(
                     plan.origin.model_copy(update={'conversation_id': segment.id}),
                     body.text,
                     source='http',
                     timeout_s=plan.timeout_s,
                     session=session,
                 )
+                run = claim.run
             content = body.model_dump(
                 mode='json',
                 exclude={
@@ -697,7 +704,7 @@ class EventHTTP:
                     planned = plan.request.model_copy(
                         update={
                             'conversation_id': segment.id,
-                            'agent_run_id': run,
+                            'claim': claim,
                             'input_events': tuple(event.id for event in events),
                             'prompts': (
                                 plan.request.prompts[0].model_copy(
@@ -723,30 +730,30 @@ class EventHTTP:
                 run=run if plan else None,
             )
             await self.finish(session, namespace, key, receipt)
-        if execution_request is not None and lock is not None and run is not None:
+        if execution_request is not None and lock is not None and claim is not None:
             try:
                 self.locks.add(lock)
                 task = asyncio.create_task(
-                    self.execute(execution_request, run, lock, principal.client),
+                    self.execute(execution_request, claim, lock, principal.client),
                 )
                 self.tasks.add(task)
                 task.add_done_callback(self.tasks.discard)
             except BaseException:
                 self.locks.discard(lock)
-                await self.runs.finish(run, 'failed', 'Execution could not start')
+                await self.runs.finish(claim, 'failed', 'Execution could not start')
                 raise
         return receipt, False
 
     async def execute(
         self,
         request: TurnRequest,
-        run: UUID,
+        claim: RunClaim,
         lock: RedisLock,
         client: ApiClient,
     ) -> None:
         reply = RunStreamReply(
             self.stream,
-            run,
+            claim.run,
             request.channel,
             blobs=self.blobs,
             grant_owner=conversation_channel(client),
@@ -755,13 +762,13 @@ class EventHTTP:
             async with lock.renew():
                 await self.turns.handle(request, reply)
         except asyncio.CancelledError:
-            await asyncio.shield(self.runs.finish(run, 'failed', STOPPED))
+            await asyncio.shield(self.runs.finish(claim, 'failed', STOPPED))
             await reply.unfinished('cancelled')
             await reply.finish()
             raise
         except Exception:
             self.logger.exception('HTTP run failed')
-            await self.runs.finish(run, 'failed', 'Execution failed')
+            await self.runs.finish(claim, 'failed', 'Execution failed')
             await reply.fail()
         finally:
             await reply.close()

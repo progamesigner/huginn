@@ -4,7 +4,7 @@ from contextlib import suppress
 from datetime import timedelta
 
 from app.contracts.channels import ChannelNotifierContract, MessageOptions
-from app.contracts.runs import RUN_CHANNEL, LocalRunsContract
+from app.contracts.runs import DELIVERY_LEASE, RUN_CHANNEL, LocalRunsContract
 from app.core.channels import conversation_lock_key
 from app.core.config.registry import HuginnConfig
 from app.core.watching import stop_when
@@ -20,8 +20,6 @@ from .config import TRIGGERS
 from .reply import TriggerReply
 from .repositories.deliveries import ClaimedDelivery, DeliveryRepository
 
-# NOTE: lease protects in-flight work across replicas while keeping DB transactions brief
-DELIVERY_LEASE = timedelta(minutes=5)
 _CONV_LOCK_TTL = timedelta(seconds=30)
 _LOCK_WAIT_ATTEMPTS = 60
 _LOCK_WAIT_INTERVAL = 1.0
@@ -118,7 +116,7 @@ class TriggerWorker:
     async def _renew(self, claimed: ClaimedDelivery) -> None:
         async with self.database().transaction() as session:
             await DeliveryRepository(session).renew_lease(
-                claimed.id,
+                claimed.claim,
                 self.lease,
                 self.clock,
             )
@@ -151,8 +149,7 @@ class TriggerWorker:
                 async with self.database().transaction() as session:
                     now = self.clock.now()
                     await DeliveryRepository(session).record_answer(
-                        claimed.id,
-                        claimed.failures,
+                        claimed.claim,
                         answer,
                         now,
                         now,
@@ -167,7 +164,7 @@ class TriggerWorker:
                 )
                 async with self.database().transaction() as session:
                     await DeliveryRepository(session).mark_notified(
-                        claimed.id,
+                        claimed.claim,
                         self.clock.now(),
                         sent.external_id if sent is not None else None,
                     )
@@ -175,7 +172,7 @@ class TriggerWorker:
             failures = claimed.failures + 1
             async with self.database().transaction() as session:
                 await DeliveryRepository(session).record_failure(
-                    claimed.id,
+                    claimed.claim,
                     failures,
                     self.clock.now(),
                 )
@@ -194,7 +191,7 @@ class TriggerWorker:
     async def _watched(self, claimed: ClaimedDelivery) -> str | None:
         """The turn's answer, or None once its run was cancelled and the turn stopped."""
         runs = self.runs()
-        with guided(RunGuidance(runs, claimed.id)):
+        with guided(RunGuidance(runs, claimed.claim)):
             turn = asyncio.create_task(self._answer(claimed))
         stopped = await stop_when(
             turn,
@@ -206,7 +203,7 @@ class TriggerWorker:
         if not stopped:
             return turn.result()
         self.logger.info('Stopped the turn of cancelled run %s', claimed.id)
-        await runs.finish(claimed.id, 'cancelled')
+        await runs.finish(claimed.claim, 'cancelled')
         return None
 
     async def _resolve_prompt(self, claimed: ClaimedDelivery) -> TurnPrompt:
@@ -261,11 +258,8 @@ class TriggerWorker:
         request = TurnRequest(
             channel=channel,
             chat=chat,
-            agent_run_id=claimed.id if claimed.session_mode == 'shared' else None,
-            agent_run_attempt=claimed.failures
-            if claimed.session_mode == 'shared'
-            else None,
-            parent_run_id=claimed.id if claimed.session_mode != 'shared' else None,
+            claim=claimed.claim if claimed.session_mode == 'shared' else None,
+            parent=claimed.claim if claimed.session_mode != 'shared' else None,
             policy=RoutingPolicy(agent=claimed.agent),
             prompts=(prompt,),
             denied_tools=frozenset(claimed.denied_tools),
@@ -300,7 +294,7 @@ class TriggerWorker:
             with (
                 guided(None)
                 if claimed.session_mode != 'shared'
-                else guided(RunGuidance(self.runs(), claimed.id))
+                else guided(RunGuidance(self.runs(), claimed.claim))
             ):
                 await self.turns().handle(request, reply)
         return ''.join(reply.fragments).strip() or 'Trigger event processed.'

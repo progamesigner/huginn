@@ -24,7 +24,12 @@ from app.contracts.channels import (
     SentMessage,
 )
 from app.contracts.notices import Notice
-from app.contracts.runs import LocalRunsContract, RunOrigin, WorkerToolsContract
+from app.contracts.runs import (
+    LocalRunsContract,
+    RunClaim,
+    RunOrigin,
+    WorkerToolsContract,
+)
 from app.core.config.registry import HuginnConfig
 from app.core.exceptions import ForbiddenAgentError, InvalidRequestError
 from app.features.agents.contracts import TurnServiceContract
@@ -149,15 +154,15 @@ class Chat:
         self.interactions = interactions
         self.sent = list[str]()
 
-    def origin(self, run: UUID | None = None) -> RunOrigin:
+    def origin(self, run: RunClaim | None = None) -> RunOrigin:
         return RunOrigin(
             agent='scout',
             actor='person',
             channel='assistant',
             chat=self.name,
             account=self.name,
-            run_id=run,
-            run_claim=1,
+            run_id=None if run is None else run.run,
+            run_claim=run,
         )
 
     async def say(self, *plan: Callable[[], Step] | Step) -> str:
@@ -173,7 +178,9 @@ class Chat:
             ),
             reply,
         )
-        [self.person] = reply.runs
+        [run] = reply.runs
+        # NOTE: a turn starts with its own claim, and nobody took this one over
+        self.person = RunClaim(run=run, number=1)
         return self.told()
 
     def told(self) -> str:
@@ -652,7 +659,7 @@ async def test_a_run_of_a_task_leaves_the_chat_free(chat: Chat) -> None:
     assert 'Your open tasks in this chat' in chat.shown()
     lent = chat.container.resolve(WorkerToolsContract)
     told = await lent.call(
-        chat.origin(claimed.run.id),
+        chat.origin(RunClaim(run=claimed.run.id, number=claimed.run.claim)),
         'tasks',
         {'action': 'update', 'id': str(task.id), 'summary': 'On the truck'},
     )

@@ -64,7 +64,7 @@ async def test_create_paths_bind_once_and_keep_parents_across_reset(
     assert created
     assert run.conversation_id == original.id
     assert run.chat_id == chat.id
-    local_record = await session.get(AgentRunRecord, local)
+    local_record = await session.get(AgentRunRecord, local.run)
     assert local_record is not None
     assert local_record.conversation_id == original.id
     await events.end_conversation(original.id)
@@ -87,8 +87,7 @@ async def test_create_paths_bind_once_and_keep_parents_across_reset(
         InteractionSpec(
             kind='ask_user',
             prompt='Continue?',
-            agent_run_id=local,
-            agent_run_claim=1,
+            run_claim=local,
         ),
         clock.now(),
         clock.now() + timedelta(days=1),
@@ -106,13 +105,19 @@ async def test_create_paths_bind_once_and_keep_parents_across_reset(
     assert (
         await events.append(
             original.id,
-            [EventDraft(author='system', agent_run_id=local, interaction_id=card.id)],
+            [
+                EventDraft(
+                    author='system',
+                    agent_run_id=local.run,
+                    interaction_id=card.id,
+                ),
+            ],
         )
     )[0].seq == 2
     recorded = await events.read(original.id)
     assert [event.kind for event in recorded] == ['card', 'message']
     assert recorded[0].interaction_id == card.id
-    for target, parent in [(replacement.id, local), (original.id, run.id)]:
+    for target, parent in [(replacement.id, local.run), (original.id, run.id)]:
         if target == original.id:
             fresh = await runs.start_local(
                 origin,
@@ -122,7 +127,7 @@ async def test_create_paths_bind_once_and_keep_parents_across_reset(
                 lease=timedelta(seconds=30),
                 clock=clock,
             )
-            parent = fresh
+            parent = fresh.run
         with pytest.raises(ValueError, match='same conversation'):
             await events.append(
                 target,
@@ -324,7 +329,9 @@ async def test_tool_child_run_keeps_its_parent_conversation_after_new(
             executors=(f'{uuid4().hex}/codex/main',),
             payload={},
             origin=(chat.channel, chat.chat_id),
-            origin_scope=origin.model_copy(update={'run_id': parent, 'run_claim': 1}),
+            origin_scope=origin.model_copy(
+                update={'run_id': parent.run, 'run_claim': parent},
+            ),
         ),
         'test',
         None,
@@ -334,7 +341,7 @@ async def test_tool_child_run_keeps_its_parent_conversation_after_new(
     assert child.conversation_id != reset.event_conversation_id
     record = await session.get(AgentRunRecord, child.id)
     assert record is not None
-    assert record.parent_run_id == parent
+    assert record.parent_run_id == parent.run
 
 
 @pytest.mark.parametrize('legacy_kind', ['message', 'notice'])

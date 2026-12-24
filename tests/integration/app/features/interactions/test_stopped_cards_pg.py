@@ -10,7 +10,7 @@ import pytest
 from pydantic import JsonValue
 from sqlalchemy import select, update
 
-from app.contracts.runs import LocalOutcome, RunOrigin
+from app.contracts.runs import LocalOutcome, RunClaim, RunOrigin
 from app.features.conversations.sources.sqlalchemy import (
     ConversationRecord,
     EventConversationRecord,
@@ -47,7 +47,7 @@ def _runs(ask: _Ask) -> LocalRuns:
     )
 
 
-async def _end(ask: _Ask, run: UUID, outcome: LocalOutcome) -> None:
+async def _end(ask: _Ask, run: RunClaim, outcome: LocalOutcome) -> None:
     await _runs(ask).finish(run, outcome)
 
 
@@ -73,7 +73,7 @@ async def _continued(ask: _Ask, minutes: int = 6) -> int:
     return len(ask.turns.run.await_args_list)
 
 
-async def _opened(ask: _Ask) -> tuple[UUID, UUID]:
+async def _opened(ask: _Ask) -> tuple[RunClaim, UUID]:
     run = await ask.run()
     assert _NEW_CARD in await ask.call(run=run)
     [card] = await ask.cards()
@@ -144,7 +144,7 @@ async def test_the_cards_of_helpers_close_with_the_turn_around_them(
     )
     inner = outer
     for _ in range(2):
-        nested = origin.model_copy(update={'run_id': inner})
+        nested = origin.model_copy(update={'run_id': inner.run})
         inner = await _runs(ask).start(nested, 'x', source='chat', timeout_s=60)
     await ask.call(run=inner)
     [card] = await ask.cards()
@@ -210,10 +210,10 @@ async def test_the_sweep_retries_a_failed_turn_only_while_its_approval_is_unspen
         await _press(ask, card),
         ask.account,
     )
-    assert execution.run_id is not None
+    assert execution.claim is not None
     if spent:
-        assert await ask.call(run=execution.run_id) == 'ran'
-    await _end(ask, execution.run_id, 'failed')
+        assert await ask.call(run=execution.claim) == 'ran'
+    await _end(ask, execution.claim, 'failed')
     assert await ask.interactions.retries(card) is not spent
     assert await _continued(ask) == (0 if spent else 1)
 
@@ -361,8 +361,10 @@ async def test_the_window_leaves_answered_and_spent_approvals_alone(
     await ask.call(run=again)
     [other] = await ask.cards()
     await _end(ask, again, 'succeeded')
-    await start_card(ask.database, await _press(ask, other.id), ask.account)
-    await _end(ask, await _latest(ask, other.id), 'succeeded')
+    pressed = await _press(ask, other.id)
+    execution = await start_card(ask.database, pressed, ask.account)
+    assert execution.claim is not None
+    await _end(ask, execution.claim, 'succeeded')
     await _continued(ask, minutes=16)
     assert await _status(ask, card) == 'resolved'
     assert await _status(ask, other.id) == 'consumed'

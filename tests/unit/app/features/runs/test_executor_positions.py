@@ -26,6 +26,7 @@ _SONNET = ExecutorSelection(executor=_NAME, model='sonnet')
 def _run() -> AgentRunRecord:
     return AgentRunRecord(
         id=UUID(int=1),
+        claim=1,
         kind='work',
         runtime_kind='runner',
         agent='scout',

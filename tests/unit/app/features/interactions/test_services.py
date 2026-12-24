@@ -20,7 +20,7 @@ from app.contracts.channels import (
     MessageNotSentError,
     MessageOptions,
 )
-from app.contracts.runs import RunOrigin, ScheduledTurnContract
+from app.contracts.runs import RunClaim, RunOrigin, ScheduledTurnContract
 from app.features.agents.entities import TurnScope
 from app.features.conversations.contracts import (
     InteractionAnchorServiceContract,
@@ -145,7 +145,7 @@ async def test_send_failure_propagates_and_only_definite_failure_cancels(
                 kind='ask_user',
                 prompt='Why?',
                 account=uuid4() if worker else None,
-                agent_run_id=uuid4() if worker else None,
+                run_claim=RunClaim(run=uuid4(), number=2) if worker else None,
                 worker_attempt=1 if worker else None,
             ),
         )

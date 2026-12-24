@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import ChannelReplyContract, ReplyArtifact, ToolPhase
 from app.contracts.notices import Notice
-from app.contracts.runs import LocalRunsContract, RunOrigin, RunSteer
+from app.contracts.runs import LocalRunsContract, RunClaim, RunOrigin, RunSteer
 from app.contracts.workflows import WorkflowBudget, WorkflowStart
 from lib.llm import Message, ModelRef, ToolCallSegment, ToolResultSegment
 
@@ -80,13 +80,13 @@ def guided(source: GuidanceSource | None) -> Generator[None]:
 class RunGuidance(GuidanceSource):
     """The steers sent to a run, read by its turn before each model call."""
 
-    def __init__(self, runs: LocalRunsContract, run: UUID) -> None:
+    def __init__(self, runs: LocalRunsContract, claim: RunClaim) -> None:
         self.runs = runs
-        self.run = run
+        self.claim = claim
 
     @override
     async def take(self) -> Sequence[RunSteer]:
-        return await self.runs.take_steers(self.run)
+        return await self.runs.take_steers(self.claim.run)
 
 
 class TurnStream(Protocol):

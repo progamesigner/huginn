@@ -10,7 +10,13 @@ import httpx2
 from fastapi import FastAPI
 
 from app.contracts.auth import ApiClient
-from app.contracts.runs import RunEnding, RunFrame, RunStreamContract, RunStreamSnapshot
+from app.contracts.runs import (
+    RunClaim,
+    RunEnding,
+    RunFrame,
+    RunStreamContract,
+    RunStreamSnapshot,
+)
 from app.core.dependencies import Provide
 from app.features.agents.contracts import TurnServiceContract
 from app.features.agents.entities import RoutingPolicy, TurnPrompt, TurnRequest
@@ -107,7 +113,7 @@ async def execution(
     task = asyncio.create_task(
         service.execute(
             request,
-            run.id,
+            RunClaim(run=run.id, number=1),
             lock,
             ApiClient(key='web', agents=frozenset()),
         ),

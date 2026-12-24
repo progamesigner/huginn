@@ -93,6 +93,7 @@ class Run(AppEntity):
     # NOTE: a cancelled run keeps its running attempt until the runner reports
     status: Annotated[RunStatus, Field()]
     attempt: Annotated[int, Field()] = 0
+    claim: Annotated[int, Field(exclude=True)] = 1
     max_attempts: Annotated[int, Field()]
     not_before: Annotated[datetime, Field()]
     expires_at: Annotated[datetime | None, Field()] = None

@@ -13,7 +13,7 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.auth import ApiClient
-from app.contracts.runs import LocalRunsContract, RunStreamContract
+from app.contracts.runs import LocalRunsContract, RunClaim, RunStreamContract
 from app.core.channels import conversation_channel
 from app.core.config.providers import PROVIDERS, ProviderConfigList
 from app.core.config.registry import HuginnConfig
@@ -195,7 +195,7 @@ async def test_http_registration_display_name_link_and_chat_share_real_identity(
                 assert response.json()['event']['author'] == 'user'
                 await asyncio.gather(*tuple(application.resolve(EventHTTP).tasks))
                 await application.resolve(LocalRunsContract).finish(
-                    UUID(response.json()['run']['id']),
+                    RunClaim(run=UUID(response.json()['run']['id']), number=1),
                     'succeeded',
                 )
                 principal = turns.requests[0].prompts[0]

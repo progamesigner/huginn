@@ -24,7 +24,7 @@ from app.contracts.channels import (
     ReplyArtifact,
     SentMessage,
 )
-from app.contracts.runs import RUN_CHANNEL, LocalRunsContract
+from app.contracts.runs import RUN_CHANNEL, LocalRunsContract, RunClaim
 from app.core.config.exceptions import InvalidConfigError
 from app.core.config.registry import HuginnConfig
 from app.features.agents.contracts import TurnServiceContract, current_guidance
@@ -671,12 +671,21 @@ async def test_a_cancelled_trigger_run_stays_cancelled_however_its_turn_ends(
                 async with database.transaction() as session:
                     deliveries = DeliveryRepository(session)
                     if end == 'notified':
-                        await deliveries.mark_notified(run, h.clock.now())
+                        await deliveries.mark_notified(claimed.claim, h.clock.now())
                     elif end == 'answered':
                         now = h.clock.now()
-                        await deliveries.record_answer(run, 0, 'too late', now, now)
+                        await deliveries.record_answer(
+                            claimed.claim,
+                            'too late',
+                            now,
+                            now,
+                        )
                     else:
-                        await deliveries.record_failure(run, 1, h.clock.now())
+                        await deliveries.record_failure(
+                            claimed.claim,
+                            1,
+                            h.clock.now(),
+                        )
                 assert await _status(database, run) == ('cancelled', True)
         finally:
             await database.dispose()
@@ -728,18 +737,25 @@ async def test_a_worker_that_lost_a_trigger_run_leaves_it_to_the_next(
                 while await DeliveryRepository(session).claim_due(later, lease):
                     pass
             run = await _called_run(h, database, uuid4().hex[:8])
+            claims = list[RunClaim]()
             for time, failures in ((now, 0), (later, 1)):
                 async with database.transaction() as session:
                     claimed = await DeliveryRepository(session).claim_due(time, lease)
                 assert claimed is not None
                 assert (claimed.id, claimed.failures) == (run, failures)
+                claims.append(claimed.claim)
             async with database.transaction() as session:
                 deliveries = DeliveryRepository(session)
                 if end == 'answered':
-                    await deliveries.record_answer(run, 0, 'too late', later, later)
+                    await deliveries.record_answer(claims[0], 'too late', later, later)
                 else:
                     most = 1 if end == 'failed for good' else 3
-                    await deliveries.record_failure(run, 1, later, max_attempts=most)
+                    await deliveries.record_failure(
+                        claims[0],
+                        1,
+                        later,
+                        max_attempts=most,
+                    )
             async with database.session() as session:
                 record = await session.get(AgentRunRecord, run)
             assert record is not None
@@ -792,7 +808,7 @@ async def test_a_callback_made_in_a_topic_answers_there(database_url: str) -> No
                         AgentRunRecord,
                         AgentRunRecord.conversation_id == EventConversationRecord.id,
                     )
-                    .where(AgentRunRecord.id == request.agent_run_id),
+                    .where(AgentRunRecord.id == request.run_id),
                 )
                 assert list(threads) == ['9']
         finally:

@@ -1475,7 +1475,8 @@ async def test_a_chat_turn_is_a_run_the_chat_lists_steers_and_cancels(
         h = live.h
         local = LocalRuns(h.database, GUIDManager(), live.clock)
         origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='l1')
-        run = await local.start(origin, 'hello', source='chat', timeout_s=60)
+        claim = await local.start(origin, 'hello', source='chat', timeout_s=60)
+        run = claim.run
 
         scope = RunScope(
             creator='chat:doraemon',
@@ -1493,7 +1494,7 @@ async def test_a_chat_turn_is_a_run_the_chat_lists_steers_and_cancels(
         assert await h.chats.cancel('doraemon', 'l1') == 1
         assert await local.cancelled(run)
         # NOTE: a turn that ends on its own after the cancel still ends cancelled
-        await local.finish(run, 'succeeded')
+        await local.finish(claim, 'succeeded')
         assert await h.state(run) == ('cancelled', None, True)
 
 
@@ -1516,7 +1517,7 @@ async def test_the_runs_tool_leaves_the_chats_own_turns_alone(
         queued = await tool.run(RunsParams(action='create', kind='dev', prompt='go'))
         # NOTE: more turns than a page holds, so the tool must page past them
         turns = [
-            await local.start(origin, f'turn {n}', source='chat', timeout_s=60)
+            (await local.start(origin, f'turn {n}', source='chat', timeout_s=60)).run
             for n in range(25)
         ]
 
@@ -1547,24 +1548,24 @@ async def test_the_sweep_ends_a_chat_turn_its_process_left_open(
         lost = await local.start(origin, 'hello', source='chat', timeout_s=600)
         stopped = await local.start(origin, 'again', source='chat', timeout_s=600)
         alive = await local.start(origin, 'and now', source='chat', timeout_s=1)
-        assert await h.chats.cancel('doraemon', 'l2', stopped) == 1
+        assert await h.chats.cancel('doraemon', 'l2', stopped.run) == 1
         assert not await local.hold(stopped)
 
         live.clock.instant += timedelta(seconds=20)
         assert await local.hold(alive)
         await h.service.sweep()
-        assert await h.state(lost) == ('running', None, False)
+        assert await h.state(lost.run) == ('running', None, False)
 
         live.clock.instant += timedelta(seconds=20)
         await h.service.sweep()
-        assert await h.state(lost) == (
+        assert await h.state(lost.run) == (
             'failed',
             'Huginn stopped before the turn ended',
             True,
         )
-        assert await h.state(stopped) == ('cancelled', None, True)
+        assert await h.state(stopped.run) == ('cancelled', None, True)
         # NOTE: a turn that renews its lease goes on, whatever its timeout
-        assert await h.state(alive) == ('running', None, False)
+        assert await h.state(alive.run) == ('running', None, False)
         assert not await local.hold(lost)
         await local.finish(alive, 'succeeded')
 
@@ -1575,7 +1576,7 @@ async def test_the_sweep_ends_a_chat_turn_its_process_left_open(
         await h.service.sweep()
         for gone in (lost, stopped):
             with pytest.raises(RunNotFoundError):
-                await h.state(gone)
+                await h.state(gone.run)
         assert (await h.state(kept.id))[0] == 'cancelled'
 
 
@@ -1592,15 +1593,15 @@ async def test_the_sweep_leaves_a_turn_of_the_previous_release_its_whole_timeout
         async with h.database.transaction() as session:
             await session.execute(
                 update(AgentRunRecord)
-                .where(AgentRunRecord.id == old)
+                .where(AgentRunRecord.id == old.run)
                 .values(not_before_at=AgentRunRecord.created_at),
             )
         live.clock.instant += timedelta(seconds=350)
         await h.service.sweep()
-        assert await h.state(old) == ('running', None, False)
+        assert await h.state(old.run) == ('running', None, False)
         live.clock.instant += timedelta(seconds=20)
         await h.service.sweep()
-        assert (await h.state(old))[0] == 'failed'
+        assert (await h.state(old.run))[0] == 'failed'
 
 
 @pytest.mark.usefixtures('_migrated')

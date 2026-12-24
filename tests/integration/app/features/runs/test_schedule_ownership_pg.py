@@ -195,7 +195,9 @@ async def test_a_schedule_reads_documents_as_its_owner_stands_now(
         assert not mine
         return
     (request,) = mine
-    assert request.agent_run_attempt == 1
+    assert request.claim is not None
+    # NOTE: a new run has 1, so its first worker holds 2
+    assert request.claim.number == 2
     scope = _turn_scope(request, 'scout', logger=MagicMock())
     found = await _assets(vault).read_config('one', 'hooks', scope)
     assert scope.account == str(alice.id)

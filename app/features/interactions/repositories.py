@@ -169,6 +169,7 @@ class InteractionRepository:
         conversation_id: UUID | None = None,
         thread_key: str = '',
     ) -> tuple[Interaction, tuple[Interaction, ...]]:
+        run = None if spec.run_claim is None else spec.run_claim.run
         if (
             isinstance(spec, InteractionSpec)
             and spec.api_key is not None
@@ -197,7 +198,7 @@ class InteractionRepository:
                     chat,
                     spec.agent,
                     spec.account,
-                    spec.agent_run_id,
+                    run,
                     spec.chat_turn,
                 ):
                     raise ValueError('Idempotency conflict')
@@ -229,16 +230,11 @@ class InteractionRepository:
             self.guid,
             conversation,
             now,
-            parent_run_id=spec.agent_run_id,
+            parent_run_id=run,
             conversation_id=conversation_id,
             thread_key=thread_key,
         )
-        await check_claim(
-            self.session,
-            spec.agent_run_id,
-            spec.agent_run_claim,
-            'work',
-        )
+        await check_claim(self.session, spec.run_claim, 'work')
         options = dict[str, JsonValue](
             choices=[choice.model_dump() for choice in spec.choices],
             free_text=spec.free_text,
@@ -253,13 +249,10 @@ class InteractionRepository:
             options['tool_call'] = True
         if (
             spec.account is not None
-            and spec.agent_run_id is not None
+            and run is not None
             and spec.worker_attempt is not None
         ):
-            if (
-                await self.worker_input(spec.agent_run_id, spec.worker_attempt)
-                is not None
-            ):
+            if await self.worker_input(run, spec.worker_attempt) is not None:
                 raise InteractionRefusedError(
                     'This run attempt already has a blocking interaction.',
                 )
@@ -291,13 +284,11 @@ class InteractionRepository:
             chat_id=conversation,
             conversation_id=binding.id,
             account_id=spec.account,
-            agent_run_id=spec.agent_run_id,
+            agent_run_id=run,
             # NOTE: a question asked while working on a task belongs to that task
             task_id=spec.task
             if isinstance(spec, TaskReview)
-            else select(_RUN.c.task_id)
-            .where(_RUN.c.id == spec.agent_run_id)
-            .scalar_subquery(),
+            else select(_RUN.c.task_id).where(_RUN.c.id == run).scalar_subquery(),
             kind=spec.kind,
             status='pending',
             prompt=spec.prompt,
@@ -348,7 +339,7 @@ class InteractionRepository:
                     else None,
                     actor_name=author.actor_name if author is not None else None,
                     interaction_id=record.id,
-                    agent_run_id=spec.agent_run_id,
+                    agent_run_id=run,
                     idempotency_key=spec.idempotency_key
                     if isinstance(spec, InteractionSpec)
                     else None,

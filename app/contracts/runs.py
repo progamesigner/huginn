@@ -2,7 +2,7 @@ import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from operator import not_
 from typing import Annotated, Literal
 from uuid import UUID
@@ -33,10 +33,19 @@ class ExecutorSelection(BaseModel):
 type ExecutorTarget = Executor | ExecutorSelection
 
 
-# NOTE: for work no claim stands behind: a runner's own, or a call a person approved later
-NO_CLAIM = 'none'
+# NOTE: how long a dead worker keeps a chat turn, a scheduled or runner's run, a delivery
+TURN_LEASE = timedelta(seconds=30)
+RUN_LEASE = timedelta(seconds=90)
+DELIVERY_LEASE = timedelta(minutes=5)
 
-type RunClaim = int | Literal['none']
+
+@dataclass(frozen=True, slots=True)
+class RunClaim:
+    """One worker's hold on a run; only starting or taking over a run makes one."""
+
+    run: UUID
+    # NOTE: a database trigger raises it at every claim, so no number comes twice
+    number: int
 
 
 class RunOrigin(BaseModel):
@@ -48,7 +57,7 @@ class RunOrigin(BaseModel):
 
     run_id: UUID | None = None
     worker_attempt: int | None = Field(default=None, exclude=True)
-    # NOTE: which claim on `run_id` acts here; what outlives the claim does not store it
+    # NOTE: the claim on `run_id` that acts here; what outlives the claim does not store it
     run_claim: RunClaim | None = Field(default=None, exclude=True)
     depth: Annotated[int, Field(ge=0, le=5)] = 0
 
@@ -313,8 +322,11 @@ class LocalRunsContract(ABC):
         source: str,
         timeout_s: int,
         session: AsyncSession | None = None,
-    ) -> UUID:
-        """Record a running run for the turn and answer its id."""
+    ) -> RunClaim:
+        """Record a running run for the turn and answer the claim on it.
+
+        With a claim in `origin`, the turn works inside that one and ends with it.
+        """
 
     @abstractmethod
     async def take_steers(self, run: UUID) -> Sequence[RunSteer]:
@@ -324,7 +336,7 @@ class LocalRunsContract(ABC):
     async def cancelled(self, run: UUID) -> bool: ...
 
     @abstractmethod
-    async def hold(self, run: UUID) -> bool:
+    async def hold(self, claim: RunClaim) -> bool:
         """Renew the lease of a turn `start` began; False once it was stopped or ended."""
 
     @abstractmethod
@@ -334,11 +346,11 @@ class LocalRunsContract(ABC):
     @abstractmethod
     async def finish(
         self,
-        run: UUID,
+        claim: RunClaim,
         outcome: LocalOutcome,
         error: str | None = None,
     ) -> None:
-        """End the run; one cancelled meanwhile stays cancelled whatever the turn did."""
+        """End the run, unless another worker has it; one cancelled stays cancelled."""
 
     @abstractmethod
     async def interrupted(
@@ -372,12 +384,11 @@ class ScheduledTurnContract(ABC):
     @abstractmethod
     async def answer(
         self,
-        run: UUID,
-        attempt: int,
+        claim: RunClaim,
         prompt: str,
         origin: RunOrigin,
     ) -> None:
-        """Answer as `run` beside the chat, which may go on talking meanwhile."""
+        """Answer as the claimed run beside the chat, which may go on talking meanwhile."""
 
 
 class RunDeliveryContract(ABC):

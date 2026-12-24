@@ -1,15 +1,16 @@
 import asyncio
 from collections.abc import Callable, Sequence
-from datetime import timedelta
 from typing import override
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.runs import (
+    TURN_LEASE,
     Interruption,
     LocalOutcome,
     LocalRunsContract,
+    RunClaim,
     RunOrigin,
     RunSteer,
 )
@@ -20,9 +21,6 @@ from lib.temporal import ClockContract
 
 from .repositories import RunRepository
 from .services import Signals
-
-# NOTE: a live process renews it every 2 s, so a chat waits this long only for a dead one
-TURN_LEASE = timedelta(seconds=30)
 
 
 class LocalRuns(LocalRunsContract):
@@ -53,7 +51,7 @@ class LocalRuns(LocalRunsContract):
         source: str,
         timeout_s: int,
         session: AsyncSession | None = None,
-    ) -> UUID:
+    ) -> RunClaim:
         if session is not None:
             return await RunRepository(session, self.guid).start_local(
                 origin,
@@ -87,10 +85,10 @@ class LocalRuns(LocalRunsContract):
             return await RunRepository(session, self.guid).status(run) == 'cancelled'
 
     @override
-    async def hold(self, run: UUID) -> bool:
+    async def hold(self, claim: RunClaim) -> bool:
         async with self.database.transaction() as session:
             return await RunRepository(session, self.guid).hold_local(
-                run,
+                claim,
                 TURN_LEASE,
                 self.clock,
             )
@@ -102,7 +100,7 @@ class LocalRuns(LocalRunsContract):
     @override
     async def finish(
         self,
-        run: UUID,
+        claim: RunClaim,
         outcome: LocalOutcome,
         error: str | None = None,
     ) -> None:
@@ -112,7 +110,7 @@ class LocalRuns(LocalRunsContract):
                 self.guid,
                 self.interactions(),
             ).finish_local(
-                run,
+                claim,
                 outcome,
                 error,
                 self.clock.now(),

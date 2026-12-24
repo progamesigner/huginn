@@ -2,13 +2,13 @@ import json
 from collections.abc import AsyncIterator, Sequence
 from typing import override
 from unittest.mock import AsyncMock
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import column, delete, func, select, table, update
 
 from app.contracts.channels import ReplyArtifact
-from app.contracts.runs import RunOrigin
+from app.contracts.runs import RunClaim, RunOrigin
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AgentConfig, AgentConfigList
 from app.features.agents.entities import (
@@ -216,7 +216,7 @@ async def _assert_retry_session_coverage(
                     channel=channel,
                     chat=chat,
                     run_id=execution.run_id,
-                    run_claim=1,
+                    run_claim=execution.claim,
                     conversation_id=execution.conversation_id,
                 ),
             ),
@@ -769,7 +769,7 @@ async def test_queued_answer_is_not_consumed_before_start_and_failed_start_reuse
         first = await start_card(database, resolved, account)
         consumed = await service.get(card.id)
         assert consumed.status == 'consumed'
-        assert first.run_id is not None
+        assert first.claim is not None
         if cancelled:
             from app.features.runs.entities import ADMIN
             from app.features.runs.repositories import RunRepository
@@ -777,11 +777,11 @@ async def test_queued_answer_is_not_consumed_before_start_and_failed_start_reuse
             async with database.transaction() as session:
                 await RunRepository(session, guid).cancel(
                     ADMIN,
-                    first.run_id,
+                    first.claim.run,
                     clock.now(),
                 )
         await LocalRuns(database, guid, clock).finish(
-            first.run_id,
+            first.claim,
             'cancelled' if cancelled else 'failed',
             'model failed after start',
         )
@@ -1220,8 +1220,8 @@ async def test_native_trigger_retry_keeps_one_input_and_original_child_binding(
             channel=channel,
             chat=_CHAT,
             policy=RoutingPolicy(agent='scout'),
-            agent_run_id=parent if not isolated else None,
-            parent_run_id=parent if isolated else None,
+            claim=parent if not isolated else None,
+            parent=parent if isolated else None,
             prompts=(
                 TurnPrompt(
                     text='trigger input',
@@ -1243,9 +1243,9 @@ async def test_native_trigger_retry_keeps_one_input_and_original_child_binding(
             timeout_s=60,
             runs=runs if isolated else None,
         )
-        assert first.run_id is not None
+        assert first.claim is not None
         if isolated:
-            await runs.finish(first.run_id, 'failed', 'execution failed')
+            await runs.finish(first.claim, 'failed', 'execution failed')
         second = await _store(database).start(
             request,
             'scout',
@@ -1270,7 +1270,7 @@ async def test_native_trigger_retry_keeps_one_input_and_original_child_binding(
             if isolated:
                 child = await session.get(AgentRunRecord, second.run_id)
                 assert child is not None
-                assert child.parent_run_id == parent
+                assert (child.parent_run_id, child.parent_claim) == (parent.run, 1)
     finally:
         if isolated:
             async with database.transaction() as session:
@@ -1349,8 +1349,7 @@ async def test_trigger_recovers_committed_output_and_anchors_delivery_without_re
 
     async def checkpoint(
         repository: DeliveryRepository,
-        id: UUID,
-        attempt: int,
+        claim: RunClaim,
         answer: str,
         due: datetime,
         now: datetime,
@@ -1359,7 +1358,7 @@ async def test_trigger_recovers_committed_output_and_anchors_delivery_without_re
         if fail:
             fail = False
             raise RuntimeError('checkpoint failed after output committed')
-        await original(repository, id, attempt, answer, due, now)
+        await original(repository, claim, answer, due, now)
 
     monkeypatch.setattr(DeliveryRepository, 'record_answer', checkpoint)
     try:

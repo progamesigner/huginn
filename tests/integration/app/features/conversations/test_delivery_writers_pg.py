@@ -372,7 +372,7 @@ async def test_closed_run_strips_inflight_buttons_and_queues_clear(
 
     guid, clock = GUIDManager(), ClockManager()
     runs = RunRepository(session, guid)
-    run = await runs.start_local(
+    claim = await runs.start_local(
         RunOrigin(agent='scout', actor='42', channel='control-test', chat=str(uuid4())),
         'input',
         creator='test',
@@ -380,6 +380,7 @@ async def test_closed_run_strips_inflight_buttons_and_queues_clear(
         lease=timedelta(seconds=30),
         clock=clock,
     )
+    run = claim.run
     detail = await runs.detail(ADMIN, run)
     assert detail is not None
     assert detail.run.conversation_id is not None

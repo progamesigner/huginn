@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.contracts.channels import ChannelCapabilitiesContract
 from app.contracts.notices import Notice
 from app.contracts.runs import RunOrigin
+from app.core.claims import acting_claim
 from app.core.config.registry import HuginnConfig
 from app.core.history import resolve_time_zone
 from app.core.localization import config_localization_defaults
@@ -106,7 +107,7 @@ class TaskService(TaskServiceContract):
         async with self.database.transaction() as session:
             tasks = TaskRepository(session, self.guid)
             chat_id = await self._lock_chat(session, origin)
-            await check_claim(session, origin.run_id, origin.run_claim, 'work')
+            await check_claim(session, acting_claim(origin), 'work')
             suggested = suggested or not await tasks.attended(origin.run_id)
             record, created = await tasks.create(
                 chat_id,
@@ -407,7 +408,7 @@ class TaskService(TaskServiceContract):
     ) -> TaskRecord:
         """The open task of this chat, with the chat locked before it."""
         chat_id = await self._lock_chat(session, origin)
-        await check_claim(session, origin.run_id, origin.run_claim, 'work')
+        await check_claim(session, acting_claim(origin), 'work')
         record = await TaskRepository(session, self.guid).locked(id)
         if record is None or record.chat_id != chat_id:
             raise TaskNotFoundError(f'Task {id} does not exist in this chat.')
@@ -455,8 +456,7 @@ class TaskService(TaskServiceContract):
                 expires_in_s=max(1, int((record.until_at - now).total_seconds())),
                 account=record.account_id,
                 agent=record.agent,
-                agent_run_id=origin.run_id,
-                agent_run_claim=origin.run_claim,
+                run_claim=acting_claim(origin),
                 denied_tools=origin.denied_tools,
                 participants=origin.participants,
             ),

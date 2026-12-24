@@ -5,13 +5,22 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
-## From v0.18.3 to v0.19.0
+## From v0.18.4 to v0.19.0
 
-A cancelled or lost turn can no longer write to its chat or start new work; [Runs](runs.md) has the rules. The config and the database stay as they are.
+A cancelled or lost turn can no longer write to its chat or start new work; [Runs](runs.md) has the rules. The config stays as it is, and the database needs a migration.
 
 - A cancelled runner run used to keep its workspace for as long as its runner renewed the lease. It now has at most 90 seconds to report. A runner that needs longer to stop loses that report.
 - When a process dies during a turn, the turn's run fails within 45 seconds instead of a minute after its timeout. HTTP clients that wait for the run hear of the failure sooner.
-- Both versions can run side by side during a rolling update. A turn that v0.18.3 is answering keeps the old time limit.
+- The migration adds two columns and a trigger to the table `agent_run`. It deletes nothing, and runs that are queued or running go on:
+
+  ```sh
+  alembic upgrade default@head
+  ```
+
+- Stop the v0.18.4 processes before you start the new ones, or keep the time both run short. When a v0.19.0 process takes over a scheduled, trigger or callback turn from a v0.18.4 process that is still alive, the old one can still save its answer and call tools, so the chat may get two answers. v0.19.0 only stops its own turns from doing that.
+- A chat turn that v0.18.4 is answering keeps the old time limit.
+
+If you go back to v0.18.4, it ignores the columns and the trigger. To remove them as well, stop v0.19.0 and run `alembic downgrade a3b4c5d6e713` with the v0.19.0 image.
 
 ## From v0.18.2 to v0.18.3
 

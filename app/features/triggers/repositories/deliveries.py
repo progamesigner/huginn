@@ -7,11 +7,23 @@ from typing import cast
 from uuid import UUID, uuid7
 
 from pydantic import JsonValue
-from sqlalchemy import Integer, Text, column, func, select, table, update
+from sqlalchemy import (
+    BigInteger,
+    ColumnElement,
+    Integer,
+    Text,
+    and_,
+    column,
+    func,
+    or_,
+    select,
+    table,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.contracts.runs import RUN_CHANNEL
+from app.contracts.runs import DELIVERY_LEASE, RUN_CHANNEL, RunClaim
 from app.features.conversations.providers import (
     AnchorRepository,
     EventConversationRecord,
@@ -54,6 +66,7 @@ _AGENT_RUN = table(
     column('payload', Json()),
     column('timeout_s', Integer()),
     column('attempt_count', Integer()),
+    column('claim', BigInteger()),
     column('max_attempts', Integer()),
     column('not_before_at', Timestamp()),
     column('idempotency_key', Text()),
@@ -74,7 +87,7 @@ _DEFAULT_TRIGGER_TIMEOUT_S = 300
 
 @dataclass(frozen=True)
 class ClaimedDelivery:
-    id: UUID
+    claim: RunClaim
     trigger_name: str
     delivery: UUID
     agent: str
@@ -90,9 +103,17 @@ class ClaimedDelivery:
     participants: tuple[str, ...] = ()
     thread_key: str = ''
 
+    @property
+    def id(self) -> UUID:
+        return self.claim.run
+
 
 def _names(value: object) -> tuple[str, ...]:
     return tuple(map(str, value)) if isinstance(value, list) else ()
+
+
+def _held(claim: RunClaim) -> tuple[ColumnElement[bool], ...]:
+    return _AGENT_RUN.c.id == claim.run, _AGENT_RUN.c.claim == claim.number
 
 
 class DeliveryRepository:
@@ -384,6 +405,7 @@ class DeliveryRepository:
                     _AGENT_RUN.c.attempt_count,
                     _AGENT_RUN.c.max_attempts,
                     _AGENT_RUN.c.status,
+                    _AGENT_RUN.c.claim,
                     _CHAT.c.channel,
                     _CHAT.c.external_id,
                     func.coalesce(
@@ -403,7 +425,14 @@ class DeliveryRepository:
                     _AGENT_RUN.c.runtime_kind == 'api',
                     _AGENT_RUN.c.status.in_(('queued', 'running')),
                     _AGENT_RUN.c.created_by.startswith('trigger:'),
-                    _AGENT_RUN.c.not_before_at <= now,
+                    or_(
+                        _AGENT_RUN.c.not_before_at <= now,
+                        and_(
+                            _AGENT_RUN.c.status == 'running',
+                            # NOTE: no healthy lease is that far ahead; a wrong clock wrote it
+                            _AGENT_RUN.c.not_before_at > now + 2 * DELIVERY_LEASE,
+                        ),
+                    ),
                 )
                 .order_by(_AGENT_RUN.c.not_before_at, _AGENT_RUN.c.id)
                 .limit(1)
@@ -417,10 +446,11 @@ class DeliveryRepository:
         if row.status == 'running':
             failures += 1
             if failures >= row.max_attempts:
-                await self._end(row.id, 'failed', failures, now)
+                claim = RunClaim(run=row.id, number=row.claim)
+                await self._end(claim, 'failed', failures, now)
                 return await self.claim_due(now, lease)
         # NOTE: lease the run before committing so no DB transaction stays open during LLM work
-        await self.session.execute(
+        number = await self.session.scalar(
             update(_AGENT_RUN)
             .where(_AGENT_RUN.c.id == row.id)
             .values(
@@ -428,13 +458,16 @@ class DeliveryRepository:
                 not_before_at=now + lease,
                 attempt_count=failures,
                 updated_at=now,
-            ),
+            )
+            .returning(_AGENT_RUN.c.claim),
         )
+        if number is None:
+            raise RuntimeError('A locked run vanished')
         payload = row.payload if isinstance(row.payload, dict) else {}
         output = row.output if isinstance(row.output, dict) else {}
         answer = output.get('answer')
         return ClaimedDelivery(
-            id=row.id,
+            claim=RunClaim(run=row.id, number=number),
             trigger_name=str(payload.get('trigger_name', '')),
             delivery=UUID(str(payload.get('delivery', row.id))),
             agent=row.agent,
@@ -455,13 +488,13 @@ class DeliveryRepository:
 
     async def renew_lease(
         self,
-        id: UUID,
+        claim: RunClaim,
         lease: timedelta,
         clock: ClockContract,
     ) -> None:
         held = await self.session.scalar(
-            select(_AGENT_RUN.c.not_before_at)
-            .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
+            select(_AGENT_RUN.c.id)
+            .where(*_held(claim), _AGENT_RUN.c.status == 'running')
             .with_for_update(key_share=True),
         )
         if held is None:
@@ -470,8 +503,8 @@ class DeliveryRepository:
         now = clock.now()
         await self.session.execute(
             update(_AGENT_RUN)
-            .where(_AGENT_RUN.c.id == id)
-            .values(not_before_at=max(held, now + lease), updated_at=now),
+            .where(_AGENT_RUN.c.id == claim.run)
+            .values(not_before_at=now + lease, updated_at=now),
         )
 
     async def recover_answer(self, id: UUID, now: datetime) -> str | None:
@@ -496,12 +529,12 @@ class DeliveryRepository:
 
     async def record_answer(
         self,
-        id: UUID,
-        attempt: int,
+        claim: RunClaim,
         answer: str,
         due: datetime,
         now: datetime,
     ) -> None:
+        id = claim.run
         parent = (
             await self.session.execute(
                 select(
@@ -536,9 +569,8 @@ class DeliveryRepository:
         kept = await self.session.scalar(
             update(_AGENT_RUN)
             .where(
-                _AGENT_RUN.c.id == id,
+                *_held(claim),
                 _AGENT_RUN.c.status == 'running',
-                _AGENT_RUN.c.attempt_count == attempt,
             )
             .values(
                 output=checkpoint,
@@ -597,12 +629,12 @@ class DeliveryRepository:
             )
         # NOTE: cancelled while the turn answered, so it ends now instead of at its lease
         if kept is None:
-            await self._finish_cancelled(id, now)
+            await self._finish_cancelled(claim, now)
             await self._wake('finished')
 
     async def mark_notified(
         self,
-        id: UUID,
+        claim: RunClaim,
         now: datetime,
         external_id: str | None = None,
     ) -> None:
@@ -616,7 +648,7 @@ class DeliveryRepository:
                         _AGENT_RUN.c.output,
                     )
                     .join(_AGENT_RUN, _AGENT_RUN.c.chat_id == _CHAT.c.id)
-                    .where(_AGENT_RUN.c.id == id),
+                    .where(_AGENT_RUN.c.id == claim.run),
                 )
             ).one_or_none()
             if (
@@ -633,31 +665,31 @@ class DeliveryRepository:
                     event_id=UUID(row.output['event_id']),
                     agent=row.agent,
                 )
-        await self._end(id, 'succeeded', 0, now)
+        await self._end(claim, 'succeeded', 0, now)
 
     async def record_failure(
         self,
-        id: UUID,
+        claim: RunClaim,
         failures: int,
         now: datetime,
         *,
         max_attempts: int = 3,
     ) -> None:
         """Count the failed try, unless another worker has taken the run over since."""
-        attempt = await self.session.scalar(
-            select(_AGENT_RUN.c.attempt_count)
-            .where(_AGENT_RUN.c.id == id)
+        held = await self.session.scalar(
+            select(_AGENT_RUN.c.id)
+            .where(*_held(claim))
             .with_for_update(key_share=True),
         )
-        if attempt != failures - 1:
+        if held is None:
             return
         if failures >= max_attempts:
-            await self._end(id, 'failed', failures, now)
+            await self._end(claim, 'failed', failures, now)
             return
         # NOTE: a cancel while the turn failed wins; the run is not queued again
         requeued = await self.session.scalar(
             update(_AGENT_RUN)
-            .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
+            .where(*_held(claim), _AGENT_RUN.c.status == 'running')
             .values(
                 status='queued',
                 attempt_count=failures,
@@ -669,13 +701,19 @@ class DeliveryRepository:
         if requeued is not None:
             await self._wake('queued')
         else:
-            await self._end(id, 'cancelled', failures, now)
+            await self._end(claim, 'cancelled', failures, now)
 
-    async def _end(self, id: UUID, status: str, failures: int, now: datetime) -> None:
+    async def _end(
+        self,
+        claim: RunClaim,
+        status: str,
+        failures: int,
+        now: datetime,
+    ) -> None:
         """End a running run as `status`; one cancelled meanwhile stays cancelled."""
         await self.session.execute(
             update(_AGENT_RUN)
-            .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
+            .where(*_held(claim), _AGENT_RUN.c.status == 'running')
             .values(
                 status=status,
                 attempt_count=failures,
@@ -683,14 +721,14 @@ class DeliveryRepository:
                 updated_at=now,
             ),
         )
-        await self._finish_cancelled(id, now)
+        await self._finish_cancelled(claim, now)
         await self._wake('finished')
 
-    async def _finish_cancelled(self, id: UUID, now: datetime) -> None:
+    async def _finish_cancelled(self, claim: RunClaim, now: datetime) -> None:
         await self.session.execute(
             update(_AGENT_RUN)
             .where(
-                _AGENT_RUN.c.id == id,
+                *_held(claim),
                 _AGENT_RUN.c.status == 'cancelled',
                 _AGENT_RUN.c.finished_at.is_(None),
             )

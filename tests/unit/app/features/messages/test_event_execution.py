@@ -7,7 +7,7 @@ import pytest
 from starlette.types import Message
 
 from app.contracts.channels import ChannelReplyContract
-from app.contracts.runs import STOPPED
+from app.contracts.runs import STOPPED, RunClaim
 from app.features.agents.entities import TranscriptExecution, TurnRequest
 from tests.helpers.event_execution import execution, run_client
 from tests.helpers.http_api import StreamingTurns, events
@@ -47,7 +47,7 @@ async def test_accepted_run_streams_its_lifecycle_and_partial_failures(
         assert isinstance(service.runs, MagicMock)
         if turns.fail:
             service.runs.finish.assert_awaited_once_with(
-                run.id,
+                RunClaim(run=run.id, number=1),
                 'failed',
                 'Execution failed',
             )
@@ -75,7 +75,11 @@ async def test_shutdown_fails_an_accepted_run_and_publishes_its_terminal_frame()
         assert task.cancelled()
         assert stopped.is_set()
         assert isinstance(service.runs, MagicMock)
-        service.runs.finish.assert_awaited_once_with(run.id, 'failed', STOPPED)
+        service.runs.finish.assert_awaited_once_with(
+            RunClaim(run=run.id, number=1),
+            'failed',
+            STOPPED,
+        )
         lock.release.assert_awaited_once()
         assert service.locks == set()
         async with run_client(service, run) as (_, client):
@@ -171,7 +175,7 @@ async def test_cancelling_the_accepted_run_stops_the_native_model_and_ends_its_s
     )
 
     runs = FakeLocalRuns()
-    runs.run = uuid4()
+    runs.claim = RunClaim(run=uuid4(), number=1)
     llm = StallingLLM('partial answer')
     started = asyncio.Event()
     stream = llm.stream
@@ -187,7 +191,7 @@ async def test_cancelling_the_accepted_run_stops_the_native_model_and_ends_its_s
             'execution': TranscriptExecution(
                 conversation_id=UUID(int=1),
                 first_seq=1,
-                run_id=runs.run,
+                claim=runs.claim,
             ),
         },
     )
@@ -227,7 +231,7 @@ async def test_run_progress_budget_stops_a_busy_native_producer(
         assert len(frames) < 10
         assert isinstance(service.runs, MagicMock)
         service.runs.finish.assert_awaited_once_with(
-            run.id,
+            RunClaim(run=run.id, number=1),
             'failed',
             'Execution failed',
         )

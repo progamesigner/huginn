@@ -6,7 +6,7 @@ from sqlalchemy import and_, column, exists, or_, select, table, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.notices import Notice
-from app.contracts.runs import RunOrigin
+from app.contracts.runs import RUN_LEASE, RunClaim, RunOrigin
 from app.features.conversations.providers import (
     EventDraft,
     EventRecord,
@@ -21,7 +21,7 @@ from lib.database import GUID
 from lib.guid import GUIDContract, parse_guid
 from lib.temporal import ClockContract
 
-from .repository import RunRepository
+from .repository import RunRepository, lease_lapsed
 
 MAX_ATTEMPTS = 3
 RETRY = timedelta(seconds=30)
@@ -32,13 +32,15 @@ _ACCOUNT = table('identity_account', column('id', GUID()), schema='public')
 
 @dataclass(frozen=True)
 class BackgroundTurn:
-    id: UUID
-    # NOTE: names this claim, so a worker that lost the run cannot end it for the next one
-    attempt: int
+    claim: RunClaim
     prompt: str
     origin: RunOrigin
     # NOTE: its last worker went silent, so nobody knows yet how far the turn got
     abandoned: bool
+
+    @property
+    def id(self) -> UUID:
+        return self.claim.run
 
 
 class BackgroundTurnRepository:
@@ -127,8 +129,16 @@ class BackgroundTurnRepository:
                 AgentRunRecord.runtime_kind == 'api',
                 AgentRunRecord.finished_at.is_(None),
                 AgentRunRecord.created_by.startswith(SCHEDULED),
-                AgentRunRecord.status.in_(('queued', 'running')),
-                AgentRunRecord.not_before_at <= now,
+                or_(
+                    and_(
+                        AgentRunRecord.status == 'queued',
+                        AgentRunRecord.not_before_at <= now,
+                    ),
+                    and_(
+                        AgentRunRecord.status == 'running',
+                        lease_lapsed(AgentRunRecord.not_before_at, RUN_LEASE, now),
+                    ),
+                ),
             )
             .order_by(AgentRunRecord.not_before_at, AgentRunRecord.id)
             .limit(1)
@@ -141,9 +151,10 @@ class BackgroundTurnRepository:
         run.attempt_count += 1
         run.not_before_at = now + lease
         run.updated_at = now
+        await self.session.flush()
+        await self.session.refresh(run, ['claim'])
         return BackgroundTurn(
-            id=run.id,
-            attempt=run.attempt_count,
+            claim=RunClaim(run=run.id, number=run.claim),
             prompt=run.prompt,
             origin=RunOrigin.model_validate(run.origin_scope, strict=False),
             abandoned=abandoned,
@@ -156,12 +167,7 @@ class BackgroundTurnRepository:
         clock: ClockContract,
     ) -> bool:
         """Renew the claim; False once it was cancelled or taken over."""
-        return await self.runs.hold_local(
-            turn.id,
-            lease,
-            clock,
-            attempt=turn.attempt,
-        )
+        return await self.runs.hold_local(turn.claim, lease, clock)
 
     async def hand_over(self, turn: BackgroundTurn, now: datetime) -> None:
         """Give the claim up, so that another worker need not wait for its lease."""
@@ -170,7 +176,7 @@ class BackgroundTurnRepository:
             .where(
                 AgentRunRecord.id == turn.id,
                 AgentRunRecord.status == 'running',
-                AgentRunRecord.attempt_count == turn.attempt,
+                AgentRunRecord.claim == turn.claim.number,
             )
             .values(not_before_at=now, updated_at=now),
         )
@@ -190,14 +196,14 @@ class BackgroundTurnRepository:
             run is None
             or run.finished_at is not None
             or run.status not in {'running', 'cancelled'}
-            or run.attempt_count != turn.attempt
+            or run.claim != turn.claim.number
         ):
             return ()
         events = EventRepository(self.session, self.guid, now)
         if run.status == 'cancelled':
-            await self.runs.finish_local(run.id, 'cancelled', None, now)
+            await self.runs.finish_local(turn.claim, 'cancelled', None, now)
         elif error is None or await events.completed_output([run.id]) is not None:
-            await self.runs.finish_local(run.id, 'succeeded', None, now)
+            await self.runs.finish_local(turn.claim, 'succeeded', None, now)
             return ()
         else:
             acted = await self._acted(run.id)
@@ -211,7 +217,7 @@ class BackgroundTurnRepository:
                 run.updated_at = now
                 await self.runs.wake('queued')
             else:
-                await self.runs.finish_local(run.id, 'failed', error, now)
+                await self.runs.finish_local(turn.claim, 'failed', error, now)
                 await self._tell(run, acted=acted, events=events)
         return tuple(
             await self.session.scalars(

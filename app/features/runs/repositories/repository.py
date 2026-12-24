@@ -28,18 +28,23 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import InstrumentedAttribute, aliased
 
 from app.contracts.runs import (
+    DELIVERY_LEASE,
     RUN_CHANNEL,
+    RUN_LEASE,
     STOPPED,
+    TURN_LEASE,
     ExecutorSelection,
     ExecutorTarget,
     Interruption,
     LocalOutcome,
+    RunClaim,
     RunOrigin,
     RunSteer,
 )
+from app.core.claims import acting_claim
 from app.core.exceptions import RunCancelledError
 from app.core.executors import executor_selection
 from app.core.history import now_line, resolve_time_zone
@@ -56,6 +61,7 @@ from app.features.conversations.providers import (
     ResumeIdentity,
     bind_conversation,
     check_claim,
+    enclosing_held,
     lock_chats,
     render_events,
     try_lock_conversation,
@@ -163,6 +169,16 @@ def _requested(payload: JsonValue, prompt: str) -> JsonValue:
     }
 
 
+def lease_lapsed(
+    until: InstrumentedAttribute[datetime],
+    lease: timedelta,
+    now: datetime,
+) -> ColumnElement[bool]:
+    """Whether whoever holds a run until then has lost it; never ask it of a queued run."""
+    # NOTE: no healthy lease is that far ahead, so a wrong clock wrote it
+    return or_(until <= now, until > now + 2 * lease)
+
+
 def _requeue(run: AgentRunRecord, due: datetime, executors: int) -> None:
     """Queue the run again from `due`, with a fresh window per executor to claim it."""
     run.status = 'queued'
@@ -222,6 +238,7 @@ def _to_run(
         claim_timeout_s=record.claim_timeout_s,
         status=cast(RunStatus, record.status),
         attempt=record.attempt_count,
+        claim=record.claim,
         max_attempts=record.max_attempts,
         not_before=record.not_before_at,
         expires_at=record.expires_at,
@@ -478,12 +495,7 @@ class RunRepository:
                 raise InvalidRunError('A run for a task needs the chat of the task.')
             await check_task(self.session, spec.task_id, chat_id)
         if spec.origin_scope is not None:
-            await check_claim(
-                self.session,
-                spec.origin_scope.run_id,
-                spec.origin_scope.run_claim,
-                'work',
-            )
+            await check_claim(self.session, acting_claim(spec.origin_scope), 'work')
         task_id = spec.task_id or await inherited_task(
             self.session,
             schedule=spec.schedule_id,
@@ -511,6 +523,10 @@ class RunRepository:
             'task_id': task_id,
             'input_through_seq': input_through_seq,
             'parent_run_id': spec.origin_scope.run_id if spec.origin_scope else None,
+            # NOTE: the runner answers inside the turn; other kinds of work outlive it
+            'parent_claim': spec.origin_scope.run_claim.number
+            if spec.kind == TURN and spec.origin_scope and spec.origin_scope.run_claim
+            else None,
             'conversation_id': None if conversation is None else conversation.id,
             'id': run_id,
             'chat_id': chat_id,
@@ -1050,6 +1066,7 @@ class RunRepository:
         )
         self.session.add(attempt)
         await self.session.flush()
+        await self.session.refresh(run, ['claim'])
         return ClaimedAttempt(
             attempt=_to_attempt(attempt, executor_selection(target).model),
             run=await self._hydrate_one(run),
@@ -1078,10 +1095,11 @@ class RunRepository:
         # NOTE: a cancelled run gets one last lease to report in, then frees its workspace
         if run.status != 'cancelled':
             # NOTE: never past the deadline, so a stuck run times out even while it beats
-            attempt.lease_until = min(
-                max(attempt.lease_until, now + lease),
+            attempt.deadline_at = min(
                 attempt.deadline_at,
+                now + timedelta(seconds=run.timeout_s),
             )
+            attempt.lease_until = min(now + lease, attempt.deadline_at)
         if consumed:
             # NOTE: scoped to this run, so one run's token cannot ack another's steers
             await self.session.execute(
@@ -1151,7 +1169,11 @@ class RunRepository:
         """The outcome, the run if this report ended it, and the run if it changed."""
         parent = (
             await self.session.execute(
-                select(AgentRunRecord.chat_id, AgentRunRecord.conversation_id)
+                select(
+                    AgentRunRecord.id,
+                    AgentRunRecord.chat_id,
+                    AgentRunRecord.conversation_id,
+                )
                 .join(
                     AgentRunAttemptRecord,
                     AgentRunAttemptRecord.agent_run_id == AgentRunRecord.id,
@@ -1174,6 +1196,8 @@ class RunRepository:
                 now,
                 conversation_id=parent.conversation_id,
             )
+        # NOTE: before the run itself, as every writer locks a turn before what works in it
+        enclosed = parent is None or await enclosing_held(self.session, parent.id)
         held = await self._held(id, token)
         if held is None:
             return None
@@ -1195,6 +1219,9 @@ class RunRepository:
             raise AttemptConflictError(
                 f'attempt {id} already ended as {attempt.status}',
             )
+        if record.status == 'running' and not enclosed:
+            # NOTE: nobody can use the answer any more, so it counts as one that came too late
+            record.status = 'cancelled'
 
         item = await self._input(
             record,
@@ -1460,7 +1487,7 @@ class RunRepository:
             select(AgentRunAttemptRecord)
             .where(
                 AgentRunAttemptRecord.status == 'running',
-                AgentRunAttemptRecord.lease_until < now,
+                lease_lapsed(AgentRunAttemptRecord.lease_until, RUN_LEASE, now),
             )
             .with_for_update(key_share=True, skip_locked=True),
         )
@@ -1523,12 +1550,11 @@ class RunRepository:
     async def _sweep_local(self, now: datetime) -> list[AgentRunRecord]:
         """End the API runs whose process stopped before it could end them."""
         # NOTE: a worker takes these up again once their lease lapses
-        resumed = or_(
-            AgentRunRecord.created_by.startswith('trigger:'),
-            AgentRunRecord.created_by.startswith(SCHEDULED),
-        )
-        # NOTE: a process of v0.18 renews no lease, so only its timeout tells it was cut off
-        unleased = AgentRunRecord.not_before_at <= AgentRunRecord.created_at
+        deliveries = AgentRunRecord.created_by.startswith('trigger:')
+        scheduled = AgentRunRecord.created_by.startswith(SCHEDULED)
+        resumed, held = or_(deliveries, scheduled), AgentRunRecord.not_before_at
+        # NOTE: v0.18 leaves the start time here, so only the timeout tells it was cut off
+        unleased = AgentRunRecord.not_before_at == AgentRunRecord.created_at
         overdue = (
             AgentRunRecord.created_at
             + func.make_interval(
@@ -1549,7 +1575,11 @@ class RunRepository:
                     AgentRunRecord.runtime_kind == 'api',
                     AgentRunRecord.status.in_(('running', 'cancelled')),
                     AgentRunRecord.finished_at.is_(None),
-                    AgentRunRecord.not_before_at <= now,
+                    or_(
+                        and_(deliveries, lease_lapsed(held, DELIVERY_LEASE, now)),
+                        and_(scheduled, lease_lapsed(held, RUN_LEASE, now)),
+                        and_(~resumed, lease_lapsed(held, TURN_LEASE, now)),
+                    ),
                     or_(
                         and_(resumed, AgentRunRecord.status == 'cancelled'),
                         and_(~resumed, or_(~unleased, overdue)),
@@ -1966,7 +1996,7 @@ class RunRepository:
         timeout_s: int,
         lease: timedelta,
         clock: ClockContract,
-    ) -> UUID:
+    ) -> RunClaim:
         """A running API run for a turn this process answers now."""
         now = clock.now()
         chat_id = await upsert_conversation(
@@ -2004,6 +2034,7 @@ class RunRepository:
                 ),
                 interaction_id=origin.interaction_id,
                 parent_run_id=origin.run_id,
+                parent_claim=origin.run_claim.number if origin.run_claim else None,
                 account_id=parse_guid(origin.account),
                 agent=origin.agent,
                 runtime_kind='api',
@@ -2026,7 +2057,7 @@ class RunRepository:
             ),
         )
         await self.session.flush()
-        return run_id
+        return RunClaim(run=run_id, number=1)
 
     async def take_steers(self, run: UUID, now: datetime) -> list[RunSteer]:
         records = list(
@@ -2048,28 +2079,22 @@ class RunRepository:
 
     async def hold_local(
         self,
-        run: UUID,
+        claim: RunClaim,
         lease: timedelta,
         clock: ClockContract,
-        *,
-        attempt: int | None = None,
     ) -> bool:
         """Renew the lease of a running API run; False once its worker has lost it."""
         record = await self.session.get(
             AgentRunRecord,
-            run,
+            claim.run,
             populate_existing=True,
             with_for_update={'key_share': True},
         )
-        if (
-            record is None
-            or record.status != 'running'
-            or (attempt is not None and record.attempt_count != attempt)
-        ):
+        if record is None or record.status != 'running' or record.claim != claim.number:
             return False
         # NOTE: read once the row is held, so that waiting for it takes nothing off the lease
         now = clock.now()
-        record.not_before_at = max(record.not_before_at, now + lease)
+        record.not_before_at = now + lease
         record.updated_at = now
         return True
 
@@ -2080,16 +2105,16 @@ class RunRepository:
 
     async def finish_local(
         self,
-        run: UUID,
+        claim: RunClaim,
         outcome: LocalOutcome,
         error: str | None,
         now: datetime,
     ) -> None:
-        record = await self._ending(run, now)
-        if record is None:
+        record = await self._ending(claim.run, now)
+        if record is None or record.claim != claim.number:
             return
         if outcome != 'succeeded' and record.status != 'succeeded':
-            await self._release(run)
+            await self._release(claim.run)
         if record.finished_at is not None:
             return
         if record.status != 'cancelled':

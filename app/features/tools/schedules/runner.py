@@ -13,7 +13,12 @@ from app.contracts.channels import (
     ToolPhase,
     TurnEnding,
 )
-from app.contracts.runs import LocalRunsContract, RunOrigin, ScheduledTurnContract
+from app.contracts.runs import (
+    LocalRunsContract,
+    RunClaim,
+    RunOrigin,
+    ScheduledTurnContract,
+)
 from app.core.channels import ReplyDelivery, conversation_lock_key
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AGENTS
@@ -256,8 +261,7 @@ class ScheduledTurnRunner(ScheduledTurnContract):
     @override
     async def answer(
         self,
-        run: UUID,
-        attempt: int,
+        claim: RunClaim,
         prompt: str,
         origin: RunOrigin,
     ) -> None:
@@ -277,11 +281,10 @@ class ScheduledTurnRunner(ScheduledTurnContract):
             exclusive,
         ).model_copy(
             update={
-                'agent_run_id': run,
-                'agent_run_attempt': attempt,
+                'claim': claim,
                 'background': True,
             },
         )
         # NOTE: the saved answer is what the outbox delivers, so the reply has nothing to send
-        with guided(RunGuidance(runs, run)):
+        with guided(RunGuidance(runs, claim)):
             await turns.handle(request, _ScheduleReply())

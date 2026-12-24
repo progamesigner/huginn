@@ -20,6 +20,7 @@ from app.contracts.channels import (
 from app.contracts.notices import Notice
 from app.contracts.runs import (
     ANCHOR,
+    RUN_LEASE,
     ExecutorTarget,
     RunEnding,
     RunFrame,
@@ -83,7 +84,6 @@ from .exceptions import (
 )
 from .repositories import RunRepository
 
-LEASE = timedelta(seconds=90)
 # NOTE: how long an executor rests when its runner says rate limited but not for how long
 COOLDOWN = timedelta(minutes=5)
 # NOTE: a missed NOTIFY or a run whose not_before just passed waits at most this long
@@ -499,7 +499,7 @@ class RunService(RunServiceContract):
                         executors,
                         # NOTE: read again, since the queries before it may have waited
                         self.clock.now(),
-                        LEASE,
+                        RUN_LEASE,
                         cooled,
                         checked=targets,
                     )
@@ -815,7 +815,7 @@ class RunService(RunServiceContract):
                 attempt,
                 token,
                 self.clock,
-                LEASE,
+                RUN_LEASE,
                 consumed,
             )
         if renewed is None:

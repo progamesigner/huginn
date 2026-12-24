@@ -280,9 +280,9 @@ async def test_http_creation_authorization_continuation_and_push(
             await service.get(origin.interaction_id),
             account,
         )
-        assert execution.run_id is not None
+        assert execution.claim is not None
         await LocalRuns(database, GUIDManager(), ClockManager()).finish(
-            execution.run_id,
+            execution.claim,
             'succeeded',
         )
         started.set()
@@ -670,9 +670,9 @@ async def test_two_sweepers_queue_without_consuming_and_start_the_answer_once(
                     raise
                 return False
             executions.append(execution)
-            assert execution.run_id is not None
+            assert execution.claim is not None
             await LocalRuns(database, GUIDManager(), ClockManager()).finish(
-                execution.run_id,
+                execution.claim,
                 'succeeded',
             )
             return True

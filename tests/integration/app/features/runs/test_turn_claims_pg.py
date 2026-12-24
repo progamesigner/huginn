@@ -8,9 +8,9 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 
-from app.contracts.runs import RunOrigin
+from app.contracts.runs import TURN_LEASE, RunClaim, RunOrigin
 from app.core.config.registry import HuginnConfig
 from app.core.exceptions import RunCancelledError
 from app.features.agents.entities import (
@@ -76,9 +76,13 @@ class Turn:
         return self.started[-1]
 
     @property
+    def claim(self) -> RunClaim:
+        assert self.execution.claim is not None
+        return self.execution.claim
+
+    @property
     def run(self) -> UUID:
-        assert self.execution.run_id is not None
-        return self.execution.run_id
+        return self.claim.run
 
     @property
     def request(self) -> TurnRequest:
@@ -113,6 +117,23 @@ class Turn:
             runs=self.runs,
         )
         self.started.append(started)
+
+    async def inside(self, parent: RunClaim) -> TranscriptExecution:
+        """A turn that answers for `parent`, as a trigger with a run per delivery has."""
+        origin = self.origin.model_copy(
+            update={
+                'conversation_id': None,
+                'run_id': parent.run,
+                'run_claim': parent,
+            },
+        )
+        return await self.store.start(
+            self.request.model_copy(update={'parent': parent}),
+            'scout',
+            origin=origin,
+            timeout_s=60,
+            runs=self.runs,
+        )
 
     async def cancel(self) -> None:
         async with self.database.transaction() as session:
@@ -225,12 +246,13 @@ class Turn:
             created_by='schedule:scout',
             not_before_at=self.clock.now() - timedelta(days=1),
         )
-        while True:
-            async with self.database.transaction() as session:
-                turns = BackgroundTurnRepository(session, self.guid)
-                taken = await turns.claim(self.clock.now(), timedelta(seconds=90))
-            if taken is not None and taken.id == self.run:
-                return taken
+        async with asyncio.timeout(20):
+            while True:
+                async with self.database.transaction() as session:
+                    turns = BackgroundTurnRepository(session, self.guid)
+                    taken = await turns.claim(self.clock.now(), timedelta(seconds=90))
+                if taken is not None and taken.id == self.run:
+                    return taken
 
     async def left(self) -> list[int]:
         """How much there is of all a turn can leave behind in its chat."""
@@ -304,7 +326,7 @@ async def test_what_a_call_came_to_is_kept_until_the_stopped_run_ends(
     await turn.call()
     await turn.cancel()
     await turn.result()
-    await turn.runs.finish(turn.run, 'cancelled')
+    await turn.runs.finish(turn.claim, 'cancelled')
     before = await turn.written()
     with pytest.raises(RunCancelledError):
         await turn.result()
@@ -322,7 +344,7 @@ async def test_a_worker_that_lost_its_claim_writes_nothing(
 ) -> None:
     await act(turn)
     taken = await turn.take_over()
-    assert (taken.attempt, taken.abandoned) == (2, True)
+    assert (taken.claim.number, taken.abandoned) == (2, True)
     before = await turn.left()
     with pytest.raises(RunCancelledError):
         await act(turn)
@@ -396,3 +418,70 @@ async def test_no_call_is_recorded_once_a_stop_has_committed(
     )
     assert {type(error) for error in done} == {RunCancelledError}
     assert await turn.written() == at_the_stop
+
+
+@pytest.mark.parametrize('seed', range(5))
+@pytest.mark.parametrize('lose', [Turn.cancel, Turn.take_over])
+async def test_turns_inside_a_turn_neither_hold_it_up_nor_outlive_it(
+    turn: Turn,
+    lose: Callable[[Turn], Awaitable[object]],
+    seed: int,
+) -> None:
+    chance = random.Random(seed)
+    inside = [await turn.inside(turn.claim) for _ in range(3)]
+    # NOTE: one more a level down, which must notice that the outermost turn is gone
+    assert inside[0].claim is not None
+    inside.append(await turn.inside(inside[0].claim))
+    runs = [child.claim.run for child in inside if child.claim is not None]
+    waits, loop = list[float](), asyncio.get_running_loop()
+    dead = asyncio.Event()
+
+    async def writes(child: TranscriptExecution) -> None:
+        while True:
+            await turn.store.tool_events(child, 'scout', (_CALL,), None, ())
+
+    async def renews() -> None:
+        held = True
+        while held and not dead.is_set():
+            begun = loop.time()
+            held = await turn.runs.hold(turn.claim)
+            waits.append(loop.time() - begun)
+            await asyncio.sleep(0.01)
+
+    async def saved() -> int:
+        async with turn.database.session() as session:
+            count = await session.scalar(
+                select(func.count()).where(EventRecord.agent_run_id.in_(runs)),
+            )
+        return count or 0
+
+    renewal = asyncio.create_task(renews())
+    children = [asyncio.create_task(writes(child)) for child in inside]
+    await asyncio.sleep(chance.uniform(0.5, 1.5))
+    assert not [child for child in children if child.done()]
+    before = await saved()
+    if lose is Turn.take_over:
+        # NOTE: only a worker that no longer renews its lease is taken over
+        dead.set()
+        await renewal
+    await lose(turn)
+    at_the_loss = await saved()
+    done = await asyncio.wait_for(asyncio.gather(*children, return_exceptions=True), 20)
+    await asyncio.wait_for(renewal, 20)
+    assert [type(error) for error in done] == [RunCancelledError] * len(children)
+    assert await saved() == at_the_loss >= before > 0
+    assert not await turn.runs.hold(turn.claim)
+    # NOTE: a third of the lease, though the children left no pause between their writes
+    assert len(waits) > 2
+    assert max(waits) < TURN_LEASE.total_seconds() / 3
+
+
+async def test_a_turn_inside_a_deleted_run_writes_nothing(turn: Turn) -> None:
+    child = await turn.inside(turn.claim)
+    await turn.store.tool_events(child, 'scout', (_CALL,), None, ())
+    async with turn.database.transaction() as session:
+        await session.execute(
+            delete(AgentRunRecord).where(AgentRunRecord.id == turn.run),
+        )
+    with pytest.raises(RunCancelledError):
+        await turn.store.tool_events(child, 'scout', (_CALL,), None, ())

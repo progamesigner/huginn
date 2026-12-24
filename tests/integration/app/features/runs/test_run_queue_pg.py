@@ -1497,8 +1497,8 @@ async def test_schedules_dispatch_runner_runs_native_turns_and_skip_missed(
         assert (req.channel, req.chat, req.policy.agent) == ('primary', '77', 'scout')
         assert req.prompts[0].text == 'Morning briefing'
         assert req.prompts[0].memory_scope == 'han-vault'
-        assert req.agent_run_id is not None
-        turn = (await runs.get(ADMIN, req.agent_run_id)).run
+        assert req.claim is not None
+        turn = (await runs.get(ADMIN, req.claim.run)).run
         assert turn.status == 'succeeded'
 
         queued = await runs.list(ADMIN, kind='scheduled-dream')

@@ -471,12 +471,12 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             if owner is None or (bound is not None and bound != owner):
                 raise ValueError('Batch inputs must belong to the same conversation')
             bound = owner
-        if request.parent_run_id is not None:
+        if request.parent is not None:
             previous = await session.scalar(
                 text(
                     'SELECT conversation_id FROM agent_run WHERE parent_run_id = :parent AND chat_id = :chat ORDER BY created_at, id LIMIT 1',
                 ),
-                {'parent': request.parent_run_id, 'chat': chat.id},
+                {'parent': request.parent.run, 'chat': chat.id},
             )
             if previous is not None:
                 bound = previous
@@ -486,9 +486,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             chat.id,
             self.clock.now(),
             conversation_id=bound,
-            parent_run_id=(request.agent_run_id or origin.run_id)
-            if bound is None
-            else None,
+            parent_run_id=(request.run_id or origin.run_id) if bound is None else None,
             thread_key=request.thread_key,
         )
         inputs = {}
@@ -503,13 +501,13 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             ):
                 if row.interaction_id is not None:
                     inputs.setdefault(row.interaction_id, Event.model_validate(row))
-        logical = request.parent_run_id or request.agent_run_id
+        logical = request.parent.run if request.parent else request.run_id
         if logical is not None and any(
             prompt.source is not None for prompt in request.prompts
         ):
             parents = (
                 [logical]
-                if request.parent_run_id is None
+                if request.parent is None
                 else list(
                     await session.scalars(
                         text(
@@ -537,7 +535,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                     select(EventRecord).where(
                         EventRecord.id.in_(request.input_events),
                         EventRecord.conversation_id == segment.id,
-                        EventRecord.agent_run_id == request.agent_run_id,
+                        EventRecord.agent_run_id == request.run_id,
                     ),
                 ),
             )
@@ -690,9 +688,9 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                 )
                 if status != 'failed':
                     raise ValueError('Interaction execution has already started')
-        run_id = request.agent_run_id or origin.run_id
+        claim = request.claim
         if runs is not None:
-            run_id = await runs.start(
+            claim = await runs.start(
                 origin.model_copy(
                     update={
                         'conversation_id': segment.id,
@@ -700,7 +698,10 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                         'interaction_id': interaction_ids[0]
                         if interaction_ids
                         else None,
-                        'run_id': request.parent_run_id or origin.run_id,
+                        'run_id': request.parent.run
+                        if request.parent
+                        else origin.run_id,
+                        'run_claim': request.parent,
                     },
                 ),
                 '\n\n'.join(prompt.text for prompt in request.prompts),
@@ -719,7 +720,8 @@ class ConversationTranscriptStore(TranscriptServiceContract):
         roots = list[Event | int | None]()
         interaction_roots = dict[UUID, Event | int | None]()
         seen = set[UUID]()
-        trigger_input = request.parent_run_id or request.agent_run_id
+        run_id = None if claim is None else claim.run
+        trigger_input = request.parent.run if request.parent else request.run_id
         for prompt in request.prompts:
             if prompt.event_id is not None:
                 if prompt.event_id not in inputs:
@@ -944,9 +946,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             conversation_id=segment.id,
             first_seq=first_seq,
             last_input_seq=last_input_seq,
-            run_id=run_id,
-            # NOTE: a run started just now has had no other claim
-            attempt=request.agent_run_attempt if runs is None else 1,
+            claim=claim,
             trigger_schedule_id=request.trigger_schedule_id,
             interaction_id=interaction_ids[0] if interaction_ids else None,
             history=history,
@@ -1016,12 +1016,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                 execution.conversation_id,
                 drafts,
             )
-            await check_claim(
-                session,
-                execution.run_id,
-                execution.attempt,
-                'write',
-            )
+            await check_claim(session, execution.claim, 'write')
             has_text = bool(answer or complete)
             return TranscriptOutput(
                 text=events[0].id if has_text else None,
@@ -1040,7 +1035,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             conversation_id=execution.conversation_id
             if execution
             else request.conversation_id,
-            run_id=execution.run_id if execution else request.agent_run_id,
+            run_id=execution.run_id if execution else request.run_id,
             first_seq=execution.first_seq if execution else None,
             thread_key=request.thread_key,
             non_replay=notice.code.startswith('command.'),
@@ -1067,8 +1062,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             )
             await check_claim(
                 session,
-                execution.run_id,
-                execution.attempt,
+                execution.claim,
                 'write' if results is None else 'result',
             )
 

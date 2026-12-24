@@ -15,7 +15,6 @@ class CallbackSpec(AppValue):
     thread_key: Annotated[str, Field()] = ''
     account: Annotated[UUID | None, Field()] = None
     # NOTE: the run that asks for it, which must not have been stopped
-    run: Annotated[UUID | None, Field()] = None
     run_claim: Annotated[RunClaim | None, Field()] = None
     note: Annotated[str | None, Field()] = None
     max_uses: Annotated[int, Field(ge=1)] = 1

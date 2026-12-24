@@ -3,7 +3,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from datetime import timedelta
 
-from app.contracts.runs import STOPPED, ScheduledTurnContract
+from app.contracts.runs import RUN_LEASE, STOPPED, ScheduledTurnContract
 from app.core.config.exceptions import ConfigError
 from app.core.watching import stop_when
 from app.features.interactions.contracts import InteractionServiceContract
@@ -16,7 +16,7 @@ from .contracts import RunServiceContract
 from .entities import ADMIN
 from .exceptions import RunConflictError, RunNotFoundError
 from .repositories.background import BackgroundTurn, BackgroundTurnRepository
-from .services import LEASE, POLL, Signals
+from .services import POLL, Signals
 
 # NOTE: how many turns one process answers beside its chats
 WORKERS = 4
@@ -38,7 +38,7 @@ class BackgroundWorker:
         clock: ClockContract,
         logger: Logger,
         *,
-        lease: timedelta = LEASE,
+        lease: timedelta = RUN_LEASE,
         watch: float = WATCH,
     ) -> None:
         self.enabled = enabled
@@ -98,7 +98,7 @@ class BackgroundWorker:
     async def _answer(self, turn: BackgroundTurn) -> str | None:
         """What went wrong, or None once the answer is saved or the turn was stopped."""
         answering = asyncio.create_task(
-            self.turns().answer(turn.id, turn.attempt, turn.prompt, turn.origin),
+            self.turns().answer(turn.claim, turn.prompt, turn.origin),
         )
         try:
             stopped = await stop_when(

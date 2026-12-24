@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 from app.contracts.channels import MessageOptions
+from app.contracts.runs import RunClaim
 from app.features.triggers.repositories.deliveries import ClaimedDelivery
 from app.features.triggers.services import TriggerWorker
 from tests.helpers.clock import FakeClock
@@ -11,7 +12,7 @@ from tests.helpers.clock import FakeClock
 
 async def test_trigger_fallback_answer_notifies_at_normal_urgency() -> None:
     claimed = ClaimedDelivery(
-        id=uuid4(),
+        claim=RunClaim(run=uuid4(), number=2),
         trigger_name='github',
         delivery=uuid4(),
         agent='scout',
@@ -55,7 +56,7 @@ async def test_trigger_fallback_answer_notifies_at_normal_urgency() -> None:
         event_id=None,
     )
     repository.mark_notified.assert_awaited_once_with(
-        claimed.id,
+        claimed.claim,
         worker.clock.now(),
         None,
     )

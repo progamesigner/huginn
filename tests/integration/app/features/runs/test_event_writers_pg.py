@@ -90,8 +90,8 @@ async def test_forwarded_guidance_keeps_the_original_event(
     )
     service = object.__new__(RunService)
     service.database, service.guid, service.clock = database_for(session), guid, clock
-    await service.steer(ADMIN, parent, 'one instruction')
-    steers = await repository.take_steers(parent, clock.now())
+    await service.steer(ADMIN, parent.run, 'one instruction')
+    steers = await repository.take_steers(parent.run, clock.now())
     runner = MagicMock(spec=RunServiceContract)
     runner.steer = service.steer
     runner.get = AsyncMock(
@@ -113,7 +113,7 @@ async def test_forwarded_guidance_keeps_the_original_event(
         ),
     )
     assert len(events) == 1
-    assert events[0].agent_run_id == parent
+    assert events[0].agent_run_id == parent.run
     forwarded = list(
         await session.scalars(
             select(AgentRunSteerRecord).where(

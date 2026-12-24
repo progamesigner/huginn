@@ -11,7 +11,13 @@ from pydantic import JsonValue
 from sqlalchemy import delete, select, update
 
 from app.contracts.channels import ChannelNotifierContract, SentMessage
-from app.contracts.runs import RunOrigin, ScheduledTurnContract
+from app.contracts.runs import (
+    RUN_LEASE,
+    RunClaim,
+    RunOrigin,
+    ScheduledTurnContract,
+)
+from app.core.exceptions import RunCancelledError
 from app.features.agents.contracts import ToolCall
 from app.features.agents.entities import TurnScope
 from app.features.agents.exceptions import ToolRefusedError
@@ -30,7 +36,10 @@ from app.features.mcp.bridge import MCPTool
 from app.features.permissions.changes import ConfigChange
 from app.features.permissions.entities import Policy, Rule
 from app.features.permissions.services import PermissionGate, ServerInfo
+from app.features.runs.entities import RunSpec
 from app.features.runs.locals import LocalRuns
+from app.features.runs.repositories import RunRepository
+from app.features.runs.sources.sqlalchemy import AgentRunRecord
 from bin.server import build
 from lib.database import DatabaseManager
 from lib.guid import GUIDManager
@@ -281,7 +290,7 @@ class _Ask:
         )
         self.calls = 0
 
-    async def run(self) -> UUID:
+    async def run(self) -> RunClaim:
         """A running turn, as the one whose calls the gate is asked about."""
         build()
         origin = RunOrigin(
@@ -294,11 +303,69 @@ class _Ask:
         runs = LocalRuns(self.database, GUIDManager(), ClockManager())
         return await runs.start(origin, 'x', source='chat', timeout_s=60)
 
+    async def lent(self) -> tuple[RunClaim, RunOrigin]:
+        """The claim of a runner on a run, and the origin its calls act with."""
+        origin = RunOrigin(
+            agent='scout',
+            actor='person',
+            channel='assistant',
+            chat=str(self.account),
+            account=str(self.account),
+        )
+        executor, now = f'{uuid4().hex}/codex/main', ClockManager().now()
+        async with self.database.transaction() as session:
+            await RunRepository(session, GUIDManager()).create(
+                RunSpec(
+                    kind='work',
+                    executors=(executor,),
+                    payload={'prompt': 'go'},
+                    origin=(origin.channel, origin.chat),
+                    origin_scope=origin,
+                ),
+                'agent:scout',
+                None,
+                now,
+            )
+        async with self.database.transaction() as session:
+            held = await RunRepository(session, GUIDManager()).claim(
+                executor.partition('/')[0],
+                [executor],
+                now,
+                RUN_LEASE,
+            )
+        assert held is not None
+        claim = RunClaim(run=held.run.id, number=held.run.claim)
+        scope = {'run_id': claim.run, 'run_claim': claim}
+        return claim, origin.model_copy(update=scope)
+
+    async def queue(self, origin: RunOrigin) -> None:
+        async with self.database.transaction() as session:
+            await RunRepository(session, GUIDManager()).create(
+                RunSpec(
+                    kind='work',
+                    executors=(f'{uuid4().hex}/codex/main',),
+                    payload={'prompt': 'go'},
+                    origin=(origin.channel, origin.chat),
+                    origin_scope=origin,
+                ),
+                'agent:scout',
+                None,
+                ClockManager().now(),
+            )
+
+    async def put(self, claim: RunClaim, **values: object) -> None:
+        async with self.database.transaction() as session:
+            await session.execute(
+                update(AgentRunRecord)
+                .where(AgentRunRecord.id == claim.run)
+                .values(**values),
+            )
+
     async def call(
         self,
         to: str = 'a@b',
         *,
-        run: UUID | None = None,
+        run: RunClaim | None = None,
         server: str = 'mail',
     ) -> str:
         """One call by the model, run only if the gate admits it."""
@@ -308,8 +375,8 @@ class _Ask:
             channel='assistant',
             chat=str(self.account),
             account=str(self.account),
-            run_id=run,
-            run_claim=1,
+            run_id=None if run is None else run.run,
+            run_claim=run,
         )
         schema = dict[str, JsonValue](type='object', title=self.schema_title)
         info = MCPToolInfo('send', 'Send mail', schema)
@@ -442,11 +509,11 @@ async def test_a_swept_answer_turn_cannot_run_the_call_again(ask: _Ask) -> None:
             await ask.interactions.get(resolved.id),
             ask.account,
         )
-        assert execution.run_id is not None
+        assert execution.claim is not None
         assert await ask.call() == 'ran'
         # NOTE: B12 has the sweep fail a turn that is still alive
         await LocalRuns(ask.database, GUIDManager(), ClockManager()).finish(
-            execution.run_id,
+            execution.claim,
             'failed',
         )
         return True
@@ -616,3 +683,28 @@ async def test_a_tightening_change_needs_no_card(ask: _Ask) -> None:
 
     assert await _write(ask, tighter) == 'tightens'
     assert await ask.cards() == ()
+
+
+@pytest.mark.parametrize('ended', ['waiting_for_input', 'succeeded', 'failed'])
+async def test_a_call_of_a_runner_is_approved_though_its_run_waits_or_ended(
+    ask: _Ask,
+    ended: str,
+) -> None:
+    build()
+    claim, origin = await ask.lent()
+    assert await ask.call(run=claim) != 'ran'
+    over = None if ended == 'waiting_for_input' else ClockManager().now()
+    await ask.put(claim, status=ended, finished_at=over)
+    await ask.press()
+    assert await ask.call(run=claim) == 'ran'
+    # NOTE: and what the approved call does may start new work
+    await ask.queue(origin)
+
+
+async def test_a_call_of_a_cancelled_run_starts_nothing(ask: _Ask) -> None:
+    build()
+    claim, origin = await ask.lent()
+    await ask.queue(origin)
+    await ask.put(claim, status='cancelled')
+    with pytest.raises(RunCancelledError):
+        await ask.queue(origin)
