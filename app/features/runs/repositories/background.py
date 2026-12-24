@@ -19,6 +19,7 @@ from app.features.runs.entities import SCHEDULED, TURN
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, TriggerScheduleRecord
 from lib.database import GUID
 from lib.guid import GUIDContract, parse_guid
+from lib.temporal import ClockContract
 
 from .repository import RunRepository
 
@@ -148,20 +149,30 @@ class BackgroundTurnRepository:
             abandoned=abandoned,
         )
 
-    async def hold(self, turn: BackgroundTurn, until: datetime, now: datetime) -> bool:
-        """Keep the claim until then; False once it was cancelled or taken over."""
-        return (
-            await self.session.scalar(
-                update(AgentRunRecord)
-                .where(
-                    AgentRunRecord.id == turn.id,
-                    AgentRunRecord.status == 'running',
-                    AgentRunRecord.attempt_count == turn.attempt,
-                )
-                .values(not_before_at=until, updated_at=now)
-                .returning(AgentRunRecord.id),
+    async def hold(
+        self,
+        turn: BackgroundTurn,
+        lease: timedelta,
+        clock: ClockContract,
+    ) -> bool:
+        """Renew the claim; False once it was cancelled or taken over."""
+        return await self.runs.hold_local(
+            turn.id,
+            lease,
+            clock,
+            attempt=turn.attempt,
+        )
+
+    async def hand_over(self, turn: BackgroundTurn, now: datetime) -> None:
+        """Give the claim up, so that another worker need not wait for its lease."""
+        await self.session.execute(
+            update(AgentRunRecord)
+            .where(
+                AgentRunRecord.id == turn.id,
+                AgentRunRecord.status == 'running',
+                AgentRunRecord.attempt_count == turn.attempt,
             )
-            is not None
+            .values(not_before_at=now, updated_at=now),
         )
 
     async def end(

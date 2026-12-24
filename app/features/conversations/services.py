@@ -945,7 +945,8 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             first_seq=first_seq,
             last_input_seq=last_input_seq,
             run_id=run_id,
-            attempt=request.agent_run_attempt,
+            # NOTE: a run started just now has had no other claim
+            attempt=request.agent_run_attempt if runs is None else 1,
             trigger_schedule_id=request.trigger_schedule_id,
             interaction_id=interaction_ids[0] if interaction_ids else None,
             history=history,
@@ -1018,8 +1019,8 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             await check_claim(
                 session,
                 execution.run_id,
+                execution.attempt,
                 'write',
-                attempt=execution.attempt,
             )
             has_text = bool(answer or complete)
             return TranscriptOutput(
@@ -1067,8 +1068,8 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             await check_claim(
                 session,
                 execution.run_id,
+                execution.attempt,
                 'write' if results is None else 'result',
-                attempt=execution.attempt,
             )
 
     @override

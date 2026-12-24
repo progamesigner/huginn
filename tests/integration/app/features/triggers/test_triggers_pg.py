@@ -674,7 +674,7 @@ async def test_a_cancelled_trigger_run_stays_cancelled_however_its_turn_ends(
                         await deliveries.mark_notified(run, h.clock.now())
                     elif end == 'answered':
                         now = h.clock.now()
-                        await deliveries.record_answer(run, 'too late', now, now)
+                        await deliveries.record_answer(run, 0, 'too late', now, now)
                     else:
                         await deliveries.record_failure(run, 1, h.clock.now())
                 assert await _status(database, run) == ('cancelled', True)
@@ -708,6 +708,44 @@ async def test_a_trigger_run_whose_worker_keeps_dying_stops_after_its_attempts(
                     failures.append(claimed.failures)
             assert failures == [0, 1, 2]
             assert await _status(database, run) == ('failed', True)
+        finally:
+            await database.dispose()
+
+
+@pytest.mark.usefixtures('_migrated')
+@pytest.mark.parametrize('end', ['answered', 'failed', 'failed for good'])
+async def test_a_worker_that_lost_a_trigger_run_leaves_it_to_the_next(
+    database_url: str,
+    end: str,
+) -> None:
+    async with _harness(database_url) as h:
+        database = DatabaseManager({None: database_url})
+        try:
+            lease, now = timedelta(minutes=5), h.clock.now()
+            later = now + lease + timedelta(seconds=1)
+            # NOTE: runs other tests left are claimed first, as far as these claims reach
+            async with database.transaction() as session:
+                while await DeliveryRepository(session).claim_due(later, lease):
+                    pass
+            run = await _called_run(h, database, uuid4().hex[:8])
+            for time, failures in ((now, 0), (later, 1)):
+                async with database.transaction() as session:
+                    claimed = await DeliveryRepository(session).claim_due(time, lease)
+                assert claimed is not None
+                assert (claimed.id, claimed.failures) == (run, failures)
+            async with database.transaction() as session:
+                deliveries = DeliveryRepository(session)
+                if end == 'answered':
+                    await deliveries.record_answer(run, 0, 'too late', later, later)
+                else:
+                    most = 1 if end == 'failed for good' else 3
+                    await deliveries.record_failure(run, 1, later, max_attempts=most)
+            async with database.session() as session:
+                record = await session.get(AgentRunRecord, run)
+            assert record is not None
+            assert (record.status, record.attempt_count) == ('running', 1)
+            assert record.not_before_at == later + lease
+            assert record.output is None
         finally:
             await database.dispose()
 

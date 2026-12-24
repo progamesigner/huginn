@@ -11,7 +11,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import MessageDeliveryUncertainError, MessageOptions
-from app.contracts.runs import RunOrigin
+from app.contracts.runs import NO_CLAIM, RunOrigin
 from app.core.config.registry import HuginnConfig
 from app.exts.telegram.rendering import render_message
 from app.features.agents.config import AgentConfig, AgentConfigList, ToolRef
@@ -320,7 +320,8 @@ async def test_action_proposal_is_opt_in_for_linked_worker_runs() -> None:
         assert lent is not None
         _, origin = lent
         assert origin.worker_attempt == 2
-        assert 'worker_attempt' not in origin.model_dump()
+        assert origin.run_claim == NO_CLAIM
+        assert not {'worker_attempt', 'run_claim'} & origin.model_dump().keys()
         turn_lent = mcp._lent(claimed.model_copy(update={'kind': 'turn'}))
         assert turn_lent is not None
         assert await worker.list(turn_lent[1]) == ()
@@ -362,6 +363,7 @@ async def test_action_proposal_is_opt_in_for_linked_worker_runs() -> None:
         author_agent=origin.agent,
         account=account,
         agent_run_id=run,
+        agent_run_claim=NO_CLAIM,
         worker_attempt=2,
         payload=payload,
         prompt='Action approval requested',

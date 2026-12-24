@@ -4,6 +4,7 @@ from uuid import UUID
 from sqlalchemy import Integer, Text, column, select, table
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.contracts.runs import NO_CLAIM, RunClaim
 from app.core.exceptions import RunCancelledError
 from lib.database import GUID, Timestamp
 
@@ -21,17 +22,19 @@ _RUN = table(
 async def check_claim(
     session: AsyncSession,
     run: UUID | None,
+    claim: RunClaim | None,
     purpose: Literal['write', 'result', 'work'],
-    *,
-    attempt: int | None = None,
 ) -> None:
     """Refuse a write of a run that was stopped or that another worker took over.
 
     `write` is a tool call or an answer, `result` what a call already begun came to, and
-    `work` something new that outlives the turn. Lock the chat and conversation first.
+    `work` something new that outlives the turn. A run always comes with the claim that
+    writes for it, or with NO_CLAIM where none can. Lock the chat and conversation first.
     """
     if run is None:
         return
+    if claim is None:
+        raise ValueError('A write for a run has to name its claim')
     # NOTE: a stop locks the same row, so it comes wholly before or after this transaction
     row = (
         await session.execute(
@@ -45,7 +48,7 @@ async def check_claim(
             .with_for_update(key_share=True),
         )
     ).one_or_none()
-    if row is not None and (attempt is None or row.attempt_count == attempt):
+    if row is not None and claim in (NO_CLAIM, row.attempt_count):
         match purpose:
             case 'write':
                 held = row.status == 'running'

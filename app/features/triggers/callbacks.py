@@ -44,7 +44,6 @@ class CallbackService(CallbackServiceContract):
         if spec.thread_key:
             context['thread_key'] = spec.thread_key
         async with self.database.transaction() as session:
-            await check_claim(session, spec.run, 'work')
             await DeliveryRepository(session).issue_callback(
                 id,
                 token,
@@ -57,6 +56,8 @@ class CallbackService(CallbackServiceContract):
                 spec.expires_at,
                 self.clock.now(),
             )
+            # NOTE: after the chat, which every other writer locks before the run
+            await check_claim(session, spec.run, spec.run_claim, 'work')
         return IssuedCallback(
             id=id,
             token=token,
@@ -125,6 +126,7 @@ class CreateCallbackTool(TypedTool[CallbackParams]):
                 thread_key=self.scope.thread_key,
                 account=parse_guid(self.scope.account),
                 run=self.scope.run_id,
+                run_claim=self.scope.run_claim,
                 note=params.note,
                 denied_tools=tuple(sorted(self.scope.denied_tools)),
                 participants=self.scope.participants,

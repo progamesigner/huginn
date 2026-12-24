@@ -126,6 +126,7 @@ banned-api."__future__".msg = "__future__ has no valid use since Python 3.14 (PE
 # Seeded Unicode property tests must reproduce the same failing input.
 "tests/unit/app/features/agents/test_budget.py" = ["S311"]
 "tests/integration/app/features/runs/test_turn_claims_pg.py" = ["S311"]
+"tests/integration/app/features/runs/test_leases_pg.py" = ["S311"]
 "tests/unit/app/features/conversations/test_delivery.py" = ["S311"]
 # Seeded random rules must reproduce the same failing schedule.
 "tests/unit/app/core/test_recurrence.py" = ["S311"]

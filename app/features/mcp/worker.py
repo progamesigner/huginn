@@ -82,6 +82,7 @@ def _scope(
     return TurnScope(
         vars=vars,
         run_id=origin.run_id,
+        run_claim=origin.run_claim,
         worker=True,
         worker_attempt=origin.worker_attempt,
         run_depth=origin.depth,

@@ -309,6 +309,7 @@ class _Ask:
             chat=str(self.account),
             account=str(self.account),
             run_id=run,
+            run_claim=1,
         )
         schema = dict[str, JsonValue](type='object', title=self.schema_title)
         info = MCPToolInfo('send', 'Send mail', schema)

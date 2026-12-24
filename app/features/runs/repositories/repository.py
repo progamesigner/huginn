@@ -101,6 +101,7 @@ from app.features.runs.sources.sqlalchemy import (
 )
 from lib.database import GUID, Timestamp
 from lib.guid import GUIDContract, parse_guid
+from lib.temporal import ClockContract
 
 type Signal = Literal['queued', 'finished', 'cancelled']
 # NOTE: past its timeout a turn still records and tidies its chat before it ends its run
@@ -477,7 +478,12 @@ class RunRepository:
                 raise InvalidRunError('A run for a task needs the chat of the task.')
             await check_task(self.session, spec.task_id, chat_id)
         if spec.origin_scope is not None:
-            await check_claim(self.session, spec.origin_scope.run_id, 'work')
+            await check_claim(
+                self.session,
+                spec.origin_scope.run_id,
+                spec.origin_scope.run_claim,
+                'work',
+            )
         task_id = spec.task_id or await inherited_task(
             self.session,
             schedule=spec.schedule_id,
@@ -1054,7 +1060,7 @@ class RunRepository:
         self,
         id: UUID,
         token: str,
-        now: datetime,
+        clock: ClockContract,
         lease: timedelta,
         consumed: Sequence[UUID] = (),
     ) -> tuple[Lease, UUID] | None:
@@ -1067,10 +1073,15 @@ class RunRepository:
             raise AttemptConflictError(
                 f'attempt {id} already ended as {attempt.status}',
             )
+        # NOTE: read once the rows are held, so that waiting takes nothing off the lease
+        now = clock.now()
         # NOTE: a cancelled run gets one last lease to report in, then frees its workspace
         if run.status != 'cancelled':
             # NOTE: never past the deadline, so a stuck run times out even while it beats
-            attempt.lease_until = min(now + lease, attempt.deadline_at)
+            attempt.lease_until = min(
+                max(attempt.lease_until, now + lease),
+                attempt.deadline_at,
+            )
         if consumed:
             # NOTE: scoped to this run, so one run's token cannot ack another's steers
             await self.session.execute(
@@ -1954,9 +1965,10 @@ class RunRepository:
         creator: str,
         timeout_s: int,
         lease: timedelta,
-        now: datetime,
+        clock: ClockContract,
     ) -> UUID:
         """A running API run for a turn this process answers now."""
+        now = clock.now()
         chat_id = await upsert_conversation(
             self.session,
             self.guid,
@@ -1972,6 +1984,8 @@ class RunRepository:
             conversation_id=origin.conversation_id,
             thread_key=origin.thread_key,
         )
+        # NOTE: the chat may have kept it waiting, and a lease counts from when it is granted
+        now = clock.now()
         run_id = self.guid.generate()
         schedule_id = (
             origin.trigger_schedule_id if origin.interaction_id is None else None
@@ -2032,16 +2046,32 @@ class RunRepository:
             RunSteer(text=record.text, account=record.account_id) for record in records
         ]
 
-    async def hold_local(self, run: UUID, until: datetime, now: datetime) -> bool:
-        return (
-            await self.session.scalar(
-                update(AgentRunRecord)
-                .where(AgentRunRecord.id == run, AgentRunRecord.status == 'running')
-                .values(not_before_at=until, updated_at=now)
-                .returning(AgentRunRecord.id),
-            )
-            is not None
+    async def hold_local(
+        self,
+        run: UUID,
+        lease: timedelta,
+        clock: ClockContract,
+        *,
+        attempt: int | None = None,
+    ) -> bool:
+        """Renew the lease of a running API run; False once its worker has lost it."""
+        record = await self.session.get(
+            AgentRunRecord,
+            run,
+            populate_existing=True,
+            with_for_update={'key_share': True},
         )
+        if (
+            record is None
+            or record.status != 'running'
+            or (attempt is not None and record.attempt_count != attempt)
+        ):
+            return False
+        # NOTE: read once the row is held, so that waiting for it takes nothing off the lease
+        now = clock.now()
+        record.not_before_at = max(record.not_before_at, now + lease)
+        record.updated_at = now
+        return True
 
     async def status(self, run: UUID) -> str | None:
         return await self.session.scalar(

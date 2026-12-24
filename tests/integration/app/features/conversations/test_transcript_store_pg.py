@@ -1349,6 +1349,7 @@ async def test_trigger_recovers_committed_output_and_anchors_delivery_without_re
     async def checkpoint(
         repository: DeliveryRepository,
         id: UUID,
+        attempt: int,
         answer: str,
         due: datetime,
         now: datetime,
@@ -1357,7 +1358,7 @@ async def test_trigger_recovers_committed_output_and_anchors_delivery_without_re
         if fail:
             fail = False
             raise RuntimeError('checkpoint failed after output committed')
-        await original(repository, id, answer, due, now)
+        await original(repository, id, attempt, answer, due, now)
 
     monkeypatch.setattr(DeliveryRepository, 'record_answer', checkpoint)
     try:

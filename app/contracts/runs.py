@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from operator import not_
-from typing import Annotated, Literal
+from typing import Annotated, Final, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -33,6 +33,12 @@ class ExecutorSelection(BaseModel):
 type ExecutorTarget = Executor | ExecutorSelection
 
 
+# NOTE: for work no claim stands behind: a runner's own, or a call a person approved later
+NO_CLAIM: Final = 'none'
+
+type RunClaim = int | Literal['none']
+
+
 class RunOrigin(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
 
@@ -42,6 +48,8 @@ class RunOrigin(BaseModel):
 
     run_id: UUID | None = None
     worker_attempt: int | None = Field(default=None, exclude=True)
+    # NOTE: which claim on `run_id` acts here; what outlives the claim does not store it
+    run_claim: RunClaim | None = Field(default=None, exclude=True)
     depth: Annotated[int, Field(ge=0, le=5)] = 0
 
     agent: str

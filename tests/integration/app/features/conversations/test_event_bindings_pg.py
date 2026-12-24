@@ -51,7 +51,7 @@ async def test_create_paths_bind_once_and_keep_parents_across_reset(
         creator='test',
         timeout_s=60,
         lease=timedelta(seconds=30),
-        now=clock.now(),
+        clock=clock,
     )
     spec = RunSpec(
         kind='work',
@@ -84,7 +84,12 @@ async def test_create_paths_bind_once_and_keep_parents_across_reset(
     card, _ = await interactions.create(
         'binding-test',
         chat.chat_id,
-        InteractionSpec(kind='ask_user', prompt='Continue?', agent_run_id=local),
+        InteractionSpec(
+            kind='ask_user',
+            prompt='Continue?',
+            agent_run_id=local,
+            agent_run_claim=1,
+        ),
         clock.now(),
         clock.now() + timedelta(days=1),
     )
@@ -115,7 +120,7 @@ async def test_create_paths_bind_once_and_keep_parents_across_reset(
                 creator='test',
                 timeout_s=60,
                 lease=timedelta(seconds=30),
-                now=clock.now(),
+                clock=clock,
             )
             parent = fresh
         with pytest.raises(ValueError, match='same conversation'):
@@ -309,7 +314,7 @@ async def test_tool_child_run_keeps_its_parent_conversation_after_new(
         creator='test',
         timeout_s=60,
         lease=timedelta(seconds=30),
-        now=clock.now(),
+        clock=clock,
     )
     reset = await conversations.reset(chat, chat.compact_version)
     assert reset is not None
@@ -319,7 +324,7 @@ async def test_tool_child_run_keeps_its_parent_conversation_after_new(
             executors=(f'{uuid4().hex}/codex/main',),
             payload={},
             origin=(chat.channel, chat.chat_id),
-            origin_scope=origin.model_copy(update={'run_id': parent}),
+            origin_scope=origin.model_copy(update={'run_id': parent, 'run_claim': 1}),
         ),
         'test',
         None,

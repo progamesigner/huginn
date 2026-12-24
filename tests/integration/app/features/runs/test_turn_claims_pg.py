@@ -4,7 +4,7 @@ import asyncio
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import timedelta
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,27 +20,38 @@ from app.features.agents.entities import (
     TurnRequest,
     TurnScope,
 )
+from app.features.agents.services import _turn_scope
 from app.features.conversations.interaction_anchors import InteractionAnchorService
 from app.features.conversations.sources.sqlalchemy import EventRecord
-from app.features.interactions.entities import InteractionSpec
+from app.features.interactions.contracts import InteractionServiceContract
+from app.features.interactions.entities import Interaction, InteractionSpec
 from app.features.interactions.repositories import InteractionRepository
+from app.features.interactions.sources.sqlalchemy import InteractionRecord
 from app.features.runs.entities import ADMIN, RunSpec, ScheduleSpec
 from app.features.runs.locals import LocalRuns
 from app.features.runs.repositories import RunRepository
+from app.features.runs.repositories.background import (
+    BackgroundTurn,
+    BackgroundTurnRepository,
+)
 from app.features.runs.repositories.schedules import ScheduleRepository
-from app.features.runs.sources.sqlalchemy import AgentRunRecord
-from app.features.tasks.entities import TaskDraft
+from app.features.runs.sources.sqlalchemy import AgentRunRecord, TriggerScheduleRecord
+from app.features.tasks.entities import TaskChanges, TaskDraft
 from app.features.tasks.services import TaskService
+from app.features.tasks.sources.sqlalchemy import TaskRecord
+from app.features.tools.interactions.tool import AskUserParams, AskUserTool
 from app.features.triggers.callbacks import (
     CallbackParams,
     CallbackService,
     CallbackToolConfig,
     CreateCallbackTool,
 )
+from app.features.triggers.sources.sqlalchemy import TriggerCallbackRecord
 from lib.database import DatabaseManager
 from lib.guid import GUIDManager
 from lib.llm import ToolCallSegment, ToolResultSegment
 from lib.temporal import ClockManager
+from tests.helpers.logging import make_logger
 from tests.integration.app.features.conversations.test_transcript_store_pg import _store
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures('_migrated')]
@@ -58,6 +69,7 @@ class Turn:
         self.runs = LocalRuns(database, self.guid, self.clock)
         self.store = _store(database)
         self.started = list[TranscriptExecution]()
+        self.opened = list[UUID]()
 
     @property
     def execution(self) -> TranscriptExecution:
@@ -69,23 +81,27 @@ class Turn:
         return self.execution.run_id
 
     @property
-    def origin(self) -> RunOrigin:
-        return RunOrigin(
-            agent='scout',
-            actor='u',
+    def request(self) -> TurnRequest:
+        return TurnRequest(
             channel='claims',
             chat=self.chat,
-            run_id=self.run,
+            policy=RoutingPolicy(agent='scout'),
+            prompts=(TurnPrompt(text='go', actor='u'),),
         )
+
+    @property
+    def scope(self) -> TurnScope:
+        """What the turn's own tools are built with."""
+        request = self.request.model_copy(update={'execution': self.execution})
+        return _turn_scope(request, 'scout', logger=make_logger())
+
+    @property
+    def origin(self) -> RunOrigin:
+        return self.scope.run_origin()
 
     async def start(self) -> None:
         started = await self.store.start(
-            TurnRequest(
-                channel='claims',
-                chat=self.chat,
-                policy=RoutingPolicy(agent='scout'),
-                prompts=(TurnPrompt(text='go', actor='u'),),
-            ),
+            self.request,
             'scout',
             origin=RunOrigin(
                 agent='scout',
@@ -154,38 +170,33 @@ class Turn:
             CallbackService(self.database, self.guid, self.clock),
             self.clock,
             CallbackToolConfig(kind='create_callback'),
-            TurnScope(
-                agent='scout',
-                actor='u',
-                channel='claims',
-                chat=self.chat,
-                run_id=self.run,
-            ),
+            self.scope,
         ).run(CallbackParams())
 
     async def card(self) -> None:
+        cards = MagicMock(spec=InteractionServiceContract)
+        cards.create = AsyncMock(side_effect=self._saved)
+        await AskUserTool(cards, self.scope).run(AskUserParams(question='Which one?'))
+
+    async def _saved(
+        self,
+        channel: str,
+        chat: str,
+        spec: InteractionSpec,
+        **_: object,
+    ) -> tuple[Interaction, bool]:
         now = self.clock.now()
         async with self.database.transaction() as session:
-            await InteractionRepository(
+            card, _cancelled = await InteractionRepository(
                 session,
                 self.guid,
                 InteractionAnchorService(self.guid, self.clock),
-            ).create(
-                'claims',
-                self.chat,
-                InteractionSpec(
-                    kind='ask_user',
-                    prompt='Which one?',
-                    agent='scout',
-                    agent_run_id=self.run,
-                    expires_in_s=60,
-                ),
-                now,
-                now + timedelta(minutes=1),
-            )
+            ).create(channel, chat, spec, now, now + timedelta(minutes=1))
+        return card, True
 
-    async def task(self) -> None:
-        await TaskService(
+    @property
+    def tasks(self) -> TaskService:
+        return TaskService(
             self.database,
             self.guid,
             self.clock,
@@ -195,11 +206,52 @@ class Turn:
             MagicMock(),
             lambda: None,
             MagicMock(),
-        ).create(
-            self.origin,
-            TaskDraft(title='Parcel', goal='Get it', done_when='It is here'),
-            suggested=False,
         )
+
+    async def task(self) -> None:
+        self.opened.append(
+            (
+                await self.tasks.create(
+                    self.origin,
+                    TaskDraft(title='Parcel', goal='Get it', done_when='It is here'),
+                    suggested=False,
+                )
+            ).id,
+        )
+
+    async def take_over(self) -> BackgroundTurn:
+        """Let the claim lapse, as a schedule's turn, and have another worker take it."""
+        await self.put(
+            created_by='schedule:scout',
+            not_before_at=self.clock.now() - timedelta(days=1),
+        )
+        while True:
+            async with self.database.transaction() as session:
+                turns = BackgroundTurnRepository(session, self.guid)
+                taken = await turns.claim(self.clock.now(), timedelta(seconds=90))
+            if taken is not None and taken.id == self.run:
+                return taken
+
+    async def left(self) -> list[int]:
+        """How much there is of all a turn can leave behind in its chat."""
+        async with self.database.session() as session:
+            chat = await session.scalar(
+                select(AgentRunRecord.chat_id).where(AgentRunRecord.id == self.run),
+            )
+            counts = [await self.written()]
+            for record in (
+                AgentRunRecord,
+                TriggerScheduleRecord,
+                TriggerCallbackRecord,
+                InteractionRecord,
+                TaskRecord,
+            ):
+                count = await session.scalar(
+                    select(func.count()).where(record.chat_id == chat),
+                )
+                assert count is not None
+                counts.append(count)
+            return counts
 
     async def written(self) -> int:
         async with self.database.session() as session:
@@ -259,16 +311,67 @@ async def test_what_a_call_came_to_is_kept_until_the_stopped_run_ends(
     assert await turn.written() == before
 
 
-@pytest.mark.parametrize('act', [*_WRITES, Turn.result], ids=lambda act: act.__name__)
+@pytest.mark.parametrize(
+    'act',
+    [*_WRITES, Turn.result, *_WORK],
+    ids=lambda act: act.__name__,
+)
 async def test_a_worker_that_lost_its_claim_writes_nothing(
     turn: Turn,
     act: Callable[[Turn], Awaitable[None]],
 ) -> None:
-    turn.started.append(turn.execution.model_copy(update={'attempt': 1}))
     await act(turn)
-    await turn.put(attempt_count=2)
+    taken = await turn.take_over()
+    assert (taken.attempt, taken.abandoned) == (2, True)
+    before = await turn.left()
     with pytest.raises(RunCancelledError):
         await act(turn)
+    assert await turn.left() == before
+
+
+@pytest.mark.parametrize('lost', [Turn.cancel, Turn.take_over])
+async def test_a_turn_that_lost_its_run_changes_no_task(
+    turn: Turn,
+    lost: Callable[[Turn], Awaitable[object]],
+) -> None:
+    await turn.task()
+    [task], origin = turn.opened, turn.origin
+    changes = TaskChanges(summary='On its way')
+    await turn.tasks.update(origin, task, changes)
+    await lost(turn)
+    for change in (
+        turn.tasks.update(origin, task, changes),
+        turn.tasks.complete(origin, task, 'It came'),
+        turn.tasks.cancel(origin, task, 'No longer needed'),
+    ):
+        with pytest.raises(RunCancelledError):
+            await change
+
+
+@pytest.mark.parametrize('seed', range(8))
+async def test_nothing_is_left_behind_once_another_worker_has_the_run(
+    turn: Turn,
+    seed: int,
+) -> None:
+    chance = random.Random(seed)
+
+    async def goes_on(act: Callable[[Turn], Awaitable[None]]) -> None:
+        while True:
+            await act(turn)
+            await asyncio.sleep(chance.uniform(0, 0.01))
+
+    acts = [*_WRITES, Turn.result, *_WORK]
+    chance.shuffle(acts)
+    workers = [asyncio.create_task(goes_on(act)) for act in acts]
+    await asyncio.sleep(chance.uniform(0, 0.4))
+    await turn.take_over()
+    at_the_takeover = await turn.left()
+    done = await asyncio.wait_for(
+        asyncio.gather(*workers, return_exceptions=True),
+        20,
+    )
+    assert [type(error) for error in done] == [RunCancelledError] * len(acts)
+    assert await turn.left() == at_the_takeover
 
 
 @pytest.mark.parametrize('seed', range(8))

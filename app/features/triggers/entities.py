@@ -4,6 +4,7 @@ from uuid import UUID
 
 from pydantic import Field
 
+from app.contracts.runs import RunClaim
 from app.core.schema import AppValue
 
 
@@ -15,6 +16,7 @@ class CallbackSpec(AppValue):
     account: Annotated[UUID | None, Field()] = None
     # NOTE: the run that asks for it, which must not have been stopped
     run: Annotated[UUID | None, Field()] = None
+    run_claim: Annotated[RunClaim | None, Field()] = None
     note: Annotated[str | None, Field()] = None
     max_uses: Annotated[int, Field(ge=1)] = 1
     expires_at: Annotated[datetime, Field()]

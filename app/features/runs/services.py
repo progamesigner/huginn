@@ -497,7 +497,8 @@ class RunService(RunServiceContract):
                     await repository.claim(
                         runner,
                         executors,
-                        now,
+                        # NOTE: read again, since the queries before it may have waited
+                        self.clock.now(),
                         LEASE,
                         cooled,
                         checked=targets,
@@ -813,7 +814,7 @@ class RunService(RunServiceContract):
             renewed = await RunRepository(transaction, self.guid).renew(
                 attempt,
                 token,
-                self.clock.now(),
+                self.clock,
                 LEASE,
                 consumed,
             )

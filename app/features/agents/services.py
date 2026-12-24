@@ -1663,6 +1663,9 @@ def _turn_scope(
             if isinstance((source := current_guidance()), RunGuidance)
             else None
         ),
+        run_claim=request.execution.attempt
+        if request.execution is not None
+        else request.agent_run_attempt,
         run_depth=request.run_depth,
         message_id=prompt.message_id,
         actor=prompt.actor,

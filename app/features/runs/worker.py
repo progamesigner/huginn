@@ -18,6 +18,7 @@ from starlette.requests import Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.contracts.runs import (
+    NO_CLAIM,
     NOTIFY_TOOL,
     SCHEDULES_TOOL,
     RunOrigin,
@@ -156,6 +157,8 @@ class WorkerMCP:
         return tools, run.origin_scope.model_copy(
             update={
                 'run_id': run.id,
+                # NOTE: its token was just checked, and an approved call may outlive the attempt
+                'run_claim': NO_CLAIM,
                 'worker_attempt': run.attempt if run.kind != 'turn' else None,
             },
         )

@@ -83,6 +83,8 @@ class BackgroundWorker:
     async def process(self) -> bool:
         """Take one turn as far as it goes; False when none waits."""
         async with self.database().transaction() as session:
+            # NOTE: connects first, so that waiting for it takes nothing off the lease
+            await session.connection()
             turn = await BackgroundTurnRepository(session, self.guid).claim(
                 self.clock.now(),
                 self.lease,
@@ -111,7 +113,7 @@ class BackgroundWorker:
         except asyncio.CancelledError:
             # NOTE: Huginn is stopping; another worker may settle the turn at once
             try:
-                await asyncio.shield(self._hold(turn, timedelta()))
+                await asyncio.shield(self._hand_over(turn))
             except Exception:
                 self.logger.exception('Could not hand over turn %s', turn.id)
             raise
@@ -121,15 +123,18 @@ class BackgroundWorker:
         return None
 
     async def _lost(self, turn: BackgroundTurn) -> bool:
-        return not await self._hold(turn, self.lease)
-
-    async def _hold(self, turn: BackgroundTurn, lease: timedelta) -> bool:
-        now = self.clock.now()
         async with self.database().transaction() as session:
-            return await BackgroundTurnRepository(session, self.guid).hold(
+            return not await BackgroundTurnRepository(session, self.guid).hold(
                 turn,
-                now + lease,
-                now,
+                self.lease,
+                self.clock,
+            )
+
+    async def _hand_over(self, turn: BackgroundTurn) -> None:
+        async with self.database().transaction() as session:
+            await BackgroundTurnRepository(session, self.guid).hand_over(
+                turn,
+                self.clock.now(),
             )
 
     async def _end(self, turn: BackgroundTurn, error: str | None) -> None:

@@ -6,6 +6,7 @@ from pydantic import ConfigDict, Field, JsonValue, model_validator
 
 from app.contracts.channels import ActionButton, MessageUrgency
 from app.contracts.notices import Notice
+from app.contracts.runs import RunClaim
 from app.core.schema import AppValue
 from app.features.notices.providers import render_label, render_notice
 
@@ -51,6 +52,7 @@ class InteractionSpec(InteractionContent):
     sensitive: bool = False
     account: UUID | None = None
     agent_run_id: UUID | None = None
+    agent_run_claim: RunClaim | None = None
     worker_attempt: int | None = None
     # NOTE: event cards without an agent continue through the default router.
     chat_turn: bool = False
@@ -72,6 +74,7 @@ class ActionProposal(AppValue):
     payload: Annotated[dict[str, JsonValue], Field(min_length=1, repr=False)]
     expires_in_s: Annotated[int, Field(ge=1, le=7 * 86400)] = 86400
     agent_run_id: UUID | None = None
+    agent_run_claim: RunClaim | None = None
     worker_attempt: int | None = None
     context: dict[str, JsonValue] = Field(default_factory=dict)
     urgency: MessageUrgency = 'normal'
@@ -98,6 +101,7 @@ class TaskReview(AppValue):
     # NOTE: the agent whose turn takes the answer up
     agent: str
     agent_run_id: UUID | None = None
+    agent_run_claim: RunClaim | None = None
     denied_tools: tuple[str, ...] = ()
     participants: tuple[str, ...] = ()
 

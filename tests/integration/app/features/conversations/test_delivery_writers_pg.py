@@ -378,7 +378,7 @@ async def test_closed_run_strips_inflight_buttons_and_queues_clear(
         creator='test',
         timeout_s=60,
         lease=timedelta(seconds=30),
-        now=clock.now(),
+        clock=clock,
     )
     detail = await runs.detail(ADMIN, run)
     assert detail is not None

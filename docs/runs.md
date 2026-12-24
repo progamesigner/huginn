@@ -35,7 +35,7 @@ Every message a person sends is a run as well. A turn that Huginn answers itself
 Cancelling a turn that Huginn answers itself works as follows:
 
 - The turn is told at once through `NOTIFY`, or within two seconds if that notification is lost. It gets five seconds to tidy up. After that its chat or topic is free again, even if a tool ignores the cancellation and never returns, so the next message waits about seven seconds at most.
-- Once the cancellation is stored, the turn can't start another tool call, save an answer, post a card, or create a run, schedule, task or callback. The same holds for a scheduled turn that another worker has taken over.
+- Once the cancellation is stored, the turn can't start another tool call, save an answer, post a card, create a run, schedule or callback, or create or change a task. The same holds for a scheduled turn that another worker has taken over.
 - A tool call that had already begun is not undone, and may still finish outside Huginn. Its result is kept only if it comes before the run ends.
 
 Omit a tool or API key's `executors` allowlist to permit every executor under every

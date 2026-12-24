@@ -113,16 +113,20 @@ class TriggerWorker:
         interval = max(self.lease.total_seconds() / 2.0, 1.0)
         while True:
             await asyncio.sleep(interval)
-            async with self.database().transaction() as session:
-                now = self.clock.now()
-                await DeliveryRepository(session).renew_lease(
-                    claimed.id,
-                    now + self.lease,
-                    now,
-                )
+            await self._renew(claimed)
+
+    async def _renew(self, claimed: ClaimedDelivery) -> None:
+        async with self.database().transaction() as session:
+            await DeliveryRepository(session).renew_lease(
+                claimed.id,
+                self.lease,
+                self.clock,
+            )
 
     async def process(self) -> bool:
         async with self.database().transaction() as session:
+            # NOTE: connects first, so that waiting for it takes nothing off the lease
+            await session.connection()
             claimed = await DeliveryRepository(session).claim_due(
                 self.clock.now(),
                 self.lease,
@@ -148,6 +152,7 @@ class TriggerWorker:
                     now = self.clock.now()
                     await DeliveryRepository(session).record_answer(
                         claimed.id,
+                        claimed.failures,
                         answer,
                         now,
                         now,
@@ -257,6 +262,9 @@ class TriggerWorker:
             channel=channel,
             chat=chat,
             agent_run_id=claimed.id if claimed.session_mode == 'shared' else None,
+            agent_run_attempt=claimed.failures
+            if claimed.session_mode == 'shared'
+            else None,
             parent_run_id=claimed.id if claimed.session_mode != 'shared' else None,
             policy=RoutingPolicy(agent=claimed.agent),
             prompts=(prompt,),

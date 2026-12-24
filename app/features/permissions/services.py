@@ -283,6 +283,7 @@ class PermissionGate(ToolGate):
             agent=scope.agent,
             account=account,
             agent_run_id=scope.run_id,
+            agent_run_claim=scope.run_claim,
             denied_tools=tuple(sorted(scope.denied_tools)),
             participants=scope.participants,
             tool_call=True,

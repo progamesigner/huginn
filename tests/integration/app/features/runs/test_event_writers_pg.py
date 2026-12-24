@@ -74,7 +74,7 @@ async def test_forwarded_guidance_keeps_the_original_event(
         creator='test',
         timeout_s=60,
         lease=timedelta(seconds=30),
-        now=clock.now(),
+        clock=clock,
     )
     child, _ = await repository.create(
         RunSpec(

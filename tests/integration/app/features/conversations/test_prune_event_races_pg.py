@@ -46,7 +46,7 @@ async def test_prune_skips_run_held_by_event_fk_without_waiting(
                 creator='chat:prune-race',
                 timeout_s=60,
                 lease=timedelta(seconds=30),
-                now=old,
+                clock=FakeClock(old),
             )
             await runs.finish_local(run, 'succeeded', None, old)
             stored = await session.get(AgentRunRecord, run)

@@ -233,7 +233,12 @@ class InteractionRepository:
             conversation_id=conversation_id,
             thread_key=thread_key,
         )
-        await check_claim(self.session, spec.agent_run_id, 'work')
+        await check_claim(
+            self.session,
+            spec.agent_run_id,
+            spec.agent_run_claim,
+            'work',
+        )
         options = dict[str, JsonValue](
             choices=[choice.model_dump() for choice in spec.choices],
             free_text=spec.free_text,

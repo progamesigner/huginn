@@ -61,7 +61,7 @@ class LocalRuns(LocalRunsContract):
                 creator=f'{source}:{origin.channel}',
                 timeout_s=timeout_s,
                 lease=TURN_LEASE,
-                now=self.clock.now(),
+                clock=self.clock,
             )
         async with self.database.transaction() as transaction:
             return await RunRepository(transaction, self.guid).start_local(
@@ -70,7 +70,7 @@ class LocalRuns(LocalRunsContract):
                 creator=f'{source}:{origin.channel}',
                 timeout_s=timeout_s,
                 lease=TURN_LEASE,
-                now=self.clock.now(),
+                clock=self.clock,
             )
 
     @override
@@ -88,12 +88,11 @@ class LocalRuns(LocalRunsContract):
 
     @override
     async def hold(self, run: UUID) -> bool:
-        now = self.clock.now()
         async with self.database.transaction() as session:
             return await RunRepository(session, self.guid).hold_local(
                 run,
-                now + TURN_LEASE,
-                now,
+                TURN_LEASE,
+                self.clock,
             )
 
     @override

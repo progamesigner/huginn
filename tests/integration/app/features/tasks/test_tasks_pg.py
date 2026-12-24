@@ -157,6 +157,7 @@ class Chat:
             chat=self.name,
             account=self.name,
             run_id=run,
+            run_claim=1,
         )
 
     async def say(self, *plan: Callable[[], Step] | Step) -> str:

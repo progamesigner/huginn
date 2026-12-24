@@ -295,6 +295,7 @@ class PresentOptionsTool(ModelAuthoredTool[PresentOptionsParams]):
                 agent=self.turn.agent,
                 account=UUID(self.turn.account) if self.turn.account else None,
                 agent_run_id=self.turn.run_id,
+                agent_run_claim=self.turn.run_claim,
             ),
         )
 
@@ -335,6 +336,7 @@ class AskUserTool(ModelAuthoredTool[AskUserParams]):
                 agent=self.turn.agent if worker_attempt is None else None,
                 account=account,
                 agent_run_id=self.turn.run_id,
+                agent_run_claim=self.turn.run_claim,
                 worker_attempt=worker_attempt,
             ),
         )
@@ -386,6 +388,7 @@ class ProposeActionTool(ModelAuthoredTool[ProposeActionParams]):
             participants=self.turn.participants,
             account=account,
             agent_run_id=self.turn.run_id,
+            agent_run_claim=self.turn.run_claim,
             worker_attempt=self.turn.worker_attempt,
             prompt='Action approval requested',
             payload=params.payload,

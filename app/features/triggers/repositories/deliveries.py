@@ -26,6 +26,7 @@ from app.features.triggers.sources.sqlalchemy import (
 )
 from lib.database import GUID, Json, Timestamp
 from lib.guid import GUIDManager
+from lib.temporal import ClockContract
 
 _CHAT = table(
     'chat',
@@ -452,11 +453,25 @@ class DeliveryRepository:
             else None,
         )
 
-    async def renew_lease(self, id: UUID, due: datetime, now: datetime) -> None:
+    async def renew_lease(
+        self,
+        id: UUID,
+        lease: timedelta,
+        clock: ClockContract,
+    ) -> None:
+        held = await self.session.scalar(
+            select(_AGENT_RUN.c.not_before_at)
+            .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
+            .with_for_update(key_share=True),
+        )
+        if held is None:
+            return
+        # NOTE: read once the row is held, so that waiting for it takes nothing off the lease
+        now = clock.now()
         await self.session.execute(
             update(_AGENT_RUN)
-            .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
-            .values(not_before_at=due, updated_at=now),
+            .where(_AGENT_RUN.c.id == id)
+            .values(not_before_at=max(held, now + lease), updated_at=now),
         )
 
     async def recover_answer(self, id: UUID, now: datetime) -> str | None:
@@ -482,6 +497,7 @@ class DeliveryRepository:
     async def record_answer(
         self,
         id: UUID,
+        attempt: int,
         answer: str,
         due: datetime,
         now: datetime,
@@ -519,7 +535,11 @@ class DeliveryRepository:
             checkpoint['event_id'] = parent.output['event_id']
         kept = await self.session.scalar(
             update(_AGENT_RUN)
-            .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
+            .where(
+                _AGENT_RUN.c.id == id,
+                _AGENT_RUN.c.status == 'running',
+                _AGENT_RUN.c.attempt_count == attempt,
+            )
             .values(
                 output=checkpoint,
                 not_before_at=due,
@@ -623,6 +643,14 @@ class DeliveryRepository:
         *,
         max_attempts: int = 3,
     ) -> None:
+        """Count the failed try, unless another worker has taken the run over since."""
+        attempt = await self.session.scalar(
+            select(_AGENT_RUN.c.attempt_count)
+            .where(_AGENT_RUN.c.id == id)
+            .with_for_update(key_share=True),
+        )
+        if attempt != failures - 1:
+            return
         if failures >= max_attempts:
             await self._end(id, 'failed', failures, now)
             return

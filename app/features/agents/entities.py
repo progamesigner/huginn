@@ -8,7 +8,7 @@ from pydantic import Field, JsonValue
 
 from app.contracts.auth import RouterEngine
 from app.contracts.channels import AttachmentKind, TurnEnding
-from app.contracts.runs import RunOrigin
+from app.contracts.runs import RunClaim, RunOrigin
 from app.contracts.workflows import WorkflowStart
 from app.core.config.types import ScalarValue, parse_service_binding
 from app.core.history import ExternalSource
@@ -170,6 +170,7 @@ class TurnRequest(AppValue):
 class TurnScope(AppValue):
     vars: Annotated[dict[str, ScalarValue], Field()] = Field(default_factory=dict)
     run_id: Annotated[UUID | None, Field()] = None
+    run_claim: Annotated[RunClaim | None, Field()] = None
     worker: Annotated[bool, Field()] = False
     worker_attempt: Annotated[int | None, Field()] = None
     run_depth: Annotated[int, Field(ge=0, le=5)] = 0
@@ -194,6 +195,7 @@ class TurnScope(AppValue):
         """Who a run this turn queues acts for, so it borrows the same tools and scope."""
         return RunOrigin(
             run_id=self.run_id,
+            run_claim=self.run_claim,
             depth=self.run_depth,
             message_id=self.message_id,
             agent=self.agent,

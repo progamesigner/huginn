@@ -26,7 +26,7 @@ async def test_trigger_fallback_answer_notifies_at_normal_urgency() -> None:
 
     @asynccontextmanager
     async def transaction() -> AsyncGenerator[MagicMock]:
-        yield MagicMock()
+        yield MagicMock(connection=AsyncMock())
 
     database.transaction = transaction
     repository = AsyncMock()

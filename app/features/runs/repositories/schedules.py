@@ -172,7 +172,7 @@ class ScheduleRepository:
             await check_task(self.session, task_id, chat_id)
         if origin is not None:
             await lock_chats(self.session, [chat_id])
-            await check_claim(self.session, origin.run_id, 'work')
+            await check_claim(self.session, origin.run_id, origin.run_claim, 'work')
         agent = (
             spec.origin_scope.agent
             if spec.origin_scope is not None
