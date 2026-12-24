@@ -13,17 +13,25 @@ from uuid import UUID, uuid4
 
 import pytest
 from pydantic import JsonValue, SecretStr
-from sqlalchemy import Interval, func, literal, select, update
+from sqlalchemy import Interval, delete, func, literal, select, update
 
 from app.contracts.channels import ReplyArtifact
 from app.features.agents.entities import TranscriptExecution
 from app.features.conversations.services import ConversationTranscriptStore
-from app.features.conversations.sources.sqlalchemy import EventRecord
+from app.features.conversations.sources.sqlalchemy import (
+    ConversationRecord,
+    EventRecord,
+)
+from app.features.interactions.sources.sqlalchemy import (
+    InteractionApprovalRecord,
+    InteractionRecord,
+)
 from app.features.runs.entities import ADMIN
 from app.features.runs.repositories import RunRepository
 from app.features.runs.repositories.background import BackgroundTurnRepository
 from app.features.runs.sources.sqlalchemy import AgentRunRecord
 from app.features.triggers.repositories.deliveries import DeliveryRepository
+from lib.database import DatabaseManager
 from lib.guid import GUIDManager
 from lib.llm import (
     CompletionChunk,
@@ -404,6 +412,7 @@ async def scene(
     sections = _SECTIONS.replace('ROOT', str(tmp_path)).replace('CHAT', str(bot.chat))
     config = _CONFIG.replace('\ntools:', sections) + _AGENTS.removeprefix('\n')
     scene, record = Scene(bot), ConversationTranscriptStore.tool_events
+    begun = scene.since
 
     async def tool_events(
         self: ConversationTranscriptStore,
@@ -431,12 +440,20 @@ async def scene(
         patches.enter_context(provider)
         async with bot.running(scene.model) as scene.process:
             yield scene
-            async with scene.process.database.transaction() as session:
-                await session.execute(
-                    update(AgentRunRecord)
-                    .where(AgentRunRecord.finished_at.is_(None))
-                    .values(status='cancelled', finished_at=func.now()),
-                )
+        # NOTE: later tests share the API key, and a sweep would take up the cards left here
+        database = DatabaseManager({None: database_url})
+        async with database.transaction() as session:
+            cards = select(InteractionRecord.id).where(
+                InteractionRecord.created_at >= begun,
+            )
+            await session.execute(
+                delete(InteractionApprovalRecord).where(
+                    InteractionApprovalRecord.interaction_id.in_(cards),
+                ),
+            )
+            for left in (AgentRunRecord, ConversationRecord):
+                await session.execute(delete(left).where(left.created_at >= begun))
+        await database.dispose()
 
 
 async def enter(scene: Scene, entry: Entry, *script: Round) -> None:
