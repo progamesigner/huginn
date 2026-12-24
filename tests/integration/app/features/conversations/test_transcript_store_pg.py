@@ -216,6 +216,7 @@ async def _assert_retry_session_coverage(
                     channel=channel,
                     chat=chat,
                     run_id=execution.run_id,
+                    run_claim=1,
                     conversation_id=execution.conversation_id,
                 ),
             ),

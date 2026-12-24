@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from operator import not_
-from typing import Annotated, Final, Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -34,7 +34,7 @@ type ExecutorTarget = Executor | ExecutorSelection
 
 
 # NOTE: for work no claim stands behind: a runner's own, or a call a person approved later
-NO_CLAIM: Final = 'none'
+NO_CLAIM = 'none'
 
 type RunClaim = int | Literal['none']
 
