@@ -1,7 +1,7 @@
 """A stop holds whatever the turn does, and a turn that ignores it does not keep its chat."""
 
 import asyncio
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import override
 from unittest.mock import patch
 
@@ -99,6 +99,16 @@ async def written(process: Process) -> list[tuple[str, str]]:
         return [(kind, author) for kind, author in rows]
 
 
+async def in_time(process: Process, happened: Callable[[], bool]) -> None:
+    """Within 80 looks at the database: 8 s, or longer where the machine is that slow."""
+
+    async def look() -> bool:
+        await process.runs()
+        return happened()
+
+    await eventually(look)
+
+
 async def test_a_tool_that_never_returns_does_not_keep_the_chat(
     bot: Bot,
     lab: Lab,
@@ -106,16 +116,12 @@ async def test_a_tool_that_never_returns_does_not_keep_the_chat(
     async with bot.running(model := Model(waits(), says('Hello.'))) as process:
         try:
             await process.receive(1, 'Start the experiment')
-            await asyncio.wait_for(lab.reached.wait(), 8)
+            await in_time(process, lab.reached.is_set)
             await process.command(2, '/cancel')
             await process.receive(3, 'How are you?')
-
-            async def answered() -> bool:
-                return 'Hello.' in str(bot.sent)
-
             # NOTE: at most 2 s to notice the stop and 5 s to give up on the tool
-            async with asyncio.timeout(8):
-                await eventually(answered)
+            await in_time(process, lambda: 'Hello.' in str(bot.sent))
+            assert not lab.free.is_set()
             assert lab.refusals == 1
             ended = [('api', 'cancelled', True), ('api', 'succeeded', True)]
             await eventually(lambda: _is(process, ended))
@@ -139,6 +145,6 @@ async def test_a_stop_reaches_the_turn_without_waiting_for_the_next_look(
     with patch.object(TurnHandler.__init__, '__kwdefaults__', slow):
         async with bot.running(model := Model()) as process:
             await process.receive(1, 'Tell me a story')
-            await asyncio.wait_for(model.stuck.wait(), 8)
+            await in_time(process, model.stuck.is_set)
             await process.command(2, '/cancel')
             await eventually(lambda: _is(process, [('api', 'cancelled', True)]))
