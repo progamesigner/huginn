@@ -7,7 +7,7 @@ from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from typing import cast, override
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -36,6 +36,8 @@ from app.features.conversations.sources.sqlalchemy import (
     EventConversationRecord,
     EventRecord,
 )
+from app.features.identities.contracts import IdentityResolutionServiceContract
+from app.features.identities.entities import LinkedPrincipal
 from app.features.identities.sources.sqlalchemy import UserRecord
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.entities import Choice, InteractionSpec, ResponseInput
@@ -47,6 +49,7 @@ from app.features.runs.entities import ADMIN, ClaimedAttempt
 from app.features.runs.exceptions import ForbiddenRunsError
 from app.features.runs.schedules import ScheduleService
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, TriggerScheduleRecord
+from app.features.tasks.config import TASKS, TasksConfig
 from app.features.tasks.contracts import TaskServiceContract
 from app.features.tasks.endpoints import listing
 from app.features.tasks.entities import Task, TaskChanges, TaskDraft
@@ -55,7 +58,7 @@ from app.features.tasks.exceptions import (
     TaskConflictError,
     TaskNotFoundError,
 )
-from app.features.tasks.handlers import waiting_handler
+from app.features.tasks.handlers import digest_handler, waiting_handler
 from app.features.tasks.schemas import TaskView, WaitingView
 from app.features.tasks.sources.sqlalchemy import TaskEventRecord, TaskRecord
 from app.providers import HuginnProvider
@@ -305,6 +308,27 @@ class Chat:
         claimed = await self.runs.claim('box', [EXECUTOR], 0)
         assert claimed is not None
         return claimed
+
+    async def digest(self, args: str = '', *, private: bool = True) -> Notice:
+        identities = MagicMock(spec=IdentityResolutionServiceContract)
+        identities.resolve.return_value = LinkedPrincipal(
+            user_id=self.account,
+            external_identity_id=uuid4(),
+            handle='person',
+        )
+        return await digest_handler(lambda: self.tasks, lambda: identities)(
+            InboundCommand(name='digest', args=args),
+            InboundMessage(
+                id='1',
+                event='1',
+                kind='telegram',
+                channel='assistant',
+                chat=self.name,
+                user='1',
+                text='/digest',
+                private=private,
+            ),
+        )
 
     async def waiting(self) -> Notice:
         handler = waiting_handler(lambda: self.tasks)
@@ -788,6 +812,88 @@ async def test_the_digest_comes_once_each_morning_of_the_person(chat: Chat) -> N
     chat.clock.advance(timedelta(minutes=40))
     await chat.tasks.sweep()
     assert len(await chat.notices('waiting.digest')) == 2
+
+
+async def _digests(chat: Chat) -> int:
+    await chat.tasks.sweep()
+    return len(await chat.notices('waiting.digest'))
+
+
+async def test_the_person_decides_when_the_digest_comes(chat: Chat) -> None:
+    # NOTE: the clock starts at midnight UTC, which is 08:00 in Asia/Taipei
+    now = await chat.digest()
+    assert now.params == {'at': '08:00', 'time_zone': 'Asia/Taipei'}
+    assert (await chat.digest('9:30')).params['at'] == '09:30'
+    await chat.say(('tasks', {**PARCEL, 'suggested': True}))
+    assert await _digests(chat) == 0
+    chat.clock.advance(timedelta(minutes=90))
+    assert await _digests(chat) == 1
+
+    assert (await chat.digest('off')).code == 'command.digest_off'
+    # NOTE: a task of no known account waits in the same chat
+    origin = chat.origin(chat.person).model_copy(update={'account': None})
+    draft = DRAFT.model_copy(update={'title': 'Nobody'})
+    await chat.tasks.create(origin, draft, suggested=True)
+    chat.clock.advance(timedelta(days=1))
+    assert await _digests(chat) == 1
+
+    told = await chat.say(('tasks', {'action': 'digest', 'digest_at': '09:00'}))
+    assert '09:00 Asia/Taipei' in told
+    assert (await chat.digest()).params['at'] == '09:00'
+    assert await _digests(chat) == 2
+
+
+async def test_a_refused_digest_time_changes_nothing(chat: Chat) -> None:
+    for wrong in ('24:00', '8', 'soon', '08:00 UTC'):
+        assert (await chat.digest(wrong)).code == 'command.digest_invalid'
+    in_group = await chat.digest('off', private=False)
+    assert in_group.code == 'command.private_identity'
+    assert (await chat.digest()).params['at'] == '08:00'
+
+
+async def test_a_digest_due_just_before_midnight_is_not_lost(chat: Chat) -> None:
+    await chat.digest('23:59')
+    await chat.say(('tasks', {**PARCEL, 'suggested': True}))
+    chat.clock.advance(timedelta(hours=16, minutes=5))
+    assert await _digests(chat) == 1
+    chat.clock.advance(timedelta(minutes=20))
+    assert await _digests(chat) == 1
+
+
+async def test_a_person_can_have_a_digest_where_the_config_sets_none(
+    chat: Chat,
+) -> None:
+    await chat.say(('tasks', {**PARCEL, 'suggested': True}))
+    unset = HuginnConfig({TASKS.key: TasksConfig()})
+    with patch.object(chat.tasks, 'config', unset):
+        assert (await chat.digest()).code == 'command.digest_off'
+        assert await _digests(chat) == 0
+        await chat.digest('08:00')
+        assert await _digests(chat) == 1
+
+
+async def test_two_people_of_a_chat_each_keep_their_own_time(chat: Chat) -> None:
+    other = uuid4()
+    async with chat.database.transaction() as session:
+        session.add(
+            UserRecord(
+                id=other,
+                handle=other.hex,
+                display_name='Other',
+                time_zone='Asia/Taipei',
+                created_at=chat.clock.now(),
+                updated_at=chat.clock.now(),
+            ),
+        )
+    await chat.say(('tasks', {**PARCEL, 'suggested': True}))
+    origin = chat.origin(chat.person).model_copy(update={'account': str(other)})
+    draft = DRAFT.model_copy(update={'title': 'Theirs'})
+    await chat.tasks.create(origin, draft, suggested=True)
+    await chat.digest('off')
+    await chat.tasks.set_digest(other, '09:00')
+    assert await _digests(chat) == 0
+    chat.clock.advance(timedelta(hours=1))
+    assert await _digests(chat) == 1
 
 
 async def test_an_ending_task_waits_only_in_its_last_two_days(chat: Chat) -> None:

@@ -22,7 +22,7 @@ agents:
     tools: [tasks, schedules]
 ```
 
-`tasks.digest` is optional. See [The digest](#the-digest).
+`tasks.digest` is optional, and each person can choose their own time. See [The digest](#the-digest).
 
 ## The life of a task
 
@@ -62,7 +62,16 @@ Below that it lists the other active tasks with their latest summary and end. Ea
 
 ### The digest
 
-With `tasks.digest` set to a time such as `"08:00"`, Huginn sends the first of these lists once a day to each chat where something waits. The time is in the person's [time zone](conversations.md#language-and-time-zones), or in `defaults.time_zone` when the account has none. The digest goes to the chat outside any topic. Nothing is sent when nothing waits.
+Once a day, Huginn can send the first of these lists to each chat where something waits for the person. Each person decides when, for all their chats:
+
+- `/digest 08:00` sets the time, `/digest off` stops the digest, and `/digest` shows the current setting. Changing it takes a private chat and a linked account.
+- They can also ask an agent that has the `tasks` tool, for example "send me the digest at 9". The change is for the account of the person the agent is talking to.
+
+`tasks.digest` is the time for everyone who has not chosen one. Without it, only people who chose a time get a digest. The time is in the person's [time zone](conversations.md#language-and-time-zones), or in `defaults.time_zone` when the account has none, and otherwise in UTC.
+
+The digest goes to the chat outside any topic. Nothing is sent when nothing waits. In a group, it comes at the time of each person who has something waiting there, and each time it lists what waits for everyone.
+
+A time set less than an hour after it has passed counts for the same day, so the digest comes at once unless the chat already got one since then.
 
 If Huginn is down at that time, it sends the digest when it is back within an hour and otherwise skips the day. The digest works on channels that Huginn delivers to by itself, such as Telegram. HTTP clients read the list below instead.
 

@@ -5,6 +5,21 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
+## From v0.18.1 to v0.18.2
+
+Each person can now choose when the [digest](tasks.md#the-digest) comes. `tasks.digest` keeps working as the time for everyone who has not chosen one.
+
+- `/digest` is a built-in command. A [personal command](assets.md#personal-commands-and-telegram-menus) with that name no longer runs, so rename it.
+- The database needs a migration. It only adds the table `task_digest`, so v0.18.1 can keep running while you apply it and during a rolling update:
+
+  ```sh
+  alembic upgrade default@head
+  ```
+
+- Run `huginn telegram set-my-commands` to show `/digest` in the bot's default menu.
+
+If you go back to v0.18.1, it ignores the table and uses `tasks.digest` for everyone. To remove the table as well, run `alembic downgrade f2a3b4c5d612` with the v0.18.2 image; this deletes the times people chose.
+
 ## From v0.18.0 to v0.18.1
 
 Schedules without an `executor` now run beside the chat instead of holding it, and a restart no longer loses one that has started. [Native turns](automation.md#native-turns) describes the new behavior. The config and the database stay as they are, and both versions can run side by side during a rolling update.

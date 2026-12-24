@@ -48,6 +48,16 @@ type Goal = Annotated[str, Field(min_length=1, max_length=1500)]
 type DoneWhen = Annotated[str, Field(min_length=1, max_length=1000)]
 type Summary = Annotated[str, Field(max_length=3000)]
 
+DIGEST_TIME = r'^([01][0-9]|2[0-3]):[0-5][0-9]$'
+type DigestTime = Annotated[str, Field(pattern=DIGEST_TIME)]
+
+
+class Digest(AppValue):
+    """When a person gets the daily list of what waits for them; no time is never."""
+
+    at: DigestTime | None
+    time_zone: str
+
 
 class TaskDraft(AppValue):
     title: Title

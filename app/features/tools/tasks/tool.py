@@ -9,6 +9,7 @@ from app.features.agents.contracts import ToolParams
 from app.features.agents.entities import TurnScope
 from app.features.tasks.contracts import TaskServiceContract
 from app.features.tasks.entities import (
+    DigestTime,
     DoneWhen,
     Goal,
     Summary,
@@ -21,6 +22,7 @@ from app.features.tasks.entities import (
 from app.features.tools.config import ToolConfig
 from app.features.tools.exceptions import ToolError
 from app.features.tools.interactions.tool import ModelAuthoredTool
+from lib.guid import parse_guid
 
 _NEXT = {
     'suggested': (
@@ -55,6 +57,7 @@ class TasksParams(ToolParams):
             'accept',
             'reject',
             'cancel',
+            'digest',
         ],
         Field(
             description=(
@@ -63,12 +66,16 @@ class TasksParams(ToolParams):
                 ' progress in summary. complete: done_when holds; give the result as'
                 ' summary. accept, reject: the person answered in words what a card asks'
                 ' about the task. cancel: stop it, with its schedules and running work.'
+                ' digest: show or, with digest_at, change when this person gets the daily'
+                ' list of what waits for them.'
             ),
         ),
     ]
     id: Annotated[
         UUID | None,
-        Field(description='The task id; every action but create and list needs it.'),
+        Field(
+            description='The task id; every action but create, list and digest needs it.',
+        ),
     ] = None
     title: Annotated[
         Title | None,
@@ -128,6 +135,15 @@ class TasksParams(ToolParams):
         str,
         Field(max_length=500, description='For cancel: why the task stops.'),
     ] = ''
+    digest_at: Annotated[
+        DigestTime | Literal['off'] | None,
+        Field(
+            description=(
+                'For digest: HH:MM in the time zone of the account, or off. It applies to'
+                ' all chats of the person you are talking to. Leave it out to look first.'
+            ),
+        ),
+    ] = None
 
 
 class TasksTool(ModelAuthoredTool[TasksParams]):
@@ -155,6 +171,8 @@ class TasksTool(ModelAuthoredTool[TasksParams]):
                 return await self._list()
             if params.action == 'create':
                 return await self._create(params)
+            if params.action == 'digest':
+                return await self._digest(params.digest_at)
             if params.id is None:
                 return f'{params.action} needs the id of the task.'
             match params.action:
@@ -215,6 +233,25 @@ class TasksTool(ModelAuthoredTool[TasksParams]):
                 task.model_dump_json(exclude={'channel', 'chat'}) for task in tasks
             )
             or 'No open tasks in this chat.'
+        )
+
+    async def _digest(self, wanted: str | None) -> str:
+        account = self.turn.account
+        if wanted is None:
+            digest = await self.service.digest(parse_guid(account))
+        elif (owner := parse_guid(account)) is None:
+            return 'This person has no linked account, so they have to register first.'
+        else:
+            digest = await self.service.set_digest(
+                owner,
+                None if wanted == 'off' else wanted,
+            )
+        if digest.at is None:
+            return 'This person gets no daily list. /waiting shows it at any time.'
+        return (
+            f'This person gets the daily list at {digest.at} {digest.time_zone} when'
+            ' something waits for them. Tell them the time with its time zone. If that is'
+            ' not their time zone, ask them to send /timezone with theirs.'
         )
 
     async def _create(self, params: TasksParams) -> str:

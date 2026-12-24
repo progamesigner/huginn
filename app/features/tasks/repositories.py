@@ -21,6 +21,7 @@ from sqlalchemy import (
     type_coerce,
     update,
 )
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.runs import RunOrigin
@@ -47,7 +48,7 @@ from .entities import (
     WaitingItem,
     WaitingReason,
 )
-from .sources.sqlalchemy import TaskEventRecord, TaskRecord
+from .sources.sqlalchemy import TaskDigestRecord, TaskEventRecord, TaskRecord
 
 OPEN = ('active', 'suggested')
 # NOTE: enough to see what happened lately without filling a model's context
@@ -367,11 +368,29 @@ class TaskRepository:
         )
         return tuple(items)
 
-    async def waiting_chats(
+    async def digest(
+        self,
+        account: UUID | None,
+        default: str | None,
+    ) -> str | None:
+        """The time the person chose, None when they want no digest."""
+        chosen = await self.session.get(TaskDigestRecord, account) if account else None
+        return chosen.at if chosen else default
+
+    async def set_digest(self, account: UUID, at: str | None, now: datetime) -> None:
+        chosen = {'at': at, 'updated_at': now}
+        await self.session.execute(
+            insert(TaskDigestRecord)
+            .values(account_id=account, **chosen)
+            .on_conflict_do_update(index_elements=['account_id'], set_=chosen),
+        )
+
+    async def digests(
         self,
         now: datetime,
-    ) -> dict[UUID, tuple[str, str, UUID | None]]:
-        """The channel, chat and account of each chat that has something waiting."""
+        default: str | None,
+    ) -> tuple[tuple[UUID, str, str, UUID | None, str], ...]:
+        """Each chat where something waits, with a person who gets a digest and when."""
         asked = select(InteractionRecord.chat_id, InteractionRecord.account_id).where(
             InteractionRecord.status == 'pending',
             InteractionRecord.expires_at > now,
@@ -384,18 +403,43 @@ class TaskRepository:
             ),
         )
         waiting = asked.union(decided).subquery()
+        known = waiting.alias()
+        at = case(
+            (TaskDigestRecord.account_id.is_not(None), TaskDigestRecord.at),
+            else_=default,
+        )
         rows = await self.session.execute(
             select(
                 ConversationRecord.id,
                 ConversationRecord.channel,
                 ConversationRecord.chat_id,
                 waiting.c.account_id,
+                at,
             )
             .join(waiting, waiting.c.chat_id == ConversationRecord.id)
-            # NOTE: known accounts last, so that one of them is what the dict keeps
-            .order_by(ConversationRecord.id, waiting.c.account_id.nulls_first()),
+            .outerjoin(
+                TaskDigestRecord,
+                TaskDigestRecord.account_id == waiting.c.account_id,
+            )
+            .where(
+                at.is_not(None),
+                # NOTE: work of no account must not bring back what the person turned off
+                or_(
+                    waiting.c.account_id.is_not(None),
+                    ~exists().where(
+                        known.c.chat_id == waiting.c.chat_id,
+                        known.c.account_id.is_not(None),
+                    ),
+                ),
+            )
+            .order_by(ConversationRecord.id, waiting.c.account_id),
         )
-        return {id: (channel, chat, account) for id, channel, chat, account in rows}
+        return tuple(
+            [
+                (id, channel, chat, cast(UUID | None, account), str(time))
+                for id, channel, chat, account, time in rows
+            ],
+        )
 
     async def noticed(self, chat_id: UUID, code: str, since: datetime) -> bool:
         """Whether the chat got this notice since then."""

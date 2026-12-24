@@ -2,6 +2,7 @@ from collections.abc import Callable, Collection
 from datetime import datetime, time, timedelta
 from typing import override
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,6 +37,7 @@ from .contracts import TaskServiceContract
 from .entities import (
     DEFAULT_LIFE,
     MAX_LIFE,
+    Digest,
     Task,
     TaskActor,
     TaskChanges,
@@ -320,31 +322,47 @@ class TaskService(TaskServiceContract):
                 )
             await self._close(session, record, 'expired', 'system', now)
 
+    @override
+    async def digest(self, account: UUID | None) -> Digest:
+        default = self.config.section(TASKS).digest
+        async with self.database.session() as session:
+            at = await TaskRepository(session, self.guid).digest(account, default)
+        return Digest(at=at, time_zone=(await self._zone(account)).key)
+
+    @override
+    async def set_digest(self, account: UUID, at: str | None) -> Digest:
+        async with self.database.transaction() as session:
+            tasks = TaskRepository(session, self.guid)
+            await tasks.set_digest(account, at, self.clock.now())
+        return Digest(at=at, time_zone=(await self._zone(account)).key)
+
+    async def _zone(self, account: UUID | None) -> ZoneInfo:
+        user = None if account is None else await self.identities.find_by_id(account)
+        default = config_localization_defaults(self.config)[1]
+        return resolve_time_zone(user.time_zone if user else None, default)
+
     async def _send_digests(self) -> None:
-        at = self.config.section(TASKS).digest
         channels = self.channels()
-        if at is None or channels is None:
+        if channels is None:
             return
         now = self.clock.now()
-        default_zone = config_localization_defaults(self.config)[1]
+        default = self.config.section(TASKS).digest
         async with self.database.session() as session:
-            chats = await TaskRepository(session, self.guid).waiting_chats(now)
-        for chat_id, (channel, chat, account) in chats.items():
+            digests = await TaskRepository(session, self.guid).digests(now, default)
+        for chat_id, channel, chat, account, at in digests:
             try:
                 if not channels.capabilities(channel).outbox_delivery:
                     continue
-                user = (
-                    None
-                    if account is None
-                    else await self.identities.find_by_id(account)
-                )
-                zone = resolve_time_zone(user.time_zone if user else None, default_zone)
+                local = now.astimezone(await self._zone(account))
                 due = datetime.combine(
-                    now.astimezone(zone).date(),
+                    local.date(),
                     time.fromisoformat(at),
-                    zone,
+                    local.tzinfo,
                 )
-                if due <= now < due + _DIGEST_WINDOW:
+                # NOTE: just after midnight, the last digest was due the day before
+                if due > now:
+                    due -= timedelta(days=1)
+                if now < due + _DIGEST_WINDOW:
                     await self._send_digest(chat_id, channel, chat, account, due, now)
             except Exception:
                 self.logger.exception('Could not send the digest of chat %s', chat_id)

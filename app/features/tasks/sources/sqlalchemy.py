@@ -16,7 +16,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.records import AppRecord, TimestampRecordMixin
-from lib.database import Timestamp
+from lib.database import DatabaseDeclarativeBase, Timestamp
 
 _STATUSES = ('active', 'cancelled', 'done', 'expired', 'suggested')
 _COMPLETIONS = ('auto', 'review')
@@ -70,6 +70,28 @@ class TaskRecord(TimestampRecordMixin, AppRecord):
     ]
     created_by: Mapped[str]
     idempotency_key: Mapped[Annotated[str | None, mapped_column(default=None)]]
+
+
+class TaskDigestRecord(DatabaseDeclarativeBase):
+    """A person's own choice; without a row, `tasks.digest` of the config applies."""
+
+    __tablename__ = 'task_digest'
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ['account_id'],
+            ['identity_account.id'],
+            ondelete='CASCADE',
+        ),
+        CheckConstraint(
+            "at ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'",
+            name='at_is_a_time',
+        ),
+    )
+
+    account_id: Mapped[Annotated[UUID, mapped_column(primary_key=True)]]
+    # NOTE: HH:MM in the person's time zone; empty means they want no digest
+    at: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    updated_at: Mapped[Annotated[datetime, mapped_column(Timestamp())]]
 
 
 class TaskEventRecord(AppRecord):

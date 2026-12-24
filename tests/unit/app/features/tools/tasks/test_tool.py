@@ -71,3 +71,11 @@ async def test_a_refusal_reaches_the_model_in_words(service: MagicMock) -> None:
     answer = await _run(service, action='accept', id=ID)
     assert answer.endswith('Nothing waits for an answer.')
     assert service.answer.call_args.kwargs == {'approved': True}
+
+
+async def test_the_digest_of_a_person_without_an_account_cannot_be_changed(
+    service: MagicMock,
+) -> None:
+    told = await _run(service, action='digest', digest_at='08:00')
+    assert 'no linked account' in told
+    assert not service.mock_calls

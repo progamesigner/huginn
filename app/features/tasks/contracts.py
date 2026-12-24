@@ -6,7 +6,15 @@ from uuid import UUID
 from app.contracts.runs import RunOrigin
 from app.contracts.tasks import TaskLifecycleContract
 
-from .entities import Task, TaskChanges, TaskDetail, TaskDraft, TaskStatus, WaitingItem
+from .entities import (
+    Digest,
+    Task,
+    TaskChanges,
+    TaskDetail,
+    TaskDraft,
+    TaskStatus,
+    WaitingItem,
+)
 
 
 class TaskServiceContract(TaskLifecycleContract):
@@ -56,6 +64,14 @@ class TaskServiceContract(TaskLifecycleContract):
         limit: int = 20,
     ) -> tuple[Task, ...]:
         """The tasks of a chat, or of all chats of a channel, newest first."""
+
+    @abstractmethod
+    async def digest(self, account: UUID | None) -> Digest:
+        """When the person gets the daily list of what waits; the default if unset."""
+
+    @abstractmethod
+    async def set_digest(self, account: UUID, at: str | None) -> Digest:
+        """Send the person the daily list at this time of their day, or never."""
 
     @abstractmethod
     async def waiting(self, channel: str, chat: str) -> tuple[WaitingItem, ...]:

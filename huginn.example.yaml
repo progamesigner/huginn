@@ -91,8 +91,8 @@ tools:
     voice: alloy
     # Default: format: opus
 
-# Optional. Sends each chat a daily list of what waits for the person, at HH:MM in
-# their time zone; without it no list is sent.
+# Optional. When people get the daily list of what waits for them, at HH:MM in their
+# time zone. Each person can change it with /digest; without it, only they turn it on.
 tasks:
   digest: "08:00"
 

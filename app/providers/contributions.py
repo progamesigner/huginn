@@ -91,7 +91,7 @@ from app.features.subagents.providers import SubagentsProvider
 from app.features.subagents.tools import SubagentToolSource
 from app.features.tasks.config import TASKS
 from app.features.tasks.contracts import TaskServiceContract
-from app.features.tasks.handlers import waiting_handler
+from app.features.tasks.handlers import digest_handler, waiting_handler
 from app.features.tasks.providers import TaskProvider
 from app.features.tasks.sources.briefs import TaskBriefSource
 from app.features.tools.artifacts import ArtifactWriter
@@ -223,6 +223,18 @@ class TaskContributions(ProviderContract):
                 render_text('menu.waiting', {}, 'en'),
                 waiting_handler(lambda: c.resolve(TaskServiceContract)),
                 description_code='menu.waiting',
+            ),
+        )
+        container.contribute(
+            Command,
+            lambda c: Command(
+                'digest',
+                render_text('menu.digest', {}, 'en'),
+                digest_handler(
+                    lambda: c.resolve(TaskServiceContract),
+                    lambda: c.resolve(IdentityResolutionServiceContract),
+                ),
+                description_code='menu.digest',
             ),
         )
         container.contribute(

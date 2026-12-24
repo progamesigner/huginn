@@ -758,3 +758,32 @@ async def test_v0_17_data_survives_tasks_and_their_removal(database_url: str) ->
         assert await stored(engine) == after
         await _drive(engine, 'up', 'head')
         assert await stored(engine) == after
+
+
+@pytest.mark.integration
+async def test_the_digest_choice_leaves_accounts_as_they_were(
+    database_url: str,
+) -> None:
+    now, account = datetime.now(UTC), uuid4()
+    columns = ('id', 'handle', 'display_name', 'created_at', 'updated_at')
+    people = light_table('identity_account', *(column(key) for key in columns))
+    async with _cloned_db(database_url, 'f2a3b4c5d612') as engine:
+        shape = await _public_objects(engine)
+        async with engine.begin() as connection:
+            row = (account, 'person', 'Person', now, now)
+            await connection.execute(
+                insert(people).values(dict(zip(columns, row, strict=True))),
+            )
+        await _drive(engine, 'up', 'head')
+        async with engine.begin() as connection:
+            chosen = light_table(
+                'task_digest',
+                *(column(key) for key in ('account_id', 'at', 'updated_at')),
+            )
+            await connection.execute(
+                insert(chosen).values(account_id=account, at='08:00', updated_at=now),
+            )
+        await _drive(engine, 'down', 'f2a3b4c5d612')
+        assert await _public_objects(engine) == shape
+        async with engine.connect() as connection:
+            assert (await connection.scalars(people.select())).all() == [account]

@@ -3,7 +3,7 @@ from datetime import datetime
 
 from app.contracts.notices import Notice
 
-from .entities import Task, WaitingItem
+from .entities import Digest, Task, WaitingItem
 
 DIGEST = 'waiting.digest'
 _LINES = 20
@@ -33,6 +33,15 @@ def waiting_notice(code: str, items: Sequence[WaitingItem]) -> Notice:
     """The items under a heading, each on one line in the reader's language."""
     rows = [(f'waiting.{item.reason}', item.text, item.expires_at) for item in items]
     return Notice(code=code, lines=_lines(rows))
+
+
+def digest_notice(digest: Digest) -> Notice:
+    if digest.at is None:
+        return Notice(code='command.digest_off')
+    return Notice(
+        code='command.digest_on',
+        params={'at': digest.at, 'time_zone': digest.time_zone},
+    )
 
 
 def overview_notice(items: Sequence[WaitingItem], tasks: Sequence[Task]) -> Notice:
