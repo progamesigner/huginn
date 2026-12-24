@@ -586,7 +586,10 @@ async def test_attempt_messages_are_bound_to_an_active_lease_and_keep_agent_auth
     from app.features.messages.exceptions import ForbiddenTargetError
     from app.features.runs.entities import RunSpec
     from app.features.runs.repositories.repository import RunRepository
-    from app.features.runs.sources.sqlalchemy import AgentRunAttemptRecord
+    from app.features.runs.sources.sqlalchemy import (
+        AgentRunAttemptRecord,
+        AgentRunRecord,
+    )
 
     service = http_service(session)
     channel, chat, executor = (
@@ -635,6 +638,13 @@ async def test_attempt_messages_are_bound_to_an_active_lease_and_keep_agent_auth
         )
     with pytest.raises(ForbiddenTargetError):
         await service.create(CreateEvent(text='nested', respond=True), caller, None)
+    record = await session.get(AgentRunRecord, run.id)
+    assert record is not None
+    record.status = 'cancelled'
+    await session.flush()
+    with pytest.raises(UnauthorizedError):
+        await service.create(CreateEvent(text='cancelled'), caller, 'cancelled')
+    record.status = 'running'
     attempt = await session.get(AgentRunAttemptRecord, claimed.attempt.id)
     assert attempt is not None
     attempt.lease_until = service.clock.now() - timedelta(seconds=1)

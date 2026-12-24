@@ -674,6 +674,89 @@ async def test_a_cancelled_run_finishes_when_its_attempt_ends(
 
 
 @pytest.mark.usefixtures('_migrated')
+async def test_a_cancelled_run_is_refused_everything_but_its_ending(
+    database_url: str,
+) -> None:
+    executor, memory = _EXECUTORS[66], Memory()
+    async with _harness(database_url, memory) as h:
+        config = RunsToolConfig(kind='runs', executors=(executor,))
+        origin = TurnScope(
+            actor='identity:1',
+            agent='scout',
+            channel='doraemon',
+            chat='66',
+            handle='hanhan',
+            memory_scope='hanhan',
+        )
+        tool = build_runs(h.service, config, origin)
+        await tool.run(RunsParams(action='create', kind='research', prompt='look'))
+        claimed = (await h.claim(executor)).json()
+        run, token = UUID(claimed['run']['id']), claimed['token']
+        attempt = f'/v1/attempts/{claimed["attempt"]["id"]}'
+        blob = (
+            await h.blobs.save('text/plain', b'notes', kind='document', filename='n')
+        ).id
+        await h.blobs.grant(blob, f'run:{run}', filename='n')
+        bearer = {'Authorization': f'Bearer {token}'}
+
+        def tools(method: str, **params: object) -> Awaitable[httpx2.Response]:
+            return h.client.post(
+                '/v1/worker/mcp',
+                headers={**_MCP, **bearer},
+                json={'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params},
+            )
+
+        async def everything(seq: int) -> dict[str, int]:
+            """What each request that acts or reads with the run's token answers."""
+            recall = {'name': 'recall_memory_notes', 'arguments': {'query': 'x'}}
+            notify = {'name': 'notify_user', 'arguments': {'text': 'still here'}}
+            schedules = {'name': 'schedules', 'arguments': {'action': 'list'}}
+            answers = {
+                'list': await tools('tools/list'),
+                'memory': await tools('tools/call', **recall),
+                'notify': await tools('tools/call', **notify),
+                'schedules': await tools('tools/call', **schedules),
+                'events': await h.client.post(
+                    f'{attempt}/events',
+                    headers=bearer,
+                    json={'events': [{'seq': seq, 'event': 'progress', 'data': {}}]},
+                ),
+                'fetch': await h.client.get(f'{attempt}/blobs/{blob}', headers=bearer),
+                'attach': await h.client.post(
+                    f'{attempt}/blobs',
+                    headers={**bearer, 'Content-Type': 'text/plain'},
+                    content=b'made',
+                ),
+            }
+            return {name: answer.status_code for name, answer in answers.items()}
+
+        before = await everything(1)
+        assert {status // 100 for status in before.values()} == {2}, before
+        told, recalled = len(h.notes.sent), len(memory.calls)
+        made = await h.blobs.granted_to(f'artifacts:{run}')
+
+        await h.service.cancel(ADMIN, run)
+        # NOTE: a runner drops an attempt that answers 404 or 409, and never reports its end
+        assert await everything(2) == {
+            'list': 401,
+            'memory': 401,
+            'notify': 401,
+            'schedules': 401,
+            'events': 403,
+            'fetch': 403,
+            'attach': 403,
+        }
+        assert (len(h.notes.sent), len(memory.calls)) == (told, recalled)
+        assert await h.blobs.granted_to(f'artifacts:{run}') == made
+
+        lease = await h.renew(claimed['attempt']['id'], token)
+        assert (lease.status_code, lease.json()['cancelled']) == (200, True)
+        done = await h.report(claimed['attempt']['id'], token, status='failed')
+        assert done.json() == {'attempt': 'failed', 'run': 'cancelled'}
+        assert await h.state(run) == ('cancelled', None, True)
+
+
+@pytest.mark.usefixtures('_migrated')
 async def test_waiters_wake_on_notify(database_url: str) -> None:
     executor = _EXECUTORS[5]
     async with _harness(database_url) as h:

@@ -39,3 +39,4 @@ class Code(IntEnum):
     TASK_NOT_FOUND = 35
     TASK_CONFLICT = 36
     INVALID_TASK = 37
+    RUN_CANCELLED = 38

@@ -82,6 +82,7 @@ from app.features.runs.entities import (
 from app.features.runs.exceptions import (
     AttemptConflictError,
     InvalidRunError,
+    RunCancelledError,
     RunConflictError,
     RunError,
 )
@@ -1834,6 +1835,9 @@ class RunRepository:
         run = await self.session.get(AgentRunRecord, attempt.agent_run_id)
         if run is None:
             raise RunError(f'run {attempt.agent_run_id} vanished under its attempt')
+        # NOTE: not a conflict; a runner drops an attempt it lost without reporting its end
+        if run.status == 'cancelled':
+            raise RunCancelledError(f'run {run.id} was cancelled')
         hydrated = await self._hydrate_one(run)
         choices = (await self._executor_choices_for([run.id])).get(run.id, {})
         model = executor_selection(_attempt_target(attempt, choices)).model
@@ -1901,6 +1905,8 @@ class RunRepository:
             .where(
                 AgentRunAttemptRecord.token_hash == hash_token(token),
                 AgentRunAttemptRecord.status == 'running',
+                # NOTE: a cancelled run keeps its attempt running until the runner reports
+                AgentRunRecord.status == 'running',
             ),
         )
         return None if run is None else await self._hydrate_one(run)
