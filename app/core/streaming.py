@@ -5,6 +5,7 @@ from typing import override
 
 from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session, SessionTransaction
 from starlette.types import Message, Send
 
 from lib.observability import Logger
@@ -109,7 +110,23 @@ class SignalHub:
 
 SIGNALS = SignalHub()
 _PENDING_SIGNALS_KEY = '_pending_signals'
-_HOOKED_SIGNALS_KEY = '_hooked_signals'
+
+
+def _commit_signals(session: Session) -> None:
+    transaction = session.get_nested_transaction() or session.get_transaction()
+    if transaction is None:
+        return
+    pending = session.info[_PENDING_SIGNALS_KEY]
+    keys = pending.pop(transaction, set())
+    if transaction.parent is not None:
+        pending.setdefault(transaction.parent, set()).update(keys)
+        return
+    for key in keys:
+        SIGNALS.notify(key)
+
+
+def _discard_signals(session: Session, transaction: SessionTransaction) -> None:
+    session.info[_PENDING_SIGNALS_KEY].pop(transaction, None)
 
 
 def schedule_signal(session: object, key: str) -> None:
@@ -117,22 +134,12 @@ def schedule_signal(session: object, key: str) -> None:
     if not isinstance(session, AsyncSession):
         SIGNALS.notify(key)
         return
-    pending = session.info.setdefault(_PENDING_SIGNALS_KEY, set())
-    if isinstance(pending, set):
-        pending.add(key)
-    if session.info.get(_HOOKED_SIGNALS_KEY):
-        return
-    session.info[_HOOKED_SIGNALS_KEY] = True
     sync = session.sync_session
-
-    def _flush(_sync_session: object) -> None:
-        keys = session.info.pop(_PENDING_SIGNALS_KEY, None)
-        if isinstance(keys, set):
-            for item in keys:
-                SIGNALS.notify(item)
-
-    def _clear(_sync_session: object) -> None:
-        session.info.pop(_PENDING_SIGNALS_KEY, None)
-
-    sa_event.listen(sync, 'after_commit', _flush)
-    sa_event.listen(sync, 'after_rollback', _clear)
+    transaction = (
+        sync.get_nested_transaction() or sync.get_transaction() or sync.begin()
+    )
+    if _PENDING_SIGNALS_KEY not in sync.info:
+        sync.info[_PENDING_SIGNALS_KEY] = {}
+        sa_event.listen(sync, 'after_commit', _commit_signals)
+        sa_event.listen(sync, 'after_transaction_end', _discard_signals)
+    sync.info[_PENDING_SIGNALS_KEY].setdefault(transaction, set()).add(key)
