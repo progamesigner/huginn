@@ -90,7 +90,7 @@ def stop_notice(
         lines.append(Notice(code='stop.remote'))
     if stop.others:
         lines.append(Notice(code='stop.others'))
-    if not lines:
+    if not lines and not active:
         lines.append(Notice(code='command.nothing_running'))
     if active:
         lines.append(Notice(code='stop.active'))

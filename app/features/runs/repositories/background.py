@@ -410,7 +410,13 @@ class TurnRepository:
                         now=now,
                     )
                 elif turn.source != 'http:' and not await self._failure_recorded(run):
-                    await self._tell(run, acted=acted, events=events, family=family)
+                    await self._tell(
+                        run,
+                        acted=acted,
+                        abandoned=turn.abandoned,
+                        events=events,
+                        family=family,
+                    )
         return tuple(
             await self.session.scalars(
                 select(AgentRunRecord.id).where(
@@ -528,6 +534,7 @@ class TurnRepository:
         run: AgentRunRecord,
         *,
         acted: bool,
+        abandoned: bool,
         events: EventRepository,
         family: list[UUID],
     ) -> None:
@@ -543,10 +550,15 @@ class TurnRepository:
                 lines=unfinished_notice(tuple(unfinished)),
             )
         else:
+            code = 'message_processing_failed'
+            if acted:
+                code = (
+                    'message_interrupted_midway'
+                    if abandoned
+                    else 'message_failed_midway'
+                )
             notice = Notice(
-                code='message_interrupted_midway'
-                if acted
-                else 'message_processing_failed',
+                code=code,
                 lines=unfinished_notice(tuple(unfinished)),
             )
         await tell_chat(events, run, notice)

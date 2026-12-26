@@ -507,8 +507,10 @@ async def test_a_schedule_without_a_task_waits_for_its_person(person: Person) ->
     chat.clock.advance(timedelta(days=3))
     assert await chat.wake() == 0
 
+    assert (await person.resume('the briefing')).code == 'command.invalid_schedule_id'
+    assert (await person.resume(str(uuid4()))).code == 'command.schedule_not_paused'
     assert (await person.resume(str(job), account=uuid4())).code == (
-        'command.nothing_paused'
+        'command.schedule_not_paused'
     )
     assert (await person.job(job)).status == 'paused'
     resumed = await person.resume(str(job))
@@ -518,7 +520,7 @@ async def test_a_schedule_without_a_task_waits_for_its_person(person: Person) ->
     assert due is not None
     assert timedelta(0) < due - chat.clock.now() <= timedelta(days=1)
     # NOTE: a second press changes nothing
-    assert (await person.resume(str(job))).code == 'command.nothing_paused'
+    assert (await person.resume(str(job))).code == 'command.schedule_not_paused'
     assert (await person.job(job)).next_run_at == due
     chat.clock.advance(due - chat.clock.now() + timedelta(seconds=1))
     assert await chat.wake('Here it is') == 1
@@ -538,7 +540,7 @@ async def test_a_schedule_with_no_run_left_ends_when_it_is_resumed(
     person.chat.clock.advance(timedelta(days=9))
     assert (await person.resume()).code == 'command.schedule_over'
     assert (await person.job(job)).status == 'completed'
-    assert (await person.resume('the briefing')).code == 'command.nothing_paused'
+    assert (await person.resume()).code == 'command.nothing_paused'
 
 
 async def test_a_stop_leaves_what_belongs_to_someone_else(person: Person) -> None:
@@ -601,7 +603,7 @@ async def test_an_idle_stop_offers_the_tasks_that_are_active(person: Person) -> 
     task = await chat.make(title='Watch the parcel')
     await person.stop()
     [reply] = await person.replies()
-    assert _codes(reply) == ['command.nothing_running', 'stop.active', 'waiting.task']
+    assert _codes(reply) == ['stop.active', 'waiting.task']
     assert _buttons(reply) == [('✕ Watch the parcel', f'/cancel {task.id}')]
     assert (await chat.task()).status == 'active'
 

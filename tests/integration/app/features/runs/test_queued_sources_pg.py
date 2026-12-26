@@ -154,6 +154,43 @@ async def test_a_chat_error_is_final_without_a_model_retry(
         assert await queue.scrubbed()
 
 
+async def test_telegram_timeout_after_activity_does_not_report_a_restart(
+    queue: Queue,
+) -> None:
+    await queue.queue_source('telegram:')
+    turn = await queue.take('telegram:')
+    assert turn is not None
+    async with queue.database.transaction() as session:
+        run = await session.get(AgentRunRecord, queue.run)
+        assert run is not None
+        assert run.conversation_id is not None
+        await EventRepository(session, queue.guid, queue.clock.now()).append(
+            run.conversation_id,
+            [
+                EventDraft(
+                    kind='tool_call',
+                    agent=run.agent,
+                    author='agent',
+                    agent_run_id=run.id,
+                    body={'name': 'check', 'call_id': 'one'},
+                ),
+            ],
+        )
+        await TurnRepository(session, queue.guid).end(
+            turn,
+            'TimeoutError',
+            queue.clock.now(),
+        )
+        body = await session.scalar(
+            select(EventRecord.body).where(
+                EventRecord.agent_run_id == queue.run,
+                EventRecord.kind == 'notice',
+            ),
+        )
+        assert isinstance(body, dict)
+        assert body['code'] == 'message_failed_midway'
+
+
 async def test_http_outcome_is_private_and_wakes_only_on_commit(queue: Queue) -> None:
     await queue.queue_source('http:')
     with SIGNALS.subscribe('http:finished') as wake:

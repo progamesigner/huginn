@@ -51,7 +51,7 @@ Built-in commands:
 | `/new` | Starts a new conversation in this [topic](#topics). Earlier messages leave the model's context. |
 | `/compact` | Summarises this topic's conversation to free up context. |
 | `/cancel` | Stops this topic's queued and running runs, with the tasks they work for and whatever would start them again. [Stopping work](runs.md#stopping-work) has the details. `/cancel <id>` stops one run or task, whichever topic of the chat it belongs to. |
-| `/resume` | Runs the sender's [paused schedules](automation.md#paused-schedules) of this topic again. `/resume <id>` resumes one, whichever topic it belongs to. |
+| `/resume` | Runs the sender's [paused schedules](automation.md#paused-schedules) of this topic again. `/resume <id>` resumes one, whichever topic it belongs to. An invalid ID or one that does not match a paused schedule you can resume leaves all schedules unchanged. |
 | `/waiting` | Lists the questions, approvals and [tasks](tasks.md#what-waits-for-the-person) in this chat that need the sender, then the other active tasks. |
 | `/digest` | Shows or changes when the sender gets the [daily list of what waits](tasks.md#the-digest), for example `/digest 08:00` or `/digest off`. |
 | `/register`, `/iam`, `/identity`, `/invite`, `/displayname` | Manage the sender's account. See [Registering from Telegram](identities.md#registering-from-telegram). |
