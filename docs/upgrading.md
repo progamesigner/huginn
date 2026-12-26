@@ -13,7 +13,8 @@ A cancelled or lost turn can no longer write to its chat or start new work; [Run
 - `/resume` is a built-in command. A [personal command](assets.md#personal-commands-and-telegram-menus) with that name no longer runs, so rename it. Run `huginn telegram set-my-commands` to show `/resume` in the bot's default menu.
 - A schedule over HTTP has a `status`, and `next_run_at` is null while it is paused. Clients that treat a schedule without a next run as finished should read `status`.
 - A cancelled runner run used to keep its workspace for as long as its runner renewed the lease. It now has at most 90 seconds to report. A runner that needs longer to stop loses that report.
-- When a process dies during a turn, the turn's run fails within 45 seconds instead of a minute after its timeout. HTTP clients that wait for the run hear of the failure sooner.
+- When a worker stops renewing a chat turn's lease, another worker can take over the queued turn once the lease expires. It may recover a saved answer or retry the work. HTTP clients should wait for a terminal status. Lease expiry alone does not tell you when the run will finish.
+- If you omit `executors` on the `runs` tool, the tool now allows Huginn as well as all configured runners and defaults to `huginn`. To keep jobs on runners, list the allowed runners in order of preference. The first becomes the default. An empty list blocks job creation. See [Runs](runs.md).
 - Migration `b4c5d6e7f814` adds `claim`, `parent_claim` and a trigger to `agent_run`. Migration `c5d6e7f80915` adds `agent_run.topic_key`, two indexes and the `turn_input` table. Existing rows keep their claim numbers and start with a null topic key. A shared delivery gets its key when the worker claims it. The existing `trigger_schedule` table already supports `paused`. Run both migrations with the new image.
 
   ```sh
@@ -25,13 +26,13 @@ A cancelled or lost turn can no longer write to its chat or start new work; [Run
 
 ### Rolling back to v0.18.4
 
-Pause new traffic and schedules. Let v0.19.0 finish requests in flight, settle outstanding Telegram webhook retries and deliver queued replies. Stop accepting requests on every replica. Never let both versions accept requests at the same time.
+Pause new work and schedules. Let v0.19.0 settle outstanding Telegram webhook retries before closing webhook access on every replica. Let requests in flight finish. Keep the [runner endpoints](runs.md#what-a-runner-does) available for claims, lease renewals and results until the workers finish draining work and delivering replies. Never let both versions accept requests at the same time.
 
 Keep the v0.19.0 workers running while they drain the queues. Run both commands in the Redis database Huginn uses. A message can still be waiting for import even when PostgreSQL shows no unfinished turns.
 
 ```redis
-HLEN telegram:importing
 HLEN telegram:open
+HLEN telegram:importing
 ```
 
 Once both counts reach zero, check PostgreSQL for unfinished API turns and jobs, including cancelled runs that still hold a topic, and HTTP outcomes waiting for publication.
@@ -44,7 +45,7 @@ WHERE runtime_kind = 'api'
            AND output -> 'http_pending' IS NOT NULL));
 ```
 
-When all three counts are zero, stop every v0.19.0 worker and repeat the checks. If any count is nonzero, a check fails or you cannot confirm that retries and deliveries have settled, stop the rollback. Resume draining with v0.19.0 only. Keep the queues and per-update markers intact.
+When all three counts are zero, close runner access, stop every v0.19.0 process and repeat the checks. If any count is nonzero, a check fails or you cannot confirm that retries and deliveries have settled, stop the rollback. Resume draining with v0.19.0 only. Keep the queues and per-update markers intact.
 
 After the final checks pass, run `alembic downgrade a3b4c5d6e713` with the v0.19.0 image. It checks the SQL condition again before removing turn inputs and claim metadata. It cannot check Redis or pending webhook retries. Once the downgrade succeeds, start v0.18.4 and resume traffic.
 
