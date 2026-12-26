@@ -112,6 +112,7 @@
   "message_processing_failed": "I could not finish processing this message. Please try again.",
   "remote_agent_failed": "The remote agent failed.",
   "run_failed": "Run {kind} failed.",
+  "run_failed_midway": "Run {kind} failed. Some actions may have finished. Check before trying again.",
   "run_finished": "Run {kind} finished.",
   "run_finished_with_summary": "Run {kind} finished:\n\n{summary}",
   "run_notification": "{text}",

@@ -184,7 +184,7 @@ class RunsTool(TypedTool[RunsParams]):
 
     async def _create(self, params: RunsParams) -> str:
         if self.config.executors == ():
-            return 'This agent may not queue runs, only list, read and cancel them.'
+            return 'This agent may not queue runs. It can list, read, steer and cancel them.'
         if not params.kind or not params.prompt:
             return 'create needs a kind and a prompt.'
         check_kind(params.kind)
@@ -282,6 +282,7 @@ def build_runs(
     return RunsTool(
         service,
         RunScope(
+            job_turn=scope.run_id if scope.channel == 'job' else None,
             creator=f'agent:{scope.agent}',
             executors=None
             if config.executors is None

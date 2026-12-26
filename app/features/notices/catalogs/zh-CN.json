@@ -112,6 +112,7 @@
   "message_processing_failed": "无法完成这条消息的处理，请重试。",
   "remote_agent_failed": "远程 agent 执行失败。",
   "run_failed": "{kind} 执行失败。",
+  "run_failed_midway": "{kind} 执行失败。部分操作可能已完成，请先确认再重试。",
   "run_finished": "{kind} 执行完成。",
   "run_finished_with_summary": "{kind} 执行完成：\n\n{summary}",
   "run_notification": "{text}",

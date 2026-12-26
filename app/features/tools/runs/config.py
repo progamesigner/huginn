@@ -12,7 +12,7 @@ type RunExecutor = Literal['huginn'] | ExecutorTarget
 
 class RunsToolConfig(ToolConfig):
     kind: Annotated[Literal['runs'], Field()]
-    # None permits Huginn and all runners; an empty list permits reads and cancellation only.
+    # None permits Huginn and all runners; an empty list blocks creation.
     executors: Annotated[tuple[RunExecutor, ...] | None, Field()] = None
     timeout_s: Annotated[int, Field(ge=1, le=86400)] = 1800
     max_attempts: Annotated[int, Field(ge=1, le=10)] = 2
