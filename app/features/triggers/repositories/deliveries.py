@@ -21,7 +21,8 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.contracts.runs import RUN_CHANNEL, RunClaim, topic_key
+from app.contracts.runs import RUN_CHANNEL, RunClaim
+from app.core.channels import topic_key
 from app.core.exceptions import RunCancelledError
 from app.features.conversations.providers import (
     AnchorRepository,
@@ -103,16 +104,12 @@ class ClaimedDelivery:
     session_mode: str
     prompt: str
     answer: str | None
-    failures: int
+    named: bool = True
     account: UUID | None = None
     event_id: UUID | None = None
     denied_tools: tuple[str, ...] = ()
     participants: tuple[str, ...] = ()
     thread_key: str = ''
-
-    @property
-    def id(self) -> UUID:
-        return self.claim.run
 
 
 def _names(value: object) -> tuple[str, ...]:
@@ -222,6 +219,12 @@ class DeliveryRepository:
                     'delivery': str(delivery),
                     'digest': digest,
                 }
+                # A deleted webhook or callback clears its FK but must never borrow a YAML identity.
+                | (
+                    {'named': False}
+                    if webhook_id is not None or callback_id is not None
+                    else {}
+                )
                 | ({'denied_tools': list(denied_tools)} if denied_tools else {})
                 | ({'participants': list(participants)} if participants else {}),
                 timeout_s=_DEFAULT_TRIGGER_TIMEOUT_S,
@@ -414,15 +417,13 @@ class DeliveryRepository:
                 select(
                     _AGENT_RUN.c.id,
                     _AGENT_RUN.c.account_id,
+                    _AGENT_RUN.c.webhook_id,
+                    _AGENT_RUN.c.callback_id,
                     _AGENT_RUN.c.agent,
                     _AGENT_RUN.c.session_mode,
                     _AGENT_RUN.c.prompt,
                     _AGENT_RUN.c.payload,
                     _AGENT_RUN.c.output,
-                    _AGENT_RUN.c.attempt_count,
-                    _AGENT_RUN.c.max_attempts,
-                    _AGENT_RUN.c.status,
-                    _AGENT_RUN.c.claim,
                     _CHAT.c.channel,
                     _CHAT.c.external_id,
                     func.coalesce(
@@ -456,7 +457,12 @@ class DeliveryRepository:
             session_mode=row.session_mode,
             prompt=row.prompt,
             answer=answer if isinstance(answer, str) else None,
-            failures=row.attempt_count,
+            named=(
+                row.webhook_id is None
+                and row.callback_id is None
+                and row.account_id is None
+                and payload.get('named') is not False
+            ),
             account=row.account_id,
             denied_tools=_names(payload.get('denied_tools')),
             participants=_names(payload.get('participants')),
@@ -568,36 +574,41 @@ class DeliveryRepository:
         self,
         claim: RunClaim,
         now: datetime,
-        external_id: str | None = None,
+        external_id: str,
     ) -> None:
-        if external_id is not None:
-            row = (
-                await self.session.execute(
-                    select(
-                        _CHAT.c.channel,
-                        _CHAT.c.external_id,
-                        _AGENT_RUN.c.agent,
-                        _AGENT_RUN.c.output,
-                    )
-                    .join(_AGENT_RUN, _AGENT_RUN.c.chat_id == _CHAT.c.id)
-                    .where(*_held(claim), _AGENT_RUN.c.status == 'running')
-                    .with_for_update(key_share=True, of=_AGENT_RUN),
+        chat_id = await self.session.scalar(
+            select(_AGENT_RUN.c.chat_id).where(*_held(claim)),
+        )
+        if chat_id is None:
+            return
+        await lock_chats(self.session, [chat_id])
+        row = (
+            await self.session.execute(
+                select(
+                    _CHAT.c.channel,
+                    _CHAT.c.external_id,
+                    _AGENT_RUN.c.agent,
+                    _AGENT_RUN.c.output,
                 )
-            ).one_or_none()
-            if (
-                row is not None
-                and isinstance(row.output, dict)
-                and isinstance(row.output.get('event_id'), str)
-            ):
-                await AnchorRepository(self.session, GUIDManager()).record(
-                    row.channel,
-                    row.external_id,
-                    external_id,
-                    'turn_reply',
-                    now,
-                    event_id=UUID(row.output['event_id']),
-                    agent=row.agent,
-                )
+                .join(_AGENT_RUN, _AGENT_RUN.c.chat_id == _CHAT.c.id)
+                .where(*_held(claim), _AGENT_RUN.c.status == 'running')
+                .with_for_update(key_share=True, of=_AGENT_RUN),
+            )
+        ).one_or_none()
+        if (
+            row is not None
+            and isinstance(row.output, dict)
+            and isinstance(row.output.get('event_id'), str)
+        ):
+            await AnchorRepository(self.session, GUIDManager()).record(
+                row.channel,
+                row.external_id,
+                external_id,
+                'turn_reply',
+                now,
+                event_id=UUID(row.output['event_id']),
+                agent=row.agent,
+            )
 
     async def _wake(self, signal: str) -> None:
         # NOTE: delivered on commit, so a woken waiter sees the run

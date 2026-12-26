@@ -20,7 +20,7 @@ from app.features.assets.services import AssetsService
 from app.features.identities.entities import User
 from app.features.identities.repositories import IdentityRepository
 from app.features.identities.services import PrincipalResolver
-from app.features.runs.background import BackgroundWorker
+from app.features.runs.background import TurnWorker
 from app.features.runs.schedules import ScheduleService
 from app.features.runs.services import Signals
 from app.features.runs.sources.sqlalchemy import AgentRunRecord
@@ -166,10 +166,13 @@ async def test_a_schedule_reads_documents_as_its_owner_stands_now(
 
     now.current += timedelta(minutes=2)
     await service.dispatch()
-    worker = BackgroundWorker(
-        lambda: True,
+    from app.providers.contributions import _schedules
+
+    container = MagicMock()
+    container.resolve.return_value = runner
+    worker = TurnWorker(
+        [_schedules(container)],
         lambda: database,
-        lambda: runner,
         MagicMock(),
         lambda: None,
         Signals(),

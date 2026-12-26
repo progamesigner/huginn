@@ -16,7 +16,7 @@ from app.features.identities.exceptions import IdentityUnavailableError
 from app.features.mcp.worker import WorkerTools
 from app.features.tools.schedules.runner import ScheduledTurnRunner
 from app.features.triggers.repositories.deliveries import ClaimedDelivery
-from app.features.triggers.services import TriggerWorker
+from app.features.triggers.services import TriggerTurns
 
 
 class Identities(IdentityResolutionServiceContract):
@@ -147,7 +147,6 @@ def _callback(account: UUID) -> ClaimedDelivery:
         session_mode='shared',
         prompt='p',
         answer=None,
-        failures=0,
         account=account,
     )
 
@@ -156,8 +155,7 @@ def _callback(account: UUID) -> ClaimedDelivery:
 async def test_a_callback_of_an_unreadable_account_fails(
     identities: Identities | None,
 ) -> None:
-    worker = TriggerWorker(
-        lambda: False,
+    worker = TriggerTurns(
         MagicMock(),
         MagicMock(),
         MagicMock(),
@@ -168,3 +166,29 @@ async def test_a_callback_of_an_unreadable_account_fails(
     )
     with pytest.raises(IdentityUnavailableError):
         await worker._resolve_prompt(_callback(uuid4()))
+
+
+@pytest.mark.parametrize('name', ['webhook:fixture', 'callback:fixture'])
+async def test_named_trigger_prefix_does_not_change_its_identity(name: str) -> None:
+    from dataclasses import replace
+
+    config = MagicMock()
+    config.section.return_value.root = {name: MagicMock(as_handle='alice')}
+    identities = AsyncMock()
+    identities.find_by_handle.return_value = _user('named')
+    turns = TriggerTurns(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        config=lambda: config,
+        identities=lambda: identities,
+    )
+    claimed = replace(_callback(uuid4()), trigger_name=name, account=None)
+    prompt = await turns._resolve_prompt(claimed)
+    assert prompt.memory_scope == 'named'
+    anonymous = await turns._resolve_prompt(replace(claimed, named=False))
+    assert anonymous.memory_scope is None
+    identities.find_by_handle.assert_awaited_once_with('alice')

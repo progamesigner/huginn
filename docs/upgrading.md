@@ -14,7 +14,7 @@ A cancelled or lost turn can no longer write to its chat or start new work; [Run
 - A schedule over HTTP has a `status`, and `next_run_at` is null while it is paused. Clients that treat a schedule without a next run as finished should read `status`.
 - A cancelled runner run used to keep its workspace for as long as its runner renewed the lease. It now has at most 90 seconds to report. A runner that needs longer to stop loses that report.
 - When a process dies during a turn, the turn's run fails within 45 seconds instead of a minute after its timeout. HTTP clients that wait for the run hear of the failure sooner.
-- Migration `b4c5d6e7f814` adds `claim`, `parent_claim` and a trigger to `agent_run`. The existing `trigger_schedule` table already supports `paused`. It deletes nothing, and runs that are queued or running go on:
+- Migration `b4c5d6e7f814` adds `claim`, `parent_claim` and a trigger to `agent_run`. Migration `c5d6e7f80915` adds `agent_run.topic_key`, two indexes and the `turn_input` table. Existing rows keep their claim numbers and start with a null topic key. A shared delivery gets its key when the worker claims it. The existing `trigger_schedule` table already supports `paused`. Run both migrations with the new image.
 
   ```sh
   alembic upgrade default@head
@@ -23,7 +23,14 @@ A cancelled or lost turn can no longer write to its chat or start new work; [Run
 - Stop all v0.18.4 processes before starting v0.19.0. An old process can reactivate a paused schedule when an agent edits it. When a v0.19.0 process takes over a scheduled, trigger or callback turn from a v0.18.4 process that is still alive, the old one can still save its answer and call tools, so the chat may get two answers. v0.19.0 only stops its own turns from doing that.
 - A chat turn that v0.18.4 is answering keeps the old time limit.
 
-If you go back to v0.18.4, it ignores the columns and the trigger. To remove them as well, stop v0.19.0 and run `alembic downgrade a3b4c5d6e713` with the v0.19.0 image.
+To go back to v0.18.4, pause incoming traffic and schedules. Leave v0.19.0 running until this query returns zero.
+
+```sql
+SELECT count(*) FROM agent_run
+WHERE runtime_kind = 'api' AND kind = 'turn' AND finished_at IS NULL;
+```
+
+Stop the workers, run `alembic downgrade a3b4c5d6e713` with the v0.19.0 image, then start v0.18.4 and resume traffic. The downgrade removes the turn inputs and claim metadata. It refuses while any API turn is unfinished, including a cancelled turn that still holds its topic.
 
 Paused schedules stay off if you go back to v0.18.4. To restart one there, edit it with the `schedules` tool.
 

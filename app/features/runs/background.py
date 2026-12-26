@@ -83,8 +83,15 @@ class TurnWorker:
                         active.add(task)
                         task.add_done_callback(active.discard)
                         continue
-                except Exception as failure:  # noqa: BLE001
-                    self.logger.error('Turn claim failed (%s)', type(failure).__name__)
+                except Exception as failure:
+                    self.logger.warning(
+                        'Turn claim failed',
+                        exc_info=(
+                            RuntimeError,
+                            RuntimeError(type(failure).__name__),
+                            None,
+                        ),
+                    )
                 with suppress(TimeoutError):
                     await asyncio.wait_for(woken.wait(), POLL)
         finally:
@@ -95,11 +102,11 @@ class TurnWorker:
     async def _process(self, turn: QueuedTurn) -> None:
         try:
             await self._end(turn, await self._answer(turn))
-        except Exception as failure:  # noqa: BLE001
-            self.logger.error(
-                'Could not settle turn %s (%s)',
-                turn.id,
-                type(failure).__name__,
+        except Exception as failure:
+            self.logger.warning(
+                'Could not settle turn %s',
+                turn.claim.run,
+                exc_info=(RuntimeError, RuntimeError(type(failure).__name__), None),
             )
 
     async def _claim(
@@ -125,6 +132,11 @@ class TurnWorker:
 
     async def _answer(self, turn: QueuedTurn) -> str | None:
         """What went wrong, or None once the answer is saved or the turn was stopped."""
+        self.logger.info(
+            'Turn %s waited %.3f s',
+            turn.claim.run,
+            turn.waited.total_seconds(),
+        )
         if turn.blocked:
             return STOPPED
         if turn.saved is not None and turn.source != 'trigger:':
@@ -144,11 +156,19 @@ class TurnWorker:
             # NOTE: Huginn is stopping; another worker may settle the turn at once
             try:
                 await asyncio.shield(self._hand_over(turn))
-            except Exception:
-                self.logger.exception('Could not hand over turn %s', turn.id)
+            except Exception as failure:
+                self.logger.warning(
+                    'Could not hand over turn %s',
+                    turn.claim.run,
+                    exc_info=(RuntimeError, RuntimeError(type(failure).__name__), None),
+                )
             raise
-        except Exception as failure:  # noqa: BLE001
-            self.logger.error('Turn %s failed (%s)', turn.id, type(failure).__name__)
+        except Exception as failure:
+            self.logger.warning(
+                'Turn %s failed',
+                turn.claim.run,
+                exc_info=(RuntimeError, RuntimeError(type(failure).__name__), None),
+            )
             return type(failure).__name__
         return None
 

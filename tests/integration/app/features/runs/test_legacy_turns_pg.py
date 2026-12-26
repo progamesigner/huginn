@@ -5,7 +5,8 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.contracts.runs import DELIVERY_LEASE, topic_key
+from app.contracts.runs import DELIVERY_LEASE
+from app.core.channels import topic_key
 from app.features.runs.repositories.background import TurnRepository
 from lib.guid import GUIDManager
 from tests.architecture.test_migrations import _cloned_db, _drive
@@ -89,7 +90,7 @@ async def test_overlapping_legacy_claims_drain_before_the_queue(
             for index in [1, 0, 2] if keyed == 1 else [0, 1, 2]:
                 taken = await turns.claim(later, topic=True)
                 assert taken is not None
-                assert taken.id == ids[index]
+                assert taken.claim.run == ids[index]
                 assert taken.abandoned == (index != 2)
                 await session.commit()
                 async with AsyncSession(engine) as peer:

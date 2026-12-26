@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import delete, func, select, update
 
-from app.contracts.runs import TURN_LEASE, RunClaim, RunOrigin
+from app.contracts.runs import TURN_LEASE, QueuedTurn, RunClaim, RunOrigin
 from app.core.config.registry import HuginnConfig
 from app.core.exceptions import RunCancelledError
 from app.features.agents.contracts import RunGuidance
@@ -32,8 +32,7 @@ from app.features.runs.entities import ADMIN, RunSpec, ScheduleSpec
 from app.features.runs.locals import LocalRuns
 from app.features.runs.repositories import RunRepository
 from app.features.runs.repositories.background import (
-    BackgroundTurn,
-    BackgroundTurnRepository,
+    TurnRepository,
 )
 from app.features.runs.repositories.schedules import ScheduleRepository
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, TriggerScheduleRecord
@@ -242,7 +241,7 @@ class Turn:
             ).id,
         )
 
-    async def take_over(self) -> BackgroundTurn:
+    async def take_over(self) -> QueuedTurn:
         """Let the claim lapse, as a schedule's turn, and have another worker take it."""
         await self.put(
             created_by='schedule:scout',
@@ -251,9 +250,9 @@ class Turn:
         async with asyncio.timeout(20):
             while True:
                 async with self.database.transaction() as session:
-                    turns = BackgroundTurnRepository(session, self.guid)
-                    taken = await turns.claim(self.clock.now(), timedelta(seconds=90))
-                if taken is not None and taken.id == self.run:
+                    turns = TurnRepository(session, self.guid)
+                    taken = await turns.claim(self.clock.now(), sources=('schedule:',))
+                if taken is not None and taken.claim.run == self.run:
                     return taken
 
     async def left(self) -> list[int]:

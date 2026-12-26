@@ -15,6 +15,7 @@ import pytest
 from fastapi import FastAPI
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import (
     ActionButton,
@@ -24,7 +25,12 @@ from app.contracts.channels import (
     ReplyArtifact,
     SentMessage,
 )
-from app.contracts.runs import RUN_CHANNEL, LocalRunsContract, RunClaim
+from app.contracts.runs import (
+    RUN_CHANNEL,
+    LocalRunsContract,
+    QueuedTurn,
+    TurnSource,
+)
 from app.core.config.exceptions import InvalidConfigError
 from app.core.config.registry import HuginnConfig
 from app.features.agents.contracts import TurnServiceContract, current_guidance
@@ -34,6 +40,9 @@ from app.features.channels.config import CHANNELS, ChannelConfig, ChannelConfigL
 from app.features.conversations.sources.sqlalchemy import EventConversationRecord
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.sources.sqlalchemy import UserRecord
+from app.features.runs.background import TurnWorker
+from app.features.runs.repositories.background import TurnRepository
+from app.features.runs.services import Signals
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, AgentRunSteerRecord
 from app.features.triggers.callbacks import (
     CallbackParams,
@@ -48,7 +57,7 @@ from app.features.triggers.config import (
 )
 from app.features.triggers.entities import CallbackSpec
 from app.features.triggers.repositories.deliveries import DeliveryRepository
-from app.features.triggers.services import TriggerWorker
+from app.features.triggers.services import TriggerTurns
 from bin.server import build
 from lib.database import DatabaseContract, DatabaseManager
 from lib.guid import GUIDManager
@@ -59,7 +68,7 @@ from lib.router import RouterContract
 from lib.temporal import ClockContract, Timer
 from tests.helpers.blobs import MemoryBlobs
 from tests.helpers.http_api import api_key, make_config
-from tests.helpers.listening import listeners, listening
+from tests.helpers.listening import listening
 from tests.helpers.redis import FakeClient, make_redis
 
 pytestmark = pytest.mark.integration
@@ -101,7 +110,7 @@ class _Notes(ChannelNotifierContract):
         thread_key: str = '',
     ) -> SentMessage | None:
         self.sent.append((channel, chat, text))
-        return SentMessage(external_id=f'msg:{len(self.sent)}')
+        return SentMessage(external_id=f'msg:{uuid4()}')
 
     @override
     async def react(
@@ -193,7 +202,7 @@ class _RecordingTurns(TurnServiceContract):
 @dataclass
 class _Harness:
     client: httpx2.AsyncClient
-    worker: TriggerWorker
+    worker: TurnWorker
     turns: _RecordingTurns
     notes: _Notes
     clock: _FixedClock
@@ -255,8 +264,7 @@ async def _harness(database_url: str) -> AsyncGenerator[_Harness]:
         application.use(TurnServiceContract, turns),
         application.use(ChannelNotifierContract, notes),
     ):
-        worker = TriggerWorker(
-            lambda: False,
+        handler = TriggerTurns(
             lambda: database,
             lambda: turns,
             lambda: notes,
@@ -264,9 +272,19 @@ async def _harness(database_url: str) -> AsyncGenerator[_Harness]:
             clock,
             application.resolve(Logger),
             identities=lambda: application.resolve(IdentityResolutionServiceContract),
+        )
+        worker = TurnWorker(
+            [TurnSource('trigger:', lambda: False, handler.answer)],
+            lambda: database,
+            MagicMock(),
+            lambda: None,
+            application.resolve(Signals),
+            GUIDManager(),
+            clock,
+            application.resolve(Logger),
             watch=0.05,
         )
-        with application.use(TriggerWorker, worker):
+        with application.use(TurnWorker, worker):
             app = application.resolve(RouterContract).app
             assert isinstance(app, FastAPI)
             async with (
@@ -389,10 +407,6 @@ async def test_named_github_triggers_verify_deduplicate_and_process(
             'scout',
         )
         assert 'acme/alpha' in req.prompts[0].text
-        assert h.notes.sent == []
-
-        # Second process() delivers the answer to the configured channel and chat
-        assert await h.worker.process() is True
         assert h.notes.sent == [('support_bot', '42', 'Push reviewed.')]
 
         # Queue is now empty
@@ -423,7 +437,6 @@ async def test_named_github_triggers_verify_deduplicate_and_process(
             'trigger:repo_b',
             beta_delivery,
         )
-        assert await h.worker.process() is True
         assert h.notes.sent[-1] == ('support_bot', '99', 'Push reviewed.')
         assert hashlib.sha256(beta_payload).hexdigest()
 
@@ -470,7 +483,6 @@ async def test_an_agent_hands_out_a_callback_that_brings_the_call_back_to_its_ch
         )
         assert 'deployed' in request.prompts[0].text
         assert 'deploy of v2' in request.prompts[0].text
-        assert await h.worker.process() is True
         assert h.notes.sent == [('support_bot', '77', 'Push reviewed.')]
 
 
@@ -514,8 +526,6 @@ async def test_a_callback_keeps_the_denials_of_the_turn_that_made_it(
             assert request.denied_tools == {'mcp__mail__send'}
             assert request.participants == ('a', 'b')
             assert 'denied_tools' not in request.prompts[0].text
-            # NOTE: deliver the answer too, so no work is left for the next test
-            assert await h.worker.process() is True
         finally:
             await database.dispose()
 
@@ -545,7 +555,6 @@ async def test_an_api_run_takes_its_steers_and_stops_once_cancelled(
                     ),
                 )
             assert consumed is not None
-            assert await h.worker.process() is True
 
             stopped = await _called_run(h, database, '79')
             h.turns.started.clear()
@@ -573,29 +582,34 @@ async def test_a_queued_api_run_wakes_the_idle_worker_before_its_poll(
 ) -> None:
     async with _harness(database_url) as h:
         database = DatabaseManager({None: database_url})
-        h.worker.enabled = lambda: True
-        monkeypatch.setattr('app.features.triggers.services.POLL', 3600)
+        source = h.worker.sources['trigger:']
+        h.worker.sources['trigger:'] = TurnSource(
+            'trigger:',
+            lambda: True,
+            source.answer,
+        )
+        monkeypatch.setattr('app.features.runs.background.POLL', 3600)
         idle = asyncio.Event()
-        wait = h.worker.queued.wait
-
-        async def waiting() -> bool:
-            idle.set()
-            try:
-                return await wait()
-            finally:
-                idle.clear()
-
-        monkeypatch.setattr(h.worker.queued, 'wait', waiting)
         try:
-            before = await listeners(database, RUN_CHANNEL)
+            await listening(database, RUN_CHANNEL, 1)
+            wait = h.worker.signals.queued.current().wait
+
+            async def waiting() -> bool:
+                idle.set()
+                return await wait()
+
+            monkeypatch.setattr(h.worker.signals.queued.current(), 'wait', waiting)
             await h.worker.start()
-            await listening(database, RUN_CHANNEL, before + 1)
-            while not idle.is_set():
-                await asyncio.wait_for(idle.wait(), 5)
+            await asyncio.wait_for(idle.wait(), 5)
             h.turns.started.clear()
-            await _called_run(h, database, '80')
+            run = await _called_run(h, database, '80')
             # Only NOTIFY can wake the idle worker; DB latency is outside the poll assertion.
             await asyncio.wait_for(h.turns.started.wait(), 10)
+            async with asyncio.timeout(10):
+                while True:
+                    if await _status(database, run) == ('succeeded', True):
+                        break
+                    await asyncio.sleep(0.01)
         finally:
             await h.worker.dispose()
             await database.dispose()
@@ -653,12 +667,12 @@ async def test_a_cancelled_trigger_run_stays_cancelled_however_its_turn_ends(
                     pass
                 run = await _called_run(h, database, chat)
                 async with database.transaction() as session:
-                    claimed = await DeliveryRepository(session).claim_due(
+                    claimed = await TurnRepository(session, GUIDManager()).claim(
                         h.clock.now(),
-                        timedelta(minutes=5),
+                        sources=('trigger:',),
                     )
                 assert claimed is not None
-                assert claimed.id == run
+                assert claimed.claim.run == run
                 assert await _status(database, run) == ('running', False)
 
                 # NOTE: the chat cancels while the worker still holds the run
@@ -670,22 +684,17 @@ async def test_a_cancelled_trigger_run_stays_cancelled_however_its_turn_ends(
                     )
                 async with database.transaction() as session:
                     deliveries = DeliveryRepository(session)
-                    if end == 'notified':
-                        await deliveries.mark_notified(claimed.claim, h.clock.now())
-                    elif end == 'answered':
-                        now = h.clock.now()
+                    if end == 'answered':
                         await deliveries.record_answer(
                             claimed.claim,
                             'too late',
-                            now,
-                            now,
-                        )
-                    else:
-                        await deliveries.record_failure(
-                            claimed.claim,
-                            1,
                             h.clock.now(),
                         )
+                    await TurnRepository(session, GUIDManager()).end(
+                        claimed,
+                        'failed' if end == 'failed' else None,
+                        h.clock.now(),
+                    )
                 assert await _status(database, run) == ('cancelled', True)
         finally:
             await database.dispose()
@@ -701,20 +710,18 @@ async def test_a_trigger_run_whose_worker_keeps_dying_stops_after_its_attempts(
             lease = timedelta(minutes=5)
             # NOTE: each claim's worker dies, so the next comes once its lease lapsed
             step = lease + timedelta(seconds=1)
-            # NOTE: runs other tests left are claimed first, as far as these claims reach
-            async with database.transaction() as session:
-                deliveries = DeliveryRepository(session)
-                while await deliveries.claim_due(h.clock.now() + 3 * step, lease):
-                    pass
+            while await h.worker.process():
+                pass
             run = await _called_run(h, database, '85')
             failures = []
-            for lapse in range(4):
-                now = h.clock.now() + step * lapse
-                async with database.transaction() as session:
-                    claimed = await DeliveryRepository(session).claim_due(now, lease)
-                if claimed is not None:
-                    assert claimed.id == run
-                    failures.append(claimed.failures)
+            for _ in range(3):
+                claimed = await h.worker._claim(True, ('trigger:',))
+                assert claimed is not None
+                assert claimed.claim.run == run
+                failures.append(claimed.failures)
+                h.clock.current += step
+            assert await h.worker.process()
+            assert not h.turns.requests
             assert failures == [0, 1, 2]
             assert await _status(database, run) == ('failed', True)
         finally:
@@ -732,36 +739,38 @@ async def test_a_worker_that_lost_a_trigger_run_leaves_it_to_the_next(
         try:
             lease, now = timedelta(minutes=5), h.clock.now()
             later = now + lease + timedelta(seconds=1)
-            # NOTE: runs other tests left are claimed first, as far as these claims reach
-            async with database.transaction() as session:
-                while await DeliveryRepository(session).claim_due(later, lease):
-                    pass
+            while await h.worker.process():
+                pass
             run = await _called_run(h, database, uuid4().hex[:8])
-            claims = list[RunClaim]()
+            claims = list[QueuedTurn]()
             for time, failures in ((now, 0), (later, 1)):
                 async with database.transaction() as session:
-                    claimed = await DeliveryRepository(session).claim_due(time, lease)
-                assert claimed is not None
-                assert (claimed.id, claimed.failures) == (run, failures)
-                claims.append(claimed.claim)
-            async with database.transaction() as session:
-                deliveries = DeliveryRepository(session)
-                if end == 'answered':
-                    await deliveries.record_answer(claims[0], 'too late', later, later)
-                else:
-                    most = 1 if end == 'failed for good' else 3
-                    await deliveries.record_failure(
-                        claims[0],
-                        1,
-                        later,
-                        max_attempts=most,
+                    claimed = await TurnRepository(session, GUIDManager()).claim(
+                        time,
+                        sources=('trigger:',),
                     )
+                assert claimed is not None
+                assert (claimed.claim.run, claimed.failures) == (run, failures)
+                claims.append(claimed)
+            async with database.transaction() as session:
+                if end == 'answered':
+                    await DeliveryRepository(session).record_answer(
+                        claims[0].claim,
+                        'too late',
+                        later,
+                    )
+                await TurnRepository(session, GUIDManager()).end(
+                    claims[0],
+                    None if end == 'answered' else 'failed',
+                    later,
+                )
             async with database.session() as session:
                 record = await session.get(AgentRunRecord, run)
             assert record is not None
             assert (record.status, record.attempt_count) == ('running', 1)
             assert record.not_before_at == later + lease
             assert record.output is None
+            await h.worker._end(claims[1], None)
         finally:
             await database.dispose()
 
@@ -800,7 +809,6 @@ async def test_a_callback_made_in_a_topic_answers_there(database_url: str) -> No
             [request] = h.turns.requests
             assert (request.chat, request.thread_key) == ('topics', '9')
             assert 'thread_key' not in request.prompts[0].text
-            assert await h.worker.process() is True
             async with database.session() as session:
                 threads = await session.scalars(
                     select(EventConversationRecord.thread_key)
@@ -813,3 +821,302 @@ async def test_a_callback_made_in_a_topic_answers_there(database_url: str) -> No
                 assert list(threads) == ['9']
         finally:
             await database.dispose()
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_locked_or_stopping_callback_holds_its_topic(database_url: str) -> None:
+    async with _harness(database_url) as h:
+        database = DatabaseManager({None: database_url})
+        try:
+            chat = uuid4().hex
+            first = await _called_run(h, database, chat)
+            h.clock.current += timedelta(seconds=1)
+            second = await _called_run(h, database, chat)
+            other = await _called_run(h, database, uuid4().hex)
+            async with database.transaction() as session:
+                await session.execute(
+                    update(AgentRunRecord)
+                    .where(AgentRunRecord.id == first)
+                    .values(topic_key=None),
+                )
+            async with database.transaction() as session:
+                await session.get(AgentRunRecord, first, with_for_update=True)
+                assert await asyncio.wait_for(h.worker.process(), 3)
+                assert h.turns.requests[0].run_id == other
+                assert not await asyncio.wait_for(h.worker.process(), 5)
+            async with database.transaction() as session:
+                await session.execute(
+                    update(AgentRunRecord)
+                    .where(AgentRunRecord.id == first)
+                    .values(status='cancelled'),
+                )
+            assert not await asyncio.wait_for(h.worker.process(), 5)
+            async with database.transaction() as session:
+                await session.execute(
+                    update(AgentRunRecord)
+                    .where(AgentRunRecord.id == first)
+                    .values(finished_at=h.clock.now()),
+                )
+            assert await h.worker.process()
+            assert h.turns.requests[-1].run_id == second
+        finally:
+            await database.dispose()
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_callback_that_called_a_tool_is_never_replayed(
+    database_url: str,
+) -> None:
+    from app.features.conversations.providers import EventDraft, EventRepository
+
+    async with _harness(database_url) as h:
+        database = DatabaseManager({None: database_url})
+        try:
+            run = await _called_run(h, database, uuid4().hex)
+            async with database.transaction() as session:
+                row = await session.get(AgentRunRecord, run)
+                assert row is not None
+                assert row.conversation_id is not None
+                row.status = 'running'
+                await EventRepository(session, GUIDManager(), h.clock.now()).append(
+                    row.conversation_id,
+                    [
+                        EventDraft(
+                            kind='tool_call',
+                            author='agent',
+                            agent='scout',
+                            agent_run_id=run,
+                            body={'name': 'write', 'call_id': 'one'},
+                        ),
+                    ],
+                )
+            assert await h.worker.process()
+            assert h.turns.requests == []
+            assert await _status(database, run) == ('failed', True)
+        finally:
+            await database.dispose()
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_transient_renewal_error_does_not_abandon_a_callback(
+    database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _harness(database_url) as h:
+        database = DatabaseManager({None: database_url})
+        hold = h.worker._lost
+        failed, renewed = asyncio.Event(), asyncio.Event()
+
+        async def intermittent(turn: QueuedTurn) -> bool:
+            if not failed.is_set():
+                failed.set()
+                raise ConnectionError('temporary failure')
+            lost = await hold(turn)
+            renewed.set()
+            return lost
+
+        monkeypatch.setattr(h.worker, '_lost', intermittent)
+        h.turns.hold = asyncio.Event()
+        run = await _called_run(h, database, uuid4().hex)
+        working = asyncio.create_task(h.worker.process())
+        try:
+            await asyncio.wait_for(h.turns.started.wait(), 5)
+            h.clock.current += timedelta(minutes=4)
+            await asyncio.wait_for(renewed.wait(), 5)
+            assert failed.is_set()
+            h.clock.current += timedelta(minutes=2)
+            assert not await asyncio.wait_for(h.worker.process(), 5)
+            h.turns.hold.set()
+            assert await working
+            assert len(h.turns.requests) == 1
+            assert await _status(database, run) == ('succeeded', True)
+        finally:
+            h.turns.hold.set()
+            await working
+            await database.dispose()
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_receipt_error_after_checkpoint_never_requeues_a_delivery(
+    database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _harness(database_url) as h:
+        database = DatabaseManager({None: database_url})
+
+        async def uncertain(*args: object, **kwargs: object) -> None:
+            raise TimeoutError
+
+        monkeypatch.setattr(h.notes, 'notify', uncertain)
+        try:
+            run = await _called_run(h, database, uuid4().hex)
+            assert await h.worker.process()
+            assert await _status(database, run) == ('succeeded', True)
+            h.clock.current += timedelta(minutes=6)
+            assert not await asyncio.wait_for(h.worker.process(), 5)
+            assert len(h.turns.requests) == 1
+        finally:
+            await database.dispose()
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_full_isolated_pool_leaves_room_for_shared_deliveries(
+    database_url: str,
+) -> None:
+    async with _harness(database_url) as h:
+        database = DatabaseManager({None: database_url})
+        h.turns.hold = asyncio.Event()
+        source = h.worker.sources['trigger:']
+        h.worker.sources['trigger:'] = TurnSource(
+            'trigger:',
+            lambda: True,
+            source.answer,
+        )
+        queued = [uuid4() for _ in range(5)]
+        try:
+            async with database.transaction() as session:
+                for run in queued:
+                    await DeliveryRepository(session).accept(
+                        run,
+                        'repo_b',
+                        uuid4(),
+                        'digest',
+                        _config().section(TRIGGERS).root['repo_b'],
+                        'test',
+                        h.clock.now(),
+                    )
+            await h.worker.start()
+            async with asyncio.timeout(15):
+                while len(h.turns.requests) < 4:
+                    h.turns.started.clear()
+                    await h.turns.started.wait()
+                callback = await _called_run(h, database, uuid4().hex)
+                while len(h.turns.requests) < 5:
+                    h.turns.started.clear()
+                    await h.turns.started.wait()
+                assert h.turns.requests[-1].run_id == callback
+                assert len(h.turns.requests) == 5
+                h.turns.hold.set()
+                for run in [*queued, callback]:
+                    while True:
+                        if await _status(database, run) == ('succeeded', True):
+                            break
+                        await asyncio.sleep(0.02)
+        finally:
+            h.turns.hold.set()
+            await h.worker.dispose()
+            await database.dispose()
+
+
+async def test_new_conversation_keeps_the_same_topic_key_across_segments(
+    session: AsyncSession,
+) -> None:
+    now = datetime(2030, 1, 1, tzinfo=UTC)
+    deliveries = DeliveryRepository(session)
+    chat = uuid4().hex
+
+    async def enqueue(channel: str) -> AgentRunRecord:
+        run = uuid4()
+        target = (
+            _config()
+            .section(TRIGGERS)
+            .root['repo_a']
+            .model_copy(
+                update={'chat': chat, 'channel': channel},
+            )
+        )
+        await deliveries.accept(run, 'repo_a', uuid4(), 'digest', target, 'test', now)
+        row = await session.get(AgentRunRecord, run)
+        assert row is not None
+        return row
+
+    first = await enqueue('one')
+    await session.execute(
+        update(EventConversationRecord)
+        .where(EventConversationRecord.id == first.conversation_id)
+        .values(ended_at=now),
+    )
+    second = await enqueue('one')
+    other = await enqueue('two')
+    assert first.conversation_id != second.conversation_id
+    assert first.topic_key is not None
+    assert first.topic_key == second.topic_key
+    assert first.topic_key != other.topic_key
+
+
+@pytest.mark.parametrize('callback', [False, True])
+async def test_deleting_the_source_does_not_turn_a_delivery_into_a_named_trigger(
+    session: AsyncSession,
+    callback: bool,
+) -> None:
+    from sqlalchemy import delete
+
+    from app.features.triggers.sources.sqlalchemy import (
+        TriggerCallbackRecord,
+        TriggerWebhookRecord,
+    )
+
+    now = datetime(2000, 1, 1, tzinfo=UTC)
+    repo = DeliveryRepository(session)
+    run, source, delivery = uuid4(), uuid4(), uuid4()
+    chat, token = uuid4().hex, uuid4().hex
+    if callback:
+        await repo.issue_callback(
+            source,
+            token,
+            'scout',
+            'test',
+            chat,
+            None,
+            None,
+            {},
+            1,
+            now + timedelta(hours=1),
+            now,
+        )
+        result = await repo.accept_callback(
+            run,
+            token,
+            delivery,
+            'digest',
+            'input',
+            now,
+        )
+        await session.execute(
+            delete(TriggerCallbackRecord).where(TriggerCallbackRecord.id == source),
+        )
+    else:
+        session.add(
+            TriggerWebhookRecord(
+                id=source,
+                chat_id=await repo._upsert_conversation('test', chat, now),
+                name='fixture',
+                agent='scout',
+                secret_token_hash=hashlib.sha256(token.encode()).digest(),
+                created_at=now,
+                updated_at=now,
+            ),
+        )
+        await session.flush()
+        result = await repo.accept_webhook(
+            run,
+            source,
+            token,
+            delivery,
+            'digest',
+            'input',
+            now,
+        )
+        await session.execute(
+            delete(TriggerWebhookRecord).where(TriggerWebhookRecord.id == source),
+        )
+    assert result == 'accepted'
+    turn = await TurnRepository(session, GUIDManager()).claim(
+        now,
+        sources=('trigger:',),
+    )
+    assert turn is not None
+    assert turn.claim.run == run
+    claimed = await repo.delivery(turn.claim)
+    assert claimed is not None
+    assert not claimed.named

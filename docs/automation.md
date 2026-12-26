@@ -15,7 +15,7 @@ A schedule uses the library that is linked to its creator when it runs, not the 
 
 ### Native turns
 
-When a schedule comes due, Huginn queues its turn in PostgreSQL in the same transaction that moves the schedule to its next occurrence. Each process answers up to four such turns at once.
+When a schedule comes due, Huginn queues its turn in PostgreSQL in the same transaction that moves the schedule to its next occurrence. Each process has four slots that scheduled turns share with isolated webhook deliveries.
 
 - **What the turn knows.** It reads the conversation as it stands when it starts. What people say after that reaches the next occurrence. Until the turn ends, other turns of the conversation don't see its request. Afterwards they see the request and the answer.
 - **One at a time.** An occurrence that comes due while the schedule's previous turn is still queued or running is skipped and logged.
@@ -77,13 +77,16 @@ Each GitHub trigger exposes `POST /webhooks/github/{name}`, verifies `X-Hub-Sign
 
 Generic triggers (`kind: generic`, with a `token`) accept `POST /v1/triggers/{name}` with their configured bearer token. Anonymous webhooks accept `POST /v1/webhooks/{webhook_id}` with a webhook token. Both queue accepted requests and return 202.
 
-- A background worker claims due deliveries in a short database transaction (leasing them with `FOR UPDATE SKIP LOCKED`), runs the configured agent turn outside any database transaction, and delivers the reply to the configured channel and chat.
-- `session: shared` (default) runs the turn in the target `(channel, chat)` conversation so follow-up replies carry the trigger's context; `session: per_delivery` isolates each delivery in its own conversation.
-- A trigger turn whose worker died counts as a failed try, so one that keeps crashing its worker fails after three.
+The same worker handles schedules, webhooks and callbacks. It claims a turn in PostgreSQL and releases the database connection before it calls the model.
+
+- With `session: shared` (the default), a webhook joins the queue for its chat and topic. Callbacks join that queue too. An earlier turn keeps its place while it waits to retry, even across `/new`. A cancelled turn holds its place until the worker or the sweep finishes it. Each process can answer up to 32 topics at once.
+- With `session: per_delivery`, each webhook gets a separate conversation. These turns share the four slots for scheduled work. Filling them leaves the topic slots free.
+- After a crash, another worker can take over a webhook or callback when its five-minute lease expires. Huginn reuses a saved answer. If the agent already spoke, called a tool or reached a runner, Huginn reports the interruption in the chat and does not repeat the work.
+- Otherwise a crash counts as one try. A turn that fails without taking action waits 30 seconds before retrying. After three tries in all, the run fails and Huginn posts a notice. The [outbox](conversations.md#outbound-messages-are-sent-at-most-once) handles delivery separately.
 
 ## Callback URLs
 
-An agent can also hand out its own one-off callback URL. Give it a tool with `kind: create_callback`. The agent picks a note, how long the URL lasts and how many calls it accepts, up to the tool's `max_ttl_s` (default 7 days) and `max_uses` (default 10). Each `POST /v1/callbacks/{token}` brings its body and the note back to the chat and topic that asked, as a new turn for the same agent. That turn answers for the person whose turn handed out the URL, with that person's memory and bindings. Set `base_url` to the address callers use to reach Huginn; without it the agent gets only the path. A URL made in a run of a task brings its calls back to that task. [Stopping the work](runs.md#stopping-work) that made a URL also revokes it. The trigger worker also starts when any tool has this kind.
+An agent can also hand out its own one-off callback URL. Give it a tool with `kind: create_callback`. The agent picks a note, how long the URL lasts and how many calls it accepts, up to the tool's `max_ttl_s` (default 7 days) and `max_uses` (default 10). Each `POST /v1/callbacks/{token}` brings its body and the note back to the chat and topic that asked, as a new turn for the same agent. That turn answers for the person whose turn handed out the URL, with that person's memory and bindings. Set `base_url` to the address callers use to reach Huginn; without it the agent gets only the path. A URL made in a run of a task brings its calls back to that task. [Stopping the work](runs.md#stopping-work) that made a URL also revokes it.
 
 ```yaml
 tools:

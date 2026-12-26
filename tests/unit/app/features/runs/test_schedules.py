@@ -113,7 +113,7 @@ async def test_a_stored_rule_that_is_now_refused_does_not_stop_the_others() -> N
     service = ScheduleService(MagicMock(), MagicMock(), clock, MagicMock())
     with (
         patch('app.features.runs.schedules.ScheduleRepository') as repository,
-        patch('app.features.runs.schedules.BackgroundTurnRepository') as background,
+        patch('app.features.runs.schedules.TurnRepository') as background,
     ):
         background.return_value.under_way = AsyncMock(return_value=False)
         background.return_value.queue = queue = AsyncMock()
@@ -152,7 +152,7 @@ async def test_one_time_schedule_completes_after_one_dispatch() -> None:
     service = ScheduleService(MagicMock(), MagicMock(), clock, MagicMock())
     with (
         patch('app.features.runs.schedules.ScheduleRepository') as repository,
-        patch('app.features.runs.schedules.BackgroundTurnRepository') as background,
+        patch('app.features.runs.schedules.TurnRepository') as background,
     ):
         background.return_value.under_way = AsyncMock(return_value=False)
         background.return_value.queue = queue = AsyncMock()

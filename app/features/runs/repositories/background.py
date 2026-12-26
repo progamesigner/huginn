@@ -252,13 +252,14 @@ class TurnRepository:
                         .where(AgentRunSteerRecord.agent_run_id == row.id)
                         .values(consumed_at=None),
                     )
-        row.not_before_at = now + (
+        lease = (
             DELIVERY_LEASE
             if source == 'trigger:'
             else RUN_LEASE
             if source == SCHEDULED
             else TURN_LEASE
         )
+        row.not_before_at = now + lease
         await self.session.flush()
         await self.session.refresh(row, ['claim'])
         return QueuedTurn(
@@ -270,6 +271,8 @@ class TurnRepository:
             failures=failures,
             saved=saved,
             blocked=blocked,
+            lease=lease,
+            waited=now - row.created_at,
         )
 
     async def hold(
@@ -286,7 +289,7 @@ class TurnRepository:
         await self.session.execute(
             update(AgentRunRecord)
             .where(
-                AgentRunRecord.id == turn.id,
+                AgentRunRecord.id == turn.claim.run,
                 AgentRunRecord.status == 'running',
                 AgentRunRecord.claim == turn.claim.number,
             )
@@ -303,7 +306,7 @@ class TurnRepository:
 
         Returns the runner runs the turn left behind, for the caller to cancel.
         """
-        run = await self.runs._ending(turn.id, now)
+        run = await self.runs._ending(turn.claim.run, now)
         if (
             run is None
             or run.finished_at is not None
@@ -311,6 +314,8 @@ class TurnRepository:
             or run.claim != turn.claim.number
         ):
             return ()
+        if run.topic_key is not None:
+            await self.runs.wake('queued')
         events = EventRepository(self.session, self.guid, now)
         if run.status == 'cancelled':
             await self.runs.finish_local(turn.claim, 'cancelled', None, now)
@@ -320,8 +325,13 @@ class TurnRepository:
         else:
             family = await self._family(run.id)
             saved = await events.completed_output(family)
-            if saved is not None or turn.saved is not None:
-                if turn.source == 'trigger:' and not isinstance(run.output, dict):
+            checkpoint = (
+                turn.source == 'trigger:'
+                and isinstance(run.output, dict)
+                and isinstance(run.output.get('answer'), str)
+            )
+            if checkpoint or saved is not None or turn.saved is not None:
+                if turn.source == 'trigger:' and not checkpoint:
                     # The isolated answer still needs its result event in the original chat.
                     await self.hand_over(turn, now)
                 else:

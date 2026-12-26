@@ -1,6 +1,6 @@
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from operator import not_
@@ -416,11 +416,6 @@ class RunStreamSnapshot:
     epoch: str = ''
 
 
-def topic_key(chat: UUID, thread_key: str) -> str:
-    """A topic keeps its place across conversation changes."""
-    return f'{chat}:{thread_key}'
-
-
 @dataclass(frozen=True)
 class QueuedTurn:
     claim: RunClaim
@@ -432,19 +427,12 @@ class QueuedTurn:
     saved: str | None = None
     blocked: bool = False
 
-    @property
-    def id(self) -> UUID:
-        return self.claim.run
-
-    @property
-    def lease(self) -> timedelta:
-        if self.source == 'trigger:':
-            return DELIVERY_LEASE
-        return RUN_LEASE if self.source == 'schedule:' else TURN_LEASE
+    lease: timedelta = TURN_LEASE
+    waited: timedelta = timedelta()
 
 
 @dataclass(frozen=True)
 class TurnSource:
     prefix: str
     enabled: Callable[[], bool]
-    answer: Callable[[QueuedTurn], Awaitable[None]]
+    answer: Callable[[QueuedTurn], Coroutine[object, object, None]]

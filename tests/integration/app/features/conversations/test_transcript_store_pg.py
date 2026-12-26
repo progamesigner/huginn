@@ -1,7 +1,7 @@
 import json
 from collections.abc import AsyncIterator, Sequence
 from typing import override
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -1299,11 +1299,14 @@ async def test_trigger_recovers_committed_output_and_anchors_delivery_without_re
         MessageOptions,
         SentMessage,
     )
+    from app.contracts.runs import TurnSource
     from app.features.agents.contracts import TurnServiceContract
     from app.features.conversations.repositories.anchors import AnchorRepository
+    from app.features.runs.background import TurnWorker
+    from app.features.runs.services import Signals
     from app.features.triggers.config import GitHubTriggerConfig
     from app.features.triggers.repositories.deliveries import DeliveryRepository
-    from app.features.triggers.services import TriggerWorker
+    from app.features.triggers.services import TriggerTurns
     from tests.helpers.clock import FakeClock
 
     database = DatabaseManager({None: database_url})
@@ -1334,12 +1337,21 @@ async def test_trigger_recovers_committed_output_and_anchors_delivery_without_re
         await reply.finish()
 
     turns.handle.side_effect = model
-    worker = TriggerWorker(
-        lambda: False,
+    handler = TriggerTurns(
         lambda: database,
         lambda: turns,
         lambda: notifier,
         lambda: runs,
+        clock,
+        make_logger(),
+    )
+    worker = TurnWorker(
+        [TurnSource('trigger:', lambda: False, handler.answer)],
+        lambda: database,
+        MagicMock(),
+        lambda: None,
+        Signals(),
+        guid,
         clock,
         make_logger(),
         watch=0.01,
@@ -1351,14 +1363,13 @@ async def test_trigger_recovers_committed_output_and_anchors_delivery_without_re
         repository: DeliveryRepository,
         claim: RunClaim,
         answer: str,
-        due: datetime,
         now: datetime,
     ) -> None:
         nonlocal fail
         if fail:
             fail = False
             raise RuntimeError('checkpoint failed after output committed')
-        await original(repository, claim, answer, due, now)
+        await original(repository, claim, answer, now)
 
     monkeypatch.setattr(DeliveryRepository, 'record_answer', checkpoint)
     try:
@@ -1386,7 +1397,7 @@ async def test_trigger_recovers_committed_output_and_anchors_delivery_without_re
         clock.advance(timedelta(seconds=31))
         assert await worker.process()
         assert turns.handle.await_count == 1
-        assert await worker.process()
+        assert not await worker.process()
         notifier.notify.assert_awaited_once_with(
             'support_bot',
             _CHAT,

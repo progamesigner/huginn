@@ -28,9 +28,8 @@ from app.features.interactions.sources.sqlalchemy import (
 )
 from app.features.runs.entities import ADMIN
 from app.features.runs.repositories import RunRepository
-from app.features.runs.repositories.background import BackgroundTurnRepository
+from app.features.runs.repositories.background import TurnRepository
 from app.features.runs.sources.sqlalchemy import AgentRunRecord
-from app.features.triggers.repositories.deliveries import DeliveryRepository
 from lib.database import DatabaseManager
 from lib.guid import GUIDManager
 from lib.llm import (
@@ -252,19 +251,19 @@ class Scene:
             )
             assert maker is not None
             if maker.startswith('trigger:'):
-                taken = await DeliveryRepository(session).claim_due(
+                taken = await TurnRepository(session, guid).claim(
                     now,
-                    timedelta(minutes=5),
+                    sources=('trigger:',),
                 )
                 assert taken is not None
-                assert taken.id == run
+                assert taken.claim.run == run
             elif maker.startswith('schedule:'):
-                turn = await BackgroundTurnRepository(session, guid).claim(
+                turn = await TurnRepository(session, guid).claim(
                     now,
-                    timedelta(seconds=90),
+                    sources=('schedule:',),
                 )
                 assert turn is not None
-                assert turn.id == run
+                assert turn.claim.run == run
             else:
                 await RunRepository(session, guid).sweep(now)
         if maker.startswith('trigger:'):
@@ -429,7 +428,7 @@ async def scene(
 
     with ExitStack() as patches:
         patches.enter_context(patch(f'{Bot.__module__}._CONFIG', config))
-        for place in ('agents.services', 'runs.background', 'triggers.services'):
+        for place in ('agents.services', 'runs.background'):
             name = f'app.features.{place}.stop_when'
             patches.enter_context(patch(name, scene.unwatched))
         patches.enter_context(

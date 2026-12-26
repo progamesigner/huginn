@@ -24,27 +24,23 @@ from app.contracts.runs import (
     DELIVERY_LEASE,
     RUN_LEASE,
     TURN_LEASE,
+    QueuedTurn,
     RunClaim,
     RunOrigin,
+    TurnSource,
 )
 from app.core.config.registry import HuginnConfig
-from app.features.runs.background import BackgroundWorker
+from app.features.runs.background import TurnWorker
 from app.features.runs.config import RUNNERS
 from app.features.runs.entities import RunSpec
 from app.features.runs.locals import LocalRuns
 from app.features.runs.repositories import RunRepository
 from app.features.runs.repositories.background import (
-    BackgroundTurn,
-    BackgroundTurnRepository,
+    TurnRepository,
 )
 from app.features.runs.services import RunService, Signals
 from app.features.runs.sources.sqlalchemy import AgentRunAttemptRecord, AgentRunRecord
 from app.features.tasks.sources.sqlalchemy import TaskRecord
-from app.features.triggers.repositories.deliveries import (
-    ClaimedDelivery,
-    DeliveryRepository,
-)
-from app.features.triggers.services import TriggerWorker
 from lib.database import DatabaseManager
 from lib.guid import GUIDManager
 from tests.helpers.clock import FakeClock
@@ -84,14 +80,14 @@ async def _claims(
     run: UUID,
     claim: Callable[
         [AsyncSession],
-        Awaitable[BackgroundTurn | ClaimedDelivery | None],
+        Awaitable[QueuedTurn | None],
     ],
 ) -> bool:
     """Whether the run is among those a worker takes until nothing is due."""
     while True:
         async with outside.transaction() as session:
             taken = await claim(session)
-        if taken is None or taken.id == run:
+        if taken is None or taken.claim.run == run:
             return taken is not None
 
 
@@ -191,14 +187,15 @@ class Work:
 
 
 class Scheduled(Work):
+    source = 'schedule:'
+
     lease = RUN_LEASE
 
     @property
-    def worker(self) -> BackgroundWorker:
-        return BackgroundWorker(
-            lambda: True,
+    def worker(self) -> TurnWorker:
+        return TurnWorker(
+            [TurnSource(self.source, lambda: True, AsyncMock())],
             lambda: self.database,
-            MagicMock(),
             MagicMock(),
             lambda: None,
             Signals(),
@@ -208,13 +205,25 @@ class Scheduled(Work):
         )
 
     @property
-    def turn(self) -> BackgroundTurn:
-        return BackgroundTurn(self.claimed, 'go', self.origin, abandoned=False)
+    def turn(self) -> QueuedTurn:
+        return QueuedTurn(
+            self.claimed,
+            self.source,
+            'go',
+            self.origin.model_dump(mode='json'),
+            abandoned=False,
+            failures=0,
+            lease=self.lease,
+        )
 
     @override
     async def start(self) -> None:
         await super().start()
-        await self.put(created_by='schedule:scout', not_before_at=self.clock.now())
+        await self.put(
+            created_by=f'{self.source}scout',
+            not_before_at=self.clock.now(),
+            max_attempts=3,
+        )
 
     @override
     async def renew(self) -> bool:
@@ -235,60 +244,16 @@ class Scheduled(Work):
         return await _claims(
             self.outside,
             self.id,
-            lambda session: BackgroundTurnRepository(session, self.guid).claim(
+            lambda session: TurnRepository(session, self.guid).claim(
                 now,
-                self.lease,
+                sources=(self.source,),
             ),
         )
 
 
-class Delivered(Work):
+class Delivered(Scheduled):
+    source = 'trigger:'
     lease = DELIVERY_LEASE
-
-    @property
-    def worker(self) -> TriggerWorker:
-        return TriggerWorker(
-            lambda: True,
-            lambda: self.database,
-            MagicMock(),
-            MagicMock(),
-            MagicMock(),
-            self.clock,
-            make_logger(),
-        )
-
-    @override
-    async def start(self) -> None:
-        await super().start()
-        # NOTE: after its last try a delivery fails instead of going to another worker
-        await self.put(
-            created_by='trigger:door',
-            not_before_at=self.clock.now(),
-            max_attempts=3,
-        )
-
-    @override
-    async def renew(self) -> bool:
-        place = 'scout', 'leases', self.chat, 'shared', 'go', None
-        await self.worker._renew(
-            ClaimedDelivery(self.claimed, 'door', self.id, *place, 1),
-        )
-        return True
-
-    @override
-    async def claim(self) -> None:
-        worker, answer = self.worker, AsyncMock(return_value=None)
-        with patch.object(worker, '_watched', answer):
-            await _all(worker.process)
-        self.answered(call.args[0].claim for call in answer.await_args_list)
-
-    @override
-    async def lost(self, now: datetime) -> bool:
-        return await _claims(
-            self.outside,
-            self.id,
-            lambda session: DeliveryRepository(session).claim_due(now, self.lease),
-        )
 
 
 class Lent(Work):
@@ -661,7 +626,7 @@ async def test_a_worker_that_stops_gives_its_turn_up_at_once(
     turns = MagicMock()
     turns.answer = AsyncMock(side_effect=asyncio.CancelledError)
     worker = work.worker
-    worker.turns = lambda: turns
+    worker.sources[work.source] = TurnSource(work.source, lambda: True, turns.answer)
     with pytest.raises(asyncio.CancelledError):
         await worker._answer(work.turn)
     assert await work.until() == work.clock.now()

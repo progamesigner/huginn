@@ -2,6 +2,9 @@ import asyncio
 from collections.abc import Callable
 from datetime import timedelta
 
+from redis.exceptions import ConnectionError as RedisUnavailable
+from redis.exceptions import TimeoutError as RedisTimeout
+
 from app.contracts.channels import ChannelNotifierContract, MessageOptions
 from app.contracts.runs import LocalRunsContract, QueuedTurn
 from app.core.channels import conversation_lock_key
@@ -95,7 +98,7 @@ class TriggerTurns:
         identities = self.identities()
         trigger = (
             None
-            if cfg is None
+            if cfg is None or not claimed.named
             else cfg.section(TRIGGERS).root.get(claimed.trigger_name)
         )
         user = None
@@ -152,7 +155,12 @@ class TriggerTurns:
                 ttl=_CONV_LOCK_TTL,
                 logger=self.logger,
             )
-            while not await lock.acquire():  # noqa: ASYNC110
+            while True:
+                try:
+                    if await lock.acquire():
+                        break
+                except RedisUnavailable, RedisTimeout:
+                    self.logger.warning('Waiting for Redis to lock the topic')
                 await asyncio.sleep(_LOCK_WAIT_INTERVAL)
             try:
                 async with lock.renew():
