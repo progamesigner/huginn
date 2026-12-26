@@ -3,18 +3,32 @@
 import asyncio
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import func, insert, select
+from sqlalchemy import delete, func, insert, select
 
-from app.contracts.runs import RUN_LEASE, TURN_LEASE, QueuedTurn
+from app.contracts.channels import InboundMessage
+from app.contracts.runs import RUN_LEASE, TURN_LEASE, QueuedTurn, RunOrigin
 from app.core.channels import topic_key
+from app.core.exceptions import RunCancelledError
 from app.core.streaming import SIGNALS
+from app.features.agents.entities import (
+    RoutingContext,
+    RoutingPolicy,
+    SelectionPolicy,
+    TurnPrompt,
+    TurnRequest,
+)
 from app.features.conversations.providers import EventDraft, EventRepository, lock_chats
-from app.features.conversations.sources.sqlalchemy import EventRecord
+from app.features.conversations.repositories import ConversationRepository
+from app.features.conversations.sources.sqlalchemy import (
+    ConversationRecord,
+    EventRecord,
+)
 from app.features.runs.entities import ADMIN, RunSpec
+from app.features.runs.inputs import TurnInputs
 from app.features.runs.repositories import RunRepository
 from app.features.runs.repositories.background import TurnRepository
 from app.features.runs.services import RunService, Signals
@@ -89,6 +103,142 @@ async def queue(database_url: str) -> AsyncIterator[Queue]:
         yield Queue(database)
     finally:
         await database.dispose()
+
+
+@pytest.fixture
+async def claimed_update(queue: Queue) -> AsyncIterator[TurnRequest]:
+    message = InboundMessage(
+        channel=queue.chat,
+        chat='1',
+        id='1',
+        event='10',
+        kind='telegram',
+        text='hello',
+    )
+    await TurnInputs(queue.database, queue.guid, queue.clock).enqueue(message, 'scout')
+    first = await queue.take(f'telegram:{queue.chat}')
+    assert first is not None
+    yield TurnRequest(
+        channel=message.channel,
+        chat=message.chat,
+        claim=first.claim,
+        policy=RoutingPolicy(agent='scout'),
+        prompts=(TurnPrompt(text=message.text, actor='u', update_id=10),),
+    )
+    async with queue.database.transaction() as session:
+        await session.execute(
+            delete(ConversationRecord).where(ConversationRecord.channel == queue.chat),
+        )
+
+
+async def test_fixed_route_needs_one_transaction_and_validates_replay_first(
+    queue: Queue,
+    claimed_update: TurnRequest,
+) -> None:
+    origin = RunOrigin(agent='scout', actor='u', channel=queue.chat, chat='1')
+    route = AsyncMock(return_value=(origin, 60))
+    invalid = claimed_update.model_copy(update={'input_events': (uuid4(),)})
+    with pytest.raises(ValueError, match='Input events must belong'):
+        await queue.store.start(
+            invalid,
+            'scout',
+            origin=origin,
+            timeout_s=60,
+            route=route,
+        )
+    route.assert_not_awaited()
+    database = queue.database
+    with patch.object(database, 'transaction', wraps=database.transaction) as begin:
+        result = await queue.store.start(
+            claimed_update,
+            'scout',
+            origin=origin,
+            timeout_s=60,
+            route=route,
+        )
+    route.assert_awaited_once_with(RoutingContext(current=claimed_update.prompts))
+    assert begin.call_count == 1
+    assert result.claim == claimed_update.claim
+
+
+@pytest.mark.parametrize('stop', [True, False], ids=['stop', 'takeover'])
+async def test_fixed_route_rechecks_ownership_before_linking_input(
+    queue: Queue,
+    claimed_update: TurnRequest,
+    stop: bool,
+) -> None:
+    claim = claimed_update.claim
+    assert claim is not None
+    origin = RunOrigin(agent='scout', actor='u', channel=queue.chat, chat='1')
+
+    async def route(_: RoutingContext) -> tuple[RunOrigin, int]:
+        if stop:
+            async with queue.database.transaction() as session:
+                await RunRepository(session, queue.guid).cancel(
+                    ADMIN,
+                    claim.run,
+                    queue.clock.now(),
+                )
+        else:
+            second = await queue.take(
+                f'telegram:{queue.chat}',
+                queue.clock.now() + TURN_LEASE,
+            )
+            assert second is not None
+            assert second.claim.number > claim.number
+        return origin, 60
+
+    with pytest.raises(RunCancelledError):
+        await queue.store.start(
+            claimed_update,
+            'scout',
+            origin=origin,
+            timeout_s=60,
+            route=route,
+        )
+    async with queue.database.session() as session:
+        item = await session.scalar(
+            select(TurnInputRecord).where(TurnInputRecord.run_id == claim.run),
+        )
+        assert item is not None
+        assert item.event_id is None
+
+
+@pytest.mark.parametrize('fixed', [True, False], ids=['fixed', 'dynamic'])
+async def test_claimed_route_binds_the_segment_open_after_a_reset(
+    queue: Queue,
+    claimed_update: TurnRequest,
+    fixed: bool,
+) -> None:
+    origin = RunOrigin(agent='scout', actor='u', channel=queue.chat, chat='1')
+    request = claimed_update
+    if not fixed:
+        policy = RoutingPolicy(
+            selection=SelectionPolicy(fallback='scout', history_turns=2),
+        )
+        request = request.model_copy(update={'policy': policy})
+    segments = []
+
+    async def route(_: RoutingContext) -> tuple[RunOrigin, int]:
+        async with queue.database.transaction() as session:
+            repo = ConversationRepository(session, queue.guid, queue.clock)
+            chat = await repo.get_or_create(origin.channel, origin.chat)
+            if not segments:
+                chat = await repo.reset(chat, chat.compact_version)
+                assert chat is not None
+            segments.append(chat.event_conversation_id)
+        return origin, 60
+
+    async with asyncio.timeout(15):
+        result = await queue.store.start(
+            request,
+            'scout',
+            origin=origin,
+            timeout_s=60,
+            route=route,
+        )
+    assert result.first_seq == 1
+    assert segments == [result.conversation_id] * (1 if fixed else 2)
 
 
 @pytest.mark.parametrize('source', ['http:', 'telegram:', 'job:'])
