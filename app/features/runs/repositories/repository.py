@@ -19,6 +19,7 @@ from sqlalchemy import (
     extract,
     func,
     literal,
+    null,
     or_,
     select,
     table,
@@ -50,6 +51,7 @@ from app.core.exceptions import RunCancelledError
 from app.core.executors import executor_selection
 from app.core.history import now_line, resolve_time_zone
 from app.core.localization import localization_defaults
+from app.core.streaming import schedule_signal
 from app.features.conversations.providers import (
     ConversationRepository,
     DeliveryRepository,
@@ -95,6 +97,7 @@ from app.features.runs.exceptions import (
     RunConflictError,
     RunError,
 )
+from app.features.runs.repositories.jobs import settle_job
 from app.features.runs.repositories.tasks import (
     carries_task,
     check_task,
@@ -106,6 +109,7 @@ from app.features.runs.sources.sqlalchemy import (
     AgentRunExecutorRecord,
     AgentRunRecord,
     AgentRunSteerRecord,
+    TurnInputRecord,
 )
 from lib.database import GUID, Timestamp
 from lib.guid import GUIDContract, parse_guid
@@ -233,6 +237,15 @@ async def upsert_conversation(
     return chat_id
 
 
+def _http_turn(run: AgentRunRecord) -> bool:
+    return (
+        run.runtime_kind == 'api'
+        and run.kind == TURN
+        and run.topic_key is not None
+        and run.created_by.startswith('http:')
+    )
+
+
 def _to_run(
     record: AgentRunRecord,
     executors: Sequence[ExecutorTarget],
@@ -247,7 +260,7 @@ def _to_run(
         kind=record.kind,
         runtime=cast(RunRuntime, record.runtime_kind),
         executors=tuple(executors),
-        payload=record.payload,
+        payload={} if _http_turn(record) else record.payload,
         priority=record.priority,
         timeout_s=record.timeout_s,
         claim_timeout_s=record.claim_timeout_s,
@@ -267,7 +280,7 @@ def _to_run(
         notify=cast(RunNotify, record.notify_policy),
         session_mode=cast(SessionMode, record.session_mode),
         workspace_key=record.workspace_key,
-        output=record.output,
+        output=None if _http_turn(record) else record.output,
         error=record.error,
         created_at=record.created_at,
         finished_at=record.finished_at,
@@ -826,6 +839,29 @@ class RunRepository:
             .values(input_through_seq=through),
         )
 
+    async def _terminal(self, run: AgentRunRecord, *, claimed: bool = True) -> None:
+        if run.runtime_kind != 'api' or run.kind != TURN or run.topic_key is None:
+            return
+        if run.created_by.startswith('telegram:'):
+            await self.session.execute(
+                update(TurnInputRecord)
+                .where(TurnInputRecord.run_id == run.id)
+                .values(message=null()),
+            )
+        elif _http_turn(run):
+            run.payload = {}
+            run.output = {
+                **(run.output if isinstance(run.output, dict) else {}),
+                'http_pending': {
+                    'run': str(run.id),
+                    'channel': run.created_by.removeprefix('http:'),
+                    'status': run.status,
+                    'claim': run.claim if claimed else None,
+                },
+            }
+            schedule_signal(self.session, 'http:finished')
+        await self.wake('queued')
+
     async def cancel(self, scope: RunScope, id: UUID, now: datetime) -> Run | None:
         record = await self._visible_for_update(scope, id)
         if record is None:
@@ -837,6 +873,7 @@ class RunRepository:
         if record.status in {'queued', 'waiting_for_input'}:
             record.status = 'cancelled'
             record.finished_at = now
+            await self._terminal(record, claimed=False)
             await self.wake('finished')
         elif record.status == 'running':
             # NOTE: finished once the runner reports or its attempt ends
@@ -1623,7 +1660,21 @@ class RunRepository:
         # NOTE: a worker takes these up again once their lease lapses
         deliveries = AgentRunRecord.created_by.startswith('trigger:')
         scheduled = AgentRunRecord.created_by.startswith(SCHEDULED)
-        resumed, held = or_(deliveries, scheduled), AgentRunRecord.not_before_at
+        job = and_(
+            AgentRunRecord.kind == 'job',
+            AgentRunRecord.created_by.startswith('job:'),
+            AgentRunRecord.topic_key.is_(None),
+        )
+        chat = and_(
+            AgentRunRecord.kind == TURN,
+            AgentRunRecord.topic_key.is_not(None),
+            or_(
+                AgentRunRecord.created_by.startswith('http:'),
+                AgentRunRecord.created_by.startswith('telegram:'),
+            ),
+        )
+        resumed = or_(deliveries, scheduled, job, chat)
+        held = AgentRunRecord.not_before_at
         # NOTE: v0.18 leaves the start time here, so only the timeout tells it was cut off
         unleased = AgentRunRecord.not_before_at == AgentRunRecord.created_at
         overdue = (
@@ -1644,18 +1695,37 @@ class RunRepository:
                 select(AgentRunRecord)
                 .where(
                     AgentRunRecord.runtime_kind == 'api',
-                    AgentRunRecord.status.in_(('running', 'cancelled')),
                     AgentRunRecord.finished_at.is_(None),
                     or_(
-                        and_(deliveries, lease_lapsed(held, DELIVERY_LEASE, now)),
-                        and_(scheduled, lease_lapsed(held, RUN_LEASE, now)),
-                        and_(~resumed, lease_lapsed(held, TURN_LEASE, now)),
-                    ),
-                    or_(
-                        and_(resumed, AgentRunRecord.status == 'cancelled'),
-                        and_(~resumed, or_(~unleased, overdue)),
+                        and_(
+                            job,
+                            AgentRunRecord.status == 'queued',
+                            AgentRunRecord.expires_at <= now,
+                        ),
+                        and_(
+                            AgentRunRecord.status == 'cancelled',
+                            or_(
+                                and_(
+                                    deliveries,
+                                    lease_lapsed(held, DELIVERY_LEASE, now),
+                                ),
+                                and_(
+                                    or_(scheduled, job),
+                                    lease_lapsed(held, RUN_LEASE, now),
+                                ),
+                                and_(chat, lease_lapsed(held, TURN_LEASE, now)),
+                            ),
+                        ),
+                        and_(
+                            ~resumed,
+                            AgentRunRecord.status.in_(('running', 'cancelled')),
+                            lease_lapsed(held, TURN_LEASE, now),
+                            or_(~unleased, overdue),
+                        ),
                     ),
                 )
+                .order_by(AgentRunRecord.not_before_at, AgentRunRecord.id)
+                .limit(PRUNE_BATCH)
                 .with_for_update(key_share=True, skip_locked=True),
             ),
         )
@@ -1675,10 +1745,23 @@ class RunRepository:
                 )
             ):
                 continue
-            else:
+            elif record.status == 'queued':
+                record.status = 'failed'
+                record.error = 'job expired before it was claimed'
+                record.finished_at = now
+                await settle_job(
+                    self.session,
+                    self.guid,
+                    record,
+                    answer=None,
+                    acted=False,
+                    now=now,
+                )
+            elif not _http_turn(record):
                 await self._tell_unfinished(record, now)
             record.finished_at = now
             record.updated_at = now
+            await self._terminal(record)
             ended.append(record)
         return ended
 
@@ -1691,6 +1774,7 @@ class RunRepository:
                 AgentRunRecord.kind == TURN,
                 or_(
                     AgentRunRecord.created_by.startswith('chat:'),
+                    AgentRunRecord.created_by.startswith('telegram:'),
                     AgentRunRecord.created_by.startswith(SCHEDULED),
                 ),
                 AgentRunRecord.finished_at < now - TURN_RETENTION,
@@ -2216,12 +2300,14 @@ class RunRepository:
         if record.finished_at is not None:
             return
         if record.status == 'cancelled':
-            await self._tell_unfinished(record, now)
+            if not _http_turn(record):
+                await self._tell_unfinished(record, now)
         else:
             record.status = outcome
             record.error = error
         record.finished_at = now
         record.updated_at = now
+        await self._terminal(record)
         await self.wake('finished')
 
     async def _tell_unfinished(self, run: AgentRunRecord, now: datetime) -> None:
@@ -2339,6 +2425,7 @@ class RunRepository:
                 await self._tell_unfinished(run, now)
             run.finished_at = now
             run.updated_at = now
+            await self._terminal(run)
             await self.wake('finished')
         # NOTE: an approval already being carried out is answered by the turn that does it
         carried = run.status != 'succeeded' and await self._release(run.id)
