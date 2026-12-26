@@ -31,7 +31,13 @@ async def test_stream_epoch_survives_lease_loss_and_changes_after_eviction(
         created_by='test',
         origin_channel='web',
     )
-    store = RedisReplayStore(redis, lease=timedelta(seconds=60))
+    index = 'test:run-stream:' + uuid4().hex
+    store = RedisReplayStore(
+        redis,
+        lease=timedelta(seconds=60),
+        index=index,
+        capacity=1,
+    )
     stream = RunStream(store, make_logger())
     reader = RunEvents(stream)
     identifier = stream_id(str(run.id))
@@ -83,6 +89,7 @@ async def test_stream_epoch_survives_lease_loss_and_changes_after_eviction(
     finally:
         async with redis.connect() as client:
             await client.delete(
+                index,
                 f'huginn:turn:{identifier}:meta',
                 f'huginn:turn:{identifier}:events',
                 f'huginn:turn:{identifier}:lease',

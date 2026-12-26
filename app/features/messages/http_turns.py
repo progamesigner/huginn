@@ -5,7 +5,7 @@ from typing import override
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import select, update
+from sqlalchemy import select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.runs import (
@@ -15,6 +15,7 @@ from app.contracts.runs import (
     RunStreamContract,
 )
 from app.core.channels import topic_key
+from app.core.exceptions import InternalServerError
 from app.core.schema import AppValue
 from app.core.streaming import SIGNALS
 from app.features.agents.entities import TurnBudget, TurnPlan, TurnRequest
@@ -219,6 +220,7 @@ class WorkerReply(RunStreamReply):
 
 
 class HTTPOutcomes:
+    after: tuple[datetime, UUID] | None = None
     task: asyncio.Task[None] | None
 
     def __init__(
@@ -262,6 +264,20 @@ class HTTPOutcomes:
                     pass
 
     async def drain(self, stream: str | None = None, owner: str | None = None) -> bool:
+        for _ in range(16):
+            result = await self._publish(stream, owner)
+            if result is not False or stream is not None:
+                return bool(result)
+        return False
+
+    async def recover(self, stream: str, owner: str) -> bool:
+        result = await self._publish(stream, owner)
+        if result is False:
+            raise InternalServerError('Run stream unavailable')
+        return bool(result)
+
+    async def _publish(self, stream: str | None, owner: str | None) -> bool | None:
+        """Return None for no marker, False for an ending still waiting for Redis."""
         pending = select(AgentRunRecord).where(
             AgentRunRecord.runtime_kind == 'api',
             AgentRunRecord.kind == 'turn',
@@ -275,14 +291,27 @@ class HTTPOutcomes:
                 AgentRunRecord.id == parse_guid(stream),
                 AgentRunRecord.created_by == f'http:{owner}',
             )
+        elif self.after is not None:
+            pending = pending.where(
+                tuple_(AgentRunRecord.finished_at, AgentRunRecord.id) > self.after,
+            )
         async with self.database().transaction() as session:
             row = await session.scalar(
-                pending.order_by(AgentRunRecord.finished_at)
+                pending.order_by(AgentRunRecord.finished_at, AgentRunRecord.id)
                 .limit(1)
                 .with_for_update(key_share=True, skip_locked=stream is None),
             )
-            if row is None or not isinstance(row.output, dict):
-                return False
+            if (
+                row is None
+                or not isinstance(row.output, dict)
+                or row.finished_at is None
+            ):
+                if stream is None:
+                    self.after = None
+                return None
+            # A full index can block a new stream while existing streams can still finish.
+            if stream is None:
+                self.after = (row.finished_at, row.id)
             ending = (
                 'done'
                 if row.status == 'succeeded'
@@ -300,6 +329,8 @@ class HTTPOutcomes:
             if not written:
                 return False
             output = dict(row.output)
+            if stream is None:
+                self.after = None
             del output['http_pending']
             row.output = output or None
             return True

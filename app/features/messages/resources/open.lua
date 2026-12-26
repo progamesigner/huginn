@@ -1,7 +1,8 @@
 -- KEYS: meta, events, lease, index
 -- ARGV: owner, token, lease ms, retention ms, capacity, id, keep, epoch
 redis.call('zremrangebyscore', KEYS[4], '-inf', now())
-if redis.call('zcard', KEYS[4]) >= tonumber(ARGV[5]) then
+if redis.call('zcard', KEYS[4]) >= tonumber(ARGV[5])
+    and not (ARGV[7] == '1' and redis.call('zscore', KEYS[4], ARGV[6])) then
     return 0
 end
 
