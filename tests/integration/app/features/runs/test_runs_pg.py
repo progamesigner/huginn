@@ -1869,6 +1869,7 @@ async def test_one_run_falls_back_between_models_on_the_same_executor(
             assert route[0] == sonnet
 
 
+@pytest.mark.usefixtures('_migrated')
 @pytest.mark.parametrize('existing', [False, True])
 async def test_claim_snapshot_excludes_a_new_cooled_model(
     database_url: str,
@@ -1880,7 +1881,7 @@ async def test_claim_snapshot_excludes_a_new_cooled_model(
     from app.contracts.runs import ExecutorSelection, ExecutorTarget
     from app.features.runs.repositories.repository import RunRepository
 
-    executor = _EXECUTORS[51 + existing]
+    executor = _EXECUTORS[18 + existing]
     cooled = ExecutorSelection(executor=executor, model='opus')
     checked = ExecutorSelection(executor=executor, model='sonnet')
     async with _live(database_url, redis_url) as live:
