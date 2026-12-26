@@ -29,6 +29,7 @@ from app.contracts.runs import (
     RunOrigin,
 )
 from app.features.conversations.providers import (
+    DeliveryRepository,
     EventConversationRecord,
     EventRecord,
     EventRepository,
@@ -45,6 +46,7 @@ from lib.database import GUID
 from lib.guid import GUIDContract, parse_guid
 from lib.temporal import ClockContract
 
+from .jobs import settle_job
 from .repository import RunRepository, lease_lapsed, tell_chat, unfinished_notice
 
 MAX_ATTEMPTS = 3
@@ -183,18 +185,36 @@ class TurnRepository:
         )
         delivery = run.created_by.startswith('trigger:')
         schedule = run.created_by.startswith(SCHEDULED)
+        job = run.created_by.startswith('job:')
+        chat = or_(
+            run.created_by.startswith('http:'),
+            run.created_by.startswith('telegram:'),
+        )
         lapsed = or_(
             and_(delivery, lease_lapsed(run.not_before_at, DELIVERY_LEASE, now)),
-            and_(schedule, lease_lapsed(run.not_before_at, RUN_LEASE, now)),
+            and_(or_(schedule, job), lease_lapsed(run.not_before_at, RUN_LEASE, now)),
             and_(
                 ~delivery,
                 ~schedule,
+                ~job,
                 lease_lapsed(run.not_before_at, TURN_LEASE, now),
             ),
         )
         query = select(run, key).where(
             run.runtime_kind == 'api',
-            run.kind == TURN,
+            or_(
+                and_(run.kind == TURN, ~job, or_(~chat, run.topic_key.is_not(None))),
+                and_(
+                    job,
+                    run.kind == 'job',
+                    run.topic_key.is_(None),
+                    or_(
+                        run.status == 'running',
+                        run.expires_at.is_(None),
+                        run.expires_at > now,
+                    ),
+                ),
+            ),
             run.parent_claim.is_(None),
             run.finished_at.is_(None),
             or_(*(run.created_by.startswith(prefix) for prefix in sources)),
@@ -245,7 +265,11 @@ class TurnRepository:
                     else ''
                 )
             else:
-                blocked = failures >= row.max_attempts or await self._acted(row, family)
+                blocked = (
+                    failures >= row.max_attempts
+                    or await self._failure_recorded(row)
+                    or await self._acted(row, family)
+                )
                 if not blocked:
                     await self.session.execute(
                         update(AgentRunSteerRecord)
@@ -256,7 +280,7 @@ class TurnRepository:
             DELIVERY_LEASE
             if source == 'trigger:'
             else RUN_LEASE
-            if source == SCHEDULED
+            if source in (SCHEDULED, 'job:')
             else TURN_LEASE
         )
         row.not_before_at = now + lease
@@ -267,6 +291,7 @@ class TurnRepository:
             source=source,
             prompt=row.prompt,
             origin=row.origin_scope,
+            payload=row.payload,
             abandoned=abandoned,
             failures=failures,
             saved=saved,
@@ -314,13 +339,16 @@ class TurnRepository:
             or run.claim != turn.claim.number
         ):
             return ()
-        if run.topic_key is not None:
-            await self.runs.wake('queued')
         events = EventRepository(self.session, self.guid, now)
         if run.status == 'cancelled':
             await self.runs.finish_local(turn.claim, 'cancelled', None, now)
         elif error is None:
-            await self.runs.finish_local(turn.claim, 'succeeded', None, now)
+            answer = turn.saved
+            if turn.source == 'job:' and answer is None:
+                event = await events.completed_output(await self._family(run.id))
+                if event is not None and isinstance(event.body, dict):
+                    answer = str(event.body.get('text', ''))
+            await self._success(turn, run, answer, now)
             return ()
         else:
             family = await self._family(run.id)
@@ -335,11 +363,18 @@ class TurnRepository:
                     # The isolated answer still needs its result event in the original chat.
                     await self.hand_over(turn, now)
                 else:
-                    await self.runs.finish_local(turn.claim, 'succeeded', None, now)
+                    answer = turn.saved
+                    if saved is not None and isinstance(saved.body, dict):
+                        answer = str(saved.body.get('text', ''))
+                    await self._success(turn, run, answer, now)
                 return ()
             acted = await self._acted(run, family)
             tries = turn.failures + int(not turn.blocked)
-            if not acted and tries < run.max_attempts:
+            if (
+                turn.source not in ('http:', 'telegram:')
+                and not acted
+                and tries < run.max_attempts
+            ):
                 run.attempt_count = tries
                 run.status = 'queued'
                 run.error = error
@@ -350,13 +385,73 @@ class TurnRepository:
                 # Increasing the counter on a running row would mint another claim.
                 await self.runs.finish_local(turn.claim, 'failed', error, now)
                 run.attempt_count = tries
-                await self._tell(run, acted=acted, events=events, family=family)
+                if turn.source == 'job:':
+                    await settle_job(
+                        self.session,
+                        self.guid,
+                        run,
+                        answer=None,
+                        acted=acted,
+                        now=now,
+                    )
+                elif turn.source != 'http:' and not await self._failure_recorded(run):
+                    await self._tell(run, acted=acted, events=events, family=family)
         return tuple(
             await self.session.scalars(
                 select(AgentRunRecord.id).where(
                     AgentRunRecord.parent_run_id == run.id,
                     AgentRunRecord.kind == TURN,
                     AgentRunRecord.finished_at.is_(None),
+                ),
+            ),
+        )
+
+    async def _success(
+        self,
+        turn: QueuedTurn,
+        run: AgentRunRecord,
+        answer: str | None,
+        now: datetime,
+    ) -> None:
+        if turn.source == 'job:' and answer is None:
+            await self.runs.finish_local(
+                turn.claim,
+                'failed',
+                'job ended without an answer',
+                now,
+            )
+        else:
+            await self.runs.finish_local(turn.claim, 'succeeded', None, now)
+        if turn.source == 'job:':
+            await settle_job(
+                self.session,
+                self.guid,
+                run,
+                answer=answer,
+                acted=False,
+                now=now,
+            )
+
+    async def _failure_recorded(self, run: AgentRunRecord) -> bool:
+        if not run.created_by.startswith('telegram:') or not isinstance(
+            run.output,
+            dict,
+        ):
+            return False
+        marker = run.output.get('telegram_failure_event')
+        if not isinstance(marker, str) or (event := parse_guid(marker)) is None:
+            return False
+        if not await DeliveryRepository(self.session, self.guid).for_event(event):
+            return False
+        return bool(
+            await self.session.scalar(
+                select(
+                    exists().where(
+                        EventRecord.id == event,
+                        EventRecord.agent_run_id == run.id,
+                        EventRecord.kind == 'notice',
+                        EventRecord.body['delivery']['enabled'].as_boolean().is_(True),
+                    ),
                 ),
             ),
         )

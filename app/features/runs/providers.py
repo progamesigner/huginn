@@ -57,6 +57,7 @@ from .repositories import RunRepository
 from .schedule_http import ScheduleHTTP
 from .schedules import ScheduleService
 from .services import RunService, Signals
+from .sources.sqlalchemy import AgentRunRecord, TurnInputRecord
 from .supervisor import RunSupervisor
 from .turns import TurnDelegate
 from .worker import PATH, WorkerMCP
@@ -296,4 +297,10 @@ class RunCommandProvider(ProviderContract):
         container.resolve(CommandContract).mount('runs', cli)
 
 
-__all__ = ('RunEndpointProvider', 'RunProvider', 'RunRepository')
+__all__ = (
+    'AgentRunRecord',
+    'RunEndpointProvider',
+    'RunProvider',
+    'RunRepository',
+    'TurnInputRecord',
+)
