@@ -906,3 +906,43 @@ async def test_turn_queue_downgrade_requires_a_drained_queue(database_url: str) 
             assert await connection.scalar(text('select count(*) from turn_input')) == 0
             await connection.execute(text('update agent_run set finished_at = now()'))
         await _drive(engine, 'down', 'b4c5d6e7f814')
+
+
+@_integration
+@pytest.mark.parametrize('state', ['queued', 'running', 'cancelled', 'pending'])
+async def test_downgrade_waits_for_jobs_and_http_outcomes(
+    database_url: str,
+    state: str,
+) -> None:
+    async with _cloned_db(database_url, 'head') as engine:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("""
+                insert into agent_run
+                    (id, agent, runtime_kind, kind, workspace_key, prompt, timeout_s,
+                     created_by, status, created_at, updated_at)
+                values (gen_random_uuid(), 'a', 'api', 'job', 'w', 'p', 60,
+                        'job:a', :status, now(), now())
+                """),
+                {'status': 'queued' if state == 'pending' else state},
+            )
+            if state == 'pending':
+                await connection.execute(
+                    text("""
+                    update agent_run set kind = 'turn', created_by = 'http:test',
+                        status = 'succeeded', topic_key = 'chat', finished_at = now(),
+                        output = jsonb_build_object('http_pending',
+                            jsonb_build_object('status', 'succeeded'))
+                    """),
+                )
+        with pytest.raises(RuntimeError, match='unfinished'):
+            await _drive(engine, 'down', 'b4c5d6e7f814')
+        async with engine.begin() as connection:
+            assert await connection.scalar(text('select count(*) from turn_input')) == 0
+            await connection.execute(
+                text(
+                    'update agent_run set finished_at = now(), '
+                    "status = 'succeeded', output = null",
+                ),
+            )
+        await _drive(engine, 'down', 'b4c5d6e7f814')
