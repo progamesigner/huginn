@@ -218,7 +218,7 @@ async def upsert_conversation(
     chat: str,
     now: datetime,
 ) -> UUID:
-    await session.execute(
+    inserted = await session.scalar(
         insert(_CHAT)
         .values(
             id=guid.generate(),
@@ -227,8 +227,12 @@ async def upsert_conversation(
             created_at=now,
             updated_at=now,
         )
-        .on_conflict_do_nothing(index_elements=['channel', 'external_id']),
+        .on_conflict_do_nothing(index_elements=['channel', 'external_id'])
+        .returning(_CHAT.c.id),
     )
+    if isinstance(inserted, UUID):
+        return inserted
+    # A concurrent insert can win after the INSERT snapshot. Read it in a new statement.
     chat_id = await session.scalar(
         select(_CHAT.c.id).where(
             _CHAT.c.channel == channel,

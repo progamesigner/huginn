@@ -76,9 +76,8 @@ def make_config() -> HuginnConfig:
 
 def make_redis() -> MagicMock:
     client = MagicMock()
-    client.set = AsyncMock(return_value=True)
+    client.register_script.return_value = AsyncMock()
     client.get = AsyncMock(return_value=None)
-    client.hdel = AsyncMock()
     connection = MagicMock()
     connection.__aenter__ = AsyncMock(return_value=client)
     connection.__aexit__ = AsyncMock(return_value=False)
