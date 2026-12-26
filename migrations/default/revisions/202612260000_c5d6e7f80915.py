@@ -61,10 +61,14 @@ def downgrade() -> None:
     if op.get_bind().scalar(
         sa.text(
             "SELECT EXISTS (SELECT FROM public.agent_run WHERE runtime_kind = 'api' "
-            "AND kind = 'turn' AND finished_at IS NULL)",
+            "AND ((kind IN ('turn', 'job') AND finished_at IS NULL) "
+            "OR (kind = 'turn' AND created_by LIKE 'http:%' "
+            "AND output -> 'http_pending' IS NOT NULL)))",
         ),
     ):
-        raise RuntimeError('Drain unfinished API turns before downgrading')
+        raise RuntimeError(
+            'Drain unfinished API turns, jobs and pending HTTP outcomes before downgrading',
+        )
     op.drop_table('turn_input', schema='public')
     op.drop_index('ix_agent_run_claim', table_name='agent_run', schema='public')
     op.drop_index('ix_agent_run_topic_holder', table_name='agent_run', schema='public')
