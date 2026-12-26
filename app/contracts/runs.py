@@ -429,6 +429,7 @@ class QueuedTurn:
 
     lease: timedelta = TURN_LEASE
     waited: timedelta = timedelta()
+    payload: JsonValue = None
 
 
 @dataclass(frozen=True)

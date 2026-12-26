@@ -893,7 +893,8 @@ class RunService(RunServiceContract):
             await self._keep(run, owner)
         for run in ended:
             await self._close(run, run.status)
-            await self._tell(run)
+            if run.runtime != 'api' or run.kind != 'job':
+                await self._tell(run)
         for run in requeued:
             await self._close(run, run.status)
 
