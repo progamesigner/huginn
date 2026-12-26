@@ -253,6 +253,21 @@ class TurnRepository:
                 saved = answer
         if saved is None and (abandoned or failures):
             family = await self._family(row.id)
+            # Race the runner for the child row before deciding whether a retry is safe.
+            stopped = await self.session.scalar(
+                update(AgentRunRecord)
+                .where(
+                    AgentRunRecord.id.in_(family),
+                    AgentRunRecord.runtime_kind == 'runner',
+                    AgentRunRecord.kind == TURN,
+                    AgentRunRecord.status == 'queued',
+                    AgentRunRecord.attempt_count == 0,
+                )
+                .values(status='cancelled', finished_at=now, updated_at=now)
+                .returning(AgentRunRecord.id),
+            )
+            if stopped is not None:
+                await self.runs.wake('finished')
             event = await EventRepository(
                 self.session,
                 self.guid,
@@ -450,6 +465,18 @@ class TurnRepository:
                         EventRecord.id == event,
                         EventRecord.agent_run_id == run.id,
                         EventRecord.kind == 'notice',
+                        EventRecord.author == 'system',
+                        EventRecord.body['code']
+                        .as_string()
+                        .in_(
+                            (
+                                'message_processing_failed',
+                                'voice_unreadable',
+                                'media_unreadable',
+                                'input_too_large',
+                                'input_unsupported',
+                            ),
+                        ),
                         EventRecord.body['delivery']['enabled'].as_boolean().is_(True),
                     ),
                 ),
