@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import column, delete, func, select, table, update
 
 from app.contracts.channels import ReplyArtifact
-from app.contracts.runs import RunClaim, RunOrigin
+from app.contracts.runs import CardQueueContract, RunClaim, RunOrigin
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AgentConfig, AgentConfigList
 from app.features.agents.entities import (
@@ -536,7 +536,6 @@ async def test_card_answer_waits_for_execution_and_uses_the_start_cutoff(
     database_url: str,
     agent: str | None,
 ) -> None:
-    import asyncio
     from uuid import uuid4
 
     from app.contracts.runs import ScheduledTurnContract
@@ -557,6 +556,7 @@ async def test_card_answer_waits_for_execution_and_uses_the_start_cutoff(
         logger=make_logger(),
         anchors=InteractionAnchorService(guid, clock),
         turns=lambda: turns,
+        queue=lambda: AsyncMock(spec=CardQueueContract),
     )
     account = uuid4()
     store = _store(database)
@@ -603,9 +603,6 @@ async def test_card_answer_waits_for_execution_and_uses_the_start_cutoff(
             card_event = rows[0].id
         executions = []
         if agent is not None:
-            turns.run.return_value = False
-            await service.continue_turn(resolved, None)
-            await asyncio.gather(*service._tasks)
             resolved = await service.get(card.id)
             assert resolved.status == 'resolved'
             async with database.session() as session:
@@ -658,17 +655,7 @@ async def test_card_answer_waits_for_execution_and_uses_the_start_cutoff(
             )
             executions.append(execution)
 
-        if agent is not None:
-
-            async def resume(*args: object, **kwargs: object) -> bool:
-                await execute()
-                return True
-
-            turns.run.side_effect = resume
-            await service.continue_turn(resolved, None)
-            await asyncio.gather(*service._tasks)
-        else:
-            await execute()
+        await execute()
         assert _texts(executions[0].history)[-1] == (
             'assistant',
             'A finished while waiting',
@@ -697,7 +684,6 @@ async def test_queued_answer_is_not_consumed_before_start_and_failed_start_reuse
     database_url: str,
     cancelled: bool,
 ) -> None:
-    import asyncio
 
     from app.contracts.runs import ScheduledTurnContract
     from app.features.conversations.interaction_anchors import InteractionAnchorService
@@ -709,14 +695,6 @@ async def test_queued_answer_is_not_consumed_before_start_and_failed_start_reuse
     guid, clock, account = GUIDManager(), ClockManager(), uuid4()
     turns = AsyncMock(spec=ScheduledTurnContract)
     turns.accepts = lambda _: True
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def wait(*args: object) -> bool:
-        entered.set()
-        await release.wait()
-        return False
-
-    turns.run.side_effect = wait
     service = InteractionService(
         lambda: database,
         guid,
@@ -725,6 +703,7 @@ async def test_queued_answer_is_not_consumed_before_start_and_failed_start_reuse
         logger=make_logger(),
         anchors=InteractionAnchorService(guid, clock),
         turns=lambda: turns,
+        queue=lambda: AsyncMock(spec=CardQueueContract),
     )
     try:
         async with database.transaction() as session:
@@ -749,8 +728,6 @@ async def test_queued_answer_is_not_consumed_before_start_and_failed_start_reuse
             channel='support_bot',
             chat=_CHAT,
         )
-        await service.continue_turn(resolved, None)
-        await entered.wait()
         assert (await service.get(card.id)).status == 'resolved'
         async with database.session() as session:
             assert (
@@ -785,7 +762,6 @@ async def test_queued_answer_is_not_consumed_before_start_and_failed_start_reuse
             'cancelled' if cancelled else 'failed',
             'model failed after start',
         )
-        await service._restore(consumed)
         assert (await service.get(card.id)).status == 'consumed'
         if cancelled:
             from datetime import timedelta
@@ -800,7 +776,6 @@ async def test_queued_answer_is_not_consumed_before_start_and_failed_start_reuse
                 )
             for _ in range(3):
                 await service.sweep()
-            assert turns.run.await_count == 1
             with pytest.raises(ValueError, match='already started'):
                 await start_card(database, consumed, account)
             async with database.session() as session:
@@ -945,7 +920,6 @@ async def test_queued_answer_is_not_consumed_before_start_and_failed_start_reuse
                 == 1
             )
     finally:
-        release.set()
         await service.dispose()
         await database.dispose()
 

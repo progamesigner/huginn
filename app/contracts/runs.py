@@ -10,7 +10,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.contracts.channels import ReplyArtifact, TurnEnding
+from app.contracts.channels import InboundMessage, ReplyArtifact, TurnEnding
 
 # NOTE: the first segment owns the executor; remaining segments name its harness and account
 EXECUTOR_PATTERN = r'^[^/\s]+(?:/[^/\s]+){2,}$'
@@ -365,23 +365,36 @@ class LocalRunsContract(ABC):
         """End the turn a stopped process left for the message, and say how far it got."""
 
 
+class CardQueueContract(ABC):
+    @abstractmethod
+    async def answer(
+        self,
+        session: AsyncSession,
+        message: InboundMessage,
+        agent: str,
+        conversation: UUID | None,
+        task: UUID | None,
+        account: UUID | None,
+        claim: RunClaim | None,
+    ) -> None: ...
+
+    @abstractmethod
+    async def enqueue_card(
+        self,
+        session: AsyncSession,
+        chat: UUID,
+        origin: RunOrigin,
+        prompt: str,
+        task: UUID | None,
+    ) -> None: ...
+
+
 class ScheduledTurnContract(ABC):
     @abstractmethod
     def enabled(self) -> bool: ...
 
     @abstractmethod
     def accepts(self, agent: str) -> bool: ...
-
-    @abstractmethod
-    async def run(
-        self,
-        agent: str,
-        channel: str,
-        chat: str,
-        prompt: str,
-        origin: RunOrigin | None,
-    ) -> bool:
-        """True when the turn ran; False when unavailable or the chat stayed busy."""
 
     @abstractmethod
     async def answer(

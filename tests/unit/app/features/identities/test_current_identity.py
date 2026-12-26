@@ -118,19 +118,23 @@ async def test_a_schedule_of_an_unreadable_account_does_not_run(
     runner = ScheduledTurnRunner(
         MagicMock(),
         lambda: turns,
-        lambda: None,
+        runs=MagicMock,
         identities=lambda: identities,
     )
     with pytest.raises(IdentityUnavailableError):
-        await runner.run('scout', 'tg', '42', 'p', _origin(str(uuid4())))
+        await runner.answer(
+            RunClaim(run=UUID(int=1), number=1),
+            'p',
+            _origin(str(uuid4())),
+        )
     turns.handle.assert_not_awaited()
 
 
 async def test_an_origin_without_an_account_keeps_its_values_as_shared() -> None:
     turns = MagicMock()
     turns.handle = AsyncMock()
-    runner = ScheduledTurnRunner(MagicMock(), lambda: turns, lambda: None)
-    await runner.run('scout', 'tg', '42', 'p', _origin(None))
+    runner = ScheduledTurnRunner(MagicMock(), lambda: turns, runs=MagicMock)
+    await runner.answer(RunClaim(run=UUID(int=1), number=1), 'p', _origin(None))
 
     prompt = turns.handle.call_args.args[0].prompts[0]
     assert (prompt.memory_scope, prompt.exclusive_bindings) == ('old', ())

@@ -1,7 +1,7 @@
 from typing import override
 
 from app.contracts.channels import ChannelCapabilitiesContract, ChannelNotifierContract
-from app.contracts.runs import ScheduledTurnContract
+from app.contracts.runs import CardQueueContract, ScheduledTurnContract
 from app.contracts.tasks import TaskLifecycleContract
 from app.core.providers.database import DatabaseProvider
 from app.core.providers.guid import GUIDProvider
@@ -9,7 +9,6 @@ from app.core.providers.logging import LoggingProvider
 from app.core.providers.temporal import ClockProvider
 from app.features.conversations.contracts import InteractionAnchorServiceContract
 from app.features.conversations.providers import ConversationProvider
-from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.providers import IdentityProvider
 from lib.container import ContainerContract, ProviderContract
 from lib.database import DatabaseContract
@@ -74,7 +73,7 @@ class InteractionProvider(ProviderContract):
                 ),
                 anchors=c.resolve(InteractionAnchorServiceContract),
                 decisions=lambda: c.resolve(DecisionContract),
-                identities=lambda: c.resolve(IdentityResolutionServiceContract),
+                queue=lambda: c.resolve(CardQueueContract),
                 inline=lambda channel: (
                     c.bound(ChannelCapabilitiesContract)
                     and c.resolve(ChannelCapabilitiesContract)

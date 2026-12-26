@@ -1,91 +1,24 @@
-from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
 
 import pytest
 
-from app.contracts.runs import ScheduledTurnContract
-from app.features.interactions.entities import InteractionResponse
 from app.features.interactions.repositories import InteractionRepository
 from tests.unit.app.features.interactions.test_services import service
 from tests.unit.app.features.interactions.test_tools import interaction
 
 
-@pytest.mark.parametrize('raises', [False, True])
-async def test_unrun_continuation_restores_answer(
-    raises: bool,
+async def test_sweep_only_closes_expired_buttons(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    turns = AsyncMock(spec=ScheduledTurnContract)
-    turns.run.return_value = False
-    if raises:
-        turns.run.side_effect = RuntimeError('failed')
-    instance = service(turns=turns)
-    restored = AsyncMock()
-    monkeypatch.setattr(instance, '_restore', restored, raising=False)
-    consumed = interaction().model_copy(
-        update={'status': 'resolved', 'consumed_at': None},
-    )
-    await instance._continue_turn(turns, 'scout', consumed, None)
-    restored.assert_awaited_once_with(consumed)
-
-
-async def test_sweep_retries_old_answer_with_answerer_identity(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from app.features.identities.contracts import IdentityResolutionServiceContract
-    from app.features.identities.entities import User
-
     instance = service()
-    instance.database = lambda: MagicMock()
-    account = uuid4()
-    identities = AsyncMock(spec=IdentityResolutionServiceContract)
-    identities.find_by_id.return_value = User(
-        id=account,
-        handle='person',
-        display_name='Person',
-        memory_scope='scope',
-    )
-    monkeypatch.setattr(instance, 'identities', lambda: identities, raising=False)
-    asked = interaction().model_copy(
-        update={
-            'status': 'resolved',
-            'resolved_at': instance.clock.now() - timedelta(minutes=6),
-            'resolved_by_account_id': account,
-            'response': InteractionResponse(index=0, value='yes', via='api'),
-        },
-    )
-    ready = AsyncMock(return_value=(asked,))
-    monkeypatch.setattr(InteractionRepository, 'retryable', ready, raising=False)
-    monkeypatch.setattr(InteractionRepository, 'expire', AsyncMock(return_value=()))
-    resumed = AsyncMock()
-    monkeypatch.setattr(instance, 'continue_turn', resumed)
+    database = MagicMock()
+    instance.database = lambda: database
+    expired = interaction().model_copy(update={'status': 'expired'})
+    expire = AsyncMock(return_value=(expired,))
+    monkeypatch.setattr(InteractionRepository, 'expire', expire)
+    lock = AsyncMock()
+    monkeypatch.setattr(instance, 'lock', lock)
     await instance.sweep()
-    # NOTE: a turn that keeps failing is retried for a while, not forever
-    ready.assert_awaited_once_with(
-        instance.clock.now() - timedelta(minutes=15),
-        instance.clock.now() - timedelta(minutes=5),
-        instance.clock.now(),
-    )
-    resumed.assert_awaited_once()
-    assert resumed.call_args.args[0] == asked
-    origin = resumed.call_args.args[1]
-    assert origin.account == str(account)
-    assert origin.memory_scope == 'scope'
-
-
-async def test_shutdown_restores_a_continuation_cancelled_before_start(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    turns = AsyncMock(spec=ScheduledTurnContract)
-    turns.accepts = lambda _: True
-    instance = service(turns=turns)
-    consumed = interaction().model_copy(
-        update={'status': 'resolved', 'consumed_at': None},
-    )
-    restored = AsyncMock()
-    monkeypatch.setattr(instance, '_restore', restored)
-    await instance.continue_turn(consumed, None)
-    await instance.dispose()
-    turns.run.assert_not_awaited()
-    restored.assert_awaited_once_with(consumed)
+    expire.assert_awaited_once_with(instance.clock.now())
+    lock.assert_awaited_once_with(expired, '', label_code='label.expired')
+    database.session.assert_not_called()

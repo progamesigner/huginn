@@ -701,8 +701,9 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                 ):
                     raise ValueError('Interaction execution has already started')
         claim = request.claim
-        if claim is not None and any(p.update_id is not None for p in request.prompts):
+        if claim is not None:
             await check_claim(session, claim, 'write')
+        if claim is not None and any(p.update_id is not None for p in request.prompts):
             routed = origin.model_copy(
                 update={'conversation_id': segment.id, 'run_id': None},
             )

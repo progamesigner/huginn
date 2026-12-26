@@ -11,7 +11,6 @@ import pytest
 from pydantic import JsonValue
 from sqlalchemy import text
 
-from app.features.interactions.entities import ResponseInput
 from lib.database import DatabaseManager
 from lib.llm import CompletionChunk, CompletionRequest, ToolCallChunk
 from lib.mcp import MCPToolInfo
@@ -410,52 +409,30 @@ async def test_a_press_whose_turn_fails_asks_once_and_never_runs_later(
     assert 'Please try again' in bot.sent[-1][0]
 
 
-async def test_an_approval_lost_before_a_new_conversation_asks_once_to_resend(
-    bot: Bot,
-) -> None:
-    async with bot.running(Model(sends(), says('Please approve.'))) as process:
+async def test_a_press_before_new_keeps_its_place_and_runs_once(bot: Bot) -> None:
+    async with bot.running(
+        Model(sends(), says('Please approve.'), sends(), says('Sent.')),
+    ) as process:
         await opened(bot, process)
         await bot.heard(2)
         await eventually(process.settled)
-        async with process.database.session() as session:
-            row = await session.execute(
-                text(
-                    'SELECT id, account_id FROM interaction WHERE chat_id ='
-                    ' (SELECT id FROM chat WHERE channel = :channel)',
-                ),
-                {'channel': bot.name},
-            )
-            card, account = row.one()
-        # NOTE: resolved without a turn, as when the process stops right after the press
-        await process.interactions.resolve(
-            card,
-            account,
-            ResponseInput(index=0),
-            channel=bot.name,
-            chat=str(bot.chat),
-            via='button',
-        )
+        await process.press(2, 9001)
+        await process.press(2, 9001)
         command = {'type': 'bot_command', 'offset': 0, 'length': 4}
-        person = {'id': 42, 'is_bot': False, 'first_name': 'Han'}
         await process.update(
-            2,
+            3,
             message={
-                **process.said(2, '/new'),
-                'from': person,
+                **process.said(3, '/new'),
+                'from': {'id': 42, 'is_bot': False, 'first_name': 'Sam'},
                 'entities': [command],
             },
         )
-        await bot.heard(3)
+        await bot.heard(4)
         await eventually(process.settled)
         for _ in range(3):
             await age(process)
         await process.interactions.sweep()
-        await bot.heard(4)
-        await process.interactions.sweep()
-        await asyncio.sleep(1)
-        assert await statuses(process) == ['cancelled']
-    assert mailed(bot) == 0
-    assert [told for told, _ in bot.sent].count(
-        '[System] This card is no longer valid. Please send your request again.',
-    ) == 1
+        assert await statuses(process) == ['consumed']
+    assert mailed(bot) == 1
+    assert bot.sent[2][0] == 'Sent.'
     assert len(bot.sent) == 4

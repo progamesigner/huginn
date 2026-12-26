@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 import httpx2
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, select
 
 from app.contracts.channels import (
     DECISION_DONE,
@@ -20,7 +20,6 @@ from app.core.config.registry import HuginnConfig
 from app.features.conversations.interaction_anchors import InteractionAnchorService
 from app.features.conversations.sources.sqlalchemy import (
     ConversationRecord,
-    EventRecord,
 )
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import AnonymousPrincipal, LinkedPrincipal, User
@@ -37,13 +36,12 @@ from app.features.interactions.entities import (
 from app.features.interactions.exceptions import InteractionRefusedError
 from app.features.interactions.services import InteractionService
 from app.features.interactions.sources.sqlalchemy import InteractionApprovalRecord
-from app.features.runs.locals import LocalRuns
+from app.features.runs.inputs import TurnInputs
 from app.features.runs.sources.sqlalchemy import AgentRunRecord
 from bin.server import build
 from lib.database import DatabaseContract, DatabaseManager
 from lib.guid import GUIDManager
 from lib.router import RouterContract
-from lib.temporal import ClockManager
 from tests.helpers.clock import FakeClock
 from tests.helpers.conversation_events import start_card
 from tests.helpers.http_api import make_config
@@ -77,6 +75,7 @@ async def setup(
         clock,
         lambda: notifier,
         turns=lambda: idle,
+        queue=lambda: TurnInputs(database, GUIDManager(), clock),
         logger=make_logger(),
         anchors=InteractionAnchorService(GUIDManager(), clock),
     )
@@ -268,26 +267,6 @@ async def test_http_creation_authorization_continuation_and_push(
     turns = AsyncMock(spec=ScheduledTurnContract)
     turns.enabled = lambda: True
     turns.accepts = lambda _: True
-    started = asyncio.Event()
-
-    async def run(*args: object) -> bool:
-        origin = args[4]
-        assert isinstance(origin, RunOrigin)
-        assert origin.interaction_id is not None
-        execution = await start_card(
-            database,
-            await service.get(origin.interaction_id),
-            account,
-        )
-        assert execution.claim is not None
-        await LocalRuns(database, GUIDManager(), ClockManager()).finish(
-            execution.claim,
-            'succeeded',
-        )
-        started.set()
-        return True
-
-    turns.run.side_effect = run
     service.turns = lambda: turns
     application = build()
     configured_key = bound_key()
@@ -372,7 +351,7 @@ async def test_http_creation_authorization_continuation_and_push(
                     json={'text': 'yes'},
                 )
             ).status_code == 409
-            turns.run.assert_not_awaited()
+            assert (await service.get(UUID(identifier))).status == 'pending'
             identities.resolve.return_value = LinkedPrincipal(
                 user_id=account,
                 external_identity_id=uuid4(),
@@ -388,7 +367,7 @@ async def test_http_creation_authorization_continuation_and_push(
                 json={'text': 'yes'},
             )
             assert refused.status_code == 409
-            turns.run.assert_not_awaited()
+            assert (await service.get(UUID(identifier))).status == 'pending'
             identities.resolve.return_value = LinkedPrincipal(
                 user_id=account,
                 external_identity_id=uuid4(),
@@ -412,10 +391,13 @@ async def test_http_creation_authorization_continuation_and_push(
             assert polled.status_code == 200
             assert polled.json()['status'] != 'pending'
 
-            async with asyncio.timeout(1):
-                await started.wait()
-            assert (await service.get(UUID(identifier))).status == 'consumed'
-            turns.run.assert_awaited_once()
+            queued = await _queued(database, UUID(identifier))
+            assert queued.status == 'queued'
+            assert queued.account_id == account
+            assert queued.prompt == '[Answer to "Why?": yes]'
+            scope = RunOrigin.model_validate(queued.origin_scope, strict=False)
+            assert scope.actor == identities.resolve.return_value.stable_key
+            assert scope.account == str(account)
             replayed_answer = await client.put(
                 f'/v1/interactions/{identifier}/answer',
                 json={'text': 'yes'},
@@ -426,8 +408,7 @@ async def test_http_creation_authorization_continuation_and_push(
                 json={'text': 'different'},
             )
             assert conflict.status_code == 409
-            turns.run.assert_awaited_once()
-            assert turns.run.call_args.args[3] == '[Answer to "Why?": yes]'
+            assert (await _queued(database, UUID(identifier))).id == queued.id
             database.session_info['outbox_delivery'] = lambda channel: (
                 channel == 'assistant'
             )
@@ -609,10 +590,19 @@ async def test_pending_reads_and_cancel_do_not_create_a_conversation(
         assert await service.anchors.conversation_id(session, 'assistant', chat) is None
 
 
-async def test_two_sweepers_queue_without_consuming_and_start_the_answer_once(
+async def _queued(database: DatabaseManager, card: UUID) -> AgentRunRecord:
+    async with database.session() as session:
+        return (
+            await session.scalars(
+                select(AgentRunRecord).where(AgentRunRecord.interaction_id == card),
+            )
+        ).one()
+
+
+async def test_two_sweepers_leave_the_answer_to_the_same_worker(
     setup: tuple[InteractionService, DatabaseManager, UUID, AsyncMock, FakeClock],
 ) -> None:
-    service, database, account, notifier, clock = setup
+    service, database, account, _, clock = setup
     asked = await question(service, account)
     await service.resolve(
         asked.id,
@@ -621,90 +611,13 @@ async def test_two_sweepers_queue_without_consuming_and_start_the_answer_once(
         channel='assistant',
         chat=str(account),
     )
-    runner = AsyncMock(spec=ScheduledTurnContract)
-    runner.accepts = lambda _: True
-    started, release = asyncio.Event(), asyncio.Event()
-
-    async def blocked(*_args: object) -> bool:
-        started.set()
-        await release.wait()
-        return False
-
-    runner.run.side_effect = blocked
-    service.turns = lambda: runner
-    replica = InteractionService(
-        lambda: database,
-        GUIDManager(),
-        clock,
-        lambda: notifier,
-        anchors=service.anchors,
-        turns=lambda: runner,
-        logger=make_logger(),
-    )
-    clock.advance(timedelta(minutes=6))
-    try:
-        await asyncio.gather(service.sweep(), replica.sweep())
-        async with asyncio.timeout(1):
-            await started.wait()
-        assert runner.run.await_count == 2
-        assert (await service.get(asked.id)).status == 'resolved'
-        release.set()
-        await asyncio.gather(*service._tasks, *replica._tasks)
-        restored = await service.get(asked.id)
-        assert restored.status == 'resolved'
-        assert restored.consumed_at is None
-        runner.run.reset_mock()
-        executions = []
-
-        async def execute(*args: object) -> bool:
-            try:
-                execution = await start_card(
-                    database,
-                    await service.get(asked.id),
-                    account,
-                )
-            except ValueError as error:
-                if str(error) != 'Interaction execution has already started':
-                    raise
-                return False
-            executions.append(execution)
-            assert execution.claim is not None
-            await LocalRuns(database, GUIDManager(), ClockManager()).finish(
-                execution.claim,
-                'succeeded',
-            )
-            return True
-
-        runner.run.side_effect = execute
-        await asyncio.gather(service.sweep(), replica.sweep())
-        await asyncio.gather(*service._tasks, *replica._tasks)
-        assert len(executions) == 1
-        assert (await service.get(asked.id)).status == 'consumed'
-        async with database.session() as session:
-            assert (
-                await session.scalar(
-                    select(func.count())
-                    .select_from(EventRecord)
-                    .where(
-                        EventRecord.kind == 'answer',
-                        EventRecord.interaction_id == asked.id,
-                    ),
-                )
-                == 1
-            )
-            assert (
-                await session.scalar(
-                    select(func.count())
-                    .select_from(AgentRunRecord)
-                    .where(AgentRunRecord.interaction_id == asked.id),
-                )
-                == 1
-            )
-        origin = runner.run.call_args.args[4]
-        assert origin.account == str(account)
-    finally:
-        release.set()
-        await replica.dispose()
+    before = await _queued(database, asked.id)
+    clock.advance(timedelta(minutes=16))
+    await asyncio.gather(service.sweep(), service.sweep())
+    after = await _queued(database, asked.id)
+    assert before.id == after.id
+    assert after.status == 'queued'
+    assert (await service.get(asked.id)).status == 'resolved'
 
 
 async def test_only_an_explicit_button_can_authorize_a_proposal(
@@ -774,10 +687,9 @@ async def test_proposals_require_a_channel_with_buttons(
 async def test_an_answer_continues_under_the_asking_turns_denials(
     setup: tuple[InteractionService, DatabaseManager, UUID, AsyncMock, FakeClock],
 ) -> None:
-    service, _, account, _, _ = setup
+    service, database, account, _, _ = setup
     runner = AsyncMock(spec=ScheduledTurnContract)
     runner.accepts = lambda _: True
-    runner.run.return_value = True
     service.turns = lambda: runner
     asked = await question(
         service,
@@ -793,9 +705,7 @@ async def test_an_answer_continues_under_the_asking_turns_denials(
         chat=str(account),
     )
 
-    await service.continue_turn(resolved, None)
-    await asyncio.gather(*service._tasks)
-
-    origin = runner.run.call_args.args[4]
+    queued = await _queued(database, resolved.id)
+    origin = RunOrigin.model_validate(queued.origin_scope, strict=False)
     assert origin.denied_tools == ('mcp__mail__send',)
     assert set(origin.participants) == {'a', 'b'}

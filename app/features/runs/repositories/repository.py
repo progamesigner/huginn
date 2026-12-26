@@ -930,6 +930,12 @@ class RunRepository:
     async def _terminal(self, run: AgentRunRecord, *, claimed: bool = True) -> None:
         if run.runtime_kind != 'api' or run.kind != TURN or run.topic_key is None:
             return
+        if (
+            run.status == 'failed'
+            and run.interaction_id is not None
+            and self.interactions is not None
+        ):
+            await self.interactions.give_up(run.interaction_id, session=self.session)
         if run.created_by.startswith('telegram:'):
             await self.session.execute(
                 update(TurnInputRecord)
@@ -958,6 +964,13 @@ class RunRepository:
             raise RunConflictError(f'run {id} already {record.status}')
         if record.status in {'running', 'waiting_for_input'}:
             await self._input(record, 'cancel')
+        if (
+            record.runtime_kind == 'api'
+            and record.interaction_id is not None
+            and record.status in {'queued', 'running'}
+            and self.interactions is not None
+        ):
+            await self.interactions.give_up(record.interaction_id, session=self.session)
         if record.status in {'queued', 'waiting_for_input'}:
             record.status = 'cancelled'
             record.finished_at = now
@@ -1777,6 +1790,7 @@ class RunRepository:
             or_(
                 AgentRunRecord.created_by.startswith('http:'),
                 AgentRunRecord.created_by.startswith('telegram:'),
+                AgentRunRecord.created_by.startswith('continuation:'),
             ),
         )
         resumed = or_(deliveries, scheduled, job, chat)
@@ -1871,6 +1885,7 @@ class RunRepository:
                 or_(
                     AgentRunRecord.created_by.startswith('chat:'),
                     AgentRunRecord.created_by.startswith('telegram:'),
+                    AgentRunRecord.created_by.startswith('continuation:'),
                     AgentRunRecord.created_by.startswith(SCHEDULED),
                 ),
                 AgentRunRecord.finished_at < now - TURN_RETENTION,

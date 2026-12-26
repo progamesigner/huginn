@@ -80,7 +80,7 @@ Topics share the chat's delivery queue: messages go out in order across all of t
 
 When a [permission rule](permissions.md#tool-permissions) says `ask`, the bot posts a card that shows the tool and its arguments, and the turn ends. The tool runs only after the person whose turn it was presses Approve. If the turn failed, was cancelled or was interrupted, its card no longer works, and pressing it asks the person to send the request again. An approval that is already being carried out is not undone.
 
-If the turn that follows the press fails, the bot asks the person to try again and gives the approval up, so the tool does not run later by itself. If Huginn had to start that turn by itself, because the first one was lost, it tries for 15 minutes. After that it closes the card and, if the person had approved, asks them to send the request again. This can take longer while another turn runs in the same topic, or when Huginn stopped during the turn: then it waits until the turn's timeout has passed.
+Huginn saves a button press and queues its turn together. A typed answer stays with the turn that received it. If a worker stops, another can take over after the lease expires. If the turn fails or you stop it, Huginn withdraws any unused approval.
 
 ## When something goes wrong
 

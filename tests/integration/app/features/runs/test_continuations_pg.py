@@ -21,6 +21,7 @@ from app.features.interactions.entities import (
     ResponseInput,
 )
 from app.features.interactions.sources.sqlalchemy import InteractionRecord
+from app.features.runs.background import TurnWorker
 from app.features.runs.sources.sqlalchemy import AgentRunRecord
 from app.features.tools.schedules.runner import ScheduledTurnRunner
 from tests.helpers.clock import FakeClock
@@ -36,6 +37,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.usefixtures('_migrated')]
 
 @pytest.fixture
 def inline(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    monkeypatch.setattr(TurnWorker, 'start', AsyncMock())
     monkeypatch.setattr(
         TelegramCapabilities,
         'capabilities',
@@ -289,7 +291,9 @@ async def test_sweep_leaves_an_unspent_approval_for_the_worker(
         assert all(call.args[2] != origin.chat for call in inline.call_args_list)
 
 
+@pytest.mark.parametrize('chat_turn', [False, True], ids=['script', 'push'])
 async def test_silent_finish_and_answer_without_agent_do_not_start_turns(
+    chat_turn: bool,
     database_url: str,
     inline: AsyncMock,
 ) -> None:
@@ -311,7 +315,12 @@ async def test_silent_finish_and_answer_without_agent_do_not_start_turns(
         card, sent = await h.interactions.create(
             origin.channel,
             origin.chat,
-            InteractionSpec(kind='ask_user', account=account, prompt='Title?'),
+            InteractionSpec(
+                kind='ask_user',
+                account=account,
+                prompt='Title?',
+                chat_turn=chat_turn,
+            ),
         )
         assert sent
         assert card.conversation_id == run.conversation_id
@@ -325,6 +334,13 @@ async def test_silent_finish_and_answer_without_agent_do_not_start_turns(
         )
         async with h.database.session() as session:
             assert not await _turns(session, card.conversation_id)
+            answers = await session.scalars(
+                select(EventRecord).where(
+                    EventRecord.interaction_id == card.id,
+                    EventRecord.kind == 'answer',
+                ),
+            )
+            assert answers.one().account_id == account
         assert all(call.args[2] != origin.chat for call in inline.call_args_list)
 
 
@@ -389,3 +405,52 @@ async def test_report_replay_preserves_notification_after_postcommit_error(
                 assert not turns
             assert len(notices) + len(turns) == 1
         assert all(call.args[2] != origin.chat for call in inline.call_args_list)
+
+
+@pytest.mark.parametrize('agent', [True, False])
+async def test_failed_file_send_preserves_the_turn_or_notice(
+    database_url: str,
+    inline: AsyncMock,
+    agent: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.contracts.channels import ReplyArtifact
+
+    async with _harness(database_url) as h:
+        origin, _ = await _crew_origin(h)
+        executor = _EXECUTORS[52]
+        run = await h.create(
+            executor,
+            origin=(origin.channel, origin.chat),
+            origin_scope=origin if agent else None,
+            notify='finish',
+        )
+        assert run.conversation_id is not None
+        claim = (await h.claim(executor)).json()
+        file = ReplyArtifact(
+            blob='sample',
+            kind='document',
+            mime='text/plain',
+            data=b'a',
+            size=1,
+        )
+        send = AsyncMock(side_effect=RuntimeError('offline'))
+        monkeypatch.setattr(h.service, 'artifacts', AsyncMock(return_value=(file,)))
+        monkeypatch.setattr(h.service, '_hand', send)
+        for _ in range(2):
+            await h.service.report(
+                UUID(claim['attempt']['id']),
+                claim['token'],
+                'succeeded',
+            )
+        send.assert_awaited_once()
+        async with h.database.session() as session:
+            turns = await _turns(session, run.conversation_id)
+            notices = await session.scalars(
+                select(EventRecord).where(
+                    EventRecord.agent_run_id == run.id,
+                    EventRecord.kind == 'notice',
+                ),
+            )
+            assert len(turns) == int(agent)
+            assert len(notices.all()) == int(not agent)

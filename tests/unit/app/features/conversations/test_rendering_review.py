@@ -9,7 +9,7 @@ import pytest
 from pydantic import JsonValue
 
 from app.contracts.channels import ReplyArtifact
-from app.contracts.runs import RunOrigin
+from app.contracts.runs import RunClaim, RunOrigin
 from app.features.agents.entities import TranscriptExecution, TurnPrompt
 from app.features.conversations.rendering import RenderContext, render_events
 from app.features.conversations.repositories import ConversationRepository
@@ -131,11 +131,13 @@ async def test_every_output_message_including_artifacts_and_salvage_has_provenan
 async def test_schedule_preserves_explicit_external_source_with_a_user_actor() -> None:
     llm = FakeLLM([[TextChunk(text='done')]])
     turns = configured_handler(llm, FakeStore())
-    runner = ScheduledTurnRunner(MagicMock(), lambda: turns, lambda: None)
-    await runner.run(
-        'scout',
-        'support_bot',
-        '4242',
+    runner = ScheduledTurnRunner(
+        MagicMock(),
+        lambda: turns,
+        runs=lambda: MagicMock(take_steers=AsyncMock(return_value=())),
+    )
+    await runner.answer(
+        RunClaim(run=UUID(int=1), number=1),
         'external payload',
         RunOrigin(
             agent='scout',
@@ -374,7 +376,11 @@ async def test_delegated_inputs_skip_empty_prompts_and_keep_one_now_line() -> No
 async def test_scheduled_card_answer_keeps_its_user_source() -> None:
     turns = MagicMock()
     turns.handle = AsyncMock()
-    runner = ScheduledTurnRunner(MagicMock(), lambda: turns, lambda: None)
+    runner = ScheduledTurnRunner(
+        MagicMock(),
+        lambda: turns,
+        runs=lambda: MagicMock(take_steers=AsyncMock(return_value=())),
+    )
     origin = RunOrigin(
         agent='scout',
         actor='user:42',
@@ -383,7 +389,7 @@ async def test_scheduled_card_answer_keeps_its_user_source() -> None:
         interaction_id=UUID(int=2),
         trigger_schedule_id=UUID(int=3),
     )
-    await runner.run('scout', 'tg', '42', 'user answer', origin)
+    await runner.answer(RunClaim(run=UUID(int=1), number=1), 'user answer', origin)
     request = turns.handle.call_args.args[0]
     assert request.prompts[0].source is None
     assert request.prompts[0].interaction_id == origin.interaction_id

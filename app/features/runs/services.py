@@ -8,6 +8,7 @@ from typing import Literal, override
 from uuid import UUID
 
 from pydantic import JsonValue
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import (
@@ -83,6 +84,8 @@ from .exceptions import (
     RunNotFoundError,
 )
 from .repositories import RunRepository
+from .repositories.background import TurnRepository
+from .sources.sqlalchemy import AgentRunRecord
 
 # NOTE: how long an executor rests when its runner says rate limited but not for how long
 COOLDOWN = timedelta(minutes=5)
@@ -230,62 +233,6 @@ class RunService(RunServiceContract):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
-
-    async def _wake(self, runner: ScheduledTurnContract, run: Run) -> None:
-        origin = run.origin_scope
-        if origin is None or run.origin_channel is None or run.origin_chat is None:
-            return
-        output = _summary(run.output)
-        if len(output) > 12000:
-            output = output[:12000] + '\n[Truncated; runs get has the rest.]'
-        prompt = (
-            f'Background result, not a user message. Run {run.id} ({run.kind}) succeeded. '
-            'Tell the chat what matters in your own words; do not paste the output verbatim.\n\n'
-            f'{output}'
-        )
-        ran = False
-        try:
-            ran = await runner.run(
-                origin.agent,
-                run.origin_channel,
-                run.origin_chat,
-                prompt,
-                origin.model_copy(
-                    update={
-                        'depth': origin.depth + 1,
-                        'conversation_id': run.conversation_id,
-                        'run_id': run.id,
-                    },
-                ),
-            )
-        except Exception:
-            self.logger.exception('Could not wake agent for run %s', run.id)
-        finally:
-            if not ran and self.notifier is not None:
-                summary = _summary(run.output)
-                notice = (
-                    Notice(
-                        code='run_finished_with_summary',
-                        params={'kind': run.kind, 'summary': summary},
-                    )
-                    if summary
-                    else Notice(code='run_finished', params={'kind': run.kind})
-                )
-                text = render_notice(notice, 'en')
-                try:
-                    options = MessageOptions(urgency='normal')
-                    event = await self._notice(run, notice, options)
-                    await asyncio.shield(
-                        self.notifier.notify(
-                            run.origin_channel,
-                            run.origin_chat,
-                            text,
-                            options=options,
-                            event_id=event,
-                        ),
-                    )
-                except Exception:
-                    self.logger.exception('Could not report the end of run %s', run.id)
 
     @override
     async def create(self, scope: RunScope, spec: RunSpec) -> tuple[Run, bool]:
@@ -905,13 +852,18 @@ class RunService(RunServiceContract):
             )
             if reported is not None and reported[2] is not None:
                 await self._queue_controls(transaction, reported[2])
+            delivery = (
+                await self._plan_end(transaction, reported[1])
+                if reported is not None and reported[1] is not None
+                else None
+            )
         if reported is None:
             raise RunNotFoundError(f'attempt {attempt} is not held with this token')
         outcome, ended, run = reported
         if run is not None:
             await self._close(run, outcome.run)
         if ended is not None:
-            await self._tell(ended)
+            await self._tell(ended, delivery)
         return outcome
 
     @override
@@ -921,14 +873,19 @@ class RunService(RunServiceContract):
             ended, requeued = await repository.sweep(self.clock.now())
             for run in (*ended, *requeued):
                 await self._queue_controls(transaction, run)
+            deliveries = {
+                run.id: await self._plan_end(transaction, run)
+                for run in ended
+                if run.runtime != 'api' or run.kind != 'job'
+            }
             unended = await repository.unended_streams()
         # NOTE: the database says which runs go on, so their streams live as long as they do
         for run, owner in unended:
             await self._keep(run, owner)
         for run in ended:
             await self._close(run, run.status)
-            if run.runtime != 'api' or run.kind != 'job':
-                await self._tell(run)
+            if run.id in deliveries:
+                await self._tell(run, deliveries[run.id])
         for run in requeued:
             await self._close(run, run.status)
 
@@ -969,41 +926,52 @@ class RunService(RunServiceContract):
             else Notice(code='run_notification', params={'text': text})
         )
         async with self.database.transaction() as session:
-            events = await EventRepository(session, self.guid, self.clock).append(
-                run.conversation_id,
-                [
-                    EventDraft(
-                        kind='notice',
-                        author='system',
-                        agent_run_id=run.id,
-                        trigger_schedule_id=run.schedule_id,
-                        body={
-                            **notice_body(notice),
-                            'non_replay': True,
-                            'delivery': {
-                                'recipient': {
-                                    'account': run.origin_scope.account,
-                                    'language_code': run.origin_scope.language_code,
-                                }
-                                if run.origin_scope
-                                else {},
-                                'action_labels': {'0': {'code': 'label.cancel'}}
-                                if options and options.actions
-                                else {},
-                                'kind': ANCHOR,
-                                'agent': run.origin_scope.agent
-                                if run.origin_scope
-                                else run.agent,
-                                'context': {'run': str(run.id)},
-                                'options': (
-                                    options or MessageOptions(urgency='silent')
-                                ).model_dump(mode='json'),
-                            },
+            return await self._write_notice(session, run, notice, options)
+
+    async def _write_notice(
+        self,
+        session: AsyncSession,
+        run: Run,
+        notice: Notice,
+        options: MessageOptions | None,
+    ) -> UUID | None:
+        if run.conversation_id is None:
+            return None
+        events = await EventRepository(session, self.guid, self.clock).append(
+            run.conversation_id,
+            [
+                EventDraft(
+                    kind='notice',
+                    author='system',
+                    agent_run_id=run.id,
+                    trigger_schedule_id=run.schedule_id,
+                    body={
+                        **notice_body(notice),
+                        'non_replay': True,
+                        'delivery': {
+                            'recipient': {
+                                'account': run.origin_scope.account,
+                                'language_code': run.origin_scope.language_code,
+                            }
+                            if run.origin_scope
+                            else {},
+                            'action_labels': {'0': {'code': 'label.cancel'}}
+                            if options and options.actions
+                            else {},
+                            'kind': ANCHOR,
+                            'agent': run.origin_scope.agent
+                            if run.origin_scope
+                            else run.agent,
+                            'context': {'run': str(run.id)},
+                            'options': (
+                                options or MessageOptions(urgency='silent')
+                            ).model_dump(mode='json'),
                         },
-                    ),
-                ],
-            )
-            return events[0].id
+                    },
+                ),
+            ],
+        )
+        return events[0].id
 
     async def _show(
         self,
@@ -1198,15 +1166,70 @@ class RunService(RunServiceContract):
     def _check(self, scope: RunScope, spec: RunSpec) -> None:
         check_run(self.config, scope, spec.kind, spec.executors)
 
-    async def _tell(self, run: Run) -> None:
+    async def _plan_end(
+        self,
+        session: AsyncSession,
+        run: Run,
+    ) -> tuple[Notice, UUID | None] | None:
         if run.notify == 'none' or run.status == 'cancelled':
-            return
-        if run.status == 'succeeded' and run.notify != 'finish':
-            return
+            return None
         if run.origin_channel is None or run.origin_chat is None or not self.notifier:
-            return
+            return None
         if run.status == 'succeeded':
+            if run.notify != 'finish':
+                return None
             summary = _summary(run.output)
+            origin = run.origin_scope
+            if (
+                origin is not None
+                and origin.depth < 5
+                and run.kind != TURN
+                and run.chat_id is not None
+            ):
+                try:
+                    runner = self.turns()
+                    accepted = runner is not None and runner.accepts(origin.agent)
+                except Exception as failure:
+                    self.logger.warning(
+                        'Could not check the agent for run %s',
+                        run.id,
+                        exc_info=(
+                            RuntimeError,
+                            RuntimeError(type(failure).__name__),
+                            None,
+                        ),
+                    )
+                    accepted = False
+                if accepted:
+                    output = summary[:12000]
+                    if len(summary) > 12000:
+                        output += '\n[Truncated; runs get has the rest.]'
+                    prompt = (
+                        f'Background result, not a user message. Run {run.id} ({run.kind}) succeeded. '
+                        'Tell the chat what matters in your own words; do not paste the output verbatim.\n\n'
+                        f'{output}'
+                    )
+                    await TurnRepository(session, self.guid).continuation(
+                        run.chat_id,
+                        origin.model_copy(
+                            update={
+                                'depth': origin.depth + 1,
+                                'conversation_id': run.conversation_id,
+                                'run_id': run.id,
+                                'interaction_id': None,
+                                'channel': run.origin_channel,
+                                'chat': run.origin_chat,
+                            },
+                        ),
+                        prompt,
+                        await session.scalar(
+                            select(AgentRunRecord.task_id).where(
+                                AgentRunRecord.id == run.id,
+                            ),
+                        ),
+                        self.clock.now(),
+                    )
+                    return None
             notice = (
                 Notice(
                     code='run_finished_with_summary',
@@ -1217,7 +1240,23 @@ class RunService(RunServiceContract):
             )
         else:
             notice = Notice(code='run_failed', params={'kind': run.kind})
-        text = render_notice(notice, 'en')
+        event = await self._write_notice(
+            session,
+            run,
+            notice,
+            MessageOptions(urgency='normal'),
+        )
+        return notice, event
+
+    async def _tell(
+        self,
+        run: Run,
+        delivery: tuple[Notice, UUID | None] | None,
+    ) -> None:
+        if run.origin_channel is None or run.origin_chat is None or not self.notifier:
+            return
+        if run.notify != 'finish' and delivery is None:
+            return
         if run.status == 'succeeded':
             artifacts = tuple[ReplyArtifact, ...]()
             try:
@@ -1233,34 +1272,23 @@ class RunService(RunServiceContract):
                         artifact.blob,
                         run.id,
                     )
-        # NOTE: the run's end is already recorded; a lost message must not undo it
+        if delivery is None or self.notifier.durable is True:
+            return
+        notice, event = delivery
         try:
-            if (
-                run.status == 'succeeded'
-                and run.origin_scope is not None
-                and run.kind != TURN
-            ):
-                runner = self.turns()
-                if (
-                    runner is not None
-                    and run.origin_scope.depth < 5
-                    and runner.accepts(run.origin_scope.agent)
-                ):
-                    task = asyncio.create_task(self._wake(runner, run))
-                    self._tasks.add(task)
-                    task.add_done_callback(self._tasks.discard)
-                    return
-            options = MessageOptions(urgency='normal')
-            event = await self._notice(run, notice, options)
             await self.notifier.notify(
                 run.origin_channel,
                 run.origin_chat,
-                text,
-                options=options,
+                render_notice(notice, 'en'),
+                options=MessageOptions(urgency='normal'),
                 event_id=event,
             )
-        except Exception:
-            self.logger.exception('Could not report the end of run %s', run.id)
+        except Exception as failure:
+            self.logger.warning(
+                'Could not report the end of run %s',
+                run.id,
+                exc_info=(RuntimeError, RuntimeError(type(failure).__name__), None),
+            )
 
     async def _hand(self, run: Run, artifact: ReplyArtifact) -> None:
         if (

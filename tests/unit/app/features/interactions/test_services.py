@@ -1,5 +1,4 @@
 import ast
-import asyncio
 import inspect
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -55,63 +54,6 @@ def service(
         anchors=AsyncMock(spec=InteractionAnchorServiceContract),
         logger=make_logger(),
     )
-
-
-async def test_continuation_returns_before_agent_finishes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    turns = AsyncMock(spec=ScheduledTurnContract)
-    turns.accepts = lambda _: True
-    started, release = asyncio.Event(), asyncio.Event()
-
-    async def run(*_args: object) -> bool:
-        started.set()
-        await release.wait()
-        return True
-
-    turns.run.side_effect = run
-    instance = service(turns=turns)
-    consumed = interaction().model_copy(update={'status': 'resolved'})
-    request = asyncio.create_task(instance.continue_turn(consumed, None))
-    try:
-        async with asyncio.timeout(1):
-            await started.wait()
-        assert request.done(), 'respond must return while the agent is still running'
-        assert request.result() == consumed
-    finally:
-        release.set()
-        await request
-        await instance.dispose()
-
-
-async def test_dispose_cancels_detached_continuation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    turns = AsyncMock(spec=ScheduledTurnContract)
-    turns.accepts = lambda _: True
-    started, stopped, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-    async def run(*_args: object) -> bool:
-        started.set()
-        try:
-            await release.wait()
-        finally:
-            stopped.set()
-        return True
-
-    turns.run.side_effect = run
-    instance = service(turns=turns)
-    consumed = interaction().model_copy(update={'status': 'resolved'})
-    request = asyncio.create_task(instance.continue_turn(consumed, None))
-    try:
-        async with asyncio.timeout(1):
-            await started.wait()
-        await instance.dispose()
-        assert stopped.is_set()
-    finally:
-        release.set()
-        await request
-        await instance.dispose()
 
 
 @pytest.mark.parametrize(
@@ -346,7 +288,11 @@ async def test_an_agentless_card_answer_joins_the_conversation_history(
     turns = AsyncMock(spec=ScheduledTurnContract)
     turns.accepts = lambda _: True
     instance = service(turns=turns)
-    card = interaction().model_copy(update={'prompt': '今晚的日記', **update})
+    queue = AsyncMock()
+    instance.queue = lambda: queue
+    card = interaction().model_copy(
+        update={'prompt': '今晚的日記', 'chat_id': uuid4(), **update},
+    )
     account = uuid4()
     monkeypatch.setattr(instance, '_get', AsyncMock(return_value=card))
     answered = card.model_copy(
@@ -373,6 +319,7 @@ async def test_an_agentless_card_answer_joins_the_conversation_history(
         via='text',
     )
 
+    assert queue.enqueue_card.await_count == int(card.agent is not None)
     if recorded:
         answer_event.assert_awaited_once()
         assert answer_event.call_args.args[1:] == (answered, account)
