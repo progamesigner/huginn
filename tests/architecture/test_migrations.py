@@ -852,7 +852,7 @@ async def test_claims_are_numbered_on_the_runs_v0_18_left(database_url: str) -> 
                 await connection.execute(
                     insert(run).values(dict(zip(columns, values, strict=True))),
                 )
-        await _drive(engine, 'up', 'head')
+        await _drive(engine, 'up', 'b4c5d6e7f814')
         assert await rows(engine) == left
         numbers = await rows(engine, 'claim', 'parent_claim')
         assert {row[3:] for row in numbers.values()} == {(1, None)}
@@ -878,5 +878,31 @@ async def test_claims_are_numbered_on_the_runs_v0_18_left(database_url: str) -> 
         assert await _public_objects(engine) == shape
         await claims(engine, 'queued')
         assert (await rows(engine))['queued'] == ('running', 2, None)
-        await _drive(engine, 'up', 'head')
+        await _drive(engine, 'up', 'b4c5d6e7f814')
         assert (await rows(engine, 'claim'))['queued'][3] == 1
+
+
+@_integration
+async def test_turn_queue_downgrade_requires_a_drained_queue(database_url: str) -> None:
+    async with _cloned_db(database_url, 'b4c5d6e7f814') as engine:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("""
+                insert into agent_run
+                    (id, agent, runtime_kind, kind, workspace_key, prompt, timeout_s,
+                     created_by, status, created_at, updated_at)
+                values (gen_random_uuid(), 'a', 'api', 'turn', 'w', 'p', 60,
+                        'schedule:a', 'cancelled', now(), now())
+                """),
+            )
+        await _drive(engine, 'up', 'head')
+        async with engine.connect() as connection:
+            assert (
+                await connection.scalar(text('select topic_key from agent_run')) is None
+            )
+        with pytest.raises(RuntimeError, match='unfinished'):
+            await _drive(engine, 'down', 'b4c5d6e7f814')
+        async with engine.begin() as connection:
+            assert await connection.scalar(text('select count(*) from turn_input')) == 0
+            await connection.execute(text('update agent_run set finished_at = now()'))
+        await _drive(engine, 'down', 'b4c5d6e7f814')
