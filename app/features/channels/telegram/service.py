@@ -12,7 +12,7 @@ from app.contracts.channels import (
 )
 from app.contracts.notices import Notice
 from app.core.config.registry import HuginnConfig
-from app.core.exceptions import AppError
+from app.core.exceptions import AppError, InternalServerError
 from app.core.history import resolve_time_zone
 from app.core.localization import config_localization_defaults, resolve_locale
 from app.features.channels.config import CHANNELS
@@ -89,6 +89,17 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
     async def handle(self, message: InboundMessage) -> None:
         # NOTE: the clock starts here, before dedupe, so the measured acknowledgement
         # covers everything this service does rather than only the vendor call
+        try:
+            with bound_contextvars(turn_id=uuid4().hex):
+                await self._accept(message)
+        except Exception as failure:
+            self.logger.exception(
+                'Telegram acceptance failed',
+                exc_info=(RuntimeError, RuntimeError(type(failure).__name__), None),
+            )
+            raise InternalServerError('Message could not be accepted') from None
+
+    async def _accept(self, message: InboundMessage) -> None:
         timer = self.clock.timer()
         channel = self._channel(message.channel)
         if channel is None:
@@ -101,7 +112,7 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
         if message.callback_query_id is not None and message.interaction_id is None:
             await self._acknowledge(self.gateway(channel), message, timer)
 
-        if not await self._reserve(message):
+        if await self.inbox.duplicate(message):
             if (
                 message.interaction_id is not None
                 and message.callback_query_id is not None
@@ -127,7 +138,8 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             # NOTE: Telegram leaves the topic out of a press on a message it no longer shows
             message = message.model_copy(update={'thread_key': interaction.thread_key})
 
-        self.supervisor.spawn(self._process(message, channel))
+        await self.actor.handle(channel, message)
+        await self.inbox.settle((message,))
 
     async def _answer_press(
         self,
@@ -240,20 +252,6 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
         starts = interaction.agent is not None or interaction.chat_turn
         return interaction if starts else None
 
-    async def _abandon(
-        self,
-        gateway: ChannelGatewayContract,
-        message: InboundMessage,
-    ) -> None:
-        try:
-            interactions = self.interactions()
-            # NOTE: first, or the sweep would still run what the person sends again
-            if message.interaction_id is not None and interactions is not None:
-                await interactions.give_up(message.interaction_id)
-            await gateway.abandon(message)
-        except Exception:
-            self.logger.exception('Could not report the failed turn')
-
     async def _acknowledge(
         self,
         gateway: ChannelGatewayContract,
@@ -279,29 +277,3 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
     def _channel(self, name: str) -> TelegramChannelConfig | None:
         channel = self.config.section(CHANNELS).root.get(name)
         return channel if isinstance(channel, TelegramChannelConfig) else None
-
-    async def _process(
-        self,
-        message: InboundMessage,
-        channel: TelegramChannelConfig,
-    ) -> None:
-        gateway = self.gateway(channel)
-        with bound_contextvars(turn_id=uuid4().hex):
-            try:
-                await self.actor.handle(channel, message)
-            except Exception:
-                self.logger.exception('Turn failed for %s', message.channel)
-                await self._abandon(gateway, message)
-                await self.inbox.settle((message,))
-
-    async def _reserve(self, message: InboundMessage) -> bool:
-        try:
-            return await self.inbox.accept(message)
-        except Exception as error:
-            # NOTE: dedupe is best-effort; availability beats exactly-once here
-            self.logger.warning(
-                'Dedupe unavailable; processing without it: %s',
-                error,
-                exc_info=True,
-            )
-            return True

@@ -21,7 +21,7 @@ import httpx2
 import pytest
 from fastapi import FastAPI
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.channels import conversation_lock_key
@@ -342,6 +342,15 @@ class Process:
         # NOTE: a message that waits for the chat would otherwise take it once it is free
         self.life.dead = True
         await self.lapse()
+        async with self.database.transaction() as session:
+            await session.execute(
+                update(AgentRunRecord)
+                .where(
+                    AgentRunRecord.created_by == f'telegram:{self.bot.name}',
+                    AgentRunRecord.status == 'running',
+                )
+                .values(not_before_at=func.now() - timedelta(seconds=1)),
+            )
 
     async def lapse(self) -> None:
         redis = RedisManager({None: self.bot.redis_url})
@@ -352,15 +361,15 @@ class Process:
         await redis.dispose()
 
     async def settled(self) -> bool:
-        return not any(
+        return all(
+            ended for kind, _, ended in await self.runs() if kind == 'api'
+        ) and not any(
             message.channel == self.bot.name
             for message in await self.recovery.actor().inbox.unfinished()
         )
 
     async def queued(self) -> bool:
-        mailbox = f'telegram:{self.bot.name}:mailbox:{self.bot.chat}'
-        async with self.redis.connect() as client:
-            return bool(await client.exists(mailbox))
+        return ('api', 'queued', False) in await self.runs()
 
     async def delegated(self) -> bool:
         return len(await self.runs()) == 2
@@ -409,7 +418,7 @@ def bot(database_url: str, redis_url: str) -> Bot:
     return Bot(database_url, redis_url)
 
 
-async def test_a_person_is_asked_once_to_send_an_interrupted_message_again(
+async def test_an_unanswered_turn_resumes_once_after_the_lease_expires(
     bot: Bot,
 ) -> None:
     async with bot.running(crashed := Model()) as first:
@@ -417,13 +426,12 @@ async def test_a_person_is_asked_once_to_send_an_interrupted_message_again(
         await asyncio.wait_for(crashed.stuck.wait(), 8)
         await first.die()
 
-        async with bot.running(idle := Model()) as second:
-            assert await bot.heard(1) == [(_AGAIN, '1')]
-            assert await second.runs() == [('api', 'failed', True)]
-        async with bot.running(idle):
-            await asyncio.sleep(1)
+        async with bot.running(resumed := Model(says('Sunny.'))) as second:
+            assert await bot.heard(1) == [('Sunny.', None)]
+            await eventually(second.settled)
+            assert await second.runs() == [('api', 'succeeded', True)]
+        assert len(resumed.requests) == 1
         assert len(bot.sent) == 1
-        assert idle.requests == []
 
 
 async def test_a_message_that_waited_behind_an_interrupted_one_is_answered(
@@ -436,10 +444,10 @@ async def test_a_message_that_waited_behind_an_interrupted_one_is_answered(
         await eventually(first.queued)
         await first.die()
 
-        async with bot.running(model := Model(says('Rain.'))):
-            assert sorted(await bot.heard(2)) == [('Rain.', None), (_AGAIN, '1')]
+        async with bot.running(model := Model(says('Sunny.'), says('Rain.'))):
+            assert await bot.heard(2) == [('Sunny.', None), ('Rain.', None)]
             await asyncio.sleep(1)
-        assert (len(bot.sent), len(model.requests)) == (2, 1)
+        assert (len(bot.sent), len(model.requests)) == (2, 2)
 
 
 async def test_an_answered_message_is_left_alone(bot: Bot) -> None:
@@ -456,12 +464,13 @@ async def test_an_answered_message_is_left_alone(bot: Bot) -> None:
 async def test_a_message_still_being_answered_is_left_alone(bot: Bot) -> None:
     async with (
         bot.running(slow := Model()) as first,
-        bot.running(idle := Model()),
+        bot.running(slow),
     ):
         await first.receive(1, 'What is the weather?')
         await asyncio.wait_for(slow.stuck.wait(), 8)
         await asyncio.sleep(1)
-        assert (bot.sent, idle.requests) == ([], [])
+        assert not bot.sent
+        assert len(slow.requests) == 1
         slow.rounds.append(says('Sunny.'))
         slow.free.set()
         assert await bot.heard(1) == [('Sunny.', None)]
@@ -524,22 +533,31 @@ async def test_a_runner_stops_working_for_an_interrupted_turn(
         await first.die()
 
         async with bot.running(Model()) as second:
-            assert await bot.heard(1) == [(_MIDWAY if claimed else _AGAIN, '1')]
-            assert await second.runs() == [
-                ('api', 'failed', True),
-                ('runner', 'cancelled', not claimed),
-            ]
+            if claimed:
+                assert await bot.heard(1) == [(_MIDWAY, '1')]
+                assert await second.runs() == [
+                    ('api', 'failed', True),
+                    ('runner', 'cancelled', False),
+                ]
+            else:
+
+                async def retried() -> bool:
+                    return await second.runs() == [
+                        ('api', 'running', False),
+                        ('runner', 'cancelled', True),
+                        ('runner', 'queued', False),
+                    ]
+
+                await eventually(retried)
+                assert not bot.sent
+                await second.command(2, '/cancel')
+                await eventually(second.settled)
 
 
-async def test_a_turn_cut_off_by_an_orderly_stop_is_asked_for_again(bot: Bot) -> None:
+async def test_an_orderly_shutdown_hands_over_unanswered_input(bot: Bot) -> None:
     async with bot.running(slow := Model()) as first:
         await first.receive(1, 'What is the weather?')
         await asyncio.wait_for(slow.stuck.wait(), 8)
-        await first.recovery.dispose()
-        first.supervisor.grace = timedelta(0)
-        await first.supervisor.dispose()
-        await first.lapse()
-        async with bot.running(idle := Model()):
-            assert await bot.heard(1) == [(_AGAIN, '1')]
-            await asyncio.sleep(1)
-    assert (len(bot.sent), idle.requests) == (1, [])
+    async with bot.running(Model(says('Sunny.'))) as second:
+        assert await bot.heard(1) == [('Sunny.', None)]
+        await eventually(second.settled)

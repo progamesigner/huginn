@@ -239,7 +239,7 @@ class Scene:
         """Let the lease lapse, and have another worker do what it does then."""
         run, now, guid = await self.run(), datetime.now(UTC), GUIDManager()
         async with self.process.database.transaction() as session:
-            maker = await session.scalar(
+            changed = await session.execute(
                 update(AgentRunRecord)
                 .where(AgentRunRecord.id == run)
                 # NOTE: a lease from before the start would mark a row of v0.18
@@ -247,8 +247,9 @@ class Scene:
                     not_before_at=AgentRunRecord.created_at
                     + literal(timedelta(milliseconds=1), Interval),
                 )
-                .returning(AgentRunRecord.created_by),
+                .returning(AgentRunRecord.created_by, AgentRunRecord.topic_key),
             )
+            maker, key = changed.one()
             assert maker is not None
             if maker.startswith('trigger:'):
                 taken = await TurnRepository(session, guid).claim(
@@ -257,7 +258,9 @@ class Scene:
                 )
                 assert taken is not None
                 assert taken.claim.run == run
-            elif maker.startswith(('schedule:', 'http:', 'telegram:')):
+            elif maker.startswith('schedule:') or (
+                key is not None and maker.startswith(('http:', 'telegram:'))
+            ):
                 turn = await TurnRepository(session, guid).claim(
                     now,
                     sources=(maker.partition(':')[0] + ':',),

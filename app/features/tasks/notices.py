@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID
 
@@ -48,6 +48,7 @@ class Stop:
     tasks: tuple[str, ...] = ()
     paused: tuple[tuple[UUID, str], ...] = ()
     others: bool = False
+    dropped: dict[UUID, int] = field(default_factory=dict)
 
 
 def _button(sign: str, text: str, value: str) -> ActionButton:
@@ -65,8 +66,9 @@ def stop_notice(
 ) -> tuple[Notice, MessageOptions]:
     """What ended, what may be done already, and a button for each way on."""
     # NOTE: the turn that waits for a runner and the runner's run are one job to a person
-    jobs = [run for run in stop.runs if run.kind != TURN or run.runtime != 'runner']
-    count = len(jobs) or min(len(stop.runs), 1)
+    started = [run for run in stop.runs if run.id not in stop.dropped]
+    jobs = [run for run in started if run.kind != TURN or run.runtime != 'runner']
+    count = len(jobs) or min(len(started), 1)
     lines = [
         *(
             [
@@ -88,6 +90,10 @@ def stop_notice(
     ]
     if any(run.runtime == 'runner' and run.finished_at is None for run in stop.runs):
         lines.append(Notice(code='stop.remote'))
+    if stop.dropped:
+        lines.append(
+            Notice(code='stop.dropped', params={'count': sum(stop.dropped.values())}),
+        )
     if stop.others:
         lines.append(Notice(code='stop.others'))
     if not lines:

@@ -276,7 +276,7 @@ async def test_answer_without_agent_reaches_the_chat_only_for_pushed_messages(
     )
 
 
-async def test_a_press_the_chat_could_not_take_is_given_up_before_the_notice() -> None:
+async def test_a_resolved_press_survives_failed_acceptance_for_recovery() -> None:
     steps = Mock()
     steps.actor.handle = AsyncMock(side_effect=ConnectionError('the chat is lost'))
     steps.service = AsyncMock(spec=InteractionServiceContract)
@@ -297,21 +297,22 @@ async def test_a_press_the_chat_could_not_take_is_given_up_before_the_notice() -
         interactions=lambda: steps.service,
     )
     card = uuid4()
-    await handler.handle(
-        InboundMessage(
-            channel='primary',
-            chat='42',
-            event='1',
-            id='7',
-            kind='telegram',
-            text='x',
-            user='person',
-            callback_query_id='query',
-            interaction_id=card,
-            interaction_choice_index=0,
-        ),
-    )
-    await supervisor.drain()
-    told = [name for name, _, _ in steps.mock_calls]
-    assert told.index('service.give_up') < told.index('gateway.abandon')
-    steps.service.give_up.assert_awaited_once_with(card)
+    from app.core.exceptions import InternalServerError
+
+    with pytest.raises(InternalServerError):
+        await handler.handle(
+            InboundMessage(
+                channel='primary',
+                chat='42',
+                event='1',
+                id='7',
+                kind='telegram',
+                text='x',
+                user='person',
+                callback_query_id='query',
+                interaction_id=card,
+                interaction_choice_index=0,
+            ),
+        )
+    steps.service.give_up.assert_not_awaited()
+    steps.gateway.abandon.assert_not_awaited()

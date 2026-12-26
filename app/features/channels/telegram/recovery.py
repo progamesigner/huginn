@@ -49,7 +49,6 @@ class TelegramRecovery:
         self.runs = runs
         self.interactions = interactions
         self.chats = set[tuple[str, str, str]]()
-        self.seen = set[tuple[str, str]]()
         self.task = None
 
     async def start(self) -> None:
@@ -77,15 +76,11 @@ class TelegramRecovery:
 
     async def recover(self) -> None:
         left = dict[tuple[str, str, str], set[str]]()
-        before, self.seen = self.seen, set()
         for message in await self.actor().inbox.unfinished():
-            self.seen.add((message.channel, message.event))
-            # NOTE: one seen for the first time may still be on its way to its chat's lock
-            if (message.channel, message.event) in before:
-                left.setdefault(
-                    (message.channel, message.chat, message.thread_key),
-                    set(),
-                ).add(message.event)
+            left.setdefault(
+                (message.channel, message.chat, message.thread_key),
+                set(),
+            ).add(message.event)
         for chat, events in left.items():
             if chat not in self.chats:
                 self.chats.add(chat)

@@ -3,17 +3,20 @@ from collections.abc import Callable
 from uuid import UUID
 
 from pydantic import SecretStr
+from sqlalchemy import text
 
 from app.contracts.channels import (
     DECISION_DONE,
     ActionButton,
+    InboundMessage,
     MessageDeliveryUncertainError,
     MessageMutationUnavailableError,
     MessageNotSentError,
     ReplyArtifact,
     SentMessage,
 )
-from app.contracts.runs import RunDeliveryContract
+from app.contracts.notices import Notice
+from app.contracts.runs import RunClaim, RunDeliveryContract
 from app.core.config.exceptions import ConfigError
 from app.core.config.registry import HuginnConfig
 from app.core.rendering import build_telegram_reply_markup
@@ -21,11 +24,13 @@ from app.core.streaming import SIGNALS
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.channels.config import CHANNELS
 from app.features.conversations.providers import (
+    ConversationRepository,
     Delivery,
     DeliveryError,
     DeliveryRepository,
     DeliveryWorker,
     OutboxService,
+    check_claim,
 )
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
@@ -61,6 +66,105 @@ class TelegramOutbox:
         self.transport = transport
         self.workers = dict[str, DeliveryWorker]()
         self.tasks = list[asyncio.Task[None]]()
+
+    async def start_command(self, claim: RunClaim) -> None:
+        async with self.database().transaction() as session:
+            await check_claim(session, claim, 'write')
+            await session.execute(
+                text(
+                    "UPDATE agent_run SET payload=payload || jsonb_build_object('command','started') WHERE id=:run",
+                ),
+                {'run': claim.run},
+            )
+
+    async def finish_command(
+        self,
+        claim: RunClaim,
+        message: InboundMessage,
+        notice: Notice,
+    ) -> None:
+        async with self.database().transaction() as session:
+            current = await ConversationRepository(
+                session,
+                self.guid,
+                self.clock,
+            ).get_or_create(
+                message.channel,
+                message.chat,
+                message.thread_key,
+            )
+            await check_claim(session, claim, 'write')
+            await session.execute(
+                text(
+                    'UPDATE agent_run SET conversation_id=:segment WHERE id=:run',
+                ),
+                {'segment': current.event_conversation_id, 'run': claim.run},
+            )
+            await self.service().write(
+                session,
+                message.channel,
+                message.chat,
+                notice,
+                source=message,
+                run_id=claim.run,
+            )
+            await check_claim(session, claim, 'write')
+            await session.execute(
+                text(
+                    "UPDATE agent_run SET payload=payload || jsonb_build_object('command','done') WHERE id=:run",
+                ),
+                {'run': claim.run},
+            )
+
+    async def reject_input(
+        self,
+        claim: RunClaim,
+        message: InboundMessage,
+        notice: Notice,
+        *,
+        terminal: bool = True,
+    ) -> None:
+        """Record the input failure with its delivery before the worker settles."""
+        if notice.code not in {
+            'voice_unreadable',
+            'media_unreadable',
+            'input_too_large',
+            'input_unsupported',
+        }:
+            raise ValueError('Expected an input failure')
+        async with self.database().transaction() as session:
+            event = await self.service().write(
+                session,
+                message.channel,
+                message.chat,
+                notice,
+                source=message,
+                run_id=claim.run,
+            )
+            await check_claim(session, claim, 'write')
+            if not terminal:
+                await session.execute(
+                    text(
+                        "UPDATE turn_input SET message=message - 'attachments' WHERE run_id=:run AND update_id=:update",
+                    ),
+                    {'run': claim.run, 'update': int(message.event)},
+                )
+                return
+            stored = await session.scalar(
+                text(
+                    "UPDATE agent_run SET output=jsonb_build_object('telegram_failure_event', CAST(:event AS text)) "
+                    "WHERE id=:run AND (output IS NULL OR output='null'::jsonb) AND EXISTS (SELECT 1 FROM turn_input "
+                    'WHERE run_id=:run AND channel=:channel AND update_id=:update) RETURNING id',
+                ),
+                {
+                    'event': str(event),
+                    'run': claim.run,
+                    'channel': message.channel,
+                    'update': int(message.event),
+                },
+            )
+            if stored is None:
+                raise ValueError('No matching unfinished input')
 
     def worker(self, channel: str) -> DeliveryWorker:
         if channel not in self.workers:

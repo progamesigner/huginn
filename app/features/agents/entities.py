@@ -105,6 +105,7 @@ class PromptAttachment(AppValue):
 
 
 class TurnPrompt(AppValue):
+    update_id: int | None = None
     event_id: UUID | None = None
     reply_to: str | None = None
     source: ExternalSource | None = None

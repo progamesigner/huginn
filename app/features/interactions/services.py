@@ -21,6 +21,7 @@ from app.contracts.runs import RunOrigin, ScheduledTurnContract
 from app.contracts.tasks import TaskLifecycleContract
 from app.core.exceptions import InvalidRequestError
 from app.core.streaming import SIGNALS
+from app.features.agents.contracts import RunGuidance, current_guidance
 from app.features.agents.entities import SelectionPolicy
 from app.features.conversations.contracts import InteractionAnchorServiceContract
 from app.features.conversations.providers import (
@@ -29,6 +30,7 @@ from app.features.conversations.providers import (
     EventRepository,
     OutboxService,
     bind_conversation,
+    check_claim,
 )
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.notices.providers import render_label
@@ -938,6 +940,8 @@ class InteractionService(InteractionServiceContract):
                 self.clock.now(),
                 thread_key,
             )
+            if isinstance(guidance := current_guidance(), RunGuidance):
+                await check_claim(session, guidance.claim, 'write')
         if not self.durable:
             for interaction in cancelled:
                 await self.lock(interaction, '', label_code='label.cancelled')

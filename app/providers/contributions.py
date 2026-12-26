@@ -3,7 +3,11 @@ from typing import override
 
 from pydantic import BaseModel
 
-from app.contracts.channels import ChannelNotifierContract, ChatExclusiveContract
+from app.contracts.channels import (
+    ChannelNotifierContract,
+    ChatExclusiveContract,
+    TurnInputsContract,
+)
 from app.contracts.runs import (
     LocalRunsContract,
     QueuedTurn,
@@ -43,6 +47,7 @@ from app.features.blobs.contracts import BlobReferenceSource, BlobServiceContrac
 from app.features.blobs.providers import BlobProvider
 from app.features.briefs.providers import BriefsProvider
 from app.features.briefs.tools import BriefToolSource
+from app.features.channels.config import CHANNELS
 from app.features.channels.config import build_sections as channel_sections
 from app.features.channels.handlers import CommandHandlers
 from app.features.channels.providers import ChannelProvider
@@ -53,6 +58,7 @@ from app.features.channels.registry import (
     CommandRegistry,
 )
 from app.features.channels.scoped_commands import ScopedCommands
+from app.features.channels.telegram.actor import TelegramChatActor
 from app.features.channels.telegram.config import TelegramChannelConfig
 from app.features.conversations.config import COMPACTION
 from app.features.conversations.contracts import ConversationServiceContract
@@ -86,6 +92,7 @@ from app.features.permissions.tools import ConfigDocumentToolSource
 from app.features.runs.config import build_sections as run_sections
 from app.features.runs.contracts import RunServiceContract, ScheduleServiceContract
 from app.features.runs.handlers import resume_handler
+from app.features.runs.inputs import TurnInputs
 from app.features.runs.providers import RunProvider
 from app.features.skills.config import SKILLS, effective_skills
 from app.features.skills.providers import SkillsProvider
@@ -160,6 +167,7 @@ from app.features.workflows.config import WORKFLOWS
 from app.features.workflows.contracts import WorkflowCatalogServiceContract
 from app.features.workflows.providers import WorkflowsProvider
 from lib.container import ContainerContract, ProviderContract
+from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.http import HTTPClientContract
 from lib.mcp import MCPClientContract
@@ -228,6 +236,14 @@ class RunContributions(ProviderContract):
 
     @override
     def __call__(self, container: ContainerContract) -> None:
+        container.bind(
+            TurnInputsContract,
+            factory=lambda c: TurnInputs(
+                c.resolve(DatabaseContract),
+                c.resolve(GUIDContract),
+                c.resolve(ClockContract),
+            ),
+        )
         container.contribute(TurnSource, _schedules)
         for spec in run_sections():
             _section(container, spec)
@@ -307,6 +323,22 @@ class ChannelContributions(ProviderContract):
         container.contribute(
             ChannelKind,
             lambda _: ChannelKind('telegram', TelegramChannelConfig),
+        )
+        container.contribute(
+            TurnSource,
+            lambda c: TurnSource(
+                'telegram:',
+                lambda: (
+                    c.bound(TelegramChatActor)
+                    and any(
+                        isinstance(channel, TelegramChannelConfig)
+                        for channel in c.resolve(HuginnConfig)
+                        .section(CHANNELS)
+                        .root.values()
+                    )
+                ),
+                lambda turn: c.resolve(TelegramChatActor).answer(turn),
+            ),
         )
         for spec in channel_sections(lambda: container.resolve(ChannelRegistry)):
             _section(container, spec)

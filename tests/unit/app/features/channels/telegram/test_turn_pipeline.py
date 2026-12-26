@@ -10,14 +10,23 @@ import pytest
 from fastapi import FastAPI
 from pydantic import SecretStr
 
-from app.contracts.channels import ChannelReplyContract
+from app.contracts.channels import (
+    ChannelReplyContract,
+    InboundMessage,
+    TurnInputsContract,
+)
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AgentConfig, AgentConfigList
 from app.features.agents.contracts import TurnServiceContract
 from app.features.agents.entities import TurnRequest
-from app.features.channels.config import ChannelConfigList, TranscriptionConfig
+from app.features.channels.config import (
+    CHANNELS,
+    ChannelConfigList,
+    TranscriptionConfig,
+)
 from app.features.channels.telegram.config import TelegramChannelConfig
 from app.features.channels.telegram.outbox import TelegramOutbox
+from app.features.channels.telegram.turns import TelegramTurnProcessor
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import AnonymousPrincipal, Principal
 from app.features.workflows.config import WORKFLOWS, WorkflowsConfig
@@ -202,8 +211,17 @@ async def pipeline(
             return_value=httpx2.Response(200, json={'ok': True, 'result': True}),
         )
     application = build()
+    inputs = AsyncMock(spec=TurnInputsContract)
+
+    async def accept(message: InboundMessage, agent: str) -> None:
+        configured = make_config().section(CHANNELS).root[message.channel]
+        assert isinstance(configured, TelegramChannelConfig)
+        await application.resolve(TelegramTurnProcessor).process(configured, (message,))
+
+    inputs.enqueue.side_effect = accept
     with (
         application.use(HuginnConfig, make_config()),
+        application.use(TurnInputsContract, inputs),
         application.use(HTTPClientContract, http.manager()),
         application.use(TelegramOutbox, memory_outbox(http)),
         application.use(MCPClientContract, MagicMock(spec=MCPClientContract)),

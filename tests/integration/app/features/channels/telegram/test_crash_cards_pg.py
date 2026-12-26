@@ -3,8 +3,6 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping
-from datetime import timedelta
-from functools import partial
 from typing import override
 from unittest.mock import patch
 from uuid import uuid4
@@ -187,20 +185,19 @@ async def test_a_card_left_open_by_a_crash_asks_once_and_runs_nothing(
     assert any('no longer valid' in hint for hint in bot.hints)
 
 
-async def test_a_press_that_beats_the_recovery_owns_the_answer(bot: Bot) -> None:
+async def test_a_press_cannot_restart_a_turn_that_already_called_a_tool(
+    bot: Bot,
+) -> None:
     async with bot.running(crashed := Model(sends())) as first:
         await opened(bot, first, hung=crashed)
         await first.die()
-        # NOTE: its first look only finds the message; `recovered` looks again
-        with patch('app.features.channels.telegram.recovery.SWEEP', 60):
-            async with bot.running(Model(sends(), says('Sent.'))) as second:
-                await second.press(2, 9001)
-                await bot.heard(2)
-                await eventually(partial(recovered, second))
-                await asyncio.sleep(1)
-                assert await statuses(second) == ['consumed']
-    assert (resends(bot), mailed(bot)) == ([], 1)
-    assert bot.sent[-1][0] == 'Sent.'
+        async with bot.running(idle := Model()) as second:
+            await second.press(2, 9001)
+            await bot.heard(2)
+            await eventually(second.settled)
+            assert await statuses(second) == ['cancelled']
+            assert not idle.requests
+    assert (resends(bot), mailed(bot)) == (['1'], 0)
 
 
 async def test_a_press_lost_after_the_turn_ended_well_is_carried_out(
@@ -240,19 +237,21 @@ async def test_a_press_during_the_asking_turn_dies_with_it(bot: Bot) -> None:
     assert (resends(bot), mailed(bot), idle.requests) == (['1'], 0, [])
 
 
-async def test_a_sweep_that_beats_the_recovery_owns_the_answer(bot: Bot) -> None:
+async def test_a_sweep_cannot_revive_an_unspent_approval_after_takeover(
+    bot: Bot,
+) -> None:
     async with bot.running(crashed := Model(sends())) as first:
         await opened(bot, first, hung=crashed)
         await first.press(2, 9001)
         await first.die()
         await age(first)
-        # NOTE: its first look only finds the message; `recovered` looks again
-        with patch('app.features.channels.telegram.recovery.SWEEP', 60):
-            async with bot.running(Model(sends(), says('Sent.'))) as second:
-                await bot.heard(2)
-                await eventually(partial(recovered, second))
-                await asyncio.sleep(1)
-    assert (resends(bot), mailed(bot)) == ([], 1)
+        async with bot.running(idle := Model()) as second:
+            await bot.heard(2)
+            await eventually(second.settled)
+            await second.interactions.sweep()
+            assert await statuses(second) == ['cancelled']
+            assert not idle.requests
+    assert (resends(bot), mailed(bot)) == (['1'], 0)
 
 
 @pytest.mark.parametrize('pressed', [False, True])
@@ -297,7 +296,7 @@ async def test_a_runners_card_dies_with_the_turn_around_it(
                 await swept(second)
                 await asyncio.sleep(1)
                 assert await statuses(second) == ['cancelled']
-                assert len(await second.runs()) == 2
+                assert len(await second.runs()) == 2 + int(pressed)
                 async with second.database.session() as session:
                     planned = 'SELECT count(*) FROM trigger_schedule WHERE chat_id = (SELECT id FROM chat WHERE channel = :channel)'
                     assert not await session.scalar(
@@ -316,17 +315,12 @@ async def test_an_orderly_stop_asks_once_and_runs_nothing(
         await opened(bot, first, hung=crashed)
         if pressed:
             await first.press(2, 9001)
-        await first.recovery.dispose()
-        first.supervisor.grace = timedelta(0)
-        await first.supervisor.dispose()
-        assert await first.runs() == [('api', 'failed', True)]
-        assert await statuses(first) == ['cancelled']
-        await first.lapse()
-        async with bot.running(idle := Model()) as second:
-            await bot.heard(2)
-            await eventually(second.settled)
-            await swept(second)
-            await asyncio.sleep(1)
+    async with bot.running(idle := Model()) as second:
+        await bot.heard(2)
+        await eventually(second.settled)
+        await swept(second)
+        assert await statuses(second) == ['cancelled']
+        assert (await second.runs())[0] == ('api', 'failed', True)
     assert (resends(bot), mailed(bot), idle.requests) == (['1'], 0, [])
 
 

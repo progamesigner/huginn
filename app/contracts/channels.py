@@ -384,3 +384,14 @@ class DeliveryReceiptContract(ABC):
 class CommandPrivacyContract(ABC):
     @abstractmethod
     def sensitive_input(self, text: str) -> bool: ...
+
+
+class TurnInputsContract(ABC):
+    @abstractmethod
+    async def enqueue(self, message: InboundMessage, agent: str) -> None: ...
+
+    @abstractmethod
+    async def load(
+        self,
+        run: UUID,
+    ) -> tuple[tuple[InboundMessage, UUID | None], ...]: ...

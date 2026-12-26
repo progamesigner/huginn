@@ -123,6 +123,7 @@
   "schedule_failed": "排程工作「{job}」沒有完成。",
   "schedule_failed_midway": "排程工作「{job}」沒有完成。有些動作可能已經執行，所以我沒有自動重試。",
   "stop.active": "這些任務還在進行，點選即可結束：",
+  "stop.dropped": "還在等待的 {count} 則訊息不會回覆。",
   "stop.others": "這項工作背後的任務或排程屬於其他人，所以會繼續。",
   "stop.paused": "已暫停排程「{job}」。點選按鈕或傳送 /resume 才會再執行。",
   "stop.remote": "遠端 agent 已經開始工作，有些動作可能已經完成。",

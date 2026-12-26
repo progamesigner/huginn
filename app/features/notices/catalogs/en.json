@@ -123,6 +123,7 @@
   "schedule_failed": "I could not finish the scheduled job “{job}”.",
   "schedule_failed_midway": "I could not finish the scheduled job “{job}”. Some actions may already be done, so I did not try it again.",
   "stop.active": "These tasks are still active. Press one to end it:",
+  "stop.dropped": "{count} waiting messages will not be answered.",
   "stop.others": "A task or schedule behind this work belongs to someone else, so it goes on.",
   "stop.paused": "Paused the schedule “{job}”. It stays off until you press its button or send /resume.",
   "stop.remote": "The remote agent was already working. Some of its actions may be done.",
