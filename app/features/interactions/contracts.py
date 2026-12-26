@@ -6,7 +6,7 @@ from uuid import UUID
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.contracts.channels import MessageOptions
+from app.contracts.channels import InboundMessage, MessageOptions
 from app.contracts.runs import RunOrigin
 from app.features.agents.entities import SelectionPolicy
 
@@ -114,6 +114,7 @@ class InteractionServiceContract(ABC):
         channel: str,
         chat: str,
         via: str = 'api',
+        inbound: tuple[InboundMessage, str] | None = None,
     ) -> Interaction: ...
 
     async def resolve_once(
@@ -125,6 +126,8 @@ class InteractionServiceContract(ABC):
         channel: str,
         chat: str,
         via: str = 'api',
+        inbound: tuple[InboundMessage, str] | None = None,
+        origin: RunOrigin | None = None,
     ) -> tuple[Interaction, bool]:
         return await self.resolve(
             identifier,
@@ -133,6 +136,7 @@ class InteractionServiceContract(ABC):
             channel=channel,
             chat=chat,
             via=via,
+            inbound=inbound,
         ), False
 
     @abstractmethod
@@ -145,14 +149,8 @@ class InteractionServiceContract(ABC):
         reply_to: str | None,
         selection: SelectionPolicy | None,
         thread_key: str = '',
+        inbound: tuple[InboundMessage, str] | None = None,
     ) -> Interaction | None: ...
-
-    @abstractmethod
-    async def continue_turn(
-        self,
-        interaction: Interaction,
-        origin: RunOrigin | None,
-    ) -> Interaction: ...
 
     @abstractmethod
     async def cancel_one(self, identifier: UUID) -> None: ...
@@ -165,7 +163,12 @@ class InteractionServiceContract(ABC):
         """Whether the turn of an answer needs no new request, or give the answer up."""
 
     @abstractmethod
-    async def give_up(self, interaction: UUID) -> None:
+    async def give_up(
+        self,
+        interaction: UUID,
+        *,
+        session: AsyncSession | None = None,
+    ) -> None:
         """Close an approval whose turn failed, before the person is asked to try again."""
 
     @abstractmethod

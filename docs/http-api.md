@@ -120,7 +120,7 @@ Streams send a heartbeat comment every 15 seconds, `Cache-Control: no-store`, an
 
 `POST /v1/interactions` creates an `options` or `ask_user` interaction. It accepts `prompt`, choices with `label` and `value`, optional free text, links, agent, recipient account handle, expiry, context, and urgency. Target binding and idempotency apply. `GET /v1/interactions/{id}?wait=0..30` can wait for an answer, expiry, or cancellation.
 
-`PUT /v1/interactions/{id}/answer` accepts a zero-based `{index}` or `{text}` and requires a linked `X-Huginn-User` authorized for that recipient. Repeating the same terminal answer succeeds without continuing the agent again; a conflicting terminal answer returns 409. Script-created interactions without an agent remain resolved.
+`PUT /v1/interactions/{id}/answer` accepts a zero-based `{index}` or `{text}` and requires a linked `X-Huginn-User` authorized for that recipient. Repeating the same terminal answer succeeds without continuing the agent again; a conflicting terminal answer returns 409. Huginn saves the answer and queues the agent’s turn in one transaction. An answer submitted here without an agent stays in the conversation without starting a turn.
 
 `PUT /v1/interactions/{id}/cancellation` closes an owned pending interaction without starting a turn. An optional `{label}` sets the button label; otherwise a localized handled label is used. Repeated cancellation preserves the first label. Answered, consumed, or expired interactions return `409 INTERACTION_REFUSED`. Cancellation returns an `EventReceipt`, and button delivery may remain pending after the interaction is closed.
 

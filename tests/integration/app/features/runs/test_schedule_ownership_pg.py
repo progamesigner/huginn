@@ -110,7 +110,6 @@ async def test_a_schedule_reads_documents_as_its_owner_stands_now(
     runner = ScheduledTurnRunner(
         _config,
         lambda: turns,
-        lambda: None,
         identities=lambda: resolver,
         runs=lambda: MagicMock(spec=LocalRunsContract),
     )

@@ -273,7 +273,7 @@ class Chat:
         return row
 
     async def press(self, card: UUID, *, approve: bool = True) -> None:
-        pressed = await self.interactions.resolve(
+        await self.interactions.resolve(
             card,
             self.account,
             ResponseInput(index=0 if approve else 1),
@@ -282,8 +282,13 @@ class Chat:
             via='button',
         )
         self.model.requests.clear()
-        await self.interactions.continue_turn(pressed, self.origin())
-        await asyncio.gather(*self.interactions._tasks)
+        from app.features.runs.background import TurnWorker
+
+        worker = self.container.resolve(TurnWorker)
+        turn = await worker._claim(True, ('continuation:',))
+        assert turn is not None
+        assert await worker._answer(turn) is None
+        await worker._end(turn, None)
 
     async def notices(self, code: str) -> list[dict[str, JsonValue]]:
         async with self.database.session() as session:

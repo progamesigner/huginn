@@ -15,8 +15,10 @@ from app.contracts.notices import Notice
 from app.contracts.runs import ANCHOR, RunClaim, RunControlContract
 from app.contracts.tasks import WorkControlContract
 from app.features.agents.contracts import (
+    RunGuidance,
     ScopedCommandsServiceContract,
     TurnServiceContract,
+    current_guidance,
 )
 from app.features.agents.entities import (
     PromptAttachment,
@@ -231,10 +233,6 @@ class TelegramTurnProcessor:
             await self.turns.handle(request, reply)
         except Exception:
             if claim is not None:
-                if (interactions := self.interactions()) is not None:
-                    for message in said:
-                        if message.interaction_id is not None:
-                            await interactions.give_up(message.interaction_id)
                 raise
             self.logger.exception('Turn failed for chat %s', said[-1].chat)
             await self._abandon(gateway, reply, said)
@@ -677,6 +675,12 @@ class TelegramTurnProcessor:
             ):
                 if message.interaction_id is not None:
                     interaction = await interactions.get(message.interaction_id)
+                    principal = actors[key]
+                    if interaction.resolved_by_account_id is not None and (
+                        not isinstance(principal, LinkedPrincipal)
+                        or principal.user_id != interaction.resolved_by_account_id
+                    ):
+                        raise ValueError('Card answerer is no longer linked')
                 else:
                     principal = actors[key]
                     account = (
@@ -693,8 +697,16 @@ class TelegramTurnProcessor:
                             message.reply_to,
                             routing_policy(channel).selection,
                             message.thread_key,
+                            inbound=(
+                                message,
+                                channel.agent
+                                or (channel.router.fallback if channel.router else '')
+                                or '',
+                            ),
                         )
                     except Exception:
+                        if isinstance(current_guidance(), RunGuidance):
+                            raise
                         self.logger.warning(
                             'Could not match an interaction answer',
                             exc_info=True,

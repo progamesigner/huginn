@@ -24,6 +24,7 @@ from app.features.conversations.providers import EventDraft, EventRepository, lo
 from app.features.conversations.sources.sqlalchemy import (
     ConversationRecord,
     EventConversationRecord,
+    EventMessageRecord,
     EventRecord,
 )
 from app.features.identities.contracts import IdentityResolutionServiceContract
@@ -761,3 +762,162 @@ async def test_whatever_races_a_stop_is_refused_or_stopped_with_it(
                 )
                 == 'cancelled'
             )
+
+
+@pytest.mark.parametrize('stop_first', [True, False])
+async def test_stop_on_either_side_of_runner_finish(
+    person: Person,
+    stop_first: bool,
+) -> None:
+    chat = person.chat
+    source = await person.work(chat.origin(), notify='finish')
+    held = await chat.claim()
+    assert held.run.id == source
+    if stop_first:
+        await person.stop()
+    await chat.runs.report(held.attempt.id, held.token, 'succeeded', output='done')
+    if not stop_first:
+        [child] = await person.live()
+        assert await person.status(child) == 'queued'
+        await person.stop()
+        assert await person.status(child) == 'cancelled'
+    await chat.runs.report(held.attempt.id, held.token, 'succeeded', output='done')
+    assert await person.live() == []
+    assert not chat.model.requests
+    assert not await chat.notices('run_finished_with_summary')
+
+
+async def test_runner_result_is_delivered_by_one_worker_after_handover(
+    person: Person,
+) -> None:
+    from app.features.runs.background import TurnWorker
+
+    chat = person.chat
+    source = await person.work(chat.origin(), notify='finish')
+    held = await chat.claim()
+    assert held.run.id == source
+    await chat.runs.report(held.attempt.id, held.token, 'succeeded', output='done')
+    [child] = await person.live()
+    worker = chat.container.resolve(TurnWorker)
+    first = await worker._claim(True, ('continuation:assistant',))
+    assert first is not None
+    assert first.claim.run == child
+    assert await worker._answer(first) is None
+    await worker._hand_over(first)
+    second = await worker._claim(True, ('continuation:assistant',))
+    assert second is not None
+    assert second.claim.run == child
+    assert second.saved is not None
+    await worker._end(second, await worker._answer(second))
+    await worker._end(first, 'stale')
+    assert await person.status(child) == 'succeeded'
+    assert len(chat.model.requests) == 1
+    async with chat.database.session() as session:
+        rows = await session.scalars(
+            select(EventRecord).where(
+                EventRecord.agent_run_id == child,
+                EventRecord.kind == 'message',
+                EventRecord.author == 'agent',
+            ),
+        )
+        assert rows.one().conversation_id == held.run.conversation_id
+
+
+async def test_runner_failure_and_notice_commit_together(person: Person) -> None:
+    chat = person.chat
+    source = await person.work(chat.origin(), notify='finish', max_attempts=1)
+    held = await chat.claim()
+    assert held.run.id == source
+
+    async def report() -> None:
+        await chat.runs.report(held.attempt.id, held.token, 'failed', error='offline')
+
+    with (
+        patch.object(
+            type(chat.runs),
+            '_write_notice',
+            side_effect=RuntimeError('offline'),
+        ),
+        pytest.raises(RuntimeError, match='offline'),
+    ):
+        await report()
+    assert await person.status(source) == 'running'
+    assert not await chat.notices('run_failed')
+    await report()
+    await report()
+    assert await person.status(source) == 'failed'
+    assert len(await chat.notices('run_failed')) == 1
+    async with chat.database.session() as session:
+        rows = await session.scalars(
+            select(EventMessageRecord)
+            .join(EventRecord, EventRecord.id == EventMessageRecord.event_id)
+            .where(EventRecord.kind == 'notice', EventRecord.agent_run_id == source),
+        )
+        assert rows.one().status == 'pending'
+
+
+@pytest.mark.parametrize('close_first', [False, True])
+@pytest.mark.parametrize('approval', [False, True])
+async def test_task_cancellation_on_either_side_of_card_answer(
+    person: Person,
+    close_first: bool,
+    approval: bool,
+) -> None:
+    from app.features.interactions.entities import (
+        ActionProposal,
+        InteractionSpec,
+        ResponseInput,
+    )
+    from app.features.interactions.exceptions import InteractionRefusedError
+
+    chat = person.chat
+    task = await chat.make()
+    origin = await person.turn(task=task.id)
+    assert origin.run_claim is not None
+    spec = (
+        ActionProposal(
+            agent='scout',
+            account=chat.account,
+            run_claim=origin.run_claim,
+            prompt='Publish?',
+            payload={'item': 3},
+            tool_call=True,
+        )
+        if approval
+        else InteractionSpec(
+            kind='ask_user',
+            agent='scout',
+            account=chat.account,
+            run_claim=origin.run_claim,
+            prompt='Title?',
+        )
+    )
+    card, _ = await chat.interactions.create('assistant', chat.name, spec)
+    assert card.task_id == task.id
+    await person.local.finish(origin.run_claim, 'succeeded')
+
+    async def answer() -> None:
+        await chat.interactions.resolve(
+            card.id,
+            chat.account,
+            ResponseInput(index=0) if approval else ResponseInput(text='Draft'),
+            channel='assistant',
+            chat=chat.name,
+            via='button',
+        )
+
+    if close_first:
+        await chat.tasks.close(task.id)
+        with pytest.raises(InteractionRefusedError):
+            await answer()
+    else:
+        await answer()
+        [child] = await person.live()
+        assert await person.status(child) == 'queued'
+        await chat.tasks.close(task.id)
+        assert await person.status(child) == 'cancelled'
+    assert await person.live() == []
+    if close_first:
+        assert (await chat.interactions.get(card.id)).status == 'cancelled'
+    elif approval:
+        assert (await chat.interactions.get(card.id)).status == 'expired'

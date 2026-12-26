@@ -64,7 +64,7 @@ async def test_end_notice_starts_the_full_output_on_its_own_line(
     service.artifacts = AsyncMock(return_value=())
     service.logger = MagicMock()
 
-    await service._tell(run)
+    await service._tell(run, await service._plan_end(AsyncMock(), run))
 
     ending = f'finished:\n\n{output}' if status == 'succeeded' else 'failed.'
     notes.notify.assert_awaited_once_with(
@@ -82,7 +82,7 @@ def test_summary_does_not_truncate_output() -> None:
 
 
 @pytest.mark.parametrize('accepted', [True, False])
-async def test_background_result_wakes_agent_detached_or_falls_back(
+async def test_background_result_queues_a_bounded_prompt_or_falls_back(
     accepted: bool,
 ) -> None:
     origin = RunOrigin(agent='scout', actor='user', channel='telegram', chat='42')
@@ -104,34 +104,30 @@ async def test_background_result_wakes_agent_detached_or_falls_back(
     )
     runner = MagicMock(spec=ScheduledTurnContract)
     runner.accepts.return_value = accepted
-    started = asyncio.Event()
-    blocked = asyncio.Event()
-
-    async def wake(*args: object) -> None:
-        started.set()
-        await blocked.wait()
-
-    runner.run = AsyncMock(side_effect=wake)
     service = RunService(*(MagicMock() for _ in range(9)), turns=lambda: runner)
-    notes = MagicMock(spec=ChannelNotifierContract)
-    notes.notify = AsyncMock()
-    service.notifier = notes
-    service.artifacts = AsyncMock(return_value=())
-    await asyncio.wait_for(service._tell(run), 1)
+    run = run.model_copy(
+        update={'chat_id': UUID(int=2), 'conversation_id': UUID(int=3)},
+    )
+    service._write_notice = AsyncMock(return_value=UUID(int=4))
+    with patch('app.features.runs.services.TurnRepository.continuation') as enqueue:
+        delivery = await service._plan_end(AsyncMock(), run)
     if accepted:
-        await asyncio.wait_for(started.wait(), 1)
-        notes.notify.assert_not_awaited()
-        args = runner.run.call_args.args
-        assert args[:3] == ('scout', 'telegram', '42')
-        assert str(run.id) in args[3]
-        assert 'runs get' in args[3]
-        assert 'a' * 12001 not in args[3]
-        assert args[4].depth == 1
+        assert delivery is None
+        enqueue.assert_awaited_once()
+        chat, scope, prompt, *_ = enqueue.call_args.args
+        assert chat == run.chat_id
+        assert scope.run_id == run.id
+        assert scope.depth == 1
+        assert scope.conversation_id == run.conversation_id
+        assert 'a' * 12000 in prompt
+        assert 'a' * 12001 not in prompt
+        assert 'Truncated' in prompt
+        service._write_notice.assert_not_awaited()
     else:
-        notes.notify.assert_awaited_once()
-        runner.run.assert_not_awaited()
-    await service.dispose()
-    assert not service._tasks
+        enqueue.assert_not_awaited()
+        service._write_notice.assert_awaited_once()
+        assert delivery is not None
+        assert delivery[0].params['summary'] == run.output
 
 
 async def test_background_wake_stops_at_depth_limit() -> None:
@@ -163,8 +159,8 @@ async def test_background_wake_stops_at_depth_limit() -> None:
     notes.notify = AsyncMock()
     service.notifier = notes
     service.artifacts = AsyncMock(return_value=())
-    await service._tell(run)
-    runner.run.assert_not_called()
+    await service._tell(run, await service._plan_end(AsyncMock(), run))
+    runner.accepts.assert_not_called()
     notes.notify.assert_awaited_once()
 
 
@@ -293,42 +289,6 @@ async def test_ending_queues_one_revision_per_persisted_notice() -> None:
     service.notifier.set_actions.assert_not_awaited()
 
 
-@pytest.mark.parametrize('raises', [False, True])
-async def test_unsuccessful_wake_posts_raw_notice(raises: bool) -> None:
-    origin = RunOrigin(agent='scout', actor='user', channel='telegram', chat='42')
-    run = Run(
-        id=UUID(int=1),
-        kind='digest',
-        executors=('local',),
-        payload=None,
-        timeout_s=60,
-        status='succeeded',
-        max_attempts=1,
-        not_before=datetime(2026, 1, 1, tzinfo=UTC),
-        created_by='agent:scout',
-        origin_channel='telegram',
-        origin_chat='42',
-        origin_scope=origin,
-        notify='finish',
-        output='result',
-    )
-    runner = AsyncMock(spec=ScheduledTurnContract)
-    runner.run.return_value = False
-    if raises:
-        runner.run.side_effect = RuntimeError('failed')
-    service = RunService(*(MagicMock() for _ in range(9)))
-    notes = AsyncMock(spec=ChannelNotifierContract)
-    service.notifier = notes
-    await service._wake(runner, run)
-    notes.notify.assert_awaited_once_with(
-        'telegram',
-        '42',
-        '[System] Run digest finished:\n\nresult',
-        options=MessageOptions(urgency='normal'),
-        event_id=None,
-    )
-
-
 @pytest.mark.parametrize('artifact_error', ['listing', 'sending'])
 @pytest.mark.parametrize('wake', [False, True])
 async def test_artifact_failure_cannot_skip_finish_notice(
@@ -359,7 +319,6 @@ async def test_artifact_failure_cannot_skip_finish_notice(
         output='result',
     )
     runner = MagicMock(spec=ScheduledTurnContract)
-    runner.run = AsyncMock(return_value=True)
     runner.accepts.return_value = True
     service = RunService(*(MagicMock() for _ in range(9)), turns=lambda: runner)
     notes = AsyncMock(spec=ChannelNotifierContract)
@@ -375,11 +334,12 @@ async def test_artifact_failure_cannot_skip_finish_notice(
     service._hand = AsyncMock(side_effect=[RuntimeError('failed'), None])
     if artifact_error == 'listing':
         service.artifacts.side_effect = RuntimeError('failed')
-    await service._tell(run)
-    if service._tasks:
-        await asyncio.gather(*service._tasks)
+    run = run.model_copy(update={'chat_id': UUID(int=2)})
+    with patch('app.features.runs.services.TurnRepository.continuation') as enqueue:
+        await service._tell(run, await service._plan_end(AsyncMock(), run))
     if wake:
-        runner.run.assert_awaited_once()
+        enqueue.assert_awaited_once()
+        notes.notify.assert_not_awaited()
     else:
         notes.notify.assert_awaited_once_with(
             'telegram',

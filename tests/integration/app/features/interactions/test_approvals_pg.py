@@ -37,8 +37,10 @@ from app.features.permissions.changes import ConfigChange
 from app.features.permissions.entities import Policy, Rule
 from app.features.permissions.services import PermissionGate, ServerInfo
 from app.features.runs.entities import RunSpec
+from app.features.runs.inputs import TurnInputs
 from app.features.runs.locals import LocalRuns
 from app.features.runs.repositories import RunRepository
+from app.features.runs.repositories.background import TurnRepository
 from app.features.runs.sources.sqlalchemy import AgentRunRecord
 from bin.server import build
 from lib.database import DatabaseManager
@@ -46,7 +48,6 @@ from lib.guid import GUIDManager
 from lib.mcp import MCPToolInfo
 from lib.temporal import ClockManager
 from tests.helpers.clock import FakeClock
-from tests.helpers.conversation_events import start_card
 from tests.helpers.logging import make_logger
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures('_migrated')]
@@ -267,7 +268,6 @@ class _Ask:
         self.schema_title = 'first'
         self.turns = AsyncMock(spec=ScheduledTurnContract)
         self.turns.accepts = lambda _: True
-        self.turns.run.return_value = True
         notifier = AsyncMock(spec=ChannelNotifierContract)
         notifier.notify.side_effect = lambda *_, **__: SentMessage(
             external_id=uuid4().hex,
@@ -278,6 +278,7 @@ class _Ask:
             self.clock,
             lambda: notifier,
             turns=lambda: self.turns,
+            queue=lambda: TurnInputs(database, GUIDManager(), self.clock),
             logger=make_logger(),
             anchors=InteractionAnchorService(GUIDManager(), self.clock),
         )
@@ -446,10 +447,14 @@ async def test_an_approved_call_runs_once_after_the_press(ask: _Ask) -> None:
     assert ask.calls == 0
     resolved = await ask.press()
 
-    await ask.interactions.continue_turn(resolved, None)
-    await asyncio.gather(*ask.interactions._tasks)
-
-    continued = ask.turns.run.call_args.args[3]
+    async with ask.database.session() as session:
+        continued = (
+            await session.scalars(
+                select(AgentRunRecord.prompt).where(
+                    AgentRunRecord.interaction_id == resolved.id,
+                ),
+            )
+        ).one()
     assert '{"to": "a@b"}' in continued
     assert 'Approve' in continued
     assert await ask.call() == 'ran'
@@ -503,29 +508,29 @@ async def test_a_swept_answer_turn_cannot_run_the_call_again(ask: _Ask) -> None:
     await ask.call()
     resolved = await ask.press()
 
-    async def turn(*_: object) -> bool:
-        execution = await start_card(
-            ask.database,
-            await ask.interactions.get(resolved.id),
-            ask.account,
+    async with ask.database.transaction() as session:
+        turn = await TurnRepository(session, GUIDManager()).claim(
+            ask.clock.now(),
+            sources=('continuation:assistant',),
         )
-        assert execution.claim is not None
-        assert await ask.call() == 'ran'
-        # NOTE: B12 has the sweep fail a turn that is still alive
-        await LocalRuns(ask.database, GUIDManager(), ClockManager()).finish(
-            execution.claim,
+    assert turn is not None
+    assert await ask.call() == 'ran'
+    async with ask.database.transaction() as session:
+        await TurnRepository(session, GUIDManager(), ask.interactions).end(
+            turn,
             'failed',
+            ask.clock.now(),
         )
-        return True
-
-    ask.turns.run.side_effect = turn
-    await ask.interactions.continue_turn(resolved, None)
-    await asyncio.gather(*ask.interactions._tasks)
     ask.clock.advance(timedelta(minutes=6))
     await ask.interactions.sweep()
-    await asyncio.gather(*ask.interactions._tasks)
-
-    assert ask.turns.run.await_count == 1
+    async with ask.database.session() as session:
+        assert (
+            await session.scalars(
+                select(AgentRunRecord.status).where(
+                    AgentRunRecord.interaction_id == resolved.id,
+                ),
+            )
+        ).one() == 'failed'
     assert 'has not run' in await ask.call()
     assert ask.calls == 1
 
@@ -580,44 +585,49 @@ async def test_a_press_lost_in_a_crash_is_continued_once_by_two_replicas(
     build()
     await ask.call()
     resolved = await ask.press()
-    started = list[UUID]()
 
-    async def turn(*_: object) -> bool:
-        execution = await start_card(
-            ask.database,
-            await ask.interactions.get(resolved.id),
-            ask.account,
-        )
-        assert execution.run_id is not None
-        started.append(execution.run_id)
-        return True
+    async def take() -> UUID | None:
+        async with ask.database.transaction() as session:
+            turn = await TurnRepository(session, GUIDManager()).claim(
+                ask.clock.now(),
+                sources=('continuation:assistant',),
+            )
+            return turn.claim.run if turn else None
 
-    ask.turns.run.side_effect = turn
-    replica = _Ask(ask.database, ask.account)
-    replica.turns.run.side_effect = turn
-    ask.clock.advance(timedelta(minutes=6))
-    replica.clock.advance(timedelta(minutes=6))
-
-    services = (ask.interactions, replica.interactions)
-    await asyncio.gather(*(service.sweep() for service in services))
-    await asyncio.gather(*(t for service in services for t in service._tasks))
-    await ask.interactions.sweep()
-    await asyncio.gather(*ask.interactions._tasks)
-
-    assert len(started) == 1
+    claimed = await asyncio.gather(take(), take())
+    async with ask.database.session() as session:
+        queued = (
+            await session.scalars(
+                select(AgentRunRecord.id).where(
+                    AgentRunRecord.interaction_id == resolved.id,
+                ),
+            )
+        ).one()
+    assert claimed.count(queued) == 1
+    assert claimed.count(None) == 1
     assert await ask.call() == 'ran'
 
 
 async def test_the_sweep_leaves_a_spent_approval_alone(ask: _Ask) -> None:
     await ask.call()
-    await ask.press()
+    resolved = await ask.press()
     assert await ask.call() == 'ran'
     ask.clock.advance(timedelta(minutes=6))
 
     await ask.interactions.sweep()
-    await asyncio.gather(*ask.interactions._tasks)
-
-    ask.turns.run.assert_not_awaited()
+    async with ask.database.session() as session:
+        assert (
+            len(
+                (
+                    await session.scalars(
+                        select(AgentRunRecord.id).where(
+                            AgentRunRecord.interaction_id == resolved.id,
+                        ),
+                    )
+                ).all(),
+            )
+            == 1
+        )
 
 
 _OLD = dict[str, JsonValue](rules=[{'tool': 'fetch', 'action': 'deny'}])

@@ -232,15 +232,6 @@ class InteractionHTTP:
         interaction = await self.get(identifier, client)
         principal = await self.identities.resolve('http', client.key, asserted(client))
         account = principal.user_id if isinstance(principal, LinkedPrincipal) else None
-        resolved, replayed = await self.service.resolve_once(
-            identifier,
-            account,
-            body,
-            channel=interaction.channel,
-            chat=interaction.chat,
-        )
-        if replayed:
-            return self.public(resolved)
         origin = None
         if isinstance(principal, LinkedPrincipal) and interaction.agent is not None:
             origin = RunOrigin(
@@ -254,4 +245,12 @@ class InteractionHTTP:
                 memory_scope=principal.memory_scope,
                 bindings=principal.bindings,
             )
-        return self.public(await self.service.continue_turn(resolved, origin))
+        resolved, _ = await self.service.resolve_once(
+            identifier,
+            account,
+            body,
+            channel=interaction.channel,
+            chat=interaction.chat,
+            origin=origin,
+        )
+        return self.public(resolved)

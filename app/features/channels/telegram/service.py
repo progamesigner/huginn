@@ -19,7 +19,7 @@ from app.features.channels.config import CHANNELS
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import LinkedPrincipal, Principal
 from app.features.interactions.contracts import InteractionServiceContract
-from app.features.interactions.entities import Interaction, ResponseInput
+from app.features.interactions.entities import ResponseInput
 from app.features.interactions.exceptions import InteractionRefusedError
 from app.features.notices.providers import render_text
 from lib.concurrency import TaskSupervisorContract
@@ -131,14 +131,9 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             return
 
         if message.interaction_id is not None:
-            interaction = await self._interaction_press(self.gateway(channel), message)
-            if interaction is None:
-                await self.inbox.settle((message,))
-                return
-            # NOTE: Telegram leaves the topic out of a press on a message it no longer shows
-            message = message.model_copy(update={'thread_key': interaction.thread_key})
-
-        await self.actor.handle(channel, message)
+            await self._interaction_press(channel, message)
+        else:
+            await self.actor.handle(channel, message)
         await self.inbox.settle((message,))
 
     async def _answer_press(
@@ -179,10 +174,10 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
 
     async def _interaction_press(
         self,
-        gateway: ChannelGatewayContract,
+        channel: TelegramChannelConfig,
         message: InboundMessage,
-    ) -> Interaction | None:
-        """The answered interaction, when its answer starts a turn."""
+    ) -> None:
+        gateway = self.gateway(channel)
         principal = None
         try:
             service, identities = self.interactions(), self.identities()
@@ -208,13 +203,17 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
                     message.user,
                     message.language_code,
                 )
-            interaction = await service.resolve(
+            fallback = channel.agent or (
+                channel.router.fallback if channel.router else None
+            )
+            await service.resolve(
                 message.interaction_id,
                 account,
                 ResponseInput(index=message.interaction_choice_index),
                 channel=message.channel,
                 chat=message.chat,
                 via='button',
+                inbound=(message, fallback or ''),
             )
         except AppError as error:
             await self._answer_press(
@@ -231,17 +230,7 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
                 True,
                 principal,
             )
-            return None
-        except Exception:
-            self.logger.exception('Could not resolve interaction press')
-            await self._answer_press(
-                gateway,
-                message,
-                Notice(code='callback.failed'),
-                True,
-                principal,
-            )
-            return None
+            return
         await self._answer_press(
             gateway,
             message,
@@ -249,8 +238,6 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             False,
             principal,
         )
-        starts = interaction.agent is not None or interaction.chat_turn
-        return interaction if starts else None
 
     async def _acknowledge(
         self,

@@ -1416,7 +1416,6 @@ async def test_schedules_dispatch_runner_runs_native_turns_and_skip_missed(
         runner = ScheduledTurnRunner(
             _config,
             lambda: fake_turns,
-            lambda: notes,
             identities=lambda: identities,
             runs=lambda: application.resolve(LocalRunsContract),
         )

@@ -9,6 +9,7 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 
 A cancelled or lost turn can no longer write to its chat or start new work; [Runs](runs.md) has the rules. The config stays as it is, and the database needs a migration.
 
+- Let older workers finish outstanding card answers before switching versions. The new worker queue does not import answers waiting for the old retry sweep. If an answer was left behind, ask the person to send the request again.
 - `/cancel` used to stop only runs. It now also closes the sender's tasks behind them, pauses the recurring schedule that started them and revokes their callback URLs. [Stopping work](runs.md#stopping-work) has the details. Tell the people who use your bot.
 - `/resume` is a built-in command. A [personal command](assets.md#personal-commands-and-telegram-menus) with that name no longer runs, so rename it. Run `huginn telegram set-my-commands` to show `/resume` in the bot's default menu.
 - A schedule over HTTP has a `status`, and `next_run_at` is null while it is paused. Clients that treat a schedule without a next run as finished should read `status`.

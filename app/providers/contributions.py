@@ -5,10 +5,10 @@ from pydantic import BaseModel
 
 from app.contracts.channels import (
     ChannelNotifierContract,
-    ChatExclusiveContract,
     TurnInputsContract,
 )
 from app.contracts.runs import (
+    CardQueueContract,
     LocalRunsContract,
     QueuedTurn,
     RunOrigin,
@@ -174,7 +174,6 @@ from lib.guid import GUIDContract
 from lib.http import HTTPClientContract
 from lib.mcp import MCPClientContract
 from lib.observability import Logger
-from lib.redis import RedisContract
 from lib.temporal import ClockContract
 
 # NOTE: every registry is filled here, at the composition root, so a feature never
@@ -226,7 +225,7 @@ def _jobs(container: ContainerContract) -> TurnSource:
     return TurnSource('job:', lambda: container.bound(TurnServiceContract), answer)
 
 
-def _schedules(container: ContainerContract) -> TurnSource:
+def _continuations(container: ContainerContract) -> TurnSource:
     async def answer(turn: QueuedTurn) -> None:
         await container.resolve(ScheduledTurnContract).answer(
             turn.claim,
@@ -235,12 +234,20 @@ def _schedules(container: ContainerContract) -> TurnSource:
         )
 
     return TurnSource(
+        'continuation:',
+        lambda: container.bound(ScheduledTurnContract),
+        answer,
+    )
+
+
+def _schedules(container: ContainerContract) -> TurnSource:
+    return TurnSource(
         'schedule:',
         lambda: (
             container.bound(ScheduledTurnContract)
             and container.resolve(ScheduledTurnContract).enabled()
         ),
-        answer,
+        _continuations(container).answer,
     )
 
 
@@ -250,14 +257,17 @@ class RunContributions(ProviderContract):
     @override
     def __call__(self, container: ContainerContract) -> None:
         container.bind(
-            TurnInputsContract,
+            TurnInputs,
             factory=lambda c: TurnInputs(
                 c.resolve(DatabaseContract),
                 c.resolve(GUIDContract),
                 c.resolve(ClockContract),
             ),
         )
+        container.bind(TurnInputsContract, factory=lambda c: c.resolve(TurnInputs))
+        container.bind(CardQueueContract, factory=lambda c: c.resolve(TurnInputs))
         container.contribute(TurnSource, _schedules)
+        container.contribute(TurnSource, _continuations)
         container.contribute(TurnSource, _jobs)
         container.contribute(TurnSource, http_source)
         for spec in run_sections():
@@ -638,21 +648,7 @@ class ToolContributions(ProviderContract):
                     if c.bound(TurnServiceContract)
                     else None
                 ),
-                lambda: (
-                    c.resolve(ChannelNotifierContract)
-                    if c.bound(ChannelNotifierContract)
-                    else None
-                ),
-                redis=lambda: (
-                    c.resolve(RedisContract) if c.bound(RedisContract) else None
-                ),
-                exclusive=lambda: (
-                    c.resolve(ChatExclusiveContract)
-                    if c.bound(ChatExclusiveContract)
-                    else None
-                ),
                 runs=lambda: c.resolve(LocalRunsContract),
-                logger=c.resolve(Logger).bind(component='schedules'),
                 identities=lambda: c.resolve(IdentityResolutionServiceContract),
             ),
             shared=True,

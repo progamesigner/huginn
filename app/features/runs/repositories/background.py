@@ -28,6 +28,7 @@ from app.contracts.runs import (
     RunClaim,
     RunOrigin,
 )
+from app.core.channels import topic_key
 from app.features.conversations.providers import (
     DeliveryRepository,
     Event,
@@ -37,6 +38,7 @@ from app.features.conversations.providers import (
     bind_conversation,
 )
 from app.features.interactions.contracts import InteractionServiceContract
+from app.features.interactions.providers import InteractionRecord
 from app.features.runs.entities import SCHEDULED, TURN, job_title
 from app.features.runs.sources.sqlalchemy import (
     AgentRunRecord,
@@ -48,7 +50,13 @@ from lib.guid import GUIDContract, parse_guid
 from lib.temporal import ClockContract
 
 from .jobs import JOB_FAILURES, settle_job
-from .repository import RunRepository, lease_lapsed, tell_chat, unfinished_notice
+from .repository import (
+    RunRepository,
+    _workspace,
+    lease_lapsed,
+    tell_chat,
+    unfinished_notice,
+)
 
 MAX_ATTEMPTS = 3
 RETRY = timedelta(seconds=30)
@@ -151,6 +159,64 @@ class TurnRepository:
         await self.session.flush()
         await self.runs.wake('queued')
 
+    async def continuation(
+        self,
+        chat: UUID,
+        origin: RunOrigin,
+        prompt: str,
+        task: UUID | None,
+        now: datetime,
+    ) -> None:
+        segment = await bind_conversation(
+            self.session,
+            self.guid,
+            chat,
+            now,
+            conversation_id=origin.conversation_id,
+            thread_key=origin.thread_key,
+        )
+        key = topic_key(chat, segment.thread_key)
+        tail = await self.session.scalar(
+            select(func.max(AgentRunRecord.created_at)).where(
+                AgentRunRecord.topic_key == key,
+                AgentRunRecord.finished_at.is_(None),
+            ),
+        )
+        self.session.add(
+            AgentRunRecord(
+                id=self.guid.generate(),
+                chat_id=chat,
+                conversation_id=segment.id,
+                topic_key=key,
+                parent_run_id=origin.run_id,
+                interaction_id=origin.interaction_id,
+                task_id=task,
+                account_id=await self.session.scalar(
+                    select(_ACCOUNT.c.id).where(
+                        _ACCOUNT.c.id == parse_guid(origin.account),
+                    ),
+                ),
+                agent=origin.agent,
+                runtime_kind='api',
+                kind=TURN,
+                status='queued',
+                workspace_key=_workspace(segment),
+                prompt=prompt,
+                payload={},
+                origin_scope=origin.model_dump(mode='json'),
+                depth=origin.depth,
+                notify_policy='none',
+                timeout_s=300,
+                max_attempts=MAX_ATTEMPTS,
+                not_before_at=now,
+                created_by=f'continuation:{origin.channel}',
+                created_at=max(now, tail + timedelta.resolution) if tail else now,
+                updated_at=now,
+            ),
+        )
+        await self.session.flush()
+        await self.runs.wake('queued')
+
     async def claim(
         self,
         now: datetime,
@@ -188,6 +254,7 @@ class TurnRepository:
         schedule = run.created_by.startswith(SCHEDULED)
         job = run.created_by.startswith('job:')
         chat = or_(
+            run.created_by.startswith('continuation:'),
             run.created_by.startswith('http:'),
             run.created_by.startswith('telegram:'),
         )
@@ -248,6 +315,19 @@ class TurnRepository:
         row.updated_at = now
         saved = None
         blocked = False
+        if (
+            not abandoned
+            and row.interaction_id is not None
+            and source in ('telegram:', 'continuation:')
+        ):
+            # A previous turn may have closed or spent the approval while this one waited.
+            state = await self.session.scalar(
+                select(InteractionRecord.status).where(
+                    InteractionRecord.id == row.interaction_id,
+                ),
+            )
+            if state != 'resolved' or await self.runs._spent(row):
+                saved = ''
         if source == 'trigger:' and isinstance(row.output, dict):
             answer = row.output.get('answer')
             if isinstance(answer, str):
@@ -391,7 +471,7 @@ class TurnRepository:
             acted = await self._acted(run, family)
             tries = turn.failures + int(not turn.blocked)
             if (
-                turn.source not in ('http:', 'telegram:')
+                turn.source not in ('http:', 'telegram:', 'continuation:')
                 and not acted
                 and tries < run.max_attempts
             ):
