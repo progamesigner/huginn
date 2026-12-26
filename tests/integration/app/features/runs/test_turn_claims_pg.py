@@ -485,3 +485,62 @@ async def test_a_turn_inside_a_deleted_run_writes_nothing(turn: Turn) -> None:
         )
     with pytest.raises(RunCancelledError):
         await turn.store.tool_events(child, 'scout', (_CALL,), None, ())
+    assert child.claim is not None
+    assert not await turn.runs.hold(child.claim)
+
+
+@pytest.mark.parametrize('lose', [Turn.cancel, Turn.take_over])
+async def test_a_lost_turn_cannot_renew_or_end_a_child(
+    turn: Turn,
+    lose: Callable[[Turn], Awaitable[object]],
+) -> None:
+    child = (await turn.inside(turn.claim)).claim
+    assert child is not None
+    assert await turn.runs.hold(child)
+    await lose(turn)
+    async with turn.database.session() as session:
+        before = await session.get(AgentRunRecord, child.run)
+        assert before is not None
+        lease = before.not_before_at
+    held = await turn.runs.hold(child)
+    await turn.runs.finish(child, 'succeeded')
+    async with turn.database.session() as session:
+        after = await session.get(AgentRunRecord, child.run)
+        assert after is not None
+        assert after.not_before_at == lease
+        assert after.status == 'running'
+        assert after.finished_at is None
+    assert not held
+
+
+async def test_a_worker_cannot_start_a_child_after_takeover(turn: Turn) -> None:
+    taken = await turn.take_over()
+    with pytest.raises(RunCancelledError):
+        await turn.inside(turn.claim)
+    child = await turn.inside(taken.claim)
+    assert child.claim is not None
+    assert await turn.runs.hold(child.claim)
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_a_current_child_can_finish_even_when_cancelled(
+    turn: Turn,
+    cancel: bool,
+) -> None:
+    child = (await turn.inside(turn.claim)).claim
+    assert child is not None
+    assert await turn.runs.hold(child)
+    if cancel:
+        async with turn.database.transaction() as session:
+            await RunRepository(session, turn.guid).cancel(
+                ADMIN,
+                child.run,
+                turn.clock.now(),
+            )
+        assert not await turn.runs.hold(child)
+    await turn.runs.finish(child, 'cancelled' if cancel else 'succeeded')
+    async with turn.database.session() as session:
+        ended = await session.get(AgentRunRecord, child.run)
+        assert ended is not None
+        assert ended.status == ('cancelled' if cancel else 'succeeded')
+        assert ended.finished_at is not None

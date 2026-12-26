@@ -2014,6 +2014,8 @@ class RunRepository:
             conversation_id=origin.conversation_id,
             thread_key=origin.thread_key,
         )
+        if origin.run_claim is not None:
+            await check_claim(self.session, acting_claim(origin), 'write')
         # NOTE: the chat may have kept it waiting, and a lease counts from when it is granted
         now = clock.now()
         run_id = self.guid.generate()
@@ -2084,12 +2086,7 @@ class RunRepository:
         clock: ClockContract,
     ) -> bool:
         """Renew the lease of a running API run; False once its worker has lost it."""
-        record = await self.session.get(
-            AgentRunRecord,
-            claim.run,
-            populate_existing=True,
-            with_for_update={'key_share': True},
-        )
+        record = await self._lock_local(claim.run)
         if record is None or record.status != 'running' or record.claim != claim.number:
             return False
         # NOTE: read once the row is held, so that waiting for it takes nothing off the lease
@@ -2143,12 +2140,22 @@ class RunRepository:
                 now,
                 conversation_id=place.conversation_id,
             )
-        return await self.session.get(
+        return await self._lock_local(run)
+
+    async def _lock_local(self, run: UUID) -> AgentRunRecord | None:
+        # NOTE: lock enclosing turns first, even when the child is finishing a cancellation
+        if not await enclosing_held(self.session, run):
+            return None
+        record = await self.session.get(
             AgentRunRecord,
             run,
             populate_existing=True,
             with_for_update={'key_share': True},
         )
+        # NOTE: deleting a parent clears the foreign key but leaves its claim behind
+        if record and record.parent_claim is not None and record.parent_run_id is None:
+            return None
+        return record
 
     async def _spent(self, run: AgentRunRecord) -> bool:
         return run.interaction_id is not None and bool(
