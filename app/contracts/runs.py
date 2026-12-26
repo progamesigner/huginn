@@ -329,7 +329,7 @@ class LocalRunsContract(ABC):
         """
 
     @abstractmethod
-    async def take_steers(self, run: UUID) -> Sequence[RunSteer]:
+    async def take_steers(self, claim: RunClaim) -> Sequence[RunSteer]:
         """The run's unread steers, oldest first, marked read as they are handed out."""
 
     @abstractmethod

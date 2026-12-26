@@ -72,10 +72,10 @@ class LocalRuns(LocalRunsContract):
             )
 
     @override
-    async def take_steers(self, run: UUID) -> Sequence[RunSteer]:
+    async def take_steers(self, claim: RunClaim) -> Sequence[RunSteer]:
         async with self.database.transaction() as session:
             return await RunRepository(session, self.guid).take_steers(
-                run,
+                claim,
                 self.clock.now(),
             )
 

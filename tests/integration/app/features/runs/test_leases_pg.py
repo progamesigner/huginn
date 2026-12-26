@@ -665,3 +665,33 @@ async def test_a_worker_that_stops_gives_its_turn_up_at_once(
     with pytest.raises(asyncio.CancelledError):
         await worker._answer(work.turn)
     assert await work.until() == work.clock.now()
+
+
+async def test_a_clock_step_back_does_not_hide_a_crash(databases: Databases) -> None:
+    work = Work(*databases)
+    await work.start()
+    work.clock.advance(-work.lease)
+    assert await work.renew()
+    work.clock.advance(work.lease)
+    assert await work.lost(work.clock.now() + 2 * work.lease)
+
+
+async def test_a_delegated_turn_cannot_renew_after_takeover(
+    databases: Databases,
+) -> None:
+    parent, child = Work(*databases), Lent(*databases)
+    await parent.start()
+    await child.start()
+    await child.put(
+        kind='turn',
+        parent_run_id=parent.id,
+        parent_claim=parent.claimed.number,
+    )
+    assert await child.renew()
+    await parent.put(attempt_count=2)
+    assert await parent.number() != parent.claimed.number
+    before = await child.until()
+    child.clock.advance(timedelta(seconds=10))
+    held = await child.renew()
+    assert await child.until() == before
+    assert not held

@@ -13,6 +13,7 @@ from sqlalchemy import delete, func, select, update
 from app.contracts.runs import TURN_LEASE, RunClaim, RunOrigin
 from app.core.config.registry import HuginnConfig
 from app.core.exceptions import RunCancelledError
+from app.features.agents.contracts import RunGuidance
 from app.features.agents.entities import (
     RoutingPolicy,
     TranscriptExecution,
@@ -435,6 +436,7 @@ async def test_turns_inside_a_turn_neither_hold_it_up_nor_outlive_it(
     runs = [child.claim.run for child in inside if child.claim is not None]
     waits, loop = list[float](), asyncio.get_running_loop()
     dead = asyncio.Event()
+    sampled = asyncio.Event()
 
     async def writes(child: TranscriptExecution) -> None:
         while True:
@@ -446,6 +448,8 @@ async def test_turns_inside_a_turn_neither_hold_it_up_nor_outlive_it(
             begun = loop.time()
             held = await turn.runs.hold(turn.claim)
             waits.append(loop.time() - begun)
+            if len(waits) >= 3:
+                sampled.set()
             await asyncio.sleep(0.01)
 
     async def saved() -> int:
@@ -458,6 +462,7 @@ async def test_turns_inside_a_turn_neither_hold_it_up_nor_outlive_it(
     renewal = asyncio.create_task(renews())
     children = [asyncio.create_task(writes(child)) for child in inside]
     await asyncio.sleep(chance.uniform(0.5, 1.5))
+    await asyncio.wait_for(sampled.wait(), 20)
     assert not [child for child in children if child.done()]
     before = await saved()
     if lose is Turn.take_over:
@@ -544,3 +549,21 @@ async def test_a_current_child_can_finish_even_when_cancelled(
         assert ended is not None
         assert ended.status == ('cancelled' if cancel else 'succeeded')
         assert ended.finished_at is not None
+
+
+async def test_only_the_new_owner_can_take_a_steer(turn: Turn) -> None:
+    old = RunGuidance(turn.runs, turn.claim)
+    async with turn.database.transaction() as session:
+        await RunRepository(session, turn.guid).steer(
+            ADMIN,
+            turn.run,
+            'go north',
+            None,
+            turn.clock.now(),
+        )
+    taken = await turn.take_over()
+    current = RunGuidance(turn.runs, taken.claim)
+    with pytest.raises(RunCancelledError):
+        await old.take()
+    assert [steer.text for steer in await current.take()] == ['go north']
+    assert not await current.take()

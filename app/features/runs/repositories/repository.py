@@ -1082,6 +1082,16 @@ class RunRepository:
         consumed: Sequence[UUID] = (),
     ) -> tuple[Lease, UUID] | None:
         """The renewed lease, and the run it is for."""
+        # NOTE: lock enclosing turns before the attempt, in the same order as a report
+        owner = await self.session.scalar(
+            select(AgentRunAttemptRecord.agent_run_id).where(
+                AgentRunAttemptRecord.id == id,
+                AgentRunAttemptRecord.token_hash == hash_token(token),
+            ),
+        )
+        if owner is None:
+            return None
+        enclosed = await enclosing_held(self.session, owner)
         held = await self._held(id, token)
         if held is None:
             return None
@@ -1090,6 +1100,8 @@ class RunRepository:
             raise AttemptConflictError(
                 f'attempt {id} already ended as {attempt.status}',
             )
+        if not enclosed or (run.parent_claim is not None and run.parent_run_id is None):
+            return Lease(lease_until=attempt.lease_until, cancelled=True), run.id
         # NOTE: read once the rows are held, so that waiting takes nothing off the lease
         now = clock.now()
         # NOTE: a cancelled run gets one last lease to report in, then frees its workspace
@@ -2061,12 +2073,13 @@ class RunRepository:
         await self.session.flush()
         return RunClaim(run=run_id, number=1)
 
-    async def take_steers(self, run: UUID, now: datetime) -> list[RunSteer]:
+    async def take_steers(self, claim: RunClaim, now: datetime) -> list[RunSteer]:
+        await check_claim(self.session, claim, 'write')
         records = list(
             await self.session.scalars(
                 select(AgentRunSteerRecord)
                 .where(
-                    AgentRunSteerRecord.agent_run_id == run,
+                    AgentRunSteerRecord.agent_run_id == claim.run,
                     AgentRunSteerRecord.consumed_at.is_(None),
                 )
                 .order_by(AgentRunSteerRecord.created_at, AgentRunSteerRecord.id)
@@ -2092,6 +2105,9 @@ class RunRepository:
         # NOTE: read once the row is held, so that waiting for it takes nothing off the lease
         now = clock.now()
         record.not_before_at = now + lease
+        # NOTE: after a clock rollback, avoid the start time reserved for unleased v0.18 turns
+        if record.not_before_at == record.created_at:
+            record.not_before_at -= timedelta.resolution
         record.updated_at = now
         return True
 

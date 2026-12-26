@@ -86,7 +86,7 @@ class RunGuidance(GuidanceSource):
 
     @override
     async def take(self) -> Sequence[RunSteer]:
-        return await self.runs.take_steers(self.claim.run)
+        return await self.runs.take_steers(self.claim)
 
 
 class TurnStream(Protocol):

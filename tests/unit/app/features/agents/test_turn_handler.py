@@ -1468,7 +1468,7 @@ class FakeLocalRuns(LocalRunsContract):
         return self.claim
 
     @override
-    async def take_steers(self, run: UUID) -> Sequence[RunSteer]:
+    async def take_steers(self, claim: RunClaim) -> Sequence[RunSteer]:
         taken = tuple(RunSteer(text=text) for text in self.steers)
         self.steers.clear()
         return taken

@@ -1488,8 +1488,8 @@ async def test_a_chat_turn_is_a_run_the_chat_lists_steers_and_cancels(
         assert (listed.id, listed.runtime, listed.kind) == (run, 'api', 'turn')
 
         assert await h.chats.steer('doraemon', 'l1', run, 'also lint')
-        assert await local.take_steers(run) == [RunSteer(text='also lint')]
-        assert await local.take_steers(run) == []
+        assert await local.take_steers(claim) == [RunSteer(text='also lint')]
+        assert await local.take_steers(claim) == []
 
         assert await h.chats.cancel('doraemon', 'l1') == 1
         assert await local.cancelled(run)
