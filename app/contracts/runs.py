@@ -271,6 +271,8 @@ class RunControlContract(ABC):
         run: UUID,
         text: str,
         account: UUID | None = None,
+        *,
+        steer_id: UUID | None = None,
     ) -> bool:
         """Hand a running run of the chat more guidance; False once it has ended."""
 
