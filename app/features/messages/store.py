@@ -3,6 +3,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import cast
 
+from app.contracts.runs import RunCheckpoint
 from app.contracts.runs import RunStreamSnapshot as Snapshot
 from lib.redis import RedisContract
 
@@ -82,17 +83,24 @@ class RedisReplayStore:
         token: str,
         frame: str,
         ending: str,
+        checkpoint: RunCheckpoint | None = None,
     ) -> int:
+        keys = self._keys(identifier)
+        extra: tuple[str, int] | tuple[()] = ()
+        if checkpoint is not None:
+            keys.append(checkpoint.key)
+            extra = (str(checkpoint.sequence), checkpoint.ttl_ms)
         return cast(
             int,
             await self._run(
                 'append',
-                self._keys(identifier),
+                keys,
                 token,
                 frame,
                 ending,
                 _milliseconds(self.retention),
                 identifier,
+                *extra,
             ),
         )
 

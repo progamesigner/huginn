@@ -16,6 +16,7 @@ from sqlalchemy import func, select, update
 from app.contracts.runs import (
     ANCHOR,
     DelegatedTurn,
+    RunCheckpoint,
     RunFile,
     RunFrame,
     RunnerUnavailableError,
@@ -979,12 +980,13 @@ async def test_a_batch_cut_short_is_accepted_up_to_what_was_kept(
             token: str,
             frame: str,
             ending: str,
+            checkpoint: RunCheckpoint | None = None,
         ) -> int:
             nonlocal calls
             calls += 1
             if calls == 2:
                 raise ConnectionError
-            return await append(self, identifier, token, frame, ending)
+            return await append(self, identifier, token, frame, ending, checkpoint)
 
         with monkeypatch.context() as patch:
             patch.setattr(RedisReplayStore, 'append', flaky)
@@ -1961,3 +1963,100 @@ async def test_a_claim_that_meets_a_locked_chat_looks_again_soon(
         # NOTE: no NOTIFY tells a waiting runner that the lock is gone
         assert (await pending).json()['run']['id'] == str(run.id)
         assert loop.time() - freed < 2
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_lost_redis_reply_cannot_repeat_a_runner_delta(
+    database_url: str,
+    redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = _EXECUTORS[38]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        spec = {'kind': 'dev', 'executors': [executor], 'conversation': uuid4().hex}
+        run = (await h.client.post('/v1/runs', headers=_ALICE, json=spec)).json()
+        claimed = (await h.claim(executor)).json()
+        path = f'/v1/attempts/{claimed["attempt"]["id"]}/events'
+        bearer = {'Authorization': f'Bearer {claimed["token"]}'}
+        batch = {'events': [{'seq': 1, 'event': 'delta', 'data': {'text': 'one'}}]}
+        append = RedisReplayStore.append
+
+        async def lost(
+            self: RedisReplayStore,
+            identifier: str,
+            token: str,
+            frame: str,
+            ending: str,
+            checkpoint: RunCheckpoint | None = None,
+        ) -> int:
+            assert await append(self, identifier, token, frame, ending, checkpoint) == 1
+            raise ConnectionError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(RedisReplayStore, 'append', lost)
+            await h.client.post(path, headers=bearer, json=batch)
+        again = await h.client.post(path, headers=bearer, json=batch)
+        assert again.json() == {'accepted': 1}
+        await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
+        whole = await h.client.get(
+            f'/v1/runs/{run["id"]}/events',
+            headers={**_ALICE, 'Accept': 'text/event-stream'},
+        )
+        assert [name for _, name, _ in _frames(whole.text)] == [
+            'attempt',
+            'delta',
+            'done',
+        ]
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_two_publishers_racing_on_one_runner_sequence_agree(
+    database_url: str,
+    redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = _EXECUTORS[38]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        spec = {'kind': 'dev', 'executors': [executor], 'conversation': uuid4().hex}
+        run = (await h.client.post('/v1/runs', headers=_ALICE, json=spec)).json()
+        claimed = (await h.claim(executor)).json()
+        path = f'/v1/attempts/{claimed["attempt"]["id"]}/events'
+        bearer = {'Authorization': f'Bearer {claimed["token"]}'}
+        seq = 2**53
+        batch = {'events': [{'seq': seq, 'event': 'delta', 'data': {'text': 'one'}}]}
+        append = RedisReplayStore.append
+        both = asyncio.Barrier(2)
+
+        async def racing(
+            self: RedisReplayStore,
+            identifier: str,
+            token: str,
+            frame: str,
+            ending: str,
+            checkpoint: RunCheckpoint | None = None,
+        ) -> int:
+            await asyncio.wait_for(both.wait(), 5)
+            return await append(self, identifier, token, frame, ending, checkpoint)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(RedisReplayStore, 'append', racing)
+            replies = await asyncio.gather(
+                *(h.client.post(path, headers=bearer, json=batch) for _ in range(2)),
+            )
+        assert [r.json() for r in replies] == [{'accepted': seq}] * 2
+        following = {
+            'events': [{'seq': seq + 1, 'event': 'delta', 'data': {'text': 'two'}}],
+        }
+        assert (await h.client.post(path, headers=bearer, json=following)).json() == {
+            'accepted': seq + 1,
+        }
+        await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
+        whole = await h.client.get(
+            f'/v1/runs/{run["id"]}/events',
+            headers={**_ALICE, 'Accept': 'text/event-stream'},
+        )
+        assert [
+            data['text'] for _, name, data in _frames(whole.text) if name == 'delta'
+        ] == ['one', 'two']

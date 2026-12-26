@@ -602,11 +602,15 @@ class RunService(RunServiceContract):
         )
         if not fresh:
             return Published(accepted=last)
+        if self.stream() is None or run.origin_channel is None:
+            await self.sequence.advance(attempt, fresh[-1].seq)
+            return Published(accepted=fresh[-1].seq)
         shown = await self._show(
             run,
             [
                 RunFrame(
                     event=event.event,
+                    checkpoint=self.sequence.checkpoint(attempt, event.seq),
                     # NOTE: the source is Huginn's to say, whatever the runner claims
                     data={
                         **event.data,
@@ -617,10 +621,9 @@ class RunService(RunServiceContract):
                 for event in fresh
             ],
         )
-        # NOTE: unwritten events stay unaccepted, so the runner sends them again
-        if not shown:
-            return Published(accepted=last)
-        await self.sequence.advance(attempt, fresh[shown - 1].seq)
+        # Another publisher may have won the append, or its Redis reply may have been lost.
+        if shown < len(fresh):
+            return Published(accepted=await self.sequence.last(attempt))
         return Published(accepted=fresh[shown - 1].seq)
 
     async def _inputs(self, run: UUID) -> tuple[RunInput, ...]:
