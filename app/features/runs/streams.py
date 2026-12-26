@@ -2,6 +2,7 @@ import asyncio
 import json
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from uuid import UUID
 
 from pydantic import JsonValue
 
@@ -33,16 +34,31 @@ def run_cursor(value: str | None) -> tuple[str | None, int]:
     return str(matched[1]), int(matched[2])
 
 
+def _check_cursor(
+    snapshot: RunStreamSnapshot,
+    epoch: str | None,
+    sequence: int,
+    run: UUID | None = None,
+) -> None:
+    if not snapshot.epoch or (epoch is not None and epoch != snapshot.epoch):
+        raise StreamExpiredError('Run stream expired; read the run resource', run=run)
+    if sequence > snapshot.count:
+        raise InvalidRequestError('Run event cursor exceeds latest frame')
+
+
+def _ended(run: Run) -> bool:
+    if run.status == 'cancelled' and run.runtime == 'api':
+        return run.finished_at is not None
+    return run.status in _TERMINAL
+
+
 def run_page(
     snapshot: RunStreamSnapshot,
     after: str | None,
     limit: int,
 ) -> Collection[RunEventView]:
     epoch, sequence = run_cursor(after)
-    if not snapshot.epoch or (epoch is not None and epoch != snapshot.epoch):
-        raise StreamExpiredError('Run stream expired; read the run resource')
-    if sequence > snapshot.count:
-        raise InvalidRequestError('Run event cursor exceeds latest frame')
+    _check_cursor(snapshot, epoch, sequence)
     items = []
     for frame in snapshot.frames:
         fields = dict(
@@ -88,8 +104,16 @@ class RunEvents:
         )
         if (snapshot is None or not snapshot.alive) and refresh is not None:
             run = await refresh()
+            # Settlement may have published an ending between the Redis read and the refresh.
+            if _ended(run) and (snapshot is None or snapshot.state == 'running'):
+                snapshot = await self.stream.read(
+                    str(run.id),
+                    run.origin_channel or '',
+                    sequence,
+                    limit + 1,
+                )
         if snapshot is None:
-            if epoch is not None or run.status in _TERMINAL:
+            if epoch is not None or _ended(run):
                 raise StreamExpiredError('Run stream expired', run=run.id)
             await self.stream.keep(str(run.id), run.origin_channel or '')
             snapshot = await self.stream.read(
@@ -100,6 +124,7 @@ class RunEvents:
             )
             if snapshot is None:
                 raise InternalServerError('Run stream unavailable')
+        _check_cursor(snapshot, epoch, sequence, run.id)
         return run, snapshot
 
     def project(
@@ -162,9 +187,7 @@ class RunEvents:
                 _, consumed = run_cursor(cursor)
                 if snapshot.count > consumed:
                     continue
-                if snapshot.state != 'running' or (
-                    run.status in _TERMINAL and not snapshot.alive
-                ):
+                if snapshot.state != 'running' or (_ended(run) and not snapshot.alive):
                     return
                 quiet += 1
                 if quiet >= 30:

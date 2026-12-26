@@ -181,6 +181,15 @@ async def test_run_http_json_sse_and_scope_errors_use_the_same_reader() -> None:
         assert expired.headers['Link'] == f'</v1/runs/{run.id}>; rel="canonical"'
         assert expired.json()['links'] == {'run': f'/v1/runs/{run.id}'}
         assert expired.headers['content-type'] == 'application/problem+json'
+        for cursor, status in (('old:1', 410), ('abc:2', 400)):
+            rejected = await client.get(
+                path,
+                headers={'Accept': 'text/event-stream', 'Last-Event-ID': cursor},
+            )
+            assert rejected.status_code == status
+            assert rejected.headers['content-type'] == 'application/problem+json'
+            if status == 410:
+                assert rejected.json()['links'] == {'run': f'/v1/runs/{run.id}'}
         resumed = await client.get(path, params={'after': 'abc:1'})
         assert resumed.json()['data'] == []
         service.get.side_effect = RunNotFoundError('Run not found')
@@ -304,3 +313,40 @@ async def test_stream_periodically_reauthorizes_even_with_live_redis(
     with pytest.raises(RunNotFoundError):
         await anext(streams.RunEvents(stream).follow(run, None, refresh=refresh))
     stream.read.assert_not_awaited()
+
+
+@pytest.mark.parametrize('missing', [False, True])
+async def test_follow_gets_the_terminal_published_during_status_refresh(
+    missing: bool,
+) -> None:
+    from datetime import UTC, datetime
+    from unittest.mock import AsyncMock, MagicMock
+    from uuid import uuid4
+
+    from app.features.runs.entities import Run
+    from app.features.runs.streams import RunEvents
+
+    run = Run(
+        id=uuid4(),
+        kind='turn',
+        runtime='api',
+        executors=(),
+        payload=None,
+        timeout_s=30,
+        status='running',
+        max_attempts=3,
+        not_before=datetime.now(UTC),
+        created_by='http:web',
+        origin_channel='web',
+    )
+    stream = MagicMock()
+    stale = Snapshot('running', False, 1, (), epoch='abc')
+    stream.read = AsyncMock(return_value=None if missing else stale)
+    frame = 'id: abc:2\nevent: done\ndata: {}\n\n'
+
+    async def refresh() -> Run:
+        stream.read.return_value = Snapshot('done', False, 2, (frame,), epoch='abc')
+        return run.model_copy(update={'status': 'succeeded'})
+
+    frames = RunEvents(stream).follow(run, 'abc:1', refresh=refresh)
+    assert [item async for item in frames] == [frame]
