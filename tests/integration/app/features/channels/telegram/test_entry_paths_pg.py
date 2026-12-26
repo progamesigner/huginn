@@ -257,10 +257,10 @@ class Scene:
                 )
                 assert taken is not None
                 assert taken.claim.run == run
-            elif maker.startswith('schedule:'):
+            elif maker.startswith(('schedule:', 'http:', 'telegram:')):
                 turn = await TurnRepository(session, guid).claim(
                     now,
-                    sources=('schedule:',),
+                    sources=(maker.partition(':')[0] + ':',),
                 )
                 assert turn is not None
                 assert turn.claim.run == run
