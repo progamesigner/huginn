@@ -23,14 +23,30 @@ A cancelled or lost turn can no longer write to its chat or start new work; [Run
 - Stop all v0.18.4 processes before starting v0.19.0. An old process can reactivate a paused schedule when an agent edits it. When a v0.19.0 process takes over a scheduled, trigger or callback turn from a v0.18.4 process that is still alive, the old one can still save its answer and call tools, so the chat may get two answers. v0.19.0 only stops its own turns from doing that.
 - A chat turn that v0.18.4 is answering keeps the old time limit.
 
-To go back to v0.18.4, pause incoming traffic and schedules. Leave v0.19.0 running until this query returns zero.
+### Rolling back to v0.18.4
 
-```sql
-SELECT count(*) FROM agent_run
-WHERE runtime_kind = 'api' AND kind = 'turn' AND finished_at IS NULL;
+Pause new traffic and schedules. Let v0.19.0 finish requests in flight, settle outstanding Telegram webhook retries and deliver queued replies. Stop accepting requests on every replica. Never let both versions accept requests at the same time.
+
+Keep the v0.19.0 workers running while they drain the queues. Run both commands in the Redis database Huginn uses. A message can still be waiting for import even when PostgreSQL shows no unfinished turns.
+
+```redis
+HLEN telegram:importing
+HLEN telegram:open
 ```
 
-Stop the workers, run `alembic downgrade a3b4c5d6e713` with the v0.19.0 image, then start v0.18.4 and resume traffic. The downgrade removes the turn inputs and claim metadata. It refuses while any API turn is unfinished, including a cancelled turn that still holds its topic.
+Once both counts reach zero, check PostgreSQL for unfinished API turns and jobs, including cancelled runs that still hold a topic, and HTTP outcomes waiting for publication.
+
+```sql
+SELECT count(*) FROM public.agent_run
+WHERE runtime_kind = 'api'
+  AND ((kind IN ('turn', 'job') AND finished_at IS NULL)
+       OR (kind = 'turn' AND created_by LIKE 'http:%'
+           AND output -> 'http_pending' IS NOT NULL));
+```
+
+When all three counts are zero, stop every v0.19.0 worker and repeat the checks. If any count is nonzero, a check fails or you cannot confirm that retries and deliveries have settled, stop the rollback. Resume draining with v0.19.0 only. Keep the queues and per-update markers intact.
+
+After the final checks pass, run `alembic downgrade a3b4c5d6e713` with the v0.19.0 image. It checks the SQL condition again before removing turn inputs and claim metadata. It cannot check Redis or pending webhook retries. Once the downgrade succeeds, start v0.18.4 and resume traffic.
 
 Paused schedules stay off if you go back to v0.18.4. To restart one there, edit it with the `schedules` tool.
 
