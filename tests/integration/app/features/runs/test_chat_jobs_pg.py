@@ -7,9 +7,19 @@ from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
+from pydantic import JsonValue
 from sqlalchemy import select
 
 from app.contracts.channels import TurnEnding
+from app.contracts.runs import (
+    DelegatedTurn,
+    DelegatedTurnError,
+    ExecutorSelection,
+    RunnerUnavailableError,
+    WorkerToolsContract,
+)
+from app.core.config.registry import HuginnConfig
+from app.features.agents.config import AGENTS
 from app.features.agents.entities import TurnOutput, TurnScope
 from app.features.agents.services import AgentRunner
 from app.features.conversations.events import EventDraft
@@ -23,6 +33,8 @@ from app.features.runs.background import TurnWorker
 from app.features.runs.contracts import RunServiceContract
 from app.features.runs.entities import TURN, RunNotify
 from app.features.runs.sources.sqlalchemy import AgentRunRecord
+from app.features.runs.turns import TurnDelegate
+from app.features.runs.worker import WorkerMCP
 from app.features.tools.runs.config import RunsToolConfig
 from app.features.tools.runs.tool import RunsParams, build_runs
 from app.providers import HuginnProvider
@@ -307,15 +319,14 @@ async def test_an_isolated_job_uses_its_steer_and_replies_once_as_the_agent(
         assert message.status == 'pending'
 
 
-@pytest.mark.usefixtures('_migrated')
-@pytest.mark.parametrize('explicit', [True, False])
-async def test_a_chat_turn_hands_work_to_its_own_agent_and_task(
-    explicit: bool,
+@pytest.fixture
+async def job_chat(
+    _migrated: None,
     database_url: str,
     redis_url: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> AsyncIterator[test_tasks_pg.Chat]:
     config = {
         **test_tasks_pg.CONFIG,
         'tools': {
@@ -325,80 +336,115 @@ async def test_a_chat_turn_hands_work_to_its_own_agent_and_task(
     }
     monkeypatch.setattr(test_tasks_pg, 'CONFIG', config)
     async with test_tasks_pg.open_chat(database_url, redis_url, tmp_path) as chat:
-        task = await chat.make()
-        stranger = TurnScope(
-            actor='guest',
-            agent='scout',
-            channel='assistant',
-            chat=chat.name,
-        )
-        refused = await build_runs(
-            chat.runs,
-            RunsToolConfig(kind='runs'),
-            stranger,
-        ).run(
-            RunsParams(action='create', kind='read', prompt='read', task=task.id),
-        )
-        assert 'does not exist' in refused
-        told = await chat.say(
-            (
-                'runs',
-                {
-                    'action': 'create',
-                    'kind': 'research',
-                    'prompt': 'compare',
-                    'task': str(task.id),
-                },
-            ),
-        )
-        assert 'Queued run' in told
-        worker = chat.container.resolve(TurnWorker)
-        turn = await worker._claim(False, ('job:',))
-        assert turn is not None
-        chat.model.plan = [
-            (
-                'runs',
-                {
-                    'action': 'create',
-                    'kind': 'check',
-                    'prompt': 'verify',
-                    **({'task': str(task.id)} if explicit else {}),
-                },
-            ),
-            'job answer',
-        ]
+        yield chat
+
+
+def _delegate_jobs(chat: test_tasks_pg.Chat) -> None:
+    agents = chat.container.resolve(HuginnConfig).section(AGENTS).root
+    agents['scout'] = agents['scout'].model_copy(
+        update={'use': (ExecutorSelection(executor=test_tasks_pg.EXECUTOR),)},
+    )
+
+
+@pytest.mark.parametrize('explicit', [True, False])
+@pytest.mark.parametrize('delegated', [True, False])
+async def test_a_chat_turn_hands_work_to_its_own_agent_and_task(
+    job_chat: test_tasks_pg.Chat,
+    explicit: bool,
+    delegated: bool,
+) -> None:
+    chat = job_chat
+    task = await chat.make()
+    stranger = TurnScope(
+        actor='guest',
+        agent='scout',
+        channel='assistant',
+        chat=chat.name,
+    )
+    refused = await build_runs(
+        chat.runs,
+        RunsToolConfig(kind='runs'),
+        stranger,
+    ).run(
+        RunsParams(action='create', kind='read', prompt='read', task=task.id),
+    )
+    assert 'does not exist' in refused
+    told = await chat.say(
+        (
+            'runs',
+            {
+                'action': 'create',
+                'kind': 'research',
+                'prompt': 'compare',
+                'task': str(task.id),
+            },
+        ),
+    )
+    assert 'Queued run' in told
+    worker = chat.container.resolve(TurnWorker)
+    turn = await worker._claim(False, ('job:',))
+    assert turn is not None
+    arguments = dict[str, JsonValue](action='create', kind='check', prompt='verify')
+    if explicit:
+        arguments['task'] = str(task.id)
+    claimed = None
+    if delegated:
+        _delegate_jobs(chat)
+        async with asyncio.timeout(20), asyncio.TaskGroup() as group:
+            group.create_task(worker._process(turn))
+            claimed = await chat.runs.claim('box', [test_tasks_pg.EXECUTOR], 10)
+            assert claimed is not None
+            origin = WorkerMCP._origin(claimed.run)
+            assert origin is not None
+            tools = chat.container.resolve(WorkerToolsContract)
+            result = await tools.call(origin, 'runs', arguments)
+            await chat.runs.report(
+                claimed.attempt.id,
+                claimed.token,
+                'succeeded',
+                output={'text': 'job answer'},
+            )
+        assert 'Queued run' in result, result
+    else:
+        chat.model.plan = [('runs', arguments), 'job answer']
         await worker._process(turn)
-        async with chat.database.transaction() as session:
-            job = await session.get(AgentRunRecord, turn.claim.run)
-            assert job is not None
-            assert job.status == 'succeeded'
-            assert job.parent_run_id == chat.person.run
-            assert job.parent_claim is None
-            assert job.task_id == task.id
-            assert job.account_id == chat.account
-            assert job.output == {'text': 'job answer'}
-            child = (
-                await session.scalars(
-                    select(AgentRunRecord).where(
-                        AgentRunRecord.parent_run_id == job.id,
-                    ),
-                )
-            ).one()
-            assert child.task_id == task.id
-            assert child.account_id == chat.account
-            assert child.agent == job.agent
-            assert child.conversation_id != job.conversation_id
-            nested = (
-                await session.scalars(
-                    select(AgentRunRecord).where(
-                        AgentRunRecord.parent_run_id == child.id,
-                    ),
-                )
-            ).one()
-            assert nested.task_id == task.id
-            assert nested.account_id == job.account_id
-            assert nested.conversation_id == job.conversation_id
-            assert nested.depth == 2
+    async with chat.database.transaction() as session:
+        job = await session.get(AgentRunRecord, turn.claim.run)
+        assert job is not None
+        assert job.status == 'succeeded'
+        assert job.parent_run_id == chat.person.run
+        assert job.parent_claim is None
+        assert job.task_id == task.id
+        assert job.account_id == chat.account
+        assert job.output == {'text': 'job answer'}
+        child = (
+            await session.scalars(
+                select(AgentRunRecord).where(
+                    AgentRunRecord.parent_run_id == job.id,
+                ),
+            )
+        ).one()
+        assert child.task_id == task.id
+        assert child.account_id == chat.account
+        assert child.agent == job.agent
+        assert child.conversation_id != job.conversation_id
+        if claimed is not None:
+            runner = await session.get(AgentRunRecord, claimed.run.id)
+            assert runner is not None
+            assert runner.parent_run_id == child.id
+            assert runner.parent_claim == child.claim
+            child = runner
+        nested = (
+            await session.scalars(
+                select(AgentRunRecord).where(
+                    AgentRunRecord.parent_run_id == child.id,
+                ),
+            )
+        ).one()
+        assert nested.task_id == task.id
+        assert nested.account_id == job.account_id
+        assert nested.conversation_id == job.conversation_id
+        assert nested.depth == 2
 
 
 async def test_stopping_a_job_while_it_answers_leaves_no_reply(
@@ -573,3 +619,64 @@ async def test_job_timeout_after_activity_does_not_claim_a_restart(
         ).one()
         assert isinstance(notice.body, dict)
         assert notice.body['code'] == 'run_failed_midway'
+
+
+@pytest.mark.parametrize('notify', ['finish', 'failure'])
+@pytest.mark.parametrize(
+    'outcome',
+    ['runner_unavailable', 'remote_agent_failed', 'complete'],
+)
+async def test_job_takeover_distinguishes_delegation_failure_from_empty_success(
+    job_chat: test_tasks_pg.Chat,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+    notify: RunNotify,
+) -> None:
+    chat = job_chat
+    told = await chat.say(
+        (
+            'runs',
+            {'action': 'create', 'kind': 'read', 'prompt': 'read', 'notify': notify},
+        ),
+    )
+    assert 'Queued run' in told
+    _delegate_jobs(chat)
+    delegate = AsyncMock(return_value=DelegatedTurn(text=''))
+    if outcome == 'runner_unavailable':
+        delegate.side_effect = RunnerUnavailableError('busy')
+    elif outcome == 'remote_agent_failed':
+        delegate.side_effect = DelegatedTurnError('failed')
+    monkeypatch.setattr(TurnDelegate, 'run', delegate)
+    worker = chat.container.resolve(TurnWorker)
+    first = await worker._claim(False, ('job:',))
+    assert first is not None
+    assert await worker._answer(first) is None
+    await worker._hand_over(first)
+    second = await worker._claim(False, ('job:',))
+    assert second is not None
+    assert second.saved == ''
+    await worker._process(second)
+    delegate.assert_awaited_once()
+    async with chat.database.transaction() as session:
+        job = await session.get(AgentRunRecord, first.claim.run)
+        assert job is not None
+        if outcome == 'complete':
+            assert job.status == 'succeeded'
+            return
+        assert job.status == 'failed'
+        assert job.error == outcome
+        notice = (
+            await session.scalars(
+                select(EventRecord)
+                .join(
+                    EventMessageRecord,
+                    EventMessageRecord.event_id == EventRecord.id,
+                )
+                .where(
+                    EventRecord.agent_run_id == job.id,
+                    EventRecord.kind == 'notice',
+                ),
+            )
+        ).one()
+        assert isinstance(notice.body, dict)
+        assert notice.body['lines'] == [{'code': outcome, 'params': {}}]

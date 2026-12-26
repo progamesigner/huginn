@@ -8,6 +8,13 @@ from app.features.notices.providers import notice_body
 from app.features.runs.sources.sqlalchemy import AgentRunRecord
 from lib.guid import GUIDContract
 
+JOB_FAILURES = {
+    'timeout': 'turn_timeout',
+    'exhausted': 'turn_exhausted',
+    'runner_unavailable': 'runner_unavailable',
+    'remote_agent_failed': 'remote_agent_failed',
+}
+
 
 async def settle_job(
     session: AsyncSession,
@@ -36,7 +43,7 @@ async def settle_job(
         label = run.payload.get('kind') if isinstance(run.payload, dict) else None
         reason = (
             (Notice(code=run.error),)
-            if run.error in ('turn_timeout', 'turn_exhausted')
+            if run.error is not None and run.error in JOB_FAILURES.values()
             else ()
         )
         notice = Notice(
