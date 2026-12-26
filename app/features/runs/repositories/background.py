@@ -47,7 +47,7 @@ from lib.database import GUID
 from lib.guid import GUIDContract, parse_guid
 from lib.temporal import ClockContract
 
-from .jobs import settle_job
+from .jobs import JOB_FAILURES, settle_job
 from .repository import RunRepository, lease_lapsed, tell_chat, unfinished_notice
 
 MAX_ATTEMPTS = 3
@@ -418,12 +418,12 @@ class TurnRepository:
         answer = str(body.get('text', '')) if saved is not None else turn.saved
         answering = body.get('answering')
         ending = answering.get('job_ending') if isinstance(answering, dict) else None
-        interrupted = ending in ('timeout', 'exhausted')
-        if interrupted or answer is None:
+        failure = JOB_FAILURES.get(ending) if isinstance(ending, str) else None
+        if failure or answer is None:
             await self.runs.finish_local(
                 turn.claim,
                 'failed',
-                f'turn_{ending}' if interrupted else 'job ended without an answer',
+                failure or 'job ended without an answer',
                 now,
             )
         else:
@@ -433,7 +433,8 @@ class TurnRepository:
             self.guid,
             run,
             answer=answer,
-            acted=interrupted and await self._acted(run, await self._family(run.id)),
+            acted=failure is not None
+            and await self._acted(run, await self._family(run.id)),
             now=now,
         )
 

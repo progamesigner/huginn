@@ -204,7 +204,7 @@ class Outcome(AppEntity):
 class RunScope(AppValue):
     job_turn: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
     creator: Annotated[str, Field()]
-    # None permits every configured runner; an empty set permits reads and cancellation only.
+    # None permits all executors. An empty set blocks creation.
     executors: Annotated[frozenset[str] | None, Field()]
     executor_models: Annotated[dict[str, str | None], Field()] = Field(
         default_factory=dict,

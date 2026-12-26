@@ -540,18 +540,31 @@ class RunRepository:
             and origin.depth > 1
             and binding is not None
         ):
-            # Bind to the public job's topic but keep the private turn as the acting parent.
-            child = aliased(AgentRunRecord)
-            parent = await self.session.scalar(
-                select(AgentRunRecord)
-                .join(child, child.parent_run_id == AgentRunRecord.id)
+            # Follow held turns to the public job without changing which turn invoked the tool.
+            run = AgentRunRecord
+            links = (
+                select(run.parent_run_id, run.parent_claim)
                 .where(
-                    child.id == binding,
-                    child.parent_claim == AgentRunRecord.claim,
-                    AgentRunRecord.id == parse_guid(origin.chat),
-                    AgentRunRecord.runtime_kind == 'api',
-                    AgentRunRecord.kind == 'job',
-                    AgentRunRecord.account_id.is_not_distinct_from(
+                    run.id == binding,
+                    run.kind == TURN,
+                )
+                .cte(recursive=True)
+            )
+            links = links.union(
+                select(run.parent_run_id, run.parent_claim).where(
+                    run.id == links.c.parent_run_id,
+                    run.claim == links.c.parent_claim,
+                    run.kind == TURN,
+                ),
+            )
+            parent = await self.session.scalar(
+                select(run).where(
+                    run.id == links.c.parent_run_id,
+                    run.claim == links.c.parent_claim,
+                    run.id == parse_guid(origin.chat),
+                    run.runtime_kind == 'api',
+                    run.kind == 'job',
+                    run.account_id.is_not_distinct_from(
                         parse_guid(origin.account),
                     ),
                 ),

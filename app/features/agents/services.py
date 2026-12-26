@@ -1343,6 +1343,7 @@ class TurnHandler(TurnServiceContract):
                     self.defaults.time_zone,
                 ).key,
             )
+        failure = None
         try:
             output = await self.delegate.run(
                 scope.run_origin().model_copy(
@@ -1388,7 +1389,8 @@ class TurnHandler(TurnServiceContract):
             )
         except DelegatedTurnError:
             self.logger.warning('Remote agent failed for chat %s', request.chat)
-            await self._notice(request, reply, Notice(code='remote_agent_failed'))
+            failure = 'remote_agent_failed'
+            await self._notice(request, reply, Notice(code=failure))
             output = DelegatedTurn(text='')
 
         text = output.text
@@ -1426,6 +1428,7 @@ class TurnHandler(TurnServiceContract):
             text,
             output.artifacts,
             ending=output.ending,
+            failure=failure,
         )
 
     async def _unavailable(
@@ -1444,7 +1447,13 @@ class TurnHandler(TurnServiceContract):
             else Notice(code='runner_unavailable')
         )
         await self._notice(request, reply, notice)
-        await self._complete(request, reply, agent.name, '')
+        await self._complete(
+            request,
+            reply,
+            agent.name,
+            '',
+            failure='runner_unavailable',
+        )
 
     async def _notice(
         self,
@@ -1511,17 +1520,20 @@ class TurnHandler(TurnServiceContract):
         artifacts: Sequence[ReplyArtifact] = (),
         *,
         ending: TurnEnding = 'complete',
+        failure: str | None = None,
     ) -> None:
         execution = request.execution
+        if ending in ('timeout', 'exhausted'):
+            failure = ending
         if (
             execution is not None
             and request.background
             and request.parent is not None
-            and ending in ('timeout', 'exhausted')
+            and failure is not None
         ):
-            # The private ending notice commits later, so takeover needs the ending here.
+            # The private notice commits separately, so takeover needs the ending here.
             execution = execution.model_copy(
-                update={'answering': {**execution.answering, 'job_ending': ending}},
+                update={'answering': {**execution.answering, 'job_ending': failure}},
             )
         output = (
             await self.store.output(execution, agent, answer, artifacts)
