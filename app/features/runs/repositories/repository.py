@@ -2146,16 +2146,21 @@ class RunRepository:
         return RunClaim(run=run_id, number=1)
 
     async def take_steers(self, claim: RunClaim, now: datetime) -> list[RunSteer]:
+        pending = select(AgentRunSteerRecord).where(
+            AgentRunSteerRecord.agent_run_id == claim.run,
+            AgentRunSteerRecord.consumed_at.is_(None),
+        )
+        # Even a row lock writes WAL. Only a poll that might consume a steer needs it.
+        if not await self.session.scalar(select(pending.exists())):
+            await check_claim(self.session, claim, 'read')
+            return []
         await check_claim(self.session, claim, 'write')
         records = list(
             await self.session.scalars(
-                select(AgentRunSteerRecord)
-                .where(
-                    AgentRunSteerRecord.agent_run_id == claim.run,
-                    AgentRunSteerRecord.consumed_at.is_(None),
-                )
-                .order_by(AgentRunSteerRecord.created_at, AgentRunSteerRecord.id)
-                .with_for_update(key_share=True, skip_locked=True),
+                pending.order_by(
+                    AgentRunSteerRecord.created_at,
+                    AgentRunSteerRecord.id,
+                ).with_for_update(key_share=True, skip_locked=True),
             ),
         )
         for record in records:

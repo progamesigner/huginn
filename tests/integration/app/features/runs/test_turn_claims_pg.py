@@ -492,6 +492,8 @@ async def test_a_turn_inside_a_deleted_run_writes_nothing(turn: Turn) -> None:
         await turn.store.tool_events(child, 'scout', (_CALL,), None, ())
     assert child.claim is not None
     assert not await turn.runs.hold(child.claim)
+    with pytest.raises(RunCancelledError):
+        await turn.runs.take_steers(child.claim)
 
 
 @pytest.mark.parametrize('lose', [Turn.cancel, Turn.take_over])
@@ -567,3 +569,107 @@ async def test_only_the_new_owner_can_take_a_steer(turn: Turn) -> None:
         await old.take()
     assert [steer.text for steer in await current.take()] == ['go north']
     assert not await current.take()
+
+
+async def test_empty_steer_polls_need_no_transaction_id(turn: Turn) -> None:
+    child = (await turn.inside(turn.claim)).claim
+    assert child is not None
+    async with turn.database.transaction() as session:
+        repository = RunRepository(session, turn.guid)
+        for claim in (turn.claim, child):
+            assert not await repository.take_steers(claim, turn.clock.now())
+            assert (
+                await session.scalar(select(func.pg_current_xact_id_if_assigned()))
+                is None
+            )
+
+
+@pytest.mark.parametrize('lose', [Turn.cancel, Turn.take_over])
+async def test_empty_steer_polls_reject_a_lost_claim_and_its_child(
+    turn: Turn,
+    lose: Callable[[Turn], Awaitable[object]],
+) -> None:
+    child = (await turn.inside(turn.claim)).claim
+    assert child is not None
+    old = turn.claim
+    await lose(turn)
+    for claim in (old, child):
+        with pytest.raises(RunCancelledError):
+            await turn.runs.take_steers(claim)
+
+
+@pytest.mark.parametrize('finish', [False, True])
+async def test_a_steer_arriving_during_an_empty_poll_is_taken_once_or_reported(
+    turn: Turn,
+    finish: bool,
+) -> None:
+    async with turn.database.transaction() as session:
+        await RunRepository(session, turn.guid).steer(
+            ADMIN,
+            turn.run,
+            'go south',
+            None,
+            turn.clock.now(),
+        )
+        async with asyncio.timeout(3):
+            assert not await turn.runs.take_steers(turn.claim)
+    if finish:
+        await turn.runs.finish(turn.claim, 'succeeded')
+        async with turn.database.session() as session:
+            detail = await RunRepository(session, turn.guid).detail(ADMIN, turn.run)
+            assert detail is not None
+            assert [steer.text for steer in detail.unapplied] == ['go south']
+        return
+    first, second = await asyncio.gather(
+        turn.runs.take_steers(turn.claim),
+        turn.runs.take_steers(turn.claim),
+    )
+    assert [steer.text for steer in (*first, *second)] == ['go south']
+
+
+@pytest.mark.parametrize('loss', ['cancel', 'delete', 'takeover'])
+async def test_a_pending_steer_waits_for_the_parent_and_rechecks_its_claim(
+    turn: Turn,
+    loss: str,
+) -> None:
+    child = (await turn.inside(turn.claim)).claim
+    assert child is not None
+    async with turn.database.transaction() as session:
+        await RunRepository(session, turn.guid).steer(
+            ADMIN,
+            child.run,
+            'go east',
+            None,
+            turn.clock.now(),
+        )
+    async with turn.database.transaction() as reader:
+        repository = RunRepository(reader, turn.guid)
+        pid = await reader.scalar(select(func.pg_backend_pid()))
+        async with turn.database.transaction() as writer:
+            parent = AgentRunRecord.id == turn.run
+            if loss == 'delete':
+                await writer.execute(delete(AgentRunRecord).where(parent))
+            elif loss == 'cancel':
+                await RunRepository(writer, turn.guid).cancel(
+                    ADMIN,
+                    turn.run,
+                    turn.clock.now(),
+                )
+            else:
+                await writer.execute(
+                    update(AgentRunRecord)
+                    .where(parent)
+                    .values(attempt_count=AgentRunRecord.attempt_count + 1),
+                )
+            taking = asyncio.create_task(
+                repository.take_steers(child, turn.clock.now()),
+            )
+            async with asyncio.timeout(5):
+                while not await writer.scalar(select(func.pg_blocking_pids(pid))):
+                    assert not taking.done()
+                    await asyncio.sleep(0.01)
+        with pytest.raises(RunCancelledError):
+            await taking
+    async with turn.database.session() as session:
+        pending = await RunRepository(session, turn.guid).pending_steers(child.run)
+        assert [steer.text for steer in pending] == ['go east']

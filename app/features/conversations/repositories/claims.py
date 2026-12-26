@@ -8,7 +8,7 @@ from app.contracts.runs import RunClaim
 from app.core.exceptions import RunCancelledError
 from lib.database import GUID, Timestamp
 
-type Purpose = Literal['write', 'result', 'work']
+type Purpose = Literal['read', 'write', 'result', 'work']
 
 _RUN = table(
     'agent_run',
@@ -30,6 +30,7 @@ async def check_claim(
 ) -> None:
     """Refuse a write of a run that was stopped or that another worker took over.
 
+    `read` checks a snapshot without locking and must never authorize a write.
     `write` is a tool call or an answer, `result` what a call already begun came to, and
     `work` something new that outlives the turn. A turn the run works inside must still
     be held too. Lock the chat and conversation first.
@@ -76,22 +77,22 @@ async def _held(
             chain.c.parent_claim.is_not(None),
         ),
     )
-    # NOTE: oldest first, as a stop and a takeover lock them; never shared locks, which starve
-    rows = (
-        await session.execute(
-            select(
-                chain.c.claim.label('expected'),
-                _RUN.c.claim,
-                _RUN.c.runtime_kind,
-                _RUN.c.status,
-                _RUN.c.finished_at,
-                _RUN.c.parent_claim,
-            )
-            .join(chain, and_(_RUN.c.id == chain.c.id, chain.c.level >= above))
-            .order_by(chain.c.level.desc())
-            .with_for_update(key_share=True, of=_RUN),
+    query = (
+        select(
+            chain.c.claim.label('expected'),
+            _RUN.c.claim,
+            _RUN.c.runtime_kind,
+            _RUN.c.status,
+            _RUN.c.finished_at,
+            _RUN.c.parent_claim,
         )
-    ).all()
+        .join(chain, and_(_RUN.c.id == chain.c.id, chain.c.level >= above))
+        .order_by(chain.c.level.desc())
+    )
+    if purpose != 'read':
+        # NOTE: oldest first, as a stop and a takeover lock them; shared locks starve writers
+        query = query.with_for_update(key_share=True, of=_RUN)
+    rows = (await session.execute(query)).all()
     if not rows:
         return above > 0
     # NOTE: a parent that is gone ended long ago
@@ -104,7 +105,7 @@ async def _held(
 
 def _writes(kind: str, status: str, unfinished: bool, purpose: Purpose) -> bool:
     match purpose:
-        case 'write':
+        case 'read' | 'write':
             return status == 'running'
         case 'result':
             return unfinished and status != 'queued'
