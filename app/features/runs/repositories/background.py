@@ -411,7 +411,6 @@ class TurnRepository:
                     await self._tell(
                         run,
                         acted=acted,
-                        abandoned=turn.abandoned,
                         events=events,
                         family=family,
                     )
@@ -539,7 +538,6 @@ class TurnRepository:
         run: AgentRunRecord,
         *,
         acted: bool,
-        abandoned: bool,
         events: EventRepository,
         family: list[UUID],
     ) -> None:
@@ -555,15 +553,8 @@ class TurnRepository:
                 lines=unfinished_notice(tuple(unfinished)),
             )
         else:
-            code = 'message_processing_failed'
-            if acted:
-                code = (
-                    'message_interrupted_midway'
-                    if abandoned
-                    else 'message_failed_midway'
-                )
             notice = Notice(
-                code=code,
+                code='message_failed_midway' if acted else 'message_processing_failed',
                 lines=unfinished_notice(tuple(unfinished)),
             )
         await tell_chat(events, run, notice)

@@ -154,8 +154,10 @@ async def test_a_chat_error_is_final_without_a_model_retry(
         assert await queue.scrubbed()
 
 
-async def test_telegram_timeout_after_activity_does_not_report_a_restart(
+@pytest.mark.parametrize('takeover', [False, True])
+async def test_telegram_failure_after_activity_does_not_report_a_restart(
     queue: Queue,
+    takeover: bool,
 ) -> None:
     await queue.queue_source('telegram:')
     turn = await queue.take('telegram:')
@@ -176,11 +178,13 @@ async def test_telegram_timeout_after_activity_does_not_report_a_restart(
                 ),
             ],
         )
-        await TurnRepository(session, queue.guid).end(
-            turn,
-            'TimeoutError',
-            queue.clock.now(),
-        )
+    now = queue.clock.now()
+    if takeover:
+        now += TURN_LEASE
+        turn = await queue.take('telegram:', now)
+        assert turn is not None and turn.abandoned and turn.blocked
+    async with queue.database.transaction() as session:
+        await TurnRepository(session, queue.guid).end(turn, 'TimeoutError', now)
         body = await session.scalar(
             select(EventRecord.body).where(
                 EventRecord.agent_run_id == queue.run,
