@@ -86,16 +86,12 @@ class TelegramInbox:
         """Let go of messages that were answered, or whose sender was told."""
         try:
             async with self.redis.connect() as client:
+                settle = client.register_script(_SETTLE)
                 for message in messages:
                     # A failed SET must leave both recovery hashes intact.
-                    await client.eval(
-                        _SETTLE,
-                        3,
-                        _key(message),
-                        _OPEN,
-                        _IMPORTING,
-                        _DEDUPE_TTL,
-                        _field(message),
+                    await settle(
+                        keys=[_key(message), _OPEN, _IMPORTING],
+                        args=[_DEDUPE_TTL, _field(message)],
                     )
         except Exception:
             self.logger.warning('Could not settle handled messages', exc_info=True)

@@ -104,8 +104,8 @@ def make_config(channels: dict[str, TelegramChannelConfig]) -> HuginnConfig:
 
 def make_redis(store: set[str], *, fail: bool = False) -> MagicMock:
     client = MagicMock()
-    client.eval = AsyncMock(
-        side_effect=lambda script, count, key, *args: store.add(key),
+    client.register_script.return_value = AsyncMock(
+        side_effect=lambda keys, args: store.add(keys[0]),
     )
     client.get = AsyncMock(side_effect=lambda key: b'started' if key in store else None)
     connection = MagicMock()
@@ -192,7 +192,7 @@ async def test_accepts_and_dispatches_to_the_handler(http: MockHTTP) -> None:
     assert handler.calls == ['7']
     assert 'telegram:support_bot:7' in store
     connection = redis.connect.return_value.__aenter__.return_value
-    connection.eval.assert_awaited_once()
+    connection.register_script.return_value.assert_awaited_once()
 
 
 async def test_routes_to_the_instance_matching_the_secret(http: MockHTTP) -> None:
