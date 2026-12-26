@@ -1,5 +1,5 @@
 import json
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import timedelta
 from typing import override
 
@@ -38,7 +38,13 @@ class RunStream(RunStreamContract):
     store: RedisReplayStore
     logger: Logger
 
-    def __init__(self, store: RedisReplayStore, logger: Logger) -> None:
+    def __init__(
+        self,
+        store: RedisReplayStore,
+        logger: Logger,
+        recover: Callable[[str, str], Awaitable[bool]] | None = None,
+    ) -> None:
+        self.recover = recover
         self.store = store
         self.logger = logger
 
@@ -132,7 +138,15 @@ class RunStream(RunStreamContract):
         after: int,
         limit: int,
     ) -> Snapshot | None:
-        return await self.store.read(stream_id(stream), owner, after, limit)
+        identifier = stream_id(stream)
+        found = await self.store.read(identifier, owner, after, limit)
+        if self.recover is not None and (
+            found is None or (found.state == 'running' and not found.alive)
+        ):
+            # A run can commit its ending before the stream publisher wakes.
+            await self.recover(stream, owner)
+            found = await self.store.read(identifier, owner, after, limit)
+        return found
 
     @override
     async def recent(

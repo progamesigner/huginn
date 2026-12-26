@@ -9,9 +9,7 @@ from uuid import uuid4
 import httpx2
 from fastapi import FastAPI
 
-from app.contracts.auth import ApiClient
 from app.contracts.runs import (
-    RunClaim,
     RunEnding,
     RunFrame,
     RunStreamContract,
@@ -20,12 +18,12 @@ from app.contracts.runs import (
 from app.core.dependencies import Provide
 from app.features.agents.contracts import TurnServiceContract
 from app.features.agents.entities import RoutingPolicy, TurnPrompt, TurnRequest
+from app.features.messages.event_reply import RunStreamReply
 from app.features.messages.events import EventHTTP
 from app.features.runs import endpoints
 from app.features.runs.contracts import RunServiceContract
 from app.features.runs.entities import Run, RunDetail, RunScope
 from lib.observability import Logger
-from tests.helpers.blobs import MemoryBlobs
 from tests.helpers.logging import make_logger
 
 
@@ -34,7 +32,7 @@ async def execution(
     turns: TurnServiceContract,
     request: TurnRequest | None = None,
     stream_override: RunStreamContract | None = None,
-) -> AsyncGenerator[tuple[EventHTTP, asyncio.Task[None], MagicMock, Run]]:
+) -> AsyncGenerator[tuple[EventHTTP, asyncio.Task[None], Run]]:
     run = Run(
         id=request.execution.run_id
         if request and request.execution and request.execution.run_id
@@ -91,38 +89,26 @@ async def execution(
     service = object.__new__(EventHTTP)
     service.turns = turns
     service.stream = stream_override or stream
-    service.runs = MagicMock()
-    service.runs.finish = AsyncMock()
-    service.blobs = MemoryBlobs()
-    service.logger = make_logger()
-    lock = MagicMock()
-    lock.release = AsyncMock()
-
-    @asynccontextmanager
-    async def renew() -> AsyncGenerator[None]:
-        yield
-
-    lock.renew = renew
-    service.locks = {lock}
     request = request or TurnRequest(
         channel='web',
         chat='thread',
         policy=RoutingPolicy(agent='scout'),
         prompts=(TurnPrompt(text='hello', actor='service:web'),),
     )
-    task = asyncio.create_task(
-        service.execute(
-            request,
-            RunClaim(run=run.id, number=1),
-            lock,
-            ApiClient(key='web', agents=frozenset()),
-        ),
-    )
-    service.tasks = {task}
+
+    async def produce() -> None:
+        reply = RunStreamReply(service.stream, run.id, request.channel)
+        try:
+            await turns.handle(request, reply)
+        except RuntimeError:
+            await reply.fail()
+
+    task = asyncio.create_task(produce())
     try:
-        yield service, task, lock, run
+        yield service, task, run
     finally:
-        await service.dispose()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @asynccontextmanager

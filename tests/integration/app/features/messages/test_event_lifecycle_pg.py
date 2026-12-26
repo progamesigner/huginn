@@ -66,7 +66,6 @@ async def lifecycle(session: AsyncSession) -> AsyncGenerator[Lifecycle]:
         yield http, caller, worker, send
     finally:
         await worker.drain()
-        await http.dispose()
 
 
 async def drain(worker: DeliveryWorker) -> None:
@@ -1009,7 +1008,6 @@ async def test_answer_keyboard_releases_its_transaction_before_transport_timeout
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        await http.dispose()
 
 
 @pytest.mark.parametrize('kind', ['message', 'card'])

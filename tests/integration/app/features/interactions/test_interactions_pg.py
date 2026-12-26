@@ -254,7 +254,6 @@ async def test_http_creation_authorization_continuation_and_push(
     from app.features.channels.config import CHANNELS, ChannelConfig, ChannelConfigList
     from app.features.conversations.delivery_worker import DeliveryWorker
     from app.features.messages.event_schemas import EventReceipt
-    from app.features.messages.events import EventHTTP
     from lib.redis import RedisContract
     from tests.helpers.http_api import StreamingTurns
     from tests.helpers.redis import FakeClient, make_redis
@@ -467,7 +466,6 @@ async def test_http_creation_authorization_continuation_and_push(
                 assert (await service.get(receipt.event.interaction_id)).chat_turn
             finally:
                 await worker.drain()
-                await application.resolve(EventHTTP).dispose()
 
 
 @pytest.mark.parametrize(

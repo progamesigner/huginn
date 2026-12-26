@@ -1,28 +1,33 @@
 import asyncio
 import hashlib
 import json
-from contextlib import AsyncExitStack
 from datetime import timedelta
 from typing import Literal
 from uuid import UUID
 
 from pydantic import JsonValue
+from redis.exceptions import ConnectionError as RedisUnavailable
+from redis.exceptions import TimeoutError as RedisTimeout
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.auth import ApiClient
 from app.contracts.channels import CommandPrivacyContract, MessageOptions
 from app.contracts.runs import (
-    STOPPED,
     LocalRunsContract,
-    RunClaim,
+    QueuedTurn,
     RunStreamContract,
 )
 from app.core.channels import conversation_channel, conversation_lock_key
 from app.core.config.registry import HuginnConfig
 from app.core.exceptions import InvalidRequestError, UnauthorizedError
 from app.core.targets import TargetScope
-from app.features.agents.contracts import TranscriptServiceContract, TurnServiceContract
+from app.features.agents.contracts import (
+    RunGuidance,
+    TranscriptServiceContract,
+    TurnServiceContract,
+    guided,
+)
 from app.features.agents.entities import (
     TurnPrompt,
     TurnRequest,
@@ -31,11 +36,9 @@ from app.features.blobs.contracts import BlobServiceContract
 from app.features.channels.config import CHANNELS
 from app.features.conversations.contracts import InteractionAnchorServiceContract
 from app.features.conversations.providers import (
-    ConversationRecord,
     DeliveryRepository,
     Event,
     EventBlobRecord,
-    EventConversationRecord,
     EventDraft,
     EventOwnershipRepository,
     EventRecord,
@@ -58,7 +61,6 @@ from .attachments import AttachmentIntake
 from .conversation_http import ConversationHTTP
 from .conversation_schemas import event_view
 from .event_auth import EventPrincipal
-from .event_reply import RunStreamReply
 from .event_schemas import CreateEvent, DeliveryReceipt, EventReceipt, Revision, RunLink
 from .exceptions import (
     ConversationBusyError,
@@ -68,6 +70,13 @@ from .exceptions import (
     MessageMutationBusyError,
     MessageNotFoundError,
     UnroutableRequestError,
+)
+from .http_turns import (
+    HTTPInput,
+    WorkerReply,
+    enqueue,
+    routed,
+    topic_busy,
 )
 from .receipts import MessageReceipts
 from .repositories import PushRepository
@@ -115,8 +124,6 @@ class EventHTTP:
             stream,
         )
         self.privacy, self.logger = privacy, logger
-        self.tasks = set[asyncio.Task[None]]()
-        self.locks = set[RedisLock]()
 
     def history(self, session: AsyncSession, client: ApiClient) -> ConversationHTTP:
         return ConversationHTTP(
@@ -390,42 +397,32 @@ class EventHTTP:
                     body.target.conversation_id,
                 )
                 thread_key = segment.thread_key
-        lock = (
-            RedisLock(
-                self.redis,
-                conversation_lock_key(target.channel, target.chat, thread_key),
-                ttl=timedelta(seconds=30),
-                logger=self.logger,
-            )
-            if body.respond
-            else None
-        )
-        if lock is not None and not await lock.acquire():
-            if key is not None:
-                replay = await self.replay(namespace, key, fingerprint)
-                if replay is not None:
-                    return replay, True
-            raise ConversationBusyError('Conversation is already answering')
-        try:
-            async with AsyncExitStack() as leases:
-                if lock is not None:
-                    await leases.enter_async_context(lock.renew())
-                return await self._create(
-                    body,
-                    principal,
-                    namespace,
-                    key,
-                    fingerprint,
+        if body.respond:
+            async with self.database.session() as session:
+                busy = await topic_busy(
+                    session,
                     target.channel,
                     target.chat,
-                    identity,
-                    lock,
-                    linked,
                     thread_key,
                 )
-        finally:
-            if lock is not None and lock not in self.locks:
-                await asyncio.shield(lock.release())
+            if busy:
+                if key is not None:
+                    replay = await self.replay(namespace, key, fingerprint)
+                    if replay is not None:
+                        return replay, True
+                raise ConversationBusyError('Conversation is already answering')
+        return await self._create(
+            body,
+            principal,
+            namespace,
+            key,
+            fingerprint,
+            target.channel,
+            target.chat,
+            identity,
+            linked,
+            thread_key,
+        )
 
     async def _create(
         self,
@@ -437,9 +434,8 @@ class EventHTTP:
         channel: str,
         chat: str,
         identity: dict[str, JsonValue],
-        lock: RedisLock | None,
         linked: LinkedPrincipal | None,
-        thread_key: str = '',
+        thread_key: str,
     ) -> tuple[EventReceipt, bool]:
         carried = await self.intake.take(principal.client, body.attachments)
         if not isinstance(carried, tuple):
@@ -474,37 +470,6 @@ class EventHTTP:
             denied_tools=principal.client.denied_tools,
             max_completion_tokens=body.max_completion_tokens,
         )
-        snapshot = None
-        if body.respond:
-            async with self.database.session() as session:
-                chosen = body.target.conversation_id if body.target else None
-                if chosen is not None:
-                    current, record = await self.history(
-                        session,
-                        principal.client,
-                    )._record(chosen)
-                    if (record.channel, record.chat_id) != (channel, chat):
-                        raise MessageNotFoundError('Conversation not found')
-                else:
-                    current = await session.scalar(
-                        select(EventConversationRecord)
-                        .join(
-                            ConversationRecord,
-                            EventConversationRecord.chat_id == ConversationRecord.id,
-                        )
-                        .where(
-                            ConversationRecord.channel == channel,
-                            ConversationRecord.chat_id == chat,
-                            EventConversationRecord.thread_key == thread_key,
-                            EventConversationRecord.ended_at.is_(None),
-                        ),
-                    )
-                if current is not None:
-                    snapshot = (current.id, current.last_seq)
-        if snapshot is not None:
-            request = request.model_copy(update={'conversation_id': snapshot[0]})
-        plan = await self.turns.plan(request) if body.respond else None
-        execution_request = None
         async with self.database.transaction() as session:
             replay = await self.reserve(session, namespace, key, fingerprint)
             if replay is not None:
@@ -530,13 +495,8 @@ class EventHTTP:
                 )
             if segment.ended_at is not None and principal.run is None:
                 raise InvalidRequestError('Conversation is closed')
-            if plan is not None and (
-                (snapshot is None and segment.last_seq != 0)
-                or (snapshot is not None and snapshot != (segment.id, segment.last_seq))
-            ):
-                raise ConversationBusyError(
-                    'Conversation changed while selecting an agent',
-                )
+            if body.respond and await topic_busy(session, channel, chat, thread_key):
+                raise ConversationBusyError('Conversation is already answering')
             await self.check_attempt(session, principal)
             blobs = []
             for attachment in carried:
@@ -555,16 +515,16 @@ class EventHTTP:
                 )
                 blobs.append(blob.id)
             run = principal.run.id if principal.run else None
-            claim = None
-            if plan is not None:
-                claim = await self.runs.start(
-                    plan.origin.model_copy(update={'conversation_id': segment.id}),
-                    body.text,
-                    source='http',
-                    timeout_s=plan.timeout_s,
-                    session=session,
+            queued = None
+            if body.respond:
+                queued = await enqueue(
+                    session,
+                    self.guid,
+                    self.clock.now(),
+                    segment,
+                    request,
                 )
-                run = claim.run
+                run = queued.id
             content = body.model_dump(
                 mode='json',
                 exclude={
@@ -700,86 +660,73 @@ class EventHTTP:
                     drafts,
                 )
                 event = events[0]
-                if plan is not None:
-                    planned = plan.request.model_copy(
-                        update={
-                            'conversation_id': segment.id,
-                            'claim': claim,
-                            'input_events': tuple(event.id for event in events),
-                            'prompts': (
-                                plan.request.prompts[0].model_copy(
-                                    update={'event_id': event.id},
-                                ),
-                            ),
-                        },
-                    )
-                    execution = await self.transcript.start(
-                        planned,
-                        plan.origin.agent,
-                        origin=plan.origin,
-                        timeout_s=plan.timeout_s,
-                        session=session,
-                    )
-                    execution_request = planned.model_copy(
-                        update={'execution': execution},
-                    )
+                if queued is not None:
+                    queued.payload = HTTPInput.capture(
+                        request,
+                        segment.id,
+                        tuple(item.id for item in events),
+                        tuple(blobs),
+                        conversation_channel(principal.client),
+                    ).model_dump(mode='json')
             receipt = await self.view(
                 session,
                 event,
                 principal,
-                run=run if plan else None,
+                run=run if body.respond else None,
             )
             await self.finish(session, namespace, key, receipt)
-        if execution_request is not None and lock is not None and claim is not None:
-            try:
-                self.locks.add(lock)
-                task = asyncio.create_task(
-                    self.execute(execution_request, claim, lock, principal.client),
-                )
-                self.tasks.add(task)
-                task.add_done_callback(self.tasks.discard)
-            except BaseException:
-                self.locks.discard(lock)
-                await self.runs.finish(claim, 'failed', 'Execution could not start')
-                raise
         return receipt, False
 
-    async def execute(
-        self,
-        request: TurnRequest,
-        claim: RunClaim,
-        lock: RedisLock,
-        client: ApiClient,
-    ) -> None:
-        reply = RunStreamReply(
-            self.stream,
-            claim.run,
-            request.channel,
-            blobs=self.blobs,
-            grant_owner=conversation_channel(client),
+    async def answer(self, turn: QueuedTurn) -> None:
+        accepted = HTTPInput.model_validate(turn.payload, strict=False)
+        request = await accepted.restore(self.blobs, turn.claim)
+        lock = RedisLock(
+            self.redis,
+            conversation_lock_key(request.channel, request.chat, request.thread_key),
+            ttl=timedelta(seconds=30),
+            logger=self.logger,
         )
+        while True:
+            try:
+                if await lock.acquire():
+                    break
+            except RedisUnavailable, RedisTimeout:
+                self.logger.warning('Waiting for Redis to lock the HTTP topic')
+            await asyncio.sleep(1)
         try:
             async with lock.renew():
-                await self.turns.handle(request, reply)
-        except asyncio.CancelledError:
-            await asyncio.shield(self.runs.finish(claim, 'failed', STOPPED))
-            await reply.unfinished('cancelled')
-            await reply.finish()
-            raise
-        except Exception:
-            self.logger.exception('HTTP run failed')
-            await self.runs.finish(claim, 'failed', 'Execution failed')
-            await reply.fail()
+                with guided(RunGuidance(self.runs, turn.claim)):
+                    await self._answer(request, turn, accepted.owner)
         finally:
-            await reply.close()
             await lock.release()
-            self.locks.discard(lock)
 
-    async def dispose(self) -> None:
-        for task in tuple(self.tasks):
-            task.cancel()
-        if self.tasks:
-            await asyncio.gather(*self.tasks, return_exceptions=True)
+    async def _answer(self, request: TurnRequest, turn: QueuedTurn, owner: str) -> None:
+        reply = WorkerReply(
+            self.stream,
+            turn.claim,
+            request.channel,
+            self.database,
+            blobs=self.blobs,
+            grant_owner=owner,
+        )
+        if turn.abandoned:
+            await reply.emit('retry', {})
+        plan = await self.turns.plan(request)
+        async with self.database.transaction() as session:
+            execution = await self.transcript.start(
+                plan.request,
+                plan.origin.agent,
+                origin=plan.origin,
+                timeout_s=plan.timeout_s,
+                session=session,
+            )
+            await routed(session, turn.claim, plan)
+        await self.turns.handle(
+            plan.request.model_copy(update={'execution': execution}),
+            reply,
+        )
+        if reply.ending is not None:
+            raise RuntimeError('HTTP reply incomplete')
 
     async def mutate(
         self,

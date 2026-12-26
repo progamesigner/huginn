@@ -5,7 +5,12 @@ from app.contracts.channels import (
     DeliveryReceiptContract,
 )
 from app.contracts.messages import PushRetentionContract
-from app.contracts.runs import LocalRunsContract, RunStreamContract
+from app.contracts.runs import (
+    LocalRunsContract,
+    QueuedTurn,
+    RunStreamContract,
+    TurnSource,
+)
 from app.core.config.registry import HuginnConfig
 from app.core.providers.database import DatabaseProvider
 from app.core.providers.guid import GUIDProvider
@@ -40,11 +45,19 @@ from lib.temporal import ClockContract
 from .attachments import AttachmentIntake
 from .blobs import BlobHTTP
 from .events import EventHTTP
+from .http_turns import HTTPOutcomes
 from .interactions import InteractionHTTP
 from .push_store import PushStore
 from .receipts import MessageReceipts
 from .runs import CAPACITY, INDEX, LEASE, RETENTION, RunStream
 from .store import RedisReplayStore
+
+
+def http_source(container: ContainerContract) -> TurnSource:
+    async def answer(turn: QueuedTurn) -> None:
+        await container.resolve(EventHTTP).answer(turn)
+
+    return TurnSource('http:', lambda: container.bound(EventHTTP), answer)
 
 
 class MessageProvider(ProviderContract):
@@ -99,6 +112,16 @@ class MessageProvider(ProviderContract):
             shared=True,
         )
         container.bind(
+            HTTPOutcomes,
+            factory=lambda c: HTTPOutcomes(
+                lambda: c.resolve(DatabaseContract),
+                lambda: c.resolve(RunStreamContract),
+                c.resolve(Logger),
+            ),
+            shared=True,
+            eager=True,
+        )
+        container.bind(
             DeliveryReceiptContract,
             factory=lambda c: MessageReceipts(c.resolve(GUIDContract)),
             shared=True,
@@ -138,6 +161,7 @@ class MessageProvider(ProviderContract):
                     index=INDEX,
                 ),
                 c.resolve(Logger).bind(component='runs'),
+                c.resolve(HTTPOutcomes).drain,
             ),
             shared=True,
         )

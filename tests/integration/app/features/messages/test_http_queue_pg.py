@@ -1,6 +1,6 @@
 import asyncio
 from unittest.mock import MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select
@@ -32,18 +32,15 @@ async def test_routing_failure_cannot_prevent_http_acceptance(
         respond=True,
         target=EventTarget(channel='http', chat=uuid4().hex),
     )
-    try:
-        receipt, replayed = await service.create(body, principal(), 'route')
-        assert not replayed
-        assert receipt.run is not None
-        run = await session.get(AgentRunRecord, receipt.run.id)
-        assert run is not None
-        assert run.agent == 'scout'
-        assert run.status == 'queued'
-        service.turns.plan.assert_not_awaited()
-        service.turns.handle.assert_not_awaited()
-    finally:
-        await service.dispose()
+    receipt, replayed = await service.create(body, principal(), 'route')
+    assert not replayed
+    assert receipt.run is not None
+    run = await session.get(AgentRunRecord, receipt.run.id)
+    assert run is not None
+    assert run.agent == 'scout'
+    assert run.status == 'queued'
+    service.turns.plan.assert_not_awaited()
+    service.turns.handle.assert_not_awaited()
 
 
 async def test_worker_can_claim_once_after_http_shutdown_and_receipt_replay(
@@ -57,28 +54,25 @@ async def test_worker_can_claim_once_after_http_shutdown_and_receipt_replay(
         target=EventTarget(channel='http', chat=uuid4().hex),
     )
     receipt, _ = await service.create(body, caller, 'disconnect')
-    await service.dispose()
+    del service
     assert receipt.run is not None
 
     reopened = http_service(session)
-    try:
-        replay, repeated = await reopened.create(body, caller, 'disconnect')
-        assert repeated
-        assert replay.run == receipt.run
-        assert replay.event.id == receipt.event.id
-        queue = TurnRepository(session, reopened.guid)
-        now = reopened.clock.now()
-        turn = await queue.claim(now, topic=True, sources=('http:',))
-        assert turn is not None
-        assert turn.claim.run == receipt.run.id
-        assert not turn.abandoned
-        assert await queue.claim(now, topic=True, sources=('http:',)) is None
-        inputs = await session.scalars(
-            select(EventRecord.id).where(EventRecord.agent_run_id == turn.claim.run),
-        )
-        assert list(inputs) == [receipt.event.id]
-    finally:
-        await reopened.dispose()
+    replay, repeated = await reopened.create(body, caller, 'disconnect')
+    assert repeated
+    assert replay.run == receipt.run
+    assert replay.event.id == receipt.event.id
+    queue = TurnRepository(session, reopened.guid)
+    now = reopened.clock.now()
+    turn = await queue.claim(now, topic=True, sources=('http:',))
+    assert turn is not None
+    assert turn.claim.run == receipt.run.id
+    assert not turn.abandoned
+    assert await queue.claim(now, topic=True, sources=('http:',)) is None
+    inputs = await session.scalars(
+        select(EventRecord.id).where(EventRecord.agent_run_id == turn.claim.run),
+    )
+    assert list(inputs) == [receipt.event.id]
 
 
 async def test_queued_http_reply_keeps_topic_busy_across_request_processes(
@@ -91,21 +85,17 @@ async def test_queued_http_reply_keeps_topic_busy_across_request_processes(
         respond=True,
         target=EventTarget(channel='http', chat=uuid4().hex),
     )
-    try:
-        accepted, _ = await first.create(body, caller, 'one')
-        assert accepted.run is not None
-        with pytest.raises(ConversationBusyError):
-            await second.create(
-                body.model_copy(update={'text': 'second'}),
-                caller,
-                'two',
-            )
-        replay, repeated = await second.create(body, caller, 'one')
-        assert repeated
-        assert replay.run == accepted.run
-    finally:
-        await first.dispose()
-        await second.dispose()
+    accepted, _ = await first.create(body, caller, 'one')
+    assert accepted.run is not None
+    with pytest.raises(ConversationBusyError):
+        await second.create(
+            body.model_copy(update={'text': 'second'}),
+            caller,
+            'two',
+        )
+    replay, repeated = await second.create(body, caller, 'one')
+    assert repeated
+    assert replay.run == accepted.run
 
 
 async def test_http_shutdown_leaves_the_accepted_stream_open_for_the_worker(
@@ -141,13 +131,234 @@ async def test_http_shutdown_leaves_the_accepted_stream_open_for_the_worker(
         )
         owner = caller.client.key
         await stream.keep(run, owner)
-        await service.dispose()
+        del service
         snapshot = await stream.read(run, owner, 0, 20)
         assert snapshot is not None
         assert snapshot.state == 'running'
         assert snapshot.count == 0
     finally:
-        await service.dispose()
         async with redis.connect() as client:
             await client.delete(*keys)
         await redis.dispose()
+
+
+@pytest.mark.parametrize('outcome', ['takeover', 'failed', 'cancelled', 'timeout'])
+async def test_worker_settlement_survives_a_lost_stream_acknowledgement(
+    session: AsyncSession,
+    redis_url: str,
+    outcome: str,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from app.contracts.runs import TurnSource
+    from app.core.exceptions import RunCancelledError
+    from app.features.messages.http_turns import HTTPOutcomes, WorkerReply
+    from app.features.runs.background import TurnWorker
+    from app.features.runs.entities import ADMIN
+    from app.features.runs.repositories import RunRepository
+    from app.features.runs.services import Signals
+    from tests.helpers.http_api import StreamingTurns
+
+    service, caller = http_service(session), principal()
+    redis = RedisManager({None: redis_url})
+    index = 'test:run-stream:' + uuid4().hex
+    stream = RunStream(RedisReplayStore(redis, index=index), make_logger())
+    service.stream = stream
+    owner = caller.client.key
+    service.turns = StreamingTurns(
+        'fresh',
+        ending='timeout' if outcome == 'timeout' else 'complete',
+    )
+    worker = TurnWorker(
+        [TurnSource('http:', lambda: True, service.answer)],
+        lambda: service.database,
+        MagicMock(),
+        lambda: None,
+        Signals(),
+        service.guid,
+        service.clock,
+        make_logger(),
+    )
+    keys = [index]
+    try:
+        body = CreateEvent(
+            text='one input',
+            respond=True,
+            target=EventTarget(channel='http', chat=uuid4().hex),
+        )
+        receipt, _ = await service.create(body, caller, 'worker')
+        assert receipt.run is not None
+        run = receipt.run.id
+        keys.extend(
+            f'huginn:turn:{stream_id(str(run))}:{part}'
+            for part in ('meta', 'events', 'lease')
+        )
+        stale = None
+        expected = ['cancelled']
+        if outcome == 'cancelled':
+            await RunRepository(session, service.guid).cancel(
+                ADMIN,
+                run,
+                service.clock.now(),
+            )
+            assert not await worker.process(topic=True)
+        else:
+            if outcome == 'takeover':
+                queue = TurnRepository(session, service.guid)
+                original = await queue.claim(
+                    service.clock.now(),
+                    topic=True,
+                    sources=('http:',),
+                )
+                assert original is not None
+                stale = WorkerReply(
+                    stream,
+                    original.claim,
+                    owner,
+                    service.database,
+                    blobs=service.blobs,
+                    grant_owner=owner,
+                )
+                await stale.on_text('partial')
+                await queue.hand_over(original, service.clock.now())
+                assert not await HTTPOutcomes(
+                    lambda: service.database,
+                    lambda: stream,
+                    make_logger(),
+                ).drain()
+                expected = ['delta', 'retry', 'routed', 'delta', 'done']
+            elif outcome == 'failed':
+                service.turns.plan = AsyncMock(
+                    side_effect=RuntimeError('router unavailable'),
+                )
+                expected = ['error']
+            else:
+                expected = ['routed', 'delta', 'error']
+            assert await worker.process(topic=True)
+            if stale is not None:
+                with pytest.raises(RunCancelledError):
+                    await stale.on_text('late')
+        saved = await session.get(AgentRunRecord, run, populate_existing=True)
+        assert saved is not None
+        assert saved.finished_at is not None
+        assert saved.status == {'takeover': 'succeeded', 'cancelled': 'cancelled'}.get(
+            outcome,
+            'failed',
+        )
+        assert not saved.payload
+        assert isinstance(saved.output, dict)
+        assert 'http_pending' in saved.output
+        assert not await worker.process(topic=True)
+        unavailable = MagicMock()
+        unavailable.append = AsyncMock(return_value=0)
+        assert not await HTTPOutcomes(
+            lambda: service.database,
+            lambda: unavailable,
+            make_logger(),
+        ).drain()
+        outcomes = HTTPOutcomes(lambda: service.database, lambda: stream, make_logger())
+        transaction = await session.begin_nested()
+        if outcome == 'cancelled':
+            reader = RunStream(stream.store, make_logger(), outcomes.drain)
+            assert await reader.read(str(run), 'other', 0, 20) is None
+            snapshot = await reader.read(str(run), owner, 0, 20)
+            assert snapshot is not None
+            assert snapshot.state == 'cancelled'
+        else:
+            assert await outcomes.drain()
+        await transaction.rollback()
+        assert await outcomes.drain()
+        assert not await outcomes.drain()
+        frames = await stream.recent(str(run), owner, 20)
+        assert [frame.event for frame in frames] == expected
+        assert await stream.read(str(run), 'foreign', 0, 20) is None
+        assert (
+            await session.scalar(
+                select(EventRecord.id).where(EventRecord.agent_run_id == run),
+            )
+            == receipt.event.id
+        )
+    finally:
+        async with redis.connect() as client:
+            await client.delete(*keys)
+        await redis.dispose()
+
+
+async def test_committed_http_input_survives_a_lost_response_and_two_claimants(
+    database_url: str,
+) -> None:
+    from app.features.runs.entities import RunScope
+    from app.features.runs.repositories import RunRepository
+    from lib.database import DatabaseManager
+    from tests.architecture.test_migrations import _cloned_db
+
+    async with (
+        _cloned_db(database_url, 'head') as engine,
+        AsyncSession(engine) as session,
+    ):
+        database = DatabaseManager(
+            {None: engine.url.render_as_string(hide_password=False)},
+        )
+        caller = principal()
+        body = CreateEvent(
+            text='commit once',
+            respond=True,
+            target=EventTarget(channel='http', chat=uuid4().hex),
+        )
+        first, second = http_service(session), http_service(session)
+        first.database = second.database = database
+        try:
+            answers = await asyncio.gather(
+                first.create(body, caller, 'one'),
+                second.create(
+                    body.model_copy(update={'text': 'competing'}),
+                    caller,
+                    'two',
+                ),
+                return_exceptions=True,
+            )
+            assert (
+                sum(isinstance(value, ConversationBusyError) for value in answers) == 1
+            )
+            winner = 0 if isinstance(answers[0], tuple) else 1
+            accepted = answers[winner]
+            assert isinstance(accepted, tuple)
+            receipt, replayed = accepted
+            assert not replayed
+            assert receipt.run is not None
+            again = http_service(session)
+            again.database = database
+            replay, repeated = await again.create(
+                body if winner == 0 else body.model_copy(update={'text': 'competing'}),
+                caller,
+                ('one', 'two')[winner],
+            )
+            assert repeated
+            assert replay == receipt
+            scope = RunScope(
+                creator='http:' + caller.client.key,
+                channel=caller.client.key,
+                executors=None,
+            )
+            detail = await RunRepository(session, again.guid).detail(
+                scope,
+                receipt.run.id,
+            )
+            assert detail is not None
+            assert detail.run.status == 'queued'
+            assert not detail.run.payload
+
+            async def claim() -> UUID | None:
+                async with database.transaction() as connection:
+                    turn = await TurnRepository(connection, again.guid).claim(
+                        again.clock.now(),
+                        topic=True,
+                        sources=('http:',),
+                    )
+                    return turn.claim.run if turn else None
+
+            claimed = await asyncio.gather(claim(), claim())
+            assert claimed.count(receipt.run.id) == 1
+            assert claimed.count(None) == 1
+        finally:
+            await database.dispose()
