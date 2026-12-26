@@ -103,7 +103,7 @@ async def test_stream_expiry_keeps_canonical_resource_link_in_problem() -> None:
 async def test_signals_follow_savepoints_and_session_reuse(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: list[str] = []
+    seen = list[str]()
     monkeypatch.setattr(streaming.SIGNALS, 'notify', seen.append)
     async with AsyncSession() as session:
         async with session.begin():
