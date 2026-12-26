@@ -5,17 +5,15 @@ import json
 from collections.abc import AsyncIterator, Iterator
 from typing import override
 from unittest.mock import patch
-from uuid import UUID
 
 import pytest
 from sqlalchemy import text
 
 from app.contracts.runs import RunOrigin
-from app.features.interactions.entities import ResponseInput
 from app.features.runs.entities import RunScope, ScheduleSpec
 from lib.llm import CompletionChunk, CompletionRequest, TextChunk, ToolCallChunk
 
-from .test_crash_cards_pg import Mail, age, linked, sends, statuses
+from .test_crash_cards_pg import Mail, age, linked, mailed, sends
 from .test_crash_recovery_pg import (
     _EXECUTOR,
     Bot,
@@ -308,14 +306,10 @@ async def test_a_deleted_topic_gets_one_try_and_nothing_reaches_the_main_chat(
     assert bot.places == [_PLANTS, None]
 
 
-@pytest.mark.parametrize(
-    ('busy', 'status'),
-    [(_TRIPS, 'cancelled'), (_PLANTS, 'resolved')],
-)
-async def test_a_lost_approval_waits_only_for_a_turn_in_its_own_topic(
+@pytest.mark.parametrize('busy', [_TRIPS, _PLANTS])
+async def test_an_approved_turn_waits_only_for_its_own_topic(
     bot: Bot,
     busy: int,
-    status: str,
 ) -> None:
     bot.agent, bot.mcp = 'mails', Mail()
     await linked(bot)
@@ -326,30 +320,53 @@ async def test_a_lost_approval_waits_only_for_a_turn_in_its_own_topic(
             await process.receive(number, 'Mail Ann', topic=topic)
             await bot.heard(number * 2)
             await eventually(process.settled)
-        [(card, account), _] = await rows(
-            process,
-            'SELECT i.id, i.account_id FROM interaction i'
-            ' JOIN chat ON chat.id = i.chat_id WHERE chat.channel = :channel'
-            ' ORDER BY i.created_at',
-        )
-        assert isinstance(card, UUID)
-        assert isinstance(account, UUID)
-        # NOTE: resolved without a turn, as when the process stops right after the press
-        await process.interactions.resolve(
-            card,
-            account,
-            ResponseInput(index=0),
-            channel=bot.name,
-            chat=str(bot.chat),
-            via='button',
-        )
+        assert bot.places == [_PLANTS, _PLANTS, _TRIPS, _TRIPS]
         await process.receive(3, 'Anything else?', topic=busy)
         await asyncio.wait_for(model.stuck.wait(), 8)
+        model.rounds.extend((sends(), says('Sent.')))
+        await process.press(4, 9001)
+        await process.press(4, 9001)
+
+        async def answers() -> list[tuple[object, ...]]:
+            return await rows(
+                process,
+                'SELECT c.thread_key, i.status, r.status, r.conversation_id=i.conversation_id,'
+                " (SELECT count(*) FROM conversation_event e WHERE e.kind='answer'"
+                ' AND e.interaction_id=i.id) FROM interaction i'
+                ' JOIN chat ON chat.id=i.chat_id LEFT JOIN agent_run r ON r.interaction_id=i.id'
+                ' JOIN conversation c ON c.id=i.conversation_id'
+                ' WHERE chat.channel=:channel ORDER BY c.thread_key',
+            )
+
         for _ in range(3):
             await age(process)
         await process.interactions.sweep()
-        assert (await statuses(process))[0] == status
-        if status == 'cancelled':
+        untouched = (str(_TRIPS), 'pending', None, None, 0)
+        finished = [(str(_PLANTS), 'consumed', 'succeeded', True, 1), untouched]
+        if busy == _PLANTS:
+            assert await answers() == [
+                (str(_PLANTS), 'resolved', 'queued', True, 0),
+                untouched,
+            ]
+            assert mailed(bot) == 0
+            model.rounds.insert(0, says('Ready.'))
+        else:
             await bot.heard(5)
-            assert 'no longer valid' in bot.sent[-1][0]
+
+            async def delivered() -> bool:
+                return await answers() == finished
+
+            await eventually(delivered)
             assert bot.places[-1] == _PLANTS
+            assert mailed(bot) == 1
+            model.rounds.append(says('Ready.'))
+        model.free.set()
+        await bot.heard(6)
+        await eventually(process.settled)
+        assert await answers() == finished
+        assert mailed(bot) == 1
+        replies = [
+            (body, place)
+            for (body, _), place in zip(bot.sent[4:], bot.places[4:], strict=True)
+        ]
+        assert sorted(replies) == [('Ready.', busy), ('Sent.', _PLANTS)]
