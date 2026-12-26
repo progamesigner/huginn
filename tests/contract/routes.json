@@ -198,5 +198,9 @@
   [
     "PUT",
     "/v1/runs/{run}/cancellation"
+  ],
+  [
+    "PUT",
+    "/v1/tasks/{task}/cancellation"
   ]
 ]

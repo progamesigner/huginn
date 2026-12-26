@@ -52,6 +52,7 @@ class CallbackService(CallbackServiceContract):
                 spec.channel,
                 spec.chat,
                 spec.account,
+                spec.run_claim.run if spec.run_claim else None,
                 context,
                 spec.max_uses,
                 spec.expires_at,

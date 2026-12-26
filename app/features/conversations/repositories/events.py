@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.streaming import schedule_signal
+from app.features.agents.entities import CUT_OFF
 from app.features.conversations.events import Event, EventConversation, EventDraft
 from app.features.conversations.sources.sqlalchemy import (
     ConversationRecord,
@@ -143,6 +144,30 @@ class EventRepository:
                 ),
             ),
         )
+
+    async def unfinished(self, run: UUID) -> tuple[str, ...]:
+        """The tools the run called without learning what came of it."""
+        rows = await self.session.execute(
+            select(
+                EventRecord.kind,
+                EventRecord.body['call_id'].as_string(),
+                EventRecord.body['name'].as_string(),
+                EventRecord.body['result'].as_string(),
+            )
+            .where(
+                EventRecord.agent_run_id == run,
+                EventRecord.kind.in_(('tool_call', 'tool_result')),
+            )
+            .order_by(EventRecord.seq),
+        )
+        begun = dict[str, str]()
+        cut_off = list[str]()
+        for kind, call, name, result in rows:
+            if kind == 'tool_call':
+                begun[call] = name
+            elif (tool := begun.pop(call, None)) is not None and result == CUT_OFF:
+                cut_off.append(tool)
+        return tuple(dict.fromkeys((*cut_off, *begun.values())))
 
     async def completed_output(self, runs: Sequence[UUID]) -> Event | None:
         row = await self.session.scalar(

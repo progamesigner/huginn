@@ -50,7 +50,8 @@ Built-in commands:
 | `/help` | Lists the available commands, including the sender's [personal commands](assets.md#personal-commands-and-telegram-menus). |
 | `/new` | Starts a new conversation in this [topic](#topics). Earlier messages leave the model's context. |
 | `/compact` | Summarises this topic's conversation to free up context. |
-| `/cancel` | Stops this topic's queued and running runs. `/cancel <run id>` stops one, whichever topic of the chat it belongs to. |
+| `/cancel` | Stops this topic's queued and running runs, with the tasks they work for and whatever would start them again. [Stopping work](runs.md#stopping-work) has the details. `/cancel <id>` stops one run or task, whichever topic of the chat it belongs to. |
+| `/resume` | Runs the sender's [paused schedules](automation.md#paused-schedules) of this topic again. `/resume <id>` resumes one, whichever topic it belongs to. |
 | `/waiting` | Lists the questions, approvals and [tasks](tasks.md#what-waits-for-the-person) in this chat that need the sender, then the other active tasks. |
 | `/digest` | Shows or changes when the sender gets the [daily list of what waits](tasks.md#the-digest), for example `/digest 08:00` or `/digest off`. |
 | `/register`, `/iam`, `/identity`, `/invite`, `/displayname` | Manage the sender's account. See [Registering from Telegram](identities.md#registering-from-telegram). |
@@ -62,7 +63,7 @@ While an agent works, Telegram shows the typing status. Replies arrive as comple
 
 When a chat with the bot has topics, each topic is a conversation of its own. It has its own history, its own runner session and its own [workspace](runs.md#managing-runs-over-http), and it doesn't wait for a turn in another topic. A chat without topics works as before, and so do messages outside any topic.
 
-- `/new`, `/compact` and `/cancel` act on the topic they are sent in. Settings such as `/language`, `/timezone` and `/digest` belong to the account and apply everywhere.
+- `/new`, `/compact`, `/cancel` and `/resume` act on the topic they are sent in. Settings such as `/language`, `/timezone` and `/digest` belong to the account and apply everywhere.
 - A reply, a notice or an approval card goes to the topic of the message it belongs to. A card's button continues the conversation the card came from, and a typed answer counts only in the same topic. An approval covers the call only in the topic that asked for it.
 - A schedule wakes in the topic it was made in, and a callback URL reports back to the topic whose agent handed it out. The `schedules`, `runs` and `tasks` tools still list and manage the whole chat, and `/waiting` shows all of it.
 - After `/new` in a topic, runners get a fresh workspace there. Outside topics, the workspace stays the same across `/new`.

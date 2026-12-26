@@ -14,7 +14,7 @@ _PREFIX = {
     'ja': '[システム]',
     'ko': '[시스템]',
 }
-_TIME_PARAMS = frozenset({'expires_at', 'retry_at', 'now'})
+_TIME_PARAMS = frozenset({'expires_at', 'next_at', 'retry_at', 'now'})
 
 
 def render_text(

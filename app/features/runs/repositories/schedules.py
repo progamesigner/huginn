@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 from datetime import datetime, timedelta
+from typing import cast
 from uuid import UUID
 
 from sqlalchemy import (
@@ -20,7 +21,12 @@ from app.contracts.runs import ExecutorSelection, RunOrigin
 from app.core.claims import acting_claim
 from app.core.executors import executor_selection
 from app.features.conversations.providers import check_claim, lock_chats
-from app.features.runs.entities import RunScope, Schedule, ScheduleSpec
+from app.features.runs.entities import (
+    RunScope,
+    Schedule,
+    ScheduleSpec,
+    ScheduleStatus,
+)
 from app.features.runs.exceptions import RunNotFoundError
 from app.features.runs.repositories.repository import upsert_conversation
 from app.features.runs.repositories.tasks import check_task
@@ -45,7 +51,7 @@ def schedule_thread(origin_scope: object) -> str:
     return thread_key if isinstance(thread_key, str) else ''
 
 
-def _to_schedule(
+def to_schedule(
     record: TriggerScheduleRecord,
     channel: str,
     chat: str,
@@ -63,7 +69,10 @@ def _to_schedule(
         chat=chat,
         rrule=record.rrule,
         timezone=record.time_zone,
-        next_run=record.next_run_at or record.dtstart_at,
+        status=cast(ScheduleStatus, record.status),
+        next_run=None
+        if record.status == 'paused'
+        else record.next_run_at or record.dtstart_at,
         executor=record.executor
         if record.model is None or record.executor is None
         else ExecutorSelection(executor=record.executor, model=record.model),
@@ -126,11 +135,11 @@ class ScheduleRepository:
             .where(
                 _CHAT.c.channel == scope.channel,
                 _CHAT.c.external_id == scope.chat,
-                TriggerScheduleRecord.status == 'active',
+                TriggerScheduleRecord.status.in_(('active', 'paused')),
             )
             .order_by(TriggerScheduleRecord.next_run_at, TriggerScheduleRecord.id),
         )
-        return [_to_schedule(record, channel, chat) for record, channel, chat in rows]
+        return [to_schedule(record, channel, chat) for record, channel, chat in rows]
 
     async def save(
         self,
@@ -150,12 +159,16 @@ class ScheduleRepository:
             now,
         )
         origin, task_id = spec.origin_scope, spec.task_id
+        # NOTE: a schedule is changed under the lock of its chat, which a stop holds too
+        await lock_chats(self.session, [chat_id])
+        paused = False
         if id is not None:
             stored = (
                 await self.session.execute(
                     select(
                         TriggerScheduleRecord.origin_scope,
                         TriggerScheduleRecord.task_id,
+                        TriggerScheduleRecord.status,
                     ).where(
                         TriggerScheduleRecord.id == id,
                         TriggerScheduleRecord.chat_id == chat_id,
@@ -163,6 +176,7 @@ class ScheduleRepository:
                 )
             ).one_or_none()
             if stored is not None:
+                paused = stored.status == 'paused'
                 task_id = task_id or stored.task_id
                 if origin is not None:
                     # NOTE: editing a schedule from another topic does not move it there
@@ -172,7 +186,6 @@ class ScheduleRepository:
         if task_id is not None:
             await check_task(self.session, task_id, chat_id)
         if origin is not None:
-            await lock_chats(self.session, [chat_id])
             await check_claim(self.session, acting_claim(origin), 'work')
         agent = (
             spec.origin_scope.agent
@@ -200,9 +213,10 @@ class ScheduleRepository:
             ),
             'timeout_s': spec.timeout_s,
             'max_attempts': spec.max_attempts,
-            'next_run_at': due,
+            # NOTE: only the person resumes what a stop paused, never an edit by a model
+            'next_run_at': None if paused else due,
             'updated_at': now,
-            'status': 'active',
+            'status': 'paused' if paused else 'active',
             'run_count': 0,
         }
         if id is None:
@@ -226,7 +240,41 @@ class ScheduleRepository:
             raise RunNotFoundError(
                 f'Schedule {id} does not exist in this conversation.',
             )
-        return _to_schedule(saved, scope.channel, scope.chat)
+        return to_schedule(saved, scope.channel, scope.chat)
+
+    async def paused(
+        self,
+        scope: RunScope,
+        account: UUID | None,
+        id: UUID | None,
+    ) -> list[tuple[TriggerScheduleRecord, str, str]]:
+        """The paused schedules the person may resume, locked after their chat."""
+        chat_id = await self.session.scalar(
+            select(_CHAT.c.id).where(
+                _CHAT.c.channel == scope.channel,
+                _CHAT.c.external_id == scope.chat,
+            ),
+        )
+        if chat_id is None or scope.channel is None or scope.chat is None:
+            return []
+        await lock_chats(self.session, [chat_id])
+        origin = TriggerScheduleRecord.origin_scope
+        owner = origin['account'].as_string()
+        thread = func.coalesce(origin['thread_key'].as_string(), '')
+        rows = await self.session.scalars(
+            select(TriggerScheduleRecord)
+            .where(
+                TriggerScheduleRecord.chat_id == chat_id,
+                TriggerScheduleRecord.status == 'paused',
+                or_(owner.is_(None), owner == str(account)),
+                thread == (scope.thread_key or '')
+                if id is None
+                else TriggerScheduleRecord.id == id,
+            )
+            .order_by(TriggerScheduleRecord.created_at, TriggerScheduleRecord.id)
+            .with_for_update(key_share=True),
+        )
+        return [(row, scope.channel, scope.chat) for row in rows]
 
     async def delete(self, scope: RunScope, id: UUID) -> None:
         if scope.channel is None or scope.chat is None:

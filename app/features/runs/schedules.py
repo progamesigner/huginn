@@ -23,8 +23,9 @@ from .entities import RunScope, RunSpec, Schedule, ScheduleSpec, check_kind
 from .exceptions import InvalidRunError
 from .repositories import RunRepository
 from .repositories.background import BackgroundTurnRepository
-from .repositories.schedules import ScheduleRepository, schedule_thread
+from .repositories.schedules import ScheduleRepository, schedule_thread, to_schedule
 from .services import check_run
+from .sources.sqlalchemy import TriggerScheduleRecord
 
 # NOTE: schedules overdue past this window are skipped so downtime never triggers catch-up runs
 MISSED_GRACE = timedelta(minutes=5)
@@ -46,6 +47,19 @@ def next_run(
             f'Schedule has no upcoming occurrences: {expr!r} in {timezone!r}',
         )
     return candidate
+
+
+def resume_schedule(record: TriggerScheduleRecord, now: datetime) -> None:
+    """Run it again from its next occurrence on, not from the ones it missed."""
+    following = next_occurrence(
+        record.rrule,
+        record.time_zone,
+        now,
+        dtstart=record.dtstart_at,
+    )
+    record.next_run_at = following
+    record.status = 'completed' if following is None else 'active'
+    record.updated_at = now
 
 
 def _agent_name(creator: str, origin: RunOrigin | None) -> str | None:
@@ -160,6 +174,24 @@ class ScheduleService(ScheduleServiceContract):
     async def delete(self, scope: RunScope, id: UUID) -> None:
         async with self.database.transaction() as session:
             await ScheduleRepository(session, self.guid).delete(scope, id)
+
+    @override
+    async def resume(
+        self,
+        scope: RunScope,
+        account: UUID | None,
+        id: UUID | None = None,
+    ) -> tuple[Schedule, ...]:
+        now = self.clock.now()
+        async with self.database.transaction() as session:
+            rows = await ScheduleRepository(session, self.guid).paused(
+                scope,
+                account,
+                id,
+            )
+            for record, _, _ in rows:
+                resume_schedule(record, now)
+            return tuple([to_schedule(*row) for row in rows])
 
     @override
     async def dispatch(self) -> None:

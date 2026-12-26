@@ -228,6 +228,7 @@ class Turn:
             MagicMock(),
             lambda: None,
             MagicMock(),
+            MagicMock(),
         )
 
     async def task(self) -> None:

@@ -21,6 +21,8 @@ type RunStatus = Literal[
     'cancelled',
 ]
 
+type ScheduleStatus = Literal['active', 'cancelled', 'completed', 'paused']
+
 type AttemptStatus = Literal[
     'running',
     'waiting_for_input',
@@ -35,6 +37,13 @@ TURN = 'turn'
 # NOTE: starts the creator of a turn that a schedule started beside the chat
 SCHEDULED = 'schedule:'
 KIND = re.compile(r'[a-z0-9._:-]{1,64}')
+_EXCERPT = 80
+
+
+def job_title(prompt: str) -> str:
+    """What a notice calls the work: the first line of what it was asked to do."""
+    line = prompt.strip().partition('\n')[0]
+    return line if len(line) <= _EXCERPT else f'{line[: _EXCERPT - 1]}…'
 
 
 def check_kind(kind: str) -> None:
@@ -280,7 +289,9 @@ class Schedule(AppEntity):
     chat: Annotated[str, Field()]
     rrule: Annotated[str, Field()]
     timezone: Annotated[str, Field()]
-    next_run: Annotated[datetime, Field()]
+    status: Annotated[ScheduleStatus, Field()] = 'active'
+    # NOTE: empty while the schedule is paused
+    next_run: Annotated[datetime | None, Field()]
     executor: Annotated[ExecutorTarget | None, Field()] = None
     kind: Annotated[str, Field()]
     prompt: Annotated[str, Field()]

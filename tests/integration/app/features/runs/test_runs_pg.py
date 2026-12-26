@@ -1352,13 +1352,15 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
         lease = await h.renew(claimed['attempt']['id'], claimed['token'])
         assert [item['text'] for item in lease.json()['steers']] == ['keep the API']
 
-        assert await h.chats.cancel('doraemon', 'other') == 0
-        assert await h.chats.cancel('doraemon', 'other', run) == 0
+        await h.chats.cancel('doraemon', 'other', run)
+        assert (await h.state(run))[0] == 'running'
         # NOTE: the button names its run, so another run of the chat keeps going
         bystander = await h.create(executor, origin=('doraemon', '88'))
-        assert await h.chats.cancel('doraemon', '88', run) == 1
-        assert await h.chats.cancel('doraemon', '88', run) == 0
-        assert await h.chats.cancel('doraemon', '88', bystander.id) == 1
+        await h.chats.cancel('doraemon', '88', run)
+        await h.chats.cancel('doraemon', '88', run)
+        assert (await h.state(run))[0] == 'cancelled'
+        assert (await h.state(bystander.id))[0] == 'queued'
+        await h.chats.cancel('doraemon', '88', bystander.id)
         assert (await h.renew(claimed['attempt']['id'], claimed['token'])).json()[
             'cancelled'
         ]
@@ -1371,14 +1373,14 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
         stopped = await asyncio.wait_for(turn, 10)
         assert stopped == DelegatedTurn(text='', ending='cancelled', executor=executor)
         assert not await h.chats.steer('doraemon', '88', run, 'too late')
-        assert await h.chats.cancel('doraemon', '88') == 0
 
         # NOTE: cancelled before any runner took it, the turn still stops, not falls back
-        create, created = h.service.create, asyncio.Event()
+        create = h.service.create
+        created = asyncio.get_running_loop().create_future()
 
         async def noted(scope: RunScope, spec: RunSpec) -> tuple[Run, bool]:
             made = await create(scope, spec)
-            created.set()
+            created.set_result(made[0].id)
             return made
 
         monkeypatch.setattr(h.service, 'create', noted)
@@ -1393,8 +1395,8 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
                 claim_timeout_s=45,
             ),
         )
-        await asyncio.wait_for(created.wait(), 5)
-        assert await h.chats.cancel('doraemon', '88') == 1
+        queued = await asyncio.wait_for(created, 5)
+        await h.chats.cancel('doraemon', '88', queued)
         assert await asyncio.wait_for(waiting, 10) == DelegatedTurn(
             text='',
             ending='cancelled',
@@ -1444,26 +1446,10 @@ async def test_a_chat_follows_steers_and_cancels_a_run_its_agent_queued(
         again = (await h.claim(executor)).json()
         assert h.notes.sent == []
 
-        assert await h.chats.cancel('doraemon', 'b1', run) == 1
+        await h.chats.cancel('doraemon', 'b1', run)
         assert (await h.renew(again['attempt']['id'], again['token'])).json()[
             'cancelled'
         ]
-
-
-@pytest.mark.usefixtures('_migrated')
-async def test_cancel_reaches_every_run_of_the_chat_past_the_first_page(
-    database_url: str,
-) -> None:
-    executor = _EXECUTORS[40]
-    async with _harness(database_url) as h:
-        for _ in range(105):
-            await h.create(executor, origin=('doraemon', '90'))
-        other = await h.create(executor, origin=('doraemon', '91'))
-
-        assert await h.chats.cancel('doraemon', '90') == 105
-        assert await h.chats.cancel('doraemon', '90') == 0
-        assert (await h.state(other.id))[0] == 'queued'
-        assert await h.chats.cancel('doraemon', '91') == 1
 
 
 @pytest.mark.usefixtures('_migrated')
@@ -1491,7 +1477,7 @@ async def test_a_chat_turn_is_a_run_the_chat_lists_steers_and_cancels(
         assert await local.take_steers(claim) == [RunSteer(text='also lint')]
         assert await local.take_steers(claim) == []
 
-        assert await h.chats.cancel('doraemon', 'l1') == 1
+        await h.chats.cancel('doraemon', 'l1', run)
         assert await local.cancelled(run)
         # NOTE: a turn that ends on its own after the cancel still ends cancelled
         await local.finish(claim, 'succeeded')
@@ -1548,7 +1534,7 @@ async def test_the_sweep_ends_a_chat_turn_its_process_left_open(
         lost = await local.start(origin, 'hello', source='chat', timeout_s=600)
         stopped = await local.start(origin, 'again', source='chat', timeout_s=600)
         alive = await local.start(origin, 'and now', source='chat', timeout_s=1)
-        assert await h.chats.cancel('doraemon', 'l2', stopped.run) == 1
+        await h.chats.cancel('doraemon', 'l2', stopped.run)
         assert not await local.hold(stopped)
 
         live.clock.instant += timedelta(seconds=20)

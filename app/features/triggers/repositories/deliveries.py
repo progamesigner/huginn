@@ -24,12 +24,14 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.runs import DELIVERY_LEASE, RUN_CHANNEL, RunClaim
+from app.core.exceptions import RunCancelledError
 from app.features.conversations.providers import (
     AnchorRepository,
     EventConversationRecord,
     EventDraft,
     EventRepository,
     bind_conversation,
+    lock_chats,
 )
 from app.features.triggers.config import TriggerConfig
 from app.features.triggers.sources.sqlalchemy import (
@@ -47,6 +49,13 @@ _CHAT = table(
     column('external_id', Text()),
     column('created_at', Timestamp()),
     column('updated_at', Timestamp()),
+    schema='public',
+)
+
+_TASK = table(
+    'task',
+    column('id', GUID()),
+    column('status', Text()),
     schema='public',
 )
 
@@ -162,7 +171,7 @@ class DeliveryRepository:
         now: datetime,
         webhook_id: UUID | None = None,
         callback_id: UUID | None = None,
-        parent_run_id: UUID | None = None,
+        maker_run_id: UUID | None = None,
         denied_tools: tuple[str, ...] = (),
         participants: tuple[str, ...] = (),
         thread_key: str = '',
@@ -180,7 +189,6 @@ class DeliveryRepository:
             GUIDManager(),
             chat_id,
             now,
-            parent_run_id=parent_run_id,
             thread_key=thread_key,
         )
         normalized_mode = 'shared' if session_mode == 'shared' else 'isolated'
@@ -189,17 +197,16 @@ class DeliveryRepository:
         workspace_key = (
             f'run:{id}' if normalized_mode == 'isolated' else f'conv:{owner}'
         )
-        parent = _AGENT_RUN.alias()
+        maker = _AGENT_RUN.alias()
         await self.session.execute(
             insert(_AGENT_RUN)
             .values(
                 id=id,
                 chat_id=chat_id,
                 conversation_id=conversation.id,
-                parent_run_id=parent_run_id,
                 # NOTE: a callback made for a task reports back to that task
-                task_id=select(parent.c.task_id)
-                .where(parent.c.id == parent_run_id)
+                task_id=select(maker.c.task_id)
+                .where(maker.c.id == maker_run_id)
                 .scalar_subquery(),
                 account_id=account_id,
                 agent=agent,
@@ -303,16 +310,30 @@ class DeliveryRepository:
         channel: str,
         chat: str,
         account: UUID | None,
+        run: UUID | None,
         context: dict[str, JsonValue],
         max_uses: int,
         expires_at: datetime,
         now: datetime,
     ) -> None:
+        chat_id = await self._upsert_conversation(channel, chat, now)
+        # A stop must see this callback when it revokes the run's URLs.
+        await lock_chats(self.session, [chat_id])
+        # An approval can outlive both its successful turn and the task it worked on.
+        if run is not None and await self.session.scalar(
+            select(_TASK.c.id).where(
+                _AGENT_RUN.c.id == run,
+                _TASK.c.id == _AGENT_RUN.c.task_id,
+                _TASK.c.status == 'cancelled',
+            ),
+        ):
+            raise RunCancelledError('The task was stopped')
         self.session.add(
             TriggerCallbackRecord(
                 id=id,
-                chat_id=await self._upsert_conversation(channel, chat, now),
+                chat_id=chat_id,
                 account_id=account,
+                parent_run_id=run,
                 agent=agent,
                 token_hash=hashlib.sha256(token.encode()).digest(),
                 context=context,
@@ -379,7 +400,7 @@ class DeliveryRepository:
             prompt=full_prompt,
             now=now,
             callback_id=record.id,
-            parent_run_id=record.parent_run_id,
+            maker_run_id=record.parent_run_id,
             denied_tools=_names(denied),
             participants=_names(participants),
             thread_key=thread_key if isinstance(thread_key, str) else '',

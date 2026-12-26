@@ -252,18 +252,16 @@ ANCHOR = 'run_progress'
 
 
 class RunControlContract(ABC):
-    """What a chat may do to the runs it started while its own turn is still busy."""
+    """What a chat may do to one run it started while its own turn is still busy."""
 
     @abstractmethod
     async def cancel(
         self,
         channel: str,
         chat: str,
-        run: UUID | None = None,
-        *,
-        thread_key: str = '',
-    ) -> int:
-        """Cancel the topic's queued and running runs, or just one of the chat's."""
+        run: UUID,
+    ) -> None:
+        """Cancel just this run of the chat, unless it has ended."""
 
     @abstractmethod
     async def steer(
@@ -306,6 +304,8 @@ class Interruption(BaseModel):
 
     progress: Literal['untouched', 'acted', 'answered']
     delegated: tuple[UUID, ...] = ()
+    # NOTE: tools it had called without learning what came of them
+    unfinished: tuple[str, ...] = ()
     # NOTE: the question whose answer the turn was working on
     interaction: UUID | None = None
 

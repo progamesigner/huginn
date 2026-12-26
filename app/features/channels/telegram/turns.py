@@ -12,6 +12,7 @@ from app.contracts.channels import (
 )
 from app.contracts.notices import Notice
 from app.contracts.runs import ANCHOR, RunControlContract
+from app.contracts.tasks import WorkControlContract
 from app.features.agents.contracts import (
     ScopedCommandsServiceContract,
     TurnServiceContract,
@@ -114,10 +115,12 @@ class TelegramTurnProcessor:
         menus: TelegramMenuService | None = None,
         anchors: Callable[[], ConversationAnchorServiceContract | None] = lambda: None,
         runs: Callable[[], RunControlContract | None] = lambda: None,
+        work: Callable[[], WorkControlContract | None] = lambda: None,
         interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
     ) -> None:
         self.interactions = interactions
         self.runs = runs
+        self.work = work
         self.scoped_commands = scoped_commands
         self.menus = menus
         self.anchors = anchors
@@ -201,34 +204,31 @@ class TelegramTurnProcessor:
         channel: TelegramChannelConfig,
         message: InboundMessage,
     ) -> bool:
-        """Cancel or steer the topic's runs at once, ahead of the turn that waits on them."""
-        runs = self.runs()
-        if runs is None:
-            return False
+        """Stop or steer the topic's work at once, ahead of the turn that waits on them."""
         if message.command is not None and message.command.name == 'cancel':
+            work = self.work()
+            if work is None:
+                return False
             args = message.command.args.strip()
             run = parse_guid(args) if args else None
             # NOTE: a mistyped id must not stop every run of the topic
             if args and run is None:
                 await self._say(channel, message, _NOT_A_RUN)
                 return True
-            count = await runs.cancel(
-                message.channel,
-                message.chat,
-                run,
-                thread_key=message.thread_key,
-            )
-            await self._say(
-                channel,
+            principal = await self._actor(channel, message)
+            await work.stop(
                 message,
-                Notice(code='command.run_cancelled')
-                if count == 1
-                else Notice(code='command.runs_cancelled', params={'count': count})
-                if count
-                else Notice(code='command.nothing_running'),
+                principal.user_id if isinstance(principal, LinkedPrincipal) else None,
+                run,
             )
             return True
-        if message.command is not None or message.reply_to is None or not message.text:
+        runs = self.runs()
+        if (
+            runs is None
+            or message.command is not None
+            or message.reply_to is None
+            or not message.text
+        ):
             return False
         anchor = await self._anchor(message.channel, message.chat, message.reply_to)
         if anchor is None or anchor.kind != ANCHOR:

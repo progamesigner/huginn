@@ -13,6 +13,7 @@ from app.contracts.runs import (
     RunControlContract,
     RunDeliveryContract,
 )
+from app.contracts.tasks import WorkControlContract
 from app.core.config.registry import HuginnConfig
 from app.core.providers.command import CommandProvider
 from app.core.providers.config import ConfigProvider
@@ -95,6 +96,11 @@ def _turns(container: ContainerContract) -> TelegramTurnProcessor:
         runs=lambda: (
             container.resolve(RunControlContract)
             if container.bound(RunControlContract)
+            else None
+        ),
+        work=lambda: (
+            container.resolve(WorkControlContract)
+            if container.bound(WorkControlContract)
             else None
         ),
     )

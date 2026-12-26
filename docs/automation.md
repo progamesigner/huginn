@@ -21,9 +21,17 @@ When a schedule comes due, Huginn queues its turn in PostgreSQL in the same tran
 - **One at a time.** An occurrence that comes due while the schedule's previous turn is still queued or running is skipped and logged.
 - **When something fails.** A turn that had not used a tool, said anything or reached a runner is tried again, up to three times in all. Any other turn is not repeated, because some of its actions may already be done. When Huginn gives up, a notice in the chat names the job and says whether some actions may be done.
 - **When Huginn stops.** A turn that a stopping process was working on is taken over by the next process at once. After a crash it takes up to about 90 seconds. The same rules decide whether it is tried again. If the answer was already saved, it is not written again.
-- **Stopping it.** `/cancel` in the same topic stops it, together with the topic's other runs. A stopped turn posts no answer, but what its tools already sent stays.
+- **Stopping it.** `/cancel` in the same topic stops it, together with the topic's other runs, and [pauses its schedule](#paused-schedules). A stopped turn posts no answer, but what its tools already sent stays.
 
 A turn whose agent has runners in its `use` chain gets a workspace and a session of its own there, so it neither waits for the chat's work nor continues its session.
+
+### Paused schedules
+
+When `/cancel` stops a turn or a run that a recurring schedule started, Huginn pauses the schedule. The reply names it and has a button to resume it. A paused schedule stays off for as long as nobody resumes it, however many occurrences pass.
+
+- **Resuming it.** Press the button, send `/resume`, or set `status` to `active` [over HTTP](#schedules-over-http). In a chat, only the person the schedule belongs to can do so. The next run is the next occurrence from that moment; the ones in between are not made up for. If none is left, the schedule ends and the reply says so.
+- **Editing it.** An agent sees that the schedule is paused, and can edit or delete it, but not resume it. An edited schedule stays paused.
+- **What is not paused.** A schedule that belongs to a [task](tasks.md#checking-on-a-task) ends with the task instead. A schedule of someone else goes on, and the reply says so. So does a schedule that has nothing running when you send `/cancel`: ask the agent to delete it.
 
 ### Letting an agent schedule
 
@@ -44,9 +52,9 @@ HTTP clients with run permission can also manage schedules:
 
 Creation takes `target: {channel, chat}` (optional for a bound key), `agent`, `prompt`, and exactly one of `at`, `rrule`, or `cron`. An `rrule` whose `INTERVAL` is below 1, or that never comes due, is rejected. `timezone` defaults to `UTC`; `at` must include an offset and is rounded down to a UTC minute. Optional fields are `executor`, `kind`, `timeout_s`, and `max_attempts`. Omit `executor` for a native turn. An omitted `kind` defaults to `prompt` for a runner and `turn` for a native schedule. The key must allow the agent and any requested executor. HTTP targets use `channel: "http"` and remain isolated by key and asserted user; configured external targets share schedules by target and agent. A schedule made over HTTP wakes in the chat's default conversation, and one made in a topic stays there when it is patched, unless the patch moves it to another chat.
 
-PATCH accepts a nonempty subset of those fields. Empty patches are rejected, and only `executor` accepts null, to select native execution. A partial change preserves the schedule's timing, status and run count. Changing a completed schedule's recurrence reactivates it and resets its count.
+PATCH accepts a nonempty subset of those fields. Empty patches are rejected, and only `executor` accepts null, to select native execution. A partial change preserves the schedule's timing, status and run count. Changing a completed schedule's recurrence reactivates it and resets its count. `status` accepts `paused` and `active`, which pause and resume a schedule. A [paused schedule](#paused-schedules) stays paused when other fields change, and its `next_run_at` is null. A completed schedule needs a new recurrence before its status can be set.
 
-Public schedule objects contain the target, agent, prompt, recurrence, timezone, next run, executor, kind, timeout, attempt limit, creation time, and ID; private execution context stays on the server. Every operation checks target, agent, run permission, and executor access. Inaccessible schedule IDs return 404.
+Public schedule objects contain the target, agent, prompt, recurrence, timezone, status, next run, executor, kind, timeout, attempt limit, creation time, and ID; private execution context stays on the server. Every operation checks target, agent, run permission, and executor access. Inaccessible schedule IDs return 404.
 
 ## Webhook triggers
 
@@ -75,7 +83,7 @@ Generic triggers (`kind: generic`, with a `token`) accept `POST /v1/triggers/{na
 
 ## Callback URLs
 
-An agent can also hand out its own one-off callback URL. Give it a tool with `kind: create_callback`. The agent picks a note, how long the URL lasts and how many calls it accepts, up to the tool's `max_ttl_s` (default 7 days) and `max_uses` (default 10). Each `POST /v1/callbacks/{token}` brings its body and the note back to the chat and topic that asked, as a new turn for the same agent. That turn answers for the person whose turn handed out the URL, with that person's memory and bindings. Set `base_url` to the address callers use to reach Huginn; without it the agent gets only the path. The trigger worker also starts when any tool has this kind.
+An agent can also hand out its own one-off callback URL. Give it a tool with `kind: create_callback`. The agent picks a note, how long the URL lasts and how many calls it accepts, up to the tool's `max_ttl_s` (default 7 days) and `max_uses` (default 10). Each `POST /v1/callbacks/{token}` brings its body and the note back to the chat and topic that asked, as a new turn for the same agent. That turn answers for the person whose turn handed out the URL, with that person's memory and bindings. Set `base_url` to the address callers use to reach Huginn; without it the agent gets only the path. A URL made in a run of a task brings its calls back to that task. [Stopping the work](runs.md#stopping-work) that made a URL also revokes it. The trigger worker also starts when any tool has this kind.
 
 ```yaml
 tools:

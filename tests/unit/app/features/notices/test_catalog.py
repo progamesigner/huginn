@@ -73,6 +73,7 @@ def test_expiry_timestamp_uses_the_resolved_zone() -> None:
 def test_every_code_in_every_locale_matches_the_snapshot() -> None:
     values = {
         'expires_at': datetime(2026, 7, 1, tzinfo=UTC).isoformat(),
+        'next_at': datetime(2026, 7, 1, tzinfo=UTC).isoformat(),
         'retry_at': datetime(2026, 7, 1, tzinfo=UTC).isoformat(),
         'now': datetime(2026, 7, 1, tzinfo=UTC).isoformat(),
     }

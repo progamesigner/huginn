@@ -5,6 +5,7 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import JsonValue
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import ReplyArtifact
 from app.contracts.runs import RunFrame
@@ -62,6 +63,14 @@ class RunServiceContract(ABC):
 
     @abstractmethod
     async def cancel(self, scope: RunScope, id: UUID) -> Run: ...
+
+    @abstractmethod
+    async def stop(self, session: AsyncSession, scope: RunScope, id: UUID) -> Run:
+        """Cancel within the caller's transaction; hand the run to `stopped` after it."""
+
+    @abstractmethod
+    async def stopped(self, run: Run) -> None:
+        """Close the stream of a run whose cancellation has been committed."""
 
     @abstractmethod
     def runner(self, token: str) -> str | None: ...
@@ -180,6 +189,18 @@ class ScheduleServiceContract(ABC):
 
     @abstractmethod
     async def delete(self, scope: RunScope, id: UUID) -> None: ...
+
+    @abstractmethod
+    async def resume(
+        self,
+        scope: RunScope,
+        account: UUID | None,
+        id: UUID | None = None,
+    ) -> tuple[Schedule, ...]:
+        """Let the person's paused schedules of the topic, or one of the chat, run again.
+
+        A schedule with no occurrence left is completed instead.
+        """
 
     @abstractmethod
     async def dispatch(self) -> None: ...

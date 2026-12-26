@@ -82,6 +82,7 @@ from app.features.permissions.services import PermissionGate
 from app.features.permissions.tools import ConfigDocumentToolSource
 from app.features.runs.config import build_sections as run_sections
 from app.features.runs.contracts import RunServiceContract, ScheduleServiceContract
+from app.features.runs.handlers import resume_handler
 from app.features.runs.providers import RunProvider
 from app.features.skills.config import SKILLS, effective_skills
 from app.features.skills.providers import SkillsProvider
@@ -208,6 +209,18 @@ class RunContributions(ProviderContract):
     def __call__(self, container: ContainerContract) -> None:
         for spec in run_sections():
             _section(container, spec)
+        container.contribute(
+            Command,
+            lambda c: Command(
+                'resume',
+                render_text('menu.resume', {}, 'en'),
+                resume_handler(
+                    lambda: c.resolve(ScheduleServiceContract),
+                    lambda: c.resolve(IdentityResolutionServiceContract),
+                ),
+                description_code='menu.resume',
+            ),
+        )
 
 
 class TaskContributions(ProviderContract):

@@ -1915,7 +1915,7 @@ async def test_a_waiting_run_stops_when_cancelled_or_the_question_expires(
         assert await h.state(run.id) == ('waiting_for_input', None, False)
 
         if end == 'cancel_run':
-            assert await h.chats.cancel(origin.channel, origin.chat, run.id) == 1
+            await h.chats.cancel(origin.channel, origin.chat, run.id)
             assert (await h.interactions.get(interaction)).status == 'cancelled'
         elif end == 'cancel_interaction':
             await h.interactions.cancel_one(interaction)

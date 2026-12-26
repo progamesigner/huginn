@@ -2,7 +2,8 @@
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
@@ -56,7 +57,7 @@ from app.features.runs.schedules import ScheduleService
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, TriggerScheduleRecord
 from app.features.tasks.config import TASKS, TasksConfig
 from app.features.tasks.contracts import TaskServiceContract
-from app.features.tasks.endpoints import listing
+from app.features.tasks.endpoints import cancel, listing
 from app.features.tasks.entities import Task, TaskChanges, TaskDraft
 from app.features.tasks.exceptions import (
     InvalidTaskError,
@@ -353,12 +354,12 @@ class Chat:
         )
 
 
-@pytest.fixture
-async def chat(
+@asynccontextmanager
+async def open_chat(
     database_url: str,
     redis_url: str,
     tmp_path: Path,
-) -> AsyncIterator[Chat]:
+) -> AsyncGenerator[Chat]:
     path = tmp_path / 'huginn.yaml'
     path.write_text(json.dumps(CONFIG))
     clock = FakeClock()
@@ -415,6 +416,16 @@ async def chat(
                         delete(UserRecord).where(UserRecord.id == here.account),
                     )
                 await container.dispose()
+
+
+@pytest.fixture
+async def chat(
+    database_url: str,
+    redis_url: str,
+    tmp_path: Path,
+) -> AsyncIterator[Chat]:
+    async with open_chat(database_url, redis_url, tmp_path) as here:
+        yield here
 
 
 async def test_a_watch_runs_until_the_task_is_done(chat: Chat) -> None:
@@ -956,6 +967,23 @@ async def test_tasks_over_http_keep_to_the_target_of_the_key(chat: Chat) -> None
     with pytest.raises(InvalidRequestError):
         await get(key)
     assert (await get(stranger, chat=chat.name)).data == []
+
+    end = partial(cancel, tasks=chat.tasks, config=config)
+    task = (await chat.tasks.page('assistant', chat.name, statuses=('active',)))[0]
+    for refused, client in (
+        (ForbiddenRunsError, ApiClient(key='k', agents=key.agents)),
+        (TaskNotFoundError, stranger),
+    ):
+        with pytest.raises(refused):
+            await end(task.id, client)
+    with pytest.raises(TaskNotFoundError):
+        await end(uuid4(), key)
+    assert (await chat.tasks.get(task.id)).status == 'active'
+    # NOTE: a client that did not hear the answer may ask again
+    for _ in range(2):
+        assert (await end(task.id, key)).status == 'cancelled'
+    with pytest.raises(TaskConflictError):
+        await chat.tasks.complete(chat.origin(chat.person), task.id, 'Here')
 
 
 async def test_deleting_the_chat_removes_its_tasks(chat: Chat) -> None:

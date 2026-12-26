@@ -28,6 +28,9 @@ _DEFAULT_TURN_TIMEOUT = 300.0
 _DEFAULT_TOOL_TIMEOUT = 60.0
 _DEFAULT_MIN_ITERATION_BUDGET = 15.0
 
+# NOTE: the stored result of a call that was stopped before it answered
+CUT_OFF = 'cancelled'
+
 
 class ShadowPolicy(AppValue):
     model: Annotated[str, Field()]

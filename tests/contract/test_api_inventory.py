@@ -34,6 +34,7 @@ RESHAPED = {
     ('PATCH', '/v1/schedules/{identifier}'),
     ('DELETE', '/v1/schedules/{identifier}'),
     ('GET', '/v1/tasks'),
+    ('PUT', '/v1/tasks/{task}/cancellation'),
     ('POST', '/webhooks/github/{name}'),
 }
 UNCHANGED = {

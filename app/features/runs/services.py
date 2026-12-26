@@ -425,33 +425,37 @@ class RunService(RunServiceContract):
     @override
     async def cancel(self, scope: RunScope, id: UUID) -> Run:
         async with self.database.transaction() as transaction:
-            repository = RunRepository(transaction, self.guid, self.interactions())
-            current = await repository.detail(scope, id)
-            if (
-                current is not None
-                and current.run.chat_id is not None
-                and current.run.conversation_id is not None
-            ):
-                await bind_conversation(
-                    transaction,
-                    self.guid,
-                    current.run.chat_id,
-                    self.clock.now(),
-                    conversation_id=current.run.conversation_id,
-                )
-            run = await repository.cancel(
-                scope,
-                id,
+            run = await self.stop(transaction, scope, id)
+        await self.stopped(run)
+        return run
+
+    @override
+    async def stop(self, session: AsyncSession, scope: RunScope, id: UUID) -> Run:
+        repository = RunRepository(session, self.guid, self.interactions())
+        current = await repository.detail(scope, id)
+        if (
+            current is not None
+            and current.run.chat_id is not None
+            and current.run.conversation_id is not None
+        ):
+            await bind_conversation(
+                session,
+                self.guid,
+                current.run.chat_id,
                 self.clock.now(),
+                conversation_id=current.run.conversation_id,
             )
-            if run is not None:
-                await self._queue_controls(transaction, run)
+        run = await repository.cancel(scope, id, self.clock.now())
         if run is None:
             raise RunNotFoundError(f'run {id} does not exist')
+        await self._queue_controls(session, run)
+        return run
+
+    @override
+    async def stopped(self, run: Run) -> None:
         # NOTE: a running run ends when its runner reports, which closes the stream then
         if run.finished_at is not None:
             await self._close(run, run.status)
-        return run
 
     @override
     def runner(self, token: str) -> str | None:

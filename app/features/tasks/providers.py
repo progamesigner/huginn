@@ -1,7 +1,7 @@
 from typing import override
 
 from app.contracts.channels import ChannelCapabilitiesContract
-from app.contracts.tasks import TaskLifecycleContract
+from app.contracts.tasks import TaskLifecycleContract, WorkControlContract
 from app.core.config.registry import HuginnConfig
 from app.core.providers.config import ConfigProvider
 from app.core.providers.database import DatabaseProvider
@@ -11,7 +11,7 @@ from app.core.providers.router import RouterProvider
 from app.core.providers.temporal import ClockProvider
 from app.features.channels.providers import ChannelProvider
 from app.features.conversations.contracts import InteractionAnchorServiceContract
-from app.features.conversations.providers import ConversationProvider
+from app.features.conversations.providers import ConversationProvider, OutboxService
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.providers import IdentityProvider
 from app.features.interactions.providers import InteractionProvider
@@ -43,6 +43,7 @@ def _service(container: ContainerContract) -> TaskService:
             else None
         ),
         container.resolve(Logger).bind(component='tasks'),
+        container.resolve(OutboxService),
     )
 
 
@@ -65,6 +66,10 @@ class TaskProvider(ProviderContract):
         container.bind(TaskServiceContract, factory=_service, shared=True)
         container.bind(
             TaskLifecycleContract,
+            factory=lambda c: c.resolve(TaskServiceContract),
+        )
+        container.bind(
+            WorkControlContract,
             factory=lambda c: c.resolve(TaskServiceContract),
         )
 

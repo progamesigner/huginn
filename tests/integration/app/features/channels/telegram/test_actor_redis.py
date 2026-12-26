@@ -152,3 +152,43 @@ async def test_exclusive_work_processes_messages_queued_while_it_runs(
         if not running.done():
             running.cancel()
         await asyncio.gather(running, return_exceptions=True)
+
+
+async def test_cancel_bypasses_the_owner_and_preserves_waiting_messages(
+    redis: RedisManager,
+) -> None:
+    held, release = asyncio.Event(), asyncio.Event()
+    rounds = list[tuple[str, ...]]()
+    controls = list[str]()
+
+    async def process(
+        channel: TelegramChannelConfig,
+        messages: tuple[InboundMessage, ...],
+    ) -> None:
+        rounds.append(tuple(item.event for item in messages))
+        if len(rounds) == 1:
+            held.set()
+            await release.wait()
+
+    async def control(channel: TelegramChannelConfig, item: InboundMessage) -> bool:
+        if item.text != '/cancel':
+            return False
+        controls.append(item.event)
+        return True
+
+    owner = TelegramChatActor(redis, process, logger=make_logger())
+    replica = TelegramChatActor(redis, process, control=control, logger=make_logger())
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        group.create_task(owner.handle(_CHANNEL, message(1, 444)))
+        await held.wait()
+        for event in (2, 3):
+            await replica.handle(_CHANNEL, message(event, 444))
+        await replica.handle(
+            _CHANNEL,
+            message(4, 444).model_copy(update={'text': '/cancel'}),
+        )
+        assert controls == ['4']
+        await replica.handle(_CHANNEL, message(5, 444))
+        assert rounds == [('1',)]
+        release.set()
+    assert rounds == [('1',), ('2', '3', '5')]

@@ -8,24 +8,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.contracts.notices import Notice
 from app.contracts.runs import RUN_LEASE, RunClaim, RunOrigin
 from app.features.conversations.providers import (
-    EventDraft,
     EventRecord,
     EventRepository,
     bind_conversation,
 )
 from app.features.interactions.contracts import InteractionServiceContract
-from app.features.notices.providers import notice_body
-from app.features.runs.entities import SCHEDULED, TURN
+from app.features.runs.entities import SCHEDULED, TURN, job_title
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, TriggerScheduleRecord
 from lib.database import GUID
 from lib.guid import GUIDContract, parse_guid
 from lib.temporal import ClockContract
 
-from .repository import RunRepository, lease_lapsed
+from .repository import RunRepository, lease_lapsed, tell_chat, unfinished_notice
 
 MAX_ATTEMPTS = 3
 RETRY = timedelta(seconds=30)
-_EXCERPT = 80
 
 _ACCOUNT = table('identity_account', column('id', GUID()), schema='public')
 
@@ -265,29 +262,10 @@ class BackgroundTurnRepository:
     ) -> None:
         if run.conversation_id is None:
             return
-        line = run.prompt.strip().partition('\n')[0]
-        job = line if len(line) <= _EXCERPT else f'{line[: _EXCERPT - 1]}…'
+        unfinished = await events.unfinished(run.id)
         notice = Notice(
             code='schedule_failed_midway' if acted else 'schedule_failed',
-            params={'job': job},
+            params={'job': job_title(run.prompt)},
+            lines=unfinished_notice(unfinished),
         )
-        await events.append(
-            run.conversation_id,
-            [
-                EventDraft(
-                    kind='notice',
-                    author='system',
-                    agent_run_id=run.id,
-                    body={
-                        **notice_body(notice),
-                        'delivery': {
-                            'enabled': True,
-                            'recipient': {'account': str(run.account_id)}
-                            if run.account_id
-                            else {},
-                            'options': {'urgency': 'normal'},
-                        },
-                    },
-                ),
-            ],
-        )
+        await tell_chat(events, run, notice)

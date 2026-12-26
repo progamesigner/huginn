@@ -1,4 +1,4 @@
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
@@ -6,6 +6,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 from app.contracts.runs import ExecutorTarget
 from app.core.schema import AppResponse, UTCTimestamp
 from app.core.targets import TargetRequest
+
+from .entities import ScheduleStatus
 
 
 class CreateSchedule(BaseModel):
@@ -50,6 +52,7 @@ class PatchSchedule(BaseModel):
     ] = None
     timeout_s: Annotated[int | None, Field(ge=1, le=86400)] = None
     max_attempts: Annotated[int | None, Field(ge=1, le=10)] = None
+    status: Literal['active', 'paused'] | None = None
 
     @model_validator(mode='after')
     def changes(self) -> Self:
@@ -70,6 +73,7 @@ class ScheduleView(AppResponse):
     prompt: str
     rrule: str
     timezone: str
+    status: ScheduleStatus
     next_run_at: UTCTimestamp | None
     executor: ExecutorTarget | None
     kind: str

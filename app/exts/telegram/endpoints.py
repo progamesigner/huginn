@@ -35,7 +35,7 @@ _COMMAND_MENTION = '@'
 _COMMAND_PREFIX = '/'
 _DIGEST_WIDTH = 12
 # NOTE: all other button values are plain text, even when they start with a slash
-_PRESSABLE = frozenset({'cancel'})
+_PRESSABLE = frozenset({'cancel', 'resume'})
 
 router = Router()
 

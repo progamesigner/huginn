@@ -103,6 +103,7 @@ from .contracts import (
     identify,
 )
 from .entities import (
+    CUT_OFF,
     RoutedAgent,
     RoutingContext,
     Step,
@@ -533,7 +534,7 @@ async def _execute_calls(
                     (
                         ToolResultSegment(
                             tool_call_id=call.id,
-                            content='cancelled',
+                            content=CUT_OFF,
                             error=True,
                         ),
                         (),

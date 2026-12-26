@@ -30,6 +30,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute, aliased
 
+from app.contracts.notices import Notice
 from app.contracts.runs import (
     DELIVERY_LEASE,
     RUN_CHANNEL,
@@ -69,6 +70,7 @@ from app.features.conversations.providers import (
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.entities import Interaction
 from app.features.interactions.providers import InteractionApprovalRecord
+from app.features.notices.providers import notice_body
 from app.features.runs.entities import (
     SCHEDULED,
     TURN,
@@ -128,6 +130,14 @@ _CHAT = table(
     schema='public',
 )
 
+
+_CALLBACK = table(
+    'trigger_callback',
+    column('parent_run_id', GUID()),
+    column('revoked_at', Timestamp()),
+    column('expires_at', Timestamp()),
+    schema='public',
+)
 
 _GRANT = table(
     'blob_grant',
@@ -357,6 +367,42 @@ def _workspace(conversation: EventConversationRecord) -> str:
     # NOTE: a chat outside topics keeps its workspace across /new, as it always has
     owner = conversation.id if conversation.thread_key else conversation.chat_id
     return f'conv:{owner}'
+
+
+def unfinished_notice(tools: Sequence[str]) -> tuple[Notice, ...]:
+    """The line about calls that had begun, for a turn that ended before they answered."""
+    if not tools:
+        return ()
+    return (Notice(code='actions_unknown', params={'tools': ', '.join(tools)}),)
+
+
+async def tell_chat(
+    events: EventRepository,
+    run: AgentRunRecord,
+    notice: Notice,
+) -> None:
+    if run.conversation_id is None:
+        return
+    await events.append(
+        run.conversation_id,
+        [
+            EventDraft(
+                kind='notice',
+                author='system',
+                agent_run_id=run.id,
+                body={
+                    **notice_body(notice),
+                    'delivery': {
+                        'enabled': True,
+                        'recipient': {'account': str(run.account_id)}
+                        if run.account_id
+                        else {},
+                        'options': {'urgency': 'normal'},
+                    },
+                },
+            ),
+        ],
+    )
 
 
 class RunRepository:
@@ -1605,13 +1651,28 @@ class RunRepository:
                 .with_for_update(key_share=True, skip_locked=True),
             ),
         )
+        ended = []
         for record in records:
             if record.status == 'running':
                 record.status = 'failed'
                 record.error = STOPPED
+            # NOTE: the run is locked before its chat here, so a busy chat waits for the next sweep
+            elif (
+                record.chat_id is not None
+                and record.conversation_id is not None
+                and not await try_lock_conversation(
+                    self.session,
+                    record.chat_id,
+                    record.conversation_id,
+                )
+            ):
+                continue
+            else:
+                await self._tell_unfinished(record, now)
             record.finished_at = now
             record.updated_at = now
-        return records
+            ended.append(record)
+        return ended
 
     async def _prune(self, now: datetime) -> None:
         """Delete a batch of chat turns Huginn answered and finished long ago."""
@@ -1625,6 +1686,12 @@ class RunRepository:
                     AgentRunRecord.created_by.startswith(SCHEDULED),
                 ),
                 AgentRunRecord.finished_at < now - TURN_RETENTION,
+                # Deleting a maker clears the link a task stop needs to revoke its URLs.
+                ~exists().where(
+                    _CALLBACK.c.parent_run_id == AgentRunRecord.id,
+                    _CALLBACK.c.revoked_at.is_(None),
+                    _CALLBACK.c.expires_at > now,
+                ),
             )
             .limit(PRUNE_BATCH)
             .with_for_update(skip_locked=True)
@@ -2135,12 +2202,20 @@ class RunRepository:
             await self._release(claim.run)
         if record.finished_at is not None:
             return
-        if record.status != 'cancelled':
+        if record.status == 'cancelled':
+            await self._tell_unfinished(record, now)
+        else:
             record.status = outcome
             record.error = error
         record.finished_at = now
         record.updated_at = now
         await self.wake('finished')
+
+    async def _tell_unfinished(self, run: AgentRunRecord, now: datetime) -> None:
+        """Name what a stopped turn had begun; whoever stopped it cannot see the outcome."""
+        events = EventRepository(self.session, self.guid, now)
+        for notice in unfinished_notice(await events.unfinished(run.id)):
+            await tell_chat(events, run, notice)
 
     async def _ending(self, run: UUID, now: datetime) -> AgentRunRecord | None:
         """The run's row, locked after its conversation like a press locks its card."""
@@ -2247,6 +2322,8 @@ class RunRepository:
             if run.status == 'running':
                 run.status = 'succeeded' if done else 'failed'
                 run.error = None if done else STOPPED
+            else:
+                await self._tell_unfinished(run, now)
             run.finished_at = now
             run.updated_at = now
             await self.wake('finished')
@@ -2275,6 +2352,7 @@ class RunRepository:
             if claimed or await events.acted(run.id) or await self._spent(run)
             else 'untouched',
             interaction=run.interaction_id,
+            unfinished=await events.unfinished(run.id),
             delegated=tuple(row.id for row in delegated if row.finished_at is None),
         )
 

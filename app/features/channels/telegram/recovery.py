@@ -114,6 +114,7 @@ class TelegramRecovery:
     async def _interrupted(self, message: InboundMessage) -> None:
         """Ask for the message again, unless its answer is already on its way."""
         progress, answer = 'untouched', message.interaction_id
+        unfinished = tuple[str, ...]()
         if (local := self.local()) is not None:
             left = await local.interrupted(
                 message.channel,
@@ -121,7 +122,7 @@ class TelegramRecovery:
                 message.id,
                 message.interaction_id,
             )
-            progress = left.progress
+            progress, unfinished = left.progress, left.unfinished
             # NOTE: a typed reply names no question itself; its run does
             answer = answer or left.interaction
             if (runs := self.runs()) is not None:
@@ -142,6 +143,14 @@ class TelegramRecovery:
                 code='message_interrupted_midway'
                 if progress == 'acted'
                 else 'message_interrupted',
+                lines=(
+                    Notice(
+                        code='actions_unknown',
+                        params={'tools': ', '.join(unfinished)},
+                    ),
+                )
+                if unfinished
+                else (),
             ),
             source=message,
         )

@@ -95,7 +95,9 @@ class SchedulesTool(TypedTool[ScheduleParams]):
         'rrule (or a five-field cron shorthand converted to rrule), timezone and prompt. '
         'Omit executor to schedule a native agent turn, '
         'or pass an allowed executor and kind to schedule a runner run. '
-        'Finished runs report back here.'
+        'Finished runs report back here. '
+        'A schedule with status "paused" was stopped by the person. Updating keeps it paused; '
+        'tell them that sending /resume makes it run again.'
     )
     inherits_to_child = False
 
