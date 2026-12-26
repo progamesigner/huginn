@@ -86,7 +86,7 @@ class RedisReplayStore:
         checkpoint: RunCheckpoint | None = None,
     ) -> int:
         keys = self._keys(identifier)
-        extra: tuple[str, int] | tuple[()] = ()
+        extra = ()
         if checkpoint is not None:
             keys.append(checkpoint.key)
             extra = (str(checkpoint.sequence), checkpoint.ttl_ms)
