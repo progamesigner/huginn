@@ -3,6 +3,7 @@ from collections.abc import AsyncGenerator
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.types import Message
 
 from app.core import streaming
@@ -97,3 +98,33 @@ async def test_stream_expiry_keeps_canonical_resource_link_in_problem() -> None:
     body = json.loads(frames[1].split('data: ', 1)[1])
     assert body['status'] == 410
     assert body['links'] == {'run': f'/v1/runs/{run}'}
+
+
+async def test_signals_follow_savepoints_and_session_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = list[str]()
+    monkeypatch.setattr(streaming.SIGNALS, 'notify', seen.append)
+    async with AsyncSession() as session:
+        async with session.begin():
+            streaming.schedule_signal(session, 'outer')
+            nested = await session.begin_nested()
+            streaming.schedule_signal(session, 'discard')
+            async with session.begin_nested():
+                streaming.schedule_signal(session, 'discard too')
+            await nested.rollback()
+            async with session.begin_nested():
+                streaming.schedule_signal(session, 'keep')
+            streaming.schedule_signal(session, 'keep')
+            assert not seen
+        assert sorted(seen) == ['keep', 'outer']
+        seen.clear()
+        async with session.begin_nested():
+            streaming.schedule_signal(session, 'rollback')
+        await session.rollback()
+        await session.begin()
+        streaming.schedule_signal(session, 'closed')
+        await session.close()
+        async with session.begin():
+            streaming.schedule_signal(session, 'next')
+        assert seen == ['next']
