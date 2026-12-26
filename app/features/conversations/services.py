@@ -596,6 +596,25 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                 runs,
                 *prepared,
             )
+        # Admission bound these updates. A fixed agent needs no history or prior input checks.
+        if (
+            route is not None
+            and request.policy.agent is not None
+            and request.claim is not None
+            and request.parent is None
+            and request.conversation_id is None
+            and not request.input_events
+            and request.prompts
+            and all(
+                prompt.update_id is not None
+                and prompt.event_id is None
+                and prompt.interaction_id is None
+                and prompt.source is None
+                for prompt in request.prompts
+            )
+        ):
+            origin, timeout_s = await route(RoutingContext(current=request.prompts))
+            route = None
         if route is None:
             async with self.database.transaction() as transaction:
                 prepared = await self._prepare_start(transaction, request, origin)
