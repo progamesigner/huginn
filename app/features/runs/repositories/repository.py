@@ -10,9 +10,12 @@ from uuid import UUID
 
 from pydantic import JsonValue
 from sqlalchemy import (
+    ARRAY,
     ColumnElement,
     Text,
+    Uuid,
     and_,
+    any_,
     column,
     delete,
     exists,
@@ -53,6 +56,7 @@ from app.core.history import now_line, resolve_time_zone
 from app.core.localization import localization_defaults
 from app.core.streaming import schedule_signal
 from app.features.conversations.providers import (
+    ConversationRecord,
     ConversationRepository,
     DeliveryRepository,
     EventConversationRecord,
@@ -65,7 +69,6 @@ from app.features.conversations.providers import (
     bind_conversation,
     check_claim,
     enclosing_held,
-    lock_chats,
     render_events,
     try_lock_conversation,
 )
@@ -1494,6 +1497,7 @@ class RunRepository:
         now: datetime,
         ended: list[AgentRunRecord],
         requeued: list[AgentRunRecord],
+        available: ColumnElement[bool],
     ) -> None:
         waiting = await self.session.execute(
             select(AgentRunRecord, AgentRunAttemptRecord.executor)
@@ -1504,7 +1508,7 @@ class RunRepository:
                     AgentRunAttemptRecord.number == AgentRunRecord.attempt_count,
                 ),
             )
-            .where(AgentRunRecord.status == 'waiting_for_input')
+            .where(available, AgentRunRecord.status == 'waiting_for_input')
             .with_for_update(key_share=True, of=AgentRunRecord, skip_locked=True),
         )
         for run, executor in waiting:
@@ -1548,38 +1552,49 @@ class RunRepository:
             requeued.append(run)
             await self.wake('queued')
 
-    async def lock_conversations(self, now: datetime) -> None:
-        rows = (
-            await self.session.execute(
-                select(AgentRunRecord.chat_id, AgentRunRecord.conversation_id)
-                .where(
-                    AgentRunRecord.finished_at.is_(None),
-                    AgentRunRecord.chat_id.is_not(None),
-                    AgentRunRecord.conversation_id.is_not(None),
-                )
-                .distinct()
-                .order_by(AgentRunRecord.chat_id, AgentRunRecord.conversation_id),
+    async def _sweepable(self) -> ColumnElement[bool]:
+        """Lock chats before conversations and leave busy ones for the next sweep."""
+        unfinished = AgentRunRecord.finished_at.is_(None)
+        chats = (
+            select(ConversationRecord.id)
+            .where(
+                ConversationRecord.id.in_(
+                    select(AgentRunRecord.chat_id).where(unfinished),
+                ),
             )
-        ).all()
-        await lock_chats(self.session, [row.chat_id for row in rows])
-        for row in rows:
-            await bind_conversation(
-                self.session,
-                self.guid,
-                row.chat_id,
-                now,
-                conversation_id=row.conversation_id,
+            .order_by(ConversationRecord.id)
+            .with_for_update(key_share=True, skip_locked=True)
+        )
+        conversations = await self.session.scalars(
+            select(EventConversationRecord.id)
+            .where(
+                EventConversationRecord.chat_id.in_(chats),
+                EventConversationRecord.id.in_(
+                    select(AgentRunRecord.conversation_id).where(unfinished),
+                ),
             )
+            .order_by(EventConversationRecord.chat_id, EventConversationRecord.id)
+            .with_for_update(key_share=True, skip_locked=True),
+        )
+        return or_(
+            AgentRunRecord.chat_id.is_(None),
+            AgentRunRecord.conversation_id.is_(None),
+            AgentRunRecord.conversation_id
+            == any_(literal(list(conversations), ARRAY(Uuid))),
+        )
 
     async def sweep(self, now: datetime) -> tuple[list[Run], list[Run]]:
         """The runs the sweep ended, and those it queued again for another attempt."""
         ended = list[AgentRunRecord]()
         requeued = list[AgentRunRecord]()
 
-        await self._resume_waiting(now, ended, requeued)
+        available = await self._sweepable()
+        runs = select(AgentRunRecord.id).where(available)
+        await self._resume_waiting(now, ended, requeued, available)
         overdue = await self.session.scalars(
             select(AgentRunAttemptRecord)
             .where(
+                AgentRunAttemptRecord.agent_run_id.in_(runs),
                 AgentRunAttemptRecord.status == 'running',
                 AgentRunAttemptRecord.deadline_at <= now,
             )
@@ -1599,6 +1614,7 @@ class RunRepository:
         lapsed = await self.session.scalars(
             select(AgentRunAttemptRecord)
             .where(
+                AgentRunAttemptRecord.agent_run_id.in_(runs),
                 AgentRunAttemptRecord.status == 'running',
                 lease_lapsed(AgentRunAttemptRecord.lease_until, RUN_LEASE, now),
             )
@@ -1626,6 +1642,7 @@ class RunRepository:
         stale = await self.session.scalars(
             select(AgentRunRecord)
             .where(
+                available,
                 AgentRunRecord.runtime_kind == 'runner',
                 AgentRunRecord.status == 'queued',
                 AgentRunRecord.expires_at <= now,
@@ -1638,7 +1655,7 @@ class RunRepository:
             run.finished_at = now
             ended.append(run)
 
-        ended.extend(await self._sweep_local(now))
+        ended.extend(await self._sweep_local(now, available))
         await self._prune(now)
         if ended:
             await self.wake('finished')
@@ -1660,7 +1677,11 @@ class RunRepository:
         )
         return [(run, channel) for run, channel in rows]
 
-    async def _sweep_local(self, now: datetime) -> list[AgentRunRecord]:
+    async def _sweep_local(
+        self,
+        now: datetime,
+        available: ColumnElement[bool],
+    ) -> list[AgentRunRecord]:
         """End the API runs whose process stopped before it could end them."""
         # NOTE: a worker takes these up again once their lease lapses
         deliveries = AgentRunRecord.created_by.startswith('trigger:')
@@ -1699,6 +1720,7 @@ class RunRepository:
             await self.session.scalars(
                 select(AgentRunRecord)
                 .where(
+                    available,
                     AgentRunRecord.runtime_kind == 'api',
                     AgentRunRecord.finished_at.is_(None),
                     or_(
@@ -1739,17 +1761,6 @@ class RunRepository:
             if record.status == 'running':
                 record.status = 'failed'
                 record.error = STOPPED
-            # NOTE: the run is locked before its chat here, so a busy chat waits for the next sweep
-            elif (
-                record.chat_id is not None
-                and record.conversation_id is not None
-                and not await try_lock_conversation(
-                    self.session,
-                    record.chat_id,
-                    record.conversation_id,
-                )
-            ):
-                continue
             elif record.status == 'queued':
                 record.status = 'failed'
                 record.error = 'job expired before it was claimed'

@@ -886,7 +886,6 @@ class RunService(RunServiceContract):
     async def sweep(self) -> None:
         async with self.database.transaction() as transaction:
             repository = RunRepository(transaction, self.guid, self.interactions())
-            await repository.lock_conversations(self.clock.now())
             ended, requeued = await repository.sweep(self.clock.now())
             for run in (*ended, *requeued):
                 await self._queue_controls(transaction, run)
