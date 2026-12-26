@@ -927,7 +927,9 @@ class TurnHandler(TurnServiceContract):
         runs = self.runs
         claim = execution.claim
         await reply.on_run(claim.run)
-        with guided(RunGuidance(runs, claim)):
+        # An isolated job receives steers on the public run, not its private transcript.
+        guidance = request.parent if request.background and request.parent else claim
+        with guided(RunGuidance(runs, guidance)):
             turn = asyncio.create_task(
                 self._execute(request, reply, agent, initial_client),
             )

@@ -1,11 +1,13 @@
+import asyncio
+import json
 from collections.abc import AsyncIterator
 from datetime import timedelta
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select
 
-from app.core.config.registry import HuginnConfig
 from app.features.agents.entities import TurnScope
 from app.features.conversations.events import EventDraft
 from app.features.conversations.repositories.events import EventRepository
@@ -20,17 +22,27 @@ from app.features.runs.entities import TURN, RunNotify
 from app.features.runs.sources.sqlalchemy import AgentRunRecord
 from app.features.tools.runs.config import RunsToolConfig
 from app.features.tools.runs.tool import RunsParams, build_runs
-from bin.server import build
+from app.providers import HuginnProvider
 from lib.database import DatabaseContract, DatabaseManager
+from lib.llm import CompletionChunk, CompletionRequest, LLMContract, TextChunk
 from lib.redis import RedisContract
-from tests.helpers.http_api import api_key, make_config
 from tests.helpers.redis import FakeClient, make_redis
+from tests.helpers.settings import app_with, make_settings
+from tests.integration.app.features.tasks import test_tasks_pg
+from tests.integration.app.features.turns.test_integrated_turns_pg import Model
 
 pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
+def model() -> Model:
+    return Model()
+
+
+@pytest.fixture
 async def jobs(
+    model: Model,
+    tmp_path: Path,
     _migrated: None,
     database_url: str,
 ) -> AsyncIterator[tuple[DatabaseManager, RunServiceContract, TurnWorker]]:
@@ -38,10 +50,27 @@ async def jobs(
         {None: database_url},
         session_info={'outbox_delivery': lambda channel: channel == 'doraemon'},
     )
-    app = build()
+    path = tmp_path / 'huginn.yaml'
+    path.write_text(
+        json.dumps(
+            {
+                'providers': test_tasks_pg.CONFIG['providers'],
+                'defaults': test_tasks_pg.CONFIG['defaults'],
+                'agents': {
+                    'scout': {
+                        'description': 'Scout',
+                        'instructions': 'Help',
+                        'tools': ['runs'],
+                    },
+                },
+                'tools': {'runs': {'kind': 'runs'}},
+            },
+        ),
+    )
+    app = app_with(make_settings(config_file=path)).build(HuginnProvider())
     with (
         app.use(DatabaseContract, database),
-        app.use(HuginnConfig, make_config(api_key(agent='scout'))),
+        app.use(LLMContract, model),
         app.use(RedisContract, make_redis(FakeClient())),
     ):
         try:
@@ -192,3 +221,194 @@ async def test_a_job_settles_once_in_the_topic_that_queued_it(
                 assert event.body['text'] == 'done'
             else:
                 assert event.kind == 'notice'
+
+
+async def test_only_allowed_agents_can_start_jobs_and_nest_five_levels(
+    jobs: tuple[DatabaseManager, RunServiceContract, TurnWorker],
+) -> None:
+    database, service, _ = jobs
+    scope = _topic()
+    create = RunsParams(
+        action='create',
+        kind='research',
+        prompt='read',
+        executor='huginn',
+    )
+    restricted = RunsToolConfig(kind='runs', executors=('desk/code/main',))
+    assert 'may not queue' in await build_runs(service, restricted, scope).run(create)
+    allowed = RunsToolConfig(kind='runs', executors=('huginn',))
+    deep = scope.model_copy(update={'run_depth': 5})
+    assert 'five' in await build_runs(service, allowed, deep).run(create)
+    last = build_runs(service, allowed, scope.model_copy(update={'run_depth': 4}))
+    queued = await last.run(create.model_copy(update={'executor': None}))
+    assert queued.startswith('Queued run '), queued
+    run = queued.split()[2]
+    async with database.transaction() as session:
+        row = await session.get(AgentRunRecord, UUID(run))
+        assert row is not None
+        assert row.depth == 5
+        assert row.max_attempts == 3
+    other = build_runs(service, allowed, scope.model_copy(update={'thread_key': '18'}))
+    assert run not in await other.run(RunsParams(action='list'))
+    assert 'does not exist' in await other.run(RunsParams(action='cancel', id=run))
+    await last.run(RunsParams(action='cancel', id=run))
+
+
+async def test_an_isolated_job_uses_its_steer_and_replies_once_as_the_agent(
+    jobs: tuple[DatabaseManager, RunServiceContract, TurnWorker],
+    model: Model,
+) -> None:
+    database, service, worker = jobs
+    scope = _topic()
+    tool = build_runs(service, RunsToolConfig(kind='runs'), scope)
+    queued = await tool.run(RunsParams(action='create', kind='research', prompt='read'))
+    run = queued.split()[2]
+    await tool.run(RunsParams(action='steer', id=run, prompt='compare editions'))
+    model.script = ['two editions']
+    turn = await worker._claim(False, ('job:',))
+    assert turn is not None
+    assert turn.claim.run == UUID(run)
+    assert await worker._answer(turn) is None
+    await worker._end(turn, None)
+    assert len(model.requests) == 1
+    assert 'compare editions' in str(model.requests[0].messages)
+    assert 'two editions' in await tool.run(RunsParams(action='get', id=run))
+    async with database.transaction() as session:
+        parent = await session.get(AgentRunRecord, UUID(run))
+        assert parent is not None
+        child = (
+            await session.scalars(
+                select(AgentRunRecord).where(AgentRunRecord.parent_run_id == parent.id),
+            )
+        ).one()
+        assert child.conversation_id != parent.conversation_id
+        assert child.parent_claim == turn.claim.number
+        assert child.depth == 1
+        assert child.agent == scope.agent
+        assert isinstance(child.origin_scope, dict)
+        assert child.origin_scope['denied_tools'] == ['fetch']
+        assert child.origin_scope['memory_scope'] == scope.memory_scope
+        event, message = (
+            await session.execute(
+                select(EventRecord, EventMessageRecord)
+                .join(EventMessageRecord, EventMessageRecord.event_id == EventRecord.id)
+                .where(EventRecord.agent_run_id.in_([child.id, parent.id])),
+            )
+        ).one()
+        assert event.author == 'agent'
+        assert event.agent_run_id == parent.id
+        assert event.conversation_id == parent.conversation_id
+        assert message.status == 'pending'
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_chat_turn_hands_work_to_its_own_agent_and_task(
+    database_url: str,
+    redis_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = {
+        **test_tasks_pg.CONFIG,
+        'tools': {
+            **test_tasks_pg.CONFIG['tools'],
+            'runs': {'kind': 'runs', 'executors': ['huginn']},
+        },
+    }
+    monkeypatch.setattr(test_tasks_pg, 'CONFIG', config)
+    async with test_tasks_pg.open_chat(database_url, redis_url, tmp_path) as chat:
+        task = await chat.make()
+        stranger = TurnScope(
+            actor='guest',
+            agent='scout',
+            channel='assistant',
+            chat=chat.name,
+        )
+        refused = await build_runs(
+            chat.runs,
+            RunsToolConfig(kind='runs'),
+            stranger,
+        ).run(
+            RunsParams(action='create', kind='read', prompt='read', task=task.id),
+        )
+        assert 'does not exist' in refused
+        told = await chat.say(
+            (
+                'runs',
+                {
+                    'action': 'create',
+                    'kind': 'research',
+                    'prompt': 'compare',
+                    'task': str(task.id),
+                },
+            ),
+        )
+        assert 'Queued run' in told
+        worker = chat.container.resolve(TurnWorker)
+        turn = await worker._claim(False, ('job:',))
+        assert turn is not None
+        chat.model.plan = ['job answer']
+        await worker._process(turn)
+        async with chat.database.transaction() as session:
+            job = await session.get(AgentRunRecord, turn.claim.run)
+            assert job is not None
+            assert job.status == 'succeeded'
+            assert job.parent_run_id == chat.person.run
+            assert job.parent_claim is None
+            assert job.task_id == task.id
+            assert job.account_id == chat.account
+            assert job.output == {'text': 'job answer'}
+            child = (
+                await session.scalars(
+                    select(AgentRunRecord).where(
+                        AgentRunRecord.parent_run_id == job.id,
+                    ),
+                )
+            ).one()
+            assert child.task_id == task.id
+            assert child.account_id == chat.account
+            assert child.agent == job.agent
+            assert child.conversation_id != job.conversation_id
+
+
+async def test_stopping_a_job_while_it_answers_leaves_no_reply(
+    jobs: tuple[DatabaseManager, RunServiceContract, TurnWorker],
+    model: Model,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database, service, worker = jobs
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def waiting(request: CompletionRequest) -> AsyncIterator[CompletionChunk]:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+            yield TextChunk(text='late')
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(model, 'stream', waiting)
+    tool = build_runs(service, RunsToolConfig(kind='runs'), _topic())
+    queued = await tool.run(RunsParams(action='create', kind='read', prompt='read'))
+    run = queued.split()[2]
+    turn = await worker._claim(False, ('job:',))
+    assert turn is not None
+    assert turn.claim.run == UUID(run)
+    worker.watch = 0.05
+    async with asyncio.timeout(15), asyncio.TaskGroup() as group:
+        group.create_task(worker._process(turn))
+        await started.wait()
+        await tool.run(RunsParams(action='cancel', id=run))
+    assert stopped.is_set()
+    async with database.transaction() as session:
+        job = await session.get(AgentRunRecord, UUID(run))
+        assert job is not None
+        assert job.status == 'cancelled'
+        assert job.finished_at is not None
+        assert (
+            await session.scalar(
+                select(EventRecord.id).where(EventRecord.agent_run_id == job.id),
+            )
+            is None
+        )

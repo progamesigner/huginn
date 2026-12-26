@@ -474,6 +474,8 @@ def _normalize_executors(resolved: dict[str, JsonValue]) -> None:
                 executor, model = next(iter(value.items()))
                 value = {'executor': executor, 'model': model}
                 values[index] = value
+            if node.get('kind') == 'runs' and value == 'huginn':
+                continue
             executor = value.get('executor') if isinstance(value, dict) else value
             field = f'{path}.executors[{index}]'
             if isinstance(executor, str):

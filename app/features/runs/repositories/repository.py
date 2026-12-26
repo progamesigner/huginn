@@ -544,7 +544,12 @@ class RunRepository:
         if spec.task_id is not None:
             if chat_id is None:
                 raise InvalidRunError('A run for a task needs the chat of the task.')
-            await check_task(self.session, spec.task_id, chat_id)
+            await check_task(
+                self.session,
+                spec.task_id,
+                chat_id,
+                job=spec.origin_scope if spec.job else None,
+            )
         if spec.origin_scope is not None:
             await check_claim(self.session, acting_claim(spec.origin_scope), 'work')
         task_id = spec.task_id or await inherited_task(
@@ -582,7 +587,10 @@ class RunRepository:
             'id': run_id,
             'chat_id': chat_id,
             'agent': agent,
-            'runtime_kind': 'runner',
+            'runtime_kind': 'api' if spec.job else 'runner',
+            'account_id': parse_guid(spec.origin_scope.account)
+            if spec.job and spec.origin_scope
+            else None,
             'kind': spec.kind,
             'session_mode': 'shared' if carries else spec.session_mode,
             'resumes': spec.resumes or carries,

@@ -131,6 +131,7 @@ from app.features.tools.interactions.tool import (
 from app.features.tools.providers import ToolProvider
 from app.features.tools.registry import ToolKind, ToolRegistry
 from app.features.tools.runs.config import RunsToolConfig
+from app.features.tools.runs.jobs import answer_job
 from app.features.tools.runs.tool import RunsTool, build_runs
 from app.features.tools.schedules.runner import ScheduledTurnRunner
 from app.features.tools.schedules.tool import (
@@ -205,6 +206,17 @@ class AuthContributions(ProviderContract):
             _section(container, spec)
 
 
+def _jobs(container: ContainerContract) -> TurnSource:
+    async def answer(turn: QueuedTurn) -> None:
+        await answer_job(
+            turn,
+            container.resolve(TurnServiceContract),
+            container.resolve(IdentityResolutionServiceContract),
+        )
+
+    return TurnSource('job:', lambda: container.bound(TurnServiceContract), answer)
+
+
 def _schedules(container: ContainerContract) -> TurnSource:
     async def answer(turn: QueuedTurn) -> None:
         await container.resolve(ScheduledTurnContract).answer(
@@ -229,6 +241,7 @@ class RunContributions(ProviderContract):
     @override
     def __call__(self, container: ContainerContract) -> None:
         container.contribute(TurnSource, _schedules)
+        container.contribute(TurnSource, _jobs)
         for spec in run_sections():
             _section(container, spec)
         container.contribute(

@@ -240,6 +240,7 @@ ADMIN = RunScope(creator='cli', executors=None)
 
 
 class RunSpec(AppValue):
+    job: bool = False
     schedule_id: Annotated[UUID | None, Field(exclude=True)] = None
     # NOTE: a task named by the caller; a run inherits the task of whatever started it
     task_id: Annotated[UUID | None, Field(exclude=True)] = None

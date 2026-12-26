@@ -16,6 +16,7 @@ _TASK = table(
     column('account_id', GUID()),
     column('chat_id', GUID()),
     column('status', Text()),
+    column('thread_key', Text()),
     schema='public',
 )
 _INTERACTION = table(
@@ -26,13 +27,23 @@ _INTERACTION = table(
 )
 
 
-async def check_task(session: AsyncSession, task: UUID, chat_id: UUID) -> None:
+async def check_task(
+    session: AsyncSession,
+    task: UUID,
+    chat_id: UUID,
+    *,
+    job: RunOrigin | None = None,
+) -> None:
     """Refuse new work for a task of another chat, or one that is not under way."""
     # NOTE: a task closes under the lock of its chat, so it stays open until this commits
     await lock_chats(session, [chat_id])
-    status = await session.scalar(
-        select(_TASK.c.status).where(_TASK.c.id == task, _TASK.c.chat_id == chat_id),
-    )
+    query = select(_TASK.c.status).where(_TASK.c.id == task, _TASK.c.chat_id == chat_id)
+    if job is not None:
+        query = query.where(
+            _TASK.c.thread_key == job.thread_key,
+            _TASK.c.account_id.is_not_distinct_from(parse_guid(job.account)),
+        )
+    status = await session.scalar(query)
     if status is None:
         raise InvalidRunError(f'Task {task} does not exist in this chat.')
     if status != 'active':

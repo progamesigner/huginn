@@ -294,7 +294,31 @@ class RunService(RunServiceContract):
                 'executors': tuple(scope.select(value) for value in spec.executors),
             },
         )
-        self._check(scope, spec)
+        if spec.job:
+            origin = spec.origin_scope
+            if scope.executors is not None and 'huginn' not in scope.executors:
+                raise ForbiddenExecutorError('This agent may not queue jobs on huginn.')
+            if (
+                origin is None
+                or spec.kind != 'job'
+                or spec.executors
+                or spec.origin != (origin.channel, origin.chat)
+                or scope.creator != f'agent:{origin.agent}'
+                or (scope.channel, scope.chat, scope.thread_key)
+                != (origin.channel, origin.chat, origin.thread_key)
+            ):
+                raise InvalidRunError('A job needs its originating chat.')
+            if origin.depth >= 5:
+                raise InvalidRunError('Jobs may nest only five levels deep.')
+            spec = spec.model_copy(
+                update={
+                    'origin_scope': origin.model_copy(
+                        update={'depth': origin.depth + 1},
+                    ),
+                },
+            )
+        else:
+            self._check(scope, spec)
         names = await self._readable(scope, spec.inputs)
         now = self.clock.now()
         expires_at = None
@@ -303,7 +327,7 @@ class RunService(RunServiceContract):
         async with self.database.transaction() as transaction:
             run, created = await RunRepository(transaction, self.guid).create(
                 spec,
-                scope.creator,
+                f'job:{scope.creator}' if spec.job else scope.creator,
                 expires_at,
                 now,
             )
@@ -417,6 +441,8 @@ class RunService(RunServiceContract):
         limit: int = 5,
     ) -> tuple[RunFrame, ...]:
         run = (await self.get(scope, id)).run
+        if run.runtime != 'runner':
+            return ()
         stream = self.stream()
         if stream is None or run.origin_channel is None:
             return ()
