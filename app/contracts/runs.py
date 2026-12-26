@@ -414,3 +414,37 @@ class RunStreamSnapshot:
     count: int
     frames: tuple[str, ...]
     epoch: str = ''
+
+
+def topic_key(chat: UUID, thread_key: str) -> str:
+    """A topic keeps its place across conversation changes."""
+    return f'{chat}:{thread_key}'
+
+
+@dataclass(frozen=True)
+class QueuedTurn:
+    claim: RunClaim
+    source: str
+    prompt: str
+    origin: JsonValue
+    abandoned: bool
+    failures: int
+    saved: str | None = None
+    blocked: bool = False
+
+    @property
+    def id(self) -> UUID:
+        return self.claim.run
+
+    @property
+    def lease(self) -> timedelta:
+        if self.source == 'trigger:':
+            return DELIVERY_LEASE
+        return RUN_LEASE if self.source == 'schedule:' else TURN_LEASE
+
+
+@dataclass(frozen=True)
+class TurnSource:
+    prefix: str
+    enabled: Callable[[], bool]
+    answer: Callable[[QueuedTurn], Awaitable[None]]

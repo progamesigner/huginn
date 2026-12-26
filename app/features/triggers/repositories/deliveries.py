@@ -2,7 +2,7 @@ import hashlib
 import hmac
 import json
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import cast
 from uuid import UUID, uuid7
 
@@ -12,10 +12,8 @@ from sqlalchemy import (
     ColumnElement,
     Integer,
     Text,
-    and_,
     column,
     func,
-    or_,
     select,
     table,
     update,
@@ -23,7 +21,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.contracts.runs import DELIVERY_LEASE, RUN_CHANNEL, RunClaim
+from app.contracts.runs import RUN_CHANNEL, RunClaim, topic_key
 from app.core.exceptions import RunCancelledError
 from app.features.conversations.providers import (
     AnchorRepository,
@@ -40,7 +38,6 @@ from app.features.triggers.sources.sqlalchemy import (
 )
 from lib.database import GUID, Json, Timestamp
 from lib.guid import GUIDManager
-from lib.temporal import ClockContract
 
 _CHAT = table(
     'chat',
@@ -71,6 +68,7 @@ _AGENT_RUN = table(
     column('session_mode', Text()),
     column('status', Text()),
     column('workspace_key', Text()),
+    column('topic_key', Text()),
     column('prompt', Text()),
     column('payload', Json()),
     column('timeout_s', Integer()),
@@ -215,6 +213,9 @@ class DeliveryRepository:
                 session_mode=normalized_mode,
                 status='queued',
                 workspace_key=workspace_key,
+                topic_key=topic_key(chat_id, thread_key)
+                if normalized_mode == 'shared'
+                else None,
                 prompt=prompt,
                 payload={
                     'trigger_name': trigger_name,
@@ -407,12 +408,7 @@ class DeliveryRepository:
         )
         return 'accepted'
 
-    async def claim_due(
-        self,
-        now: datetime,
-        lease: timedelta,
-    ) -> ClaimedDelivery | None:
-        """A queued run, or a running one whose lease lapsed, now running for `lease`."""
+    async def delivery(self, claim: RunClaim) -> ClaimedDelivery | None:
         row = (
             await self.session.execute(
                 select(
@@ -442,53 +438,16 @@ class DeliveryRepository:
                     _CHAT,
                     _AGENT_RUN.c.chat_id == _CHAT.c.id,
                 )
-                .where(
-                    _AGENT_RUN.c.runtime_kind == 'api',
-                    _AGENT_RUN.c.status.in_(('queued', 'running')),
-                    _AGENT_RUN.c.created_by.startswith('trigger:'),
-                    or_(
-                        _AGENT_RUN.c.not_before_at <= now,
-                        and_(
-                            _AGENT_RUN.c.status == 'running',
-                            # NOTE: no healthy lease is that far ahead; a wrong clock wrote it
-                            _AGENT_RUN.c.not_before_at > now + 2 * DELIVERY_LEASE,
-                        ),
-                    ),
-                )
-                .order_by(_AGENT_RUN.c.not_before_at, _AGENT_RUN.c.id)
-                .limit(1)
-                .with_for_update(key_share=True, of=_AGENT_RUN, skip_locked=True),
+                .where(*_held(claim), _AGENT_RUN.c.status == 'running'),
             )
         ).one_or_none()
         if row is None:
             return None
-        failures = row.attempt_count
-        # NOTE: a lapsed lease means the worker died mid-turn, so it counts as a failed try
-        if row.status == 'running':
-            failures += 1
-            if failures >= row.max_attempts:
-                claim = RunClaim(run=row.id, number=row.claim)
-                await self._end(claim, 'failed', failures, now)
-                return await self.claim_due(now, lease)
-        # NOTE: lease the run before committing so no DB transaction stays open during LLM work
-        number = await self.session.scalar(
-            update(_AGENT_RUN)
-            .where(_AGENT_RUN.c.id == row.id)
-            .values(
-                status='running',
-                not_before_at=now + lease,
-                attempt_count=failures,
-                updated_at=now,
-            )
-            .returning(_AGENT_RUN.c.claim),
-        )
-        if number is None:
-            raise RuntimeError('A locked run vanished')
         payload = row.payload if isinstance(row.payload, dict) else {}
         output = row.output if isinstance(row.output, dict) else {}
         answer = output.get('answer')
         return ClaimedDelivery(
-            claim=RunClaim(run=row.id, number=number),
+            claim=claim,
             trigger_name=str(payload.get('trigger_name', '')),
             delivery=UUID(str(payload.get('delivery', row.id))),
             agent=row.agent,
@@ -497,7 +456,7 @@ class DeliveryRepository:
             session_mode=row.session_mode,
             prompt=row.prompt,
             answer=answer if isinstance(answer, str) else None,
-            failures=failures,
+            failures=row.attempt_count,
             account=row.account_id,
             denied_tools=_names(payload.get('denied_tools')),
             participants=_names(payload.get('participants')),
@@ -507,52 +466,10 @@ class DeliveryRepository:
             else None,
         )
 
-    async def renew_lease(
-        self,
-        claim: RunClaim,
-        lease: timedelta,
-        clock: ClockContract,
-    ) -> None:
-        held = await self.session.scalar(
-            select(_AGENT_RUN.c.id)
-            .where(*_held(claim), _AGENT_RUN.c.status == 'running')
-            .with_for_update(key_share=True),
-        )
-        if held is None:
-            return
-        # NOTE: read once the row is held, so that waiting for it takes nothing off the lease
-        now = clock.now()
-        await self.session.execute(
-            update(_AGENT_RUN)
-            .where(_AGENT_RUN.c.id == claim.run)
-            .values(not_before_at=now + lease, updated_at=now),
-        )
-
-    async def recover_answer(self, id: UUID, now: datetime) -> str | None:
-        children = list(
-            await self.session.scalars(
-                select(_AGENT_RUN.c.id).where(_AGENT_RUN.c.parent_run_id == id),
-            ),
-        )
-        saved = await EventRepository(
-            self.session,
-            GUIDManager(),
-            now,
-        ).completed_output([id, *children])
-        if saved is None:
-            return None
-        answer = saved.body.get('text') if isinstance(saved.body, dict) else None
-        return (
-            answer.strip() or 'Trigger event processed.'
-            if isinstance(answer, str)
-            else None
-        )
-
     async def record_answer(
         self,
         claim: RunClaim,
         answer: str,
-        due: datetime,
         now: datetime,
     ) -> None:
         id = claim.run
@@ -595,8 +512,6 @@ class DeliveryRepository:
             )
             .values(
                 output=checkpoint,
-                not_before_at=due,
-                attempt_count=0,
                 updated_at=now,
             )
             .returning(_AGENT_RUN.c.id),
@@ -648,12 +563,8 @@ class DeliveryRepository:
                     output={'answer': answer, 'event_id': str(event_id)},
                 ),
             )
-        # NOTE: cancelled while the turn answered, so it ends now instead of at its lease
-        if kept is None:
-            await self._finish_cancelled(claim, now)
-            await self._wake('finished')
 
-    async def mark_notified(
+    async def anchor(
         self,
         claim: RunClaim,
         now: datetime,
@@ -669,7 +580,8 @@ class DeliveryRepository:
                         _AGENT_RUN.c.output,
                     )
                     .join(_AGENT_RUN, _AGENT_RUN.c.chat_id == _CHAT.c.id)
-                    .where(_AGENT_RUN.c.id == claim.run),
+                    .where(*_held(claim), _AGENT_RUN.c.status == 'running')
+                    .with_for_update(key_share=True, of=_AGENT_RUN),
                 )
             ).one_or_none()
             if (
@@ -686,75 +598,6 @@ class DeliveryRepository:
                     event_id=UUID(row.output['event_id']),
                     agent=row.agent,
                 )
-        await self._end(claim, 'succeeded', 0, now)
-
-    async def record_failure(
-        self,
-        claim: RunClaim,
-        failures: int,
-        now: datetime,
-        *,
-        max_attempts: int = 3,
-    ) -> None:
-        """Count the failed try, unless another worker has taken the run over since."""
-        held = await self.session.scalar(
-            select(_AGENT_RUN.c.id)
-            .where(*_held(claim))
-            .with_for_update(key_share=True),
-        )
-        if held is None:
-            return
-        if failures >= max_attempts:
-            await self._end(claim, 'failed', failures, now)
-            return
-        # NOTE: a cancel while the turn failed wins; the run is not queued again
-        requeued = await self.session.scalar(
-            update(_AGENT_RUN)
-            .where(*_held(claim), _AGENT_RUN.c.status == 'running')
-            .values(
-                status='queued',
-                attempt_count=failures,
-                not_before_at=now + timedelta(seconds=30 * failures),
-                updated_at=now,
-            )
-            .returning(_AGENT_RUN.c.id),
-        )
-        if requeued is not None:
-            await self._wake('queued')
-        else:
-            await self._end(claim, 'cancelled', failures, now)
-
-    async def _end(
-        self,
-        claim: RunClaim,
-        status: str,
-        failures: int,
-        now: datetime,
-    ) -> None:
-        """End a running run as `status`; one cancelled meanwhile stays cancelled."""
-        await self.session.execute(
-            update(_AGENT_RUN)
-            .where(*_held(claim), _AGENT_RUN.c.status == 'running')
-            .values(
-                status=status,
-                attempt_count=failures,
-                finished_at=now,
-                updated_at=now,
-            ),
-        )
-        await self._finish_cancelled(claim, now)
-        await self._wake('finished')
-
-    async def _finish_cancelled(self, claim: RunClaim, now: datetime) -> None:
-        await self.session.execute(
-            update(_AGENT_RUN)
-            .where(
-                *_held(claim),
-                _AGENT_RUN.c.status == 'cancelled',
-                _AGENT_RUN.c.finished_at.is_(None),
-            )
-            .values(finished_at=now, updated_at=now),
-        )
 
     async def _wake(self, signal: str) -> None:
         # NOTE: delivered on commit, so a woken waiter sees the run

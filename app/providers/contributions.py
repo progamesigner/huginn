@@ -6,7 +6,10 @@ from pydantic import BaseModel
 from app.contracts.channels import ChannelNotifierContract, ChatExclusiveContract
 from app.contracts.runs import (
     LocalRunsContract,
+    QueuedTurn,
+    RunOrigin,
     ScheduledTurnContract,
+    TurnSource,
     WorkerToolsContract,
 )
 from app.core.config.limits import LIMITS
@@ -152,7 +155,7 @@ from app.features.triggers.callbacks import (
 )
 from app.features.triggers.config import TRIGGERS
 from app.features.triggers.contracts import CallbackServiceContract
-from app.features.triggers.providers import TriggerProvider
+from app.features.triggers.providers import TriggerProvider, trigger_source
 from app.features.workflows.config import WORKFLOWS
 from app.features.workflows.contracts import WorkflowCatalogServiceContract
 from app.features.workflows.providers import WorkflowsProvider
@@ -202,11 +205,30 @@ class AuthContributions(ProviderContract):
             _section(container, spec)
 
 
+def _schedules(container: ContainerContract) -> TurnSource:
+    async def answer(turn: QueuedTurn) -> None:
+        await container.resolve(ScheduledTurnContract).answer(
+            turn.claim,
+            turn.prompt,
+            RunOrigin.model_validate(turn.origin, strict=False),
+        )
+
+    return TurnSource(
+        'schedule:',
+        lambda: (
+            container.bound(ScheduledTurnContract)
+            and container.resolve(ScheduledTurnContract).enabled()
+        ),
+        answer,
+    )
+
+
 class RunContributions(ProviderContract):
     dependencies = (RunProvider,)
 
     @override
     def __call__(self, container: ContainerContract) -> None:
+        container.contribute(TurnSource, _schedules)
         for spec in run_sections():
             _section(container, spec)
         container.contribute(
@@ -788,3 +810,4 @@ class TriggerContributions(ProviderContract):
     @override
     def __call__(self, container: ContainerContract) -> None:
         container.contribute(SectionSpec, lambda _: TRIGGERS)
+        container.contribute(TurnSource, trigger_source)

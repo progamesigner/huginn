@@ -22,7 +22,7 @@ from .contracts import ScheduleServiceContract
 from .entities import RunScope, RunSpec, Schedule, ScheduleSpec, check_kind
 from .exceptions import InvalidRunError
 from .repositories import RunRepository
-from .repositories.background import BackgroundTurnRepository
+from .repositories.background import TurnRepository
 from .repositories.schedules import ScheduleRepository, schedule_thread, to_schedule
 from .services import check_run
 from .sources.sqlalchemy import TriggerScheduleRecord
@@ -236,7 +236,7 @@ class ScheduleService(ScheduleServiceContract):
                     thread_key=thread_key,
                 )
             runs = RunRepository(session, self.guid)
-            background = BackgroundTurnRepository(session, self.guid)
+            background = TurnRepository(session, self.guid)
             for record, channel, chat in due:
                 due_at = record.next_run_at or now
                 try:

@@ -1,13 +1,11 @@
 import asyncio
 from collections.abc import Callable
-from contextlib import suppress
 from datetime import timedelta
 
 from app.contracts.channels import ChannelNotifierContract, MessageOptions
-from app.contracts.runs import DELIVERY_LEASE, RUN_CHANNEL, LocalRunsContract
+from app.contracts.runs import LocalRunsContract, QueuedTurn
 from app.core.channels import conversation_lock_key
 from app.core.config.registry import HuginnConfig
-from app.core.watching import stop_when
 from app.features.agents.contracts import RunGuidance, TurnServiceContract, guided
 from app.features.agents.entities import RoutingPolicy, TurnPrompt, TurnRequest
 from app.features.identities.contracts import IdentityResolutionServiceContract
@@ -21,21 +19,12 @@ from .reply import TriggerReply
 from .repositories.deliveries import ClaimedDelivery, DeliveryRepository
 
 _CONV_LOCK_TTL = timedelta(seconds=30)
-_LOCK_WAIT_ATTEMPTS = 60
 _LOCK_WAIT_INTERVAL = 1.0
-# NOTE: how often a running turn looks for its run being cancelled
-WATCH_INTERVAL = 2.0
-# NOTE: a missed NOTIFY, a retry or a lease that just lapsed waits at most this long
-POLL = 2.0
 
 
-class TriggerWorker:
-    task: asyncio.Task[None] | None
-    queued: asyncio.Event
-
+class TriggerTurns:
     def __init__(
         self,
-        enabled: Callable[[], bool],
         database: Callable[[], DatabaseContract],
         turns: Callable[[], TurnServiceContract],
         notifier: Callable[[], ChannelNotifierContract],
@@ -48,10 +37,7 @@ class TriggerWorker:
         identities: Callable[[], IdentityResolutionServiceContract | None] = (
             lambda: None
         ),
-        lease: timedelta = DELIVERY_LEASE,
-        watch: float = WATCH_INTERVAL,
     ) -> None:
-        self.enabled = enabled
         self.database = database
         self.turns = turns
         self.notifier = notifier
@@ -61,150 +47,42 @@ class TriggerWorker:
         self.config = config
         self.redis = redis
         self.identities = identities
-        self.watch = watch
-        self.lease = lease
-        self.task = None
-        self.queued = asyncio.Event()
 
-    async def start(self) -> None:
-        if self.enabled():
-            self.task = asyncio.create_task(self._run())
-
-    async def dispose(self) -> None:
-        if self.task is not None:
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
-            self.task = None
-
-    async def _run(self) -> None:
-        listener = asyncio.create_task(self._listen())
-        try:
-            while True:
-                self.queued.clear()
-                try:
-                    if await self.process():
-                        continue
-                except Exception:
-                    self.logger.exception(
-                        'Trigger worker could not process the delivery queue',
-                    )
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(self.queued.wait(), POLL)
-        finally:
-            listener.cancel()
-            await asyncio.gather(listener, return_exceptions=True)
-
-    async def _listen(self) -> None:
-        while True:
-            try:
-                async with self.database().listen(RUN_CHANNEL) as listener:
-                    # NOTE: notifications sent while disconnected are gone; look once
-                    self.queued.set()
-                    while not listener.closed:
-                        if 'queued' in await listener.wait(POLL):
-                            self.queued.set()
-            except Exception:
-                self.logger.exception('Trigger listener lost its connection; retrying')
-            await asyncio.sleep(POLL)
-
-    async def _renew_loop(self, claimed: ClaimedDelivery) -> None:
-        interval = max(self.lease.total_seconds() / 2.0, 1.0)
-        while True:
-            await asyncio.sleep(interval)
-            await self._renew(claimed)
-
-    async def _renew(self, claimed: ClaimedDelivery) -> None:
-        async with self.database().transaction() as session:
-            await DeliveryRepository(session).renew_lease(
-                claimed.claim,
-                self.lease,
-                self.clock,
-            )
-
-    async def process(self) -> bool:
-        async with self.database().transaction() as session:
-            # NOTE: connects first, so that waiting for it takes nothing off the lease
-            await session.connection()
-            claimed = await DeliveryRepository(session).claim_due(
-                self.clock.now(),
-                self.lease,
-            )
+    async def answer(self, turn: QueuedTurn) -> None:
+        async with self.database().session() as session:
+            claimed = await DeliveryRepository(session).delivery(turn.claim)
         if claimed is None:
-            return False
-
-        # NOTE: run the LLM turn or outbound notify completely outside any DB transaction
-        renewer = asyncio.create_task(self._renew_loop(claimed))
-        try:
-            if claimed.answer is None:
-                async with self.database().transaction() as session:
-                    recovered = await DeliveryRepository(session).recover_answer(
-                        claimed.id,
-                        self.clock.now(),
-                    )
-                answer = (
-                    recovered if recovered is not None else await self._watched(claimed)
-                )
-                if answer is None:
-                    return True
-                async with self.database().transaction() as session:
-                    now = self.clock.now()
-                    await DeliveryRepository(session).record_answer(
-                        claimed.claim,
-                        answer,
-                        now,
-                        now,
-                    )
-            else:
-                sent = await self.notifier().notify(
-                    claimed.channel,
-                    claimed.chat,
-                    claimed.answer,
-                    options=MessageOptions(urgency='normal'),
-                    event_id=claimed.event_id,
-                )
-                async with self.database().transaction() as session:
-                    await DeliveryRepository(session).mark_notified(
-                        claimed.claim,
-                        self.clock.now(),
-                        sent.external_id if sent is not None else None,
-                    )
-        except Exception:
-            failures = claimed.failures + 1
+            return
+        if claimed.answer is None:
+            answer = turn.saved
+            if answer is None:
+                with guided(RunGuidance(self.runs(), claimed.claim)):
+                    answer = await self._answer(claimed)
             async with self.database().transaction() as session:
-                await DeliveryRepository(session).record_failure(
-                    claimed.claim,
-                    failures,
+                deliveries = DeliveryRepository(session)
+                await deliveries.record_answer(
+                    turn.claim,
+                    answer.strip() or 'Trigger event processed.',
                     self.clock.now(),
                 )
-            self.logger.exception(
-                'Trigger %s delivery %s failed (attempt %d)',
-                claimed.trigger_name,
-                claimed.delivery,
-                failures,
-            )
-        finally:
-            renewer.cancel()
-            with suppress(asyncio.CancelledError):
-                await renewer
-        return True
-
-    async def _watched(self, claimed: ClaimedDelivery) -> str | None:
-        """The turn's answer, or None once its run was cancelled and the turn stopped."""
-        runs = self.runs()
-        with guided(RunGuidance(runs, claimed.claim)):
-            turn = asyncio.create_task(self._answer(claimed))
-        stopped = await stop_when(
-            turn,
-            lambda: runs.cancelled(claimed.id),
-            self.watch,
-            logger=self.logger,
-            woken=runs.stopping,
+                claimed = await deliveries.delivery(turn.claim)
+        if claimed is None or claimed.answer is None or claimed.event_id is None:
+            return
+        # The outbox owns delivery. Ask for the receipt of this event, never publish again.
+        sent = await self.notifier().notify(
+            claimed.channel,
+            claimed.chat,
+            claimed.answer,
+            options=MessageOptions(urgency='normal'),
+            event_id=claimed.event_id,
         )
-        if not stopped:
-            return turn.result()
-        self.logger.info('Stopped the turn of cancelled run %s', claimed.id)
-        await runs.finish(claimed.claim, 'cancelled')
-        return None
+        if sent is not None:
+            async with self.database().transaction() as session:
+                await DeliveryRepository(session).anchor(
+                    turn.claim,
+                    self.clock.now(),
+                    sent.external_id,
+                )
 
     async def _resolve_prompt(self, claimed: ClaimedDelivery) -> TurnPrompt:
         account = None
@@ -274,17 +152,8 @@ class TriggerWorker:
                 ttl=_CONV_LOCK_TTL,
                 logger=self.logger,
             )
-            acquired = False
-            for _ in range(_LOCK_WAIT_ATTEMPTS):
-                if await lock.acquire():
-                    acquired = True
-                    break
+            while not await lock.acquire():  # noqa: ASYNC110
                 await asyncio.sleep(_LOCK_WAIT_INTERVAL)
-            if not acquired:
-                raise TimeoutError(
-                    f'conversation {channel}:{chat} stayed busy for trigger '
-                    f'{claimed.trigger_name}',
-                )
             try:
                 async with lock.renew():
                     await self.turns().handle(request, reply)

@@ -1,7 +1,7 @@
 from typing import override
 
 from app.contracts.channels import ChannelNotifierContract
-from app.contracts.runs import LocalRunsContract
+from app.contracts.runs import LocalRunsContract, TurnSource
 from app.core.config.exceptions import ConfigError
 from app.core.config.registry import HuginnConfig
 from app.core.providers.config import ConfigProvider
@@ -29,7 +29,7 @@ from lib.temporal import ClockContract
 from .callbacks import KIND, CallbackService
 from .config import TRIGGERS
 from .contracts import CallbackServiceContract
-from .services import TriggerWorker
+from .services import TriggerTurns
 
 
 def _enabled(container: ContainerContract) -> bool:
@@ -49,9 +49,8 @@ def _enabled(container: ContainerContract) -> bool:
         return False
 
 
-def _worker(container: ContainerContract) -> TriggerWorker:
-    return TriggerWorker(
-        lambda: _enabled(container),
+def trigger_source(container: ContainerContract) -> TurnSource:
+    turns = TriggerTurns(
         lambda: container.resolve(DatabaseContract),
         lambda: container.resolve(TurnServiceContract),
         lambda: container.resolve(ChannelNotifierContract),
@@ -70,6 +69,7 @@ def _worker(container: ContainerContract) -> TriggerWorker:
             else None
         ),
     )
+    return TurnSource('trigger:', lambda: _enabled(container), turns.answer)
 
 
 class TriggerProvider(ProviderContract):
@@ -88,7 +88,6 @@ class TriggerProvider(ProviderContract):
 
     @override
     def __call__(self, container: ContainerContract) -> None:
-        container.bind(TriggerWorker, factory=_worker, shared=True, eager=True)
         container.bind(
             CallbackServiceContract,
             factory=lambda c: CallbackService(

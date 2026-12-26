@@ -1,20 +1,46 @@
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import and_, column, exists, or_, select, table, update
+from sqlalchemy import (
+    ColumnElement,
+    Text,
+    and_,
+    case,
+    cast,
+    column,
+    exists,
+    func,
+    or_,
+    select,
+    table,
+    tuple_,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.contracts.notices import Notice
-from app.contracts.runs import RUN_LEASE, RunClaim, RunOrigin
+from app.contracts.runs import (
+    DELIVERY_LEASE,
+    RUN_LEASE,
+    TURN_LEASE,
+    QueuedTurn,
+    RunClaim,
+    RunOrigin,
+)
 from app.features.conversations.providers import (
+    EventConversationRecord,
     EventRecord,
     EventRepository,
     bind_conversation,
 )
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.runs.entities import SCHEDULED, TURN, job_title
-from app.features.runs.sources.sqlalchemy import AgentRunRecord, TriggerScheduleRecord
+from app.features.runs.sources.sqlalchemy import (
+    AgentRunRecord,
+    AgentRunSteerRecord,
+    TriggerScheduleRecord,
+)
 from lib.database import GUID
 from lib.guid import GUIDContract, parse_guid
 from lib.temporal import ClockContract
@@ -27,21 +53,25 @@ RETRY = timedelta(seconds=30)
 _ACCOUNT = table('identity_account', column('id', GUID()), schema='public')
 
 
-@dataclass(frozen=True)
-class BackgroundTurn:
-    claim: RunClaim
-    prompt: str
-    origin: RunOrigin
-    # NOTE: its last worker went silent, so nobody knows yet how far the turn got
-    abandoned: bool
+def _topic(run: type[AgentRunRecord]) -> ColumnElement[str]:
+    # Older shared deliveries have no key until their first claim by this worker.
+    thread = (
+        select(EventConversationRecord.thread_key)
+        .where(EventConversationRecord.id == run.conversation_id)
+        .correlate(run)
+        .scalar_subquery()
+    )
+    legacy = case(
+        (
+            and_(run.created_by.startswith('trigger:'), run.session_mode == 'shared'),
+            cast(run.chat_id, Text) + ':' + func.coalesce(thread, ''),
+        ),
+    )
+    return func.coalesce(run.topic_key, legacy)
 
-    @property
-    def id(self) -> UUID:
-        return self.claim.run
 
-
-class BackgroundTurnRepository:
-    """The turns a schedule started, which a worker answers beside the chat."""
+class TurnRepository:
+    """Claim queued API turns and settle them under the claim that earned the result."""
 
     def __init__(
         self,
@@ -118,55 +148,140 @@ class BackgroundTurnRepository:
         await self.session.flush()
         await self.runs.wake('queued')
 
-    async def claim(self, now: datetime, lease: timedelta) -> BackgroundTurn | None:
-        """The next turn that waits, or that its worker left, held until `lease` passes."""
-        run = await self.session.scalar(
-            select(AgentRunRecord)
-            .where(
-                AgentRunRecord.runtime_kind == 'api',
-                AgentRunRecord.finished_at.is_(None),
-                AgentRunRecord.created_by.startswith(SCHEDULED),
-                or_(
-                    and_(
-                        AgentRunRecord.status == 'queued',
-                        AgentRunRecord.not_before_at <= now,
-                    ),
-                    and_(
-                        AgentRunRecord.status == 'running',
-                        lease_lapsed(AgentRunRecord.not_before_at, RUN_LEASE, now),
+    async def claim(
+        self,
+        now: datetime,
+        *,
+        topic: bool | None = None,
+        sources: tuple[str, ...] = (SCHEDULED, 'trigger:'),
+    ) -> QueuedTurn | None:
+        run = AgentRunRecord
+        other = aliased(AgentRunRecord)
+        key = _topic(run)
+        earlier = tuple_(other.created_at, other.id) < tuple_(run.created_at, run.id)
+        # SKIP LOCKED skips candidates only. A locked predecessor still holds its place.
+        waiting = exists().where(
+            other.runtime_kind == 'api',
+            other.finished_at.is_(None),
+            other.id != run.id,
+            _topic(other) == key,
+            or_(
+                other.status == 'cancelled',
+                # Old processes could lease several NULL-key deliveries in one topic.
+                # Drain the indexed holder first, then the oldest abandoned delivery.
+                and_(
+                    other.status == 'running',
+                    or_(
+                        run.status == 'queued',
+                        other.topic_key.is_not(None),
+                        ~lease_lapsed(other.not_before_at, DELIVERY_LEASE, now),
+                        and_(run.topic_key.is_(None), earlier),
                     ),
                 ),
-            )
-            .order_by(AgentRunRecord.not_before_at, AgentRunRecord.id)
-            .limit(1)
-            .with_for_update(key_share=True, skip_locked=True),
+                and_(run.status == 'queued', earlier),
+            ),
         )
-        if run is None:
+        delivery = run.created_by.startswith('trigger:')
+        schedule = run.created_by.startswith(SCHEDULED)
+        lapsed = or_(
+            and_(delivery, lease_lapsed(run.not_before_at, DELIVERY_LEASE, now)),
+            and_(schedule, lease_lapsed(run.not_before_at, RUN_LEASE, now)),
+            and_(
+                ~delivery,
+                ~schedule,
+                lease_lapsed(run.not_before_at, TURN_LEASE, now),
+            ),
+        )
+        query = select(run, key).where(
+            run.runtime_kind == 'api',
+            run.kind == TURN,
+            run.parent_claim.is_(None),
+            run.finished_at.is_(None),
+            or_(*(run.created_by.startswith(prefix) for prefix in sources)),
+            or_(
+                and_(run.status == 'queued', run.not_before_at <= now),
+                and_(run.status == 'running', lapsed),
+            ),
+        )
+        if topic is not None:
+            query = query.where(key.is_not(None) if topic else key.is_(None))
+        if topic is not False:
+            query = query.where(or_(key.is_(None), ~waiting))
+        found = (
+            await self.session.execute(
+                query.order_by(run.not_before_at, run.id)
+                .limit(1)
+                .with_for_update(key_share=True, of=run, skip_locked=True),
+            )
+        ).one_or_none()
+        if found is None:
             return None
-        abandoned = run.status == 'running'
-        run.status = 'running'
-        run.attempt_count += 1
-        run.not_before_at = now + lease
-        run.updated_at = now
+        row, row_key = found
+        source = row.created_by.partition(':')[0] + ':'
+        abandoned = row.status == 'running'
+        # v0.18 counts failed deliveries, but counts scheduled attempts on entry.
+        failures = row.attempt_count + int(abandoned and source == 'trigger:')
+        row.status = 'running'
+        row.topic_key = row_key
+        row.attempt_count = failures + int(source != 'trigger:')
+        row.updated_at = now
+        saved = None
+        blocked = False
+        if source == 'trigger:' and isinstance(row.output, dict):
+            answer = row.output.get('answer')
+            if isinstance(answer, str):
+                saved = answer
+        if saved is None and (abandoned or failures):
+            family = await self._family(row.id)
+            event = await EventRepository(
+                self.session,
+                self.guid,
+                now,
+            ).completed_output(family)
+            if event is not None:
+                saved = (
+                    str(event.body.get('text', ''))
+                    if isinstance(event.body, dict)
+                    else ''
+                )
+            else:
+                blocked = failures >= row.max_attempts or await self._acted(row, family)
+                if not blocked:
+                    await self.session.execute(
+                        update(AgentRunSteerRecord)
+                        .where(AgentRunSteerRecord.agent_run_id == row.id)
+                        .values(consumed_at=None),
+                    )
+        row.not_before_at = now + (
+            DELIVERY_LEASE
+            if source == 'trigger:'
+            else RUN_LEASE
+            if source == SCHEDULED
+            else TURN_LEASE
+        )
         await self.session.flush()
-        await self.session.refresh(run, ['claim'])
-        return BackgroundTurn(
-            claim=RunClaim(run=run.id, number=run.claim),
-            prompt=run.prompt,
-            origin=RunOrigin.model_validate(run.origin_scope, strict=False),
+        await self.session.refresh(row, ['claim'])
+        return QueuedTurn(
+            claim=RunClaim(run=row.id, number=row.claim),
+            source=source,
+            prompt=row.prompt,
+            origin=row.origin_scope,
             abandoned=abandoned,
+            failures=failures,
+            saved=saved,
+            blocked=blocked,
         )
 
     async def hold(
         self,
-        turn: BackgroundTurn,
+        turn: QueuedTurn,
         lease: timedelta,
         clock: ClockContract,
     ) -> bool:
         """Renew the claim; False once it was cancelled or taken over."""
         return await self.runs.hold_local(turn.claim, lease, clock)
 
-    async def hand_over(self, turn: BackgroundTurn, now: datetime) -> None:
+    async def hand_over(self, turn: QueuedTurn, now: datetime) -> None:
         """Give the claim up, so that another worker need not wait for its lease."""
         await self.session.execute(
             update(AgentRunRecord)
@@ -180,7 +295,7 @@ class BackgroundTurnRepository:
 
     async def end(
         self,
-        turn: BackgroundTurn,
+        turn: QueuedTurn,
         error: str | None,
         now: datetime,
     ) -> tuple[UUID, ...]:
@@ -199,23 +314,31 @@ class BackgroundTurnRepository:
         events = EventRepository(self.session, self.guid, now)
         if run.status == 'cancelled':
             await self.runs.finish_local(turn.claim, 'cancelled', None, now)
-        elif error is None or await events.completed_output([run.id]) is not None:
+        elif error is None:
             await self.runs.finish_local(turn.claim, 'succeeded', None, now)
             return ()
         else:
-            acted = await self._acted(run.id)
-            # NOTE: finding a turn abandoned is no try of its own
-            tries = run.attempt_count - turn.abandoned
+            family = await self._family(run.id)
+            saved = await events.completed_output(family)
+            if saved is not None or turn.saved is not None:
+                if turn.source == 'trigger:' and not isinstance(run.output, dict):
+                    # The isolated answer still needs its result event in the original chat.
+                    await self.hand_over(turn, now)
+                else:
+                    await self.runs.finish_local(turn.claim, 'succeeded', None, now)
+                return ()
+            acted = await self._acted(run, family)
+            tries = turn.failures + int(not turn.blocked)
+            run.attempt_count = tries
             if not acted and tries < run.max_attempts:
                 run.status = 'queued'
-                run.attempt_count = tries
                 run.error = error
-                run.not_before_at = now + RETRY * tries
+                run.not_before_at = now + RETRY
                 run.updated_at = now
                 await self.runs.wake('queued')
             else:
                 await self.runs.finish_local(turn.claim, 'failed', error, now)
-                await self._tell(run, acted=acted, events=events)
+                await self._tell(run, acted=acted, events=events, family=family)
         return tuple(
             await self.session.scalars(
                 select(AgentRunRecord.id).where(
@@ -226,14 +349,27 @@ class BackgroundTurnRepository:
             ),
         )
 
-    async def _acted(self, run: UUID) -> bool:
-        """Whether the turn used a tool, said something or reached a runner."""
-        return bool(
+    async def _family(self, run: UUID) -> list[UUID]:
+        turns = (
+            select(AgentRunRecord.id)
+            .where(AgentRunRecord.id == run)
+            .cte(recursive=True)
+        )
+        turns = turns.union(
+            select(AgentRunRecord.id).where(
+                AgentRunRecord.parent_run_id == turns.c.id,
+                AgentRunRecord.kind == TURN,
+            ),
+        )
+        return list(await self.session.scalars(select(turns.c.id)))
+
+    async def _acted(self, run: AgentRunRecord, family: list[UUID]) -> bool:
+        return await self.runs._spent(run) or bool(
             await self.session.scalar(
                 select(
                     or_(
                         exists().where(
-                            EventRecord.agent_run_id == run,
+                            EventRecord.agent_run_id.in_(family),
                             or_(
                                 EventRecord.kind == 'tool_call',
                                 and_(
@@ -244,8 +380,8 @@ class BackgroundTurnRepository:
                             ),
                         ),
                         exists().where(
-                            AgentRunRecord.parent_run_id == run,
-                            AgentRunRecord.kind == TURN,
+                            AgentRunRecord.id.in_(family),
+                            AgentRunRecord.runtime_kind == 'runner',
                             AgentRunRecord.attempt_count > 0,
                         ),
                     ),
@@ -259,13 +395,24 @@ class BackgroundTurnRepository:
         *,
         acted: bool,
         events: EventRepository,
+        family: list[UUID],
     ) -> None:
         if run.conversation_id is None:
             return
-        unfinished = await events.unfinished(run.id)
-        notice = Notice(
-            code='schedule_failed_midway' if acted else 'schedule_failed',
-            params={'job': job_title(run.prompt)},
-            lines=unfinished_notice(unfinished),
-        )
+        unfinished = []
+        for member in family:
+            unfinished.extend(await events.unfinished(member))
+        if run.created_by.startswith(SCHEDULED):
+            notice = Notice(
+                code='schedule_failed_midway' if acted else 'schedule_failed',
+                params={'job': job_title(run.prompt)},
+                lines=unfinished_notice(tuple(unfinished)),
+            )
+        else:
+            notice = Notice(
+                code='message_interrupted_midway'
+                if acted
+                else 'message_processing_failed',
+                lines=unfinished_notice(tuple(unfinished)),
+            )
         await tell_chat(events, run, notice)
