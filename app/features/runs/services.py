@@ -742,6 +742,7 @@ class RunService(RunServiceContract):
         account: UUID | None = None,
         *,
         forwarded: bool = False,
+        steer_id: UUID | None = None,
     ) -> Steer:
         async with self.database.transaction() as transaction:
             repository = RunRepository(transaction, self.guid)
@@ -758,12 +759,17 @@ class RunService(RunServiceContract):
                     self.clock.now(),
                     conversation_id=existing.run.conversation_id,
                 )
+                if steer_id is not None:
+                    prior = await repository.prior_steer(id, steer_id)
+                    if prior is not None:
+                        return prior
             steer = await repository.steer(
                 scope,
                 id,
                 text,
                 account,
                 self.clock.now(),
+                steer_id=steer_id,
             )
             if (
                 not forwarded

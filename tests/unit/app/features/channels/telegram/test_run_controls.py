@@ -52,6 +52,8 @@ class Runs(RunControlContract):
         run: UUID,
         text: str,
         account: UUID | None = None,
+        *,
+        steer_id: UUID | None = None,
     ) -> bool:
         self.steered.append((channel, chat, run, text))
         self.accounts.append(account)

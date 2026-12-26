@@ -34,9 +34,17 @@ class ChatRuns(RunControlContract):
         run: UUID,
         text: str,
         account: UUID | None = None,
+        *,
+        steer_id: UUID | None = None,
     ) -> bool:
         try:
-            await self.service().steer(_scope(channel, chat), run, text, account)
+            await self.service().steer(
+                _scope(channel, chat),
+                run,
+                text,
+                account,
+                steer_id=steer_id,
+            )
         except RunNotFoundError, RunConflictError:
             return False
         return True

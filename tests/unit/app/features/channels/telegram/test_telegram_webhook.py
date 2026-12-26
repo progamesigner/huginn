@@ -117,7 +117,7 @@ def make_redis(store: set[str], *, fail: bool = False) -> MagicMock:
 
     client = MagicMock()
     client.set = _set
-    client.get = AsyncMock(return_value=None)
+    client.get = AsyncMock(side_effect=lambda key: b'started' if key in store else None)
     client.hsetnx = AsyncMock(return_value=1)
     client.hdel = AsyncMock(return_value=1)
     connection = MagicMock()
@@ -253,71 +253,37 @@ async def test_deduplicates_repeated_update_id(http: MockHTTP) -> None:
     assert handler.calls == ['7']
 
 
-async def test_returns_200_before_handler_completes(http: MockHTTP) -> None:
+async def test_200_waits_for_durable_acceptance(http: MockHTTP) -> None:
     handler = RecordingActor(block=True)
     config = make_config({'support_bot': telegram('sekret')})
-
     async with webhook_client(http, config, make_redis(set()), handler) as client:
-        response = await client.post(
-            _PATH,
-            headers={_HEADER: 'sekret'},
-            json=update(7),
+        request = asyncio.create_task(
+            client.post(
+                _PATH,
+                headers={_HEADER: 'sekret'},
+                json=update(7),
+            ),
         )
-        assert response.status_code == 200
-
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(2):
             await handler.started.wait()
-        assert not handler.finished.is_set()
-
-        handler.release.set()
-        async with asyncio.timeout(1):
-            await handler.finished.wait()
-
-    assert handler.calls == ['7']
+            assert not request.done()
+            handler.release.set()
+            assert (await request).status_code == 200
+            assert handler.finished.is_set()
 
 
-async def test_shutdown_drains_the_turn_the_webhook_already_acknowledged(
-    http: MockHTTP,
-) -> None:
-    # NOTE: the 200 is out, so uvicorn no longer counts this work as in-flight; the
-    # only thing that waits for it is the supervisor's drain on the way out
-    handler = RecordingActor(delay=0.05)
-    config = make_config({'support_bot': telegram('sekret')})
-
-    async with webhook_client(http, config, make_redis(set()), handler) as client:
-        response = await client.post(
-            _PATH,
-            headers={_HEADER: 'sekret'},
-            json=update(7),
-        )
-        assert response.status_code == 200
-        async with asyncio.timeout(1):
-            await handler.started.wait()
-        assert not handler.finished.is_set()
-
-    assert handler.finished.is_set()
-
-
-async def test_processes_when_dedupe_is_unavailable(http: MockHTTP) -> None:
+async def test_legacy_dedupe_failure_requests_redelivery(http: MockHTTP) -> None:
     handler = RecordingActor()
     config = make_config({'support_bot': telegram('sekret')})
-
     async with webhook_client(
         http,
         config,
         make_redis(set(), fail=True),
         handler,
     ) as client:
-        response = await client.post(
-            _PATH,
-            headers={_HEADER: 'sekret'},
-            json=update(7),
-        )
-        assert response.status_code == 200
-        async with asyncio.timeout(1):
-            await handler.finished.wait()
-
-    assert handler.calls == ['7']
+        response = await client.post(_PATH, headers={_HEADER: 'sekret'}, json=update(7))
+        assert response.status_code == 500
+    assert not handler.calls
 
 
 async def test_the_log_carries_the_receipt_without_the_message(

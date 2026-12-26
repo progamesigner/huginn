@@ -6,6 +6,7 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from app.core.history import utc_timestamp
+from app.features.agents.contracts import RunGuidance, current_guidance
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.llm import (
@@ -25,6 +26,7 @@ from .events import Event
 from .projection import event_turn, is_boundary
 from .rendering import RenderContext, estimate_tokens, render_events, select_summary
 from .repositories import ConversationRepository
+from .repositories.claims import check_claim
 
 _DEFAULT_KEEP_TURNS = 8
 _DEFAULT_TOKEN_THRESHOLD = 50_000
@@ -248,6 +250,8 @@ class ConversationCompactor:
                     tuple(event_turn(event) for event in draft.folded),
                     snapshot.conversation.compact_version,
                 )
+                if force and isinstance(guidance := current_guidance(), RunGuidance):
+                    await check_claim(session, guidance.claim, 'write')
                 if updated is not None:
                     summary = await repository.events.at_seq(
                         updated.event_conversation_id,

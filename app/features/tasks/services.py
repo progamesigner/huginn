@@ -17,6 +17,7 @@ from app.core.history import resolve_time_zone
 from app.core.localization import config_localization_defaults
 from app.features.conversations.contracts import InteractionAnchorServiceContract
 from app.features.conversations.providers import (
+    DeliveryRepository,
     EventDraft,
     EventRepository,
     OutboxService,
@@ -246,6 +247,21 @@ class TaskService(TaskServiceContract):
         async with self.database.transaction() as session:
             stops = StopRepository(session)
             chat_id = await stops.lock(message.channel, message.chat)
+            if message.command is not None and message.callback_query_id is None:
+                if chat_id is None:
+                    chat_id = await self.anchors.prepare(
+                        session,
+                        message.channel,
+                        message.chat,
+                    )
+                    await lock_chats(session, [chat_id])
+                receipt = await DeliveryRepository(session, self.guid).lookup(
+                    message.channel,
+                    message.chat,
+                    message.id,
+                )
+                if receipt is not None and receipt.direction == 'in':
+                    return
             stop = Stop()
             if chat_id is not None:
                 runs = (
@@ -322,8 +338,11 @@ class TaskService(TaskServiceContract):
             )
         paused, others = await stops.pause(chat_id, sources, owner, now)
         await stops.revoke(chat_id, sources, work.tasks, now)
+        waiting = await stops.waiting(work.runs)
+        cancelled = await self._cancel(session, work.runs)
         return Stop(
-            runs=await self._cancel(session, work.runs),
+            runs=cancelled,
+            dropped={run.id: waiting[run.id] for run in cancelled if run.id in waiting},
             tasks=tuple(closed),
             paused=tuple(paused),
             others=others or work.others,

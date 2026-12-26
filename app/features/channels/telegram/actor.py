@@ -1,58 +1,53 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
+from itertools import count
 from typing import override
 
-from pydantic import ValidationError
-
-from app.contracts.channels import ChatExclusiveContract, InboundMessage
+from app.contracts.channels import (
+    ChatExclusiveContract,
+    InboundMessage,
+    TurnInputsContract,
+)
+from app.contracts.runs import LocalRunsContract, QueuedTurn
 from app.core.channels import conversation_lock_key
 from app.core.config.exceptions import ConfigError
 from app.core.config.registry import HuginnConfig
+from app.features.agents.contracts import RunGuidance, guided
 from app.features.channels.config import CHANNELS
 from lib.observability import Logger
-from lib.redis import RedisContract, RedisLock, RedisMailbox
+from lib.redis import RedisContract, RedisLock
 
 from .config import TelegramChannelConfig
 from .inbox import TelegramInbox
+from .turns import TelegramTurnProcessor
 
 _LOCK_TTL = timedelta(seconds=30)
 _LOCK_WAIT_ATTEMPTS = 60
 _LOCK_WAIT_INTERVAL = 1.0
 
-TurnProcessor = Callable[
-    [TelegramChannelConfig, tuple[InboundMessage, ...]],
-    Awaitable[None],
-]
-# NOTE: answers True when it handled the message, which then never waits for the chat
-Control = Callable[[TelegramChannelConfig, InboundMessage], Awaitable[bool]]
-
 
 class TelegramChatActor(ChatExclusiveContract):
-    inbox: TelegramInbox
-    logger: Logger
-    redis: RedisContract
-    process: TurnProcessor
-    control: Control | None
-    ttl: timedelta
+    """Serialize claimed turns with older workers while Redis still holds legacy input."""
 
     def __init__(
         self,
         redis: RedisContract,
-        process: TurnProcessor,
+        processor: TelegramTurnProcessor,
         *,
-        control: Control | None = None,
-        ttl: timedelta = _LOCK_TTL,
+        inputs: Callable[[], TurnInputsContract],
+        runs: Callable[[], LocalRunsContract],
         logger: Logger,
-        config: Callable[[], HuginnConfig] | None = None,
+        config: Callable[[], HuginnConfig],
+        ttl: timedelta = _LOCK_TTL,
     ) -> None:
         self.config = config
         self.logger = logger.bind(component='telegram')
         self.inbox = TelegramInbox(redis, logger=self.logger)
-        self.working = set[tuple[str, str]]()
         self.redis = redis
-        self.process = process
-        self.control = control
+        self.processor = processor
+        self.inputs = inputs
+        self.runs = runs
         self.ttl = ttl
 
     async def handle(
@@ -60,51 +55,65 @@ class TelegramChatActor(ChatExclusiveContract):
         channel: TelegramChannelConfig,
         message: InboundMessage,
     ) -> None:
-        if self.control is not None and await self.control(channel, message):
-            await self.inbox.settle((message,))
+        if await self.processor.control(channel, message):
             return
-        lock = RedisLock(
-            self.redis,
-            conversation_lock_key(message.channel, message.chat, message.thread_key),
-            ttl=self.ttl,
-            logger=self.logger,
-        )
-        mailbox = RedisMailbox(
-            lock,
-            self._key(message.channel, message.chat, 'mailbox', message.thread_key),
-        )
-
-        # NOTE: the queue carries the contract's own serialization, so a drained round is
-        # read back as our vocabulary and the vendor's payload never reaches the feature
-        if not await mailbox.claim(message.model_dump_json().encode()):
+        if (
+            message.command is not None
+            and message.command.name not in {'new', 'compact'}
+            and message.command.name in self.processor.commands.names()
+        ):
+            await self.processor.process(channel, (message,))
             return
+        agent = channel.agent or (channel.router.fallback if channel.router else None)
+        if not agent:
+            raise ValueError('Missing channel agent')
+        await self.inputs().enqueue(message, agent)
 
-        async with lock.renew():
-            await self._round(channel, (message,))
-            await self._drain(message.channel, channel, mailbox)
+    async def answer(self, turn: QueuedTurn) -> None:
+        if isinstance(turn.payload, dict) and turn.payload.get('command') == 'started':
+            raise RuntimeError('Interrupted command')
+        items = await self.inputs().load(turn.claim.run)
+        if not items:
+            raise LookupError('Missing turn input')
+        first = items[0][0]
+        configured = self._channel(first.channel)
+        if configured is None:
+            raise LookupError('Missing channel')
 
-    async def _round(
-        self,
-        channel: TelegramChannelConfig,
-        messages: tuple[InboundMessage, ...],
-    ) -> None:
-        # NOTE: whoever takes up a stopped owner's messages may have begun one of these
-        fresh = tuple(
-            [item for item in messages if await self.inbox.begin(item) != 'started'],
-        )
-        if not fresh:
-            return
-        events = {(item.channel, item.event) for item in fresh}
-        self.working |= events
+        processing = list[asyncio.Task[None]]()
+
+        async def work(_: RedisLock) -> None:
+            if not await self.runs().hold(turn.claim):
+                return
+            with guided(RunGuidance(self.runs(), turn.claim)):
+                processing.append(
+                    asyncio.create_task(
+                        self.processor.process(
+                            configured,
+                            tuple(item for item, _ in items),
+                            claim=turn.claim,
+                            events={
+                                item.event: event
+                                for item, event in items
+                                if event is not None
+                            },
+                        ),
+                    ),
+                )
+                try:
+                    await asyncio.shield(processing[0])
+                except asyncio.CancelledError:
+                    processing[0].cancel()
+                    raise
+
         try:
-            await self.process(channel, fresh)
+            await self._hold(first.channel, first.chat, work, None, first.thread_key)
         finally:
-            self.working -= events
-        await self.inbox.settle(fresh)
+            # A tool that ignores cancellation must not keep renewing the Redis lock.
+            if processing:
+                await asyncio.gather(*processing, return_exceptions=True)
 
     def _channel(self, name: str) -> TelegramChannelConfig | None:
-        if self.config is None:
-            return None
         try:
             channel = self.config().section(CHANNELS).root.get(name)
         except ConfigError:
@@ -128,10 +137,9 @@ class TelegramChatActor(ChatExclusiveContract):
         if configured is None:
             return False
         return await self._hold(
-            configured,
             channel,
             chat,
-            work,
+            lambda _: work(),
             _LOCK_WAIT_ATTEMPTS,
             thread_key,
         )
@@ -150,32 +158,31 @@ class TelegramChatActor(ChatExclusiveContract):
         if configured is None:
             return False
 
-        async def work() -> None:
+        async def work(lock: RedisLock) -> None:
             for message in await self.inbox.unfinished():
-                # NOTE: a lock lost to a Redis outage must not end this process's own turn
-                if (
-                    (message.channel, message.chat, message.thread_key)
-                    != (channel, chat, thread_key)
-                    or message.event not in events
-                    or (channel, message.event) in self.working
-                ):
+                if (message.channel, message.chat, message.thread_key) != (
+                    channel,
+                    chat,
+                    thread_key,
+                ) or message.event not in events:
                     continue
-                before = await self.inbox.begin(message)
+                before = await self.inbox.transfer(message, lock)
+                if before == 'unknown':
+                    continue
                 if before == 'waiting' and message.interaction_id is None:
-                    await self.process(configured, (message,))
+                    await self.handle(configured, message)
                 else:
                     await interrupted(message)
                 await self.inbox.settle((message,))
 
-        return await self._hold(configured, channel, chat, work, 1, thread_key)
+        return await self._hold(channel, chat, work, 1, thread_key)
 
     async def _hold(
         self,
-        configured: TelegramChannelConfig,
         channel: str,
         chat: str,
-        work: Callable[[], Awaitable[None]],
-        attempts: int,
+        work: Callable[[RedisLock], Awaitable[None]],
+        attempts: int | None,
         thread_key: str,
     ) -> bool:
         lock = RedisLock(
@@ -184,54 +191,30 @@ class TelegramChatActor(ChatExclusiveContract):
             ttl=self.ttl,
             logger=self.logger,
         )
-        mailbox = RedisMailbox[bytes](
-            lock,
-            self._key(channel, chat, 'mailbox', thread_key),
-        )
-        for attempt in range(attempts):
+        for attempt in count() if attempts is None else range(attempts):
             if attempt:
                 await asyncio.sleep(_LOCK_WAIT_INTERVAL)
-            if await lock.acquire():
-                break
+            try:
+                if await lock.acquire():
+                    break
+            except Exception as failure:
+                if attempts is not None:
+                    raise
+                self.logger.warning(
+                    'Waiting for topic lock (%s)',
+                    type(failure).__name__,
+                )
         else:
             return False
         try:
             async with lock.renew():
-                # NOTE: a cancelled run is shutting down; queued messages wait for the next one
-                try:
-                    await work()
-                except Exception:
-                    await self._drain(channel, configured, mailbox)
-                    raise
-                await self._drain(channel, configured, mailbox)
+                await work(lock)
         finally:
-            await lock.release()
+            try:
+                await lock.release()
+            except Exception as failure:
+                self.logger.warning(
+                    'Topic lock will expire',
+                    exc_info=(RuntimeError, RuntimeError(type(failure).__name__), None),
+                )
         return True
-
-    async def _drain(
-        self,
-        name: str,
-        channel: TelegramChannelConfig,
-        mailbox: RedisMailbox[bytes],
-    ) -> None:
-        while batch := await mailbox.drain():
-            await self._round(channel, _parse(name, batch, logger=self.logger))
-
-    def _key(self, channel: str, chat: str, kind: str, thread_key: str) -> str:
-        thread = f':t:{thread_key}' if thread_key else ''
-        return f'telegram:{channel}:{kind}:{chat}{thread}'
-
-
-def _parse(
-    name: str,
-    batch: tuple[bytes, ...],
-    *,
-    logger: Logger,
-) -> tuple[InboundMessage, ...]:
-    messages = []
-    for raw in batch:
-        try:
-            messages.append(InboundMessage.model_validate_json(raw))
-        except ValidationError:
-            logger.warning('Discarding unreadable queued message for %s', name)
-    return tuple(messages)

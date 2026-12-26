@@ -1307,6 +1307,12 @@ class RunRepository:
         )
         return renewed, run.id
 
+    async def prior_steer(self, run: UUID, steer_id: UUID) -> Steer | None:
+        record = await self.session.get(AgentRunSteerRecord, steer_id)
+        if record is None or record.agent_run_id != run:
+            return None
+        return _to_steer(record)
+
     async def steer(
         self,
         scope: RunScope,
@@ -1314,6 +1320,8 @@ class RunRepository:
         text: str,
         account: UUID | None,
         now: datetime,
+        *,
+        steer_id: UUID | None = None,
     ) -> Steer | None:
         record = await self._visible_for_update(scope, id)
         if record is None:
@@ -1321,7 +1329,7 @@ class RunRepository:
         if record.status not in {'queued', 'running'}:
             raise RunConflictError(f'run {id} already {record.status}')
         steer = AgentRunSteerRecord(
-            id=self.guid.generate(),
+            id=steer_id or self.guid.generate(),
             agent_run_id=id,
             account_id=account,
             text=text,

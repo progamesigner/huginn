@@ -17,7 +17,6 @@ from lib.llm import CompletionChunk, CompletionRequest, TextChunk, ToolCallChunk
 
 from .test_crash_cards_pg import Mail, age, linked, sends, statuses
 from .test_crash_recovery_pg import (
-    _AGAIN,
     _EXECUTOR,
     Bot,
     Model,
@@ -187,7 +186,7 @@ async def test_a_card_is_answered_only_in_its_own_topic(bot: Bot) -> None:
 
 
 @pytest.mark.usefixtures('soon')
-async def test_a_restart_asks_again_in_the_topic_it_interrupted(bot: Bot) -> None:
+async def test_a_restart_resumes_only_the_topic_it_interrupted(bot: Bot) -> None:
     async with bot.running(crashed := Echo()) as first:
         await first.receive(1, 'slow question', topic=_PLANTS)
         await asyncio.wait_for(crashed.stuck.wait(), 8)
@@ -195,16 +194,18 @@ async def test_a_restart_asks_again_in_the_topic_it_interrupted(bot: Bot) -> Non
         await bot.heard(1)
         await eventually(lambda: _left(first, 1))
         await first.die()
-        async with bot.running(Echo()) as second:
+        async with bot.running(Model(says('resumed'))) as second:
             await bot.heard(2)
             await eventually(second.settled)
-    assert bot.sent == [('at once', None), (_AGAIN, '1')]
+    assert bot.sent == [('at once', None), ('resumed', None)]
     assert bot.places == [_TRIPS, _PLANTS]
 
 
 async def _left(process: Process, count: int) -> bool:
-    unfinished = await process.recovery.actor().inbox.unfinished()
-    return sum(item.channel == process.bot.name for item in unfinished) == count
+    return (
+        sum(not ended for kind, _, ended in await process.runs() if kind == 'api')
+        == count
+    )
 
 
 async def test_a_schedule_wakes_in_the_topic_it_was_made_in(bot: Bot) -> None:

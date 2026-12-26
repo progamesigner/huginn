@@ -1,6 +1,6 @@
 import json
 from collections.abc import Callable
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from app.contracts.channels import (
     ATTACHMENT_LIMITS,
@@ -9,9 +9,10 @@ from app.contracts.channels import (
     InboundAttachment,
     InboundCommand,
     InboundMessage,
+    StoredAttachment,
 )
 from app.contracts.notices import Notice
-from app.contracts.runs import ANCHOR, RunControlContract
+from app.contracts.runs import ANCHOR, RunClaim, RunControlContract
 from app.contracts.tasks import WorkControlContract
 from app.features.agents.contracts import (
     ScopedCommandsServiceContract,
@@ -39,7 +40,7 @@ from lib.guid import parse_guid
 from lib.observability import Logger
 
 from .config import TelegramChannelConfig
-from .gateways import BufferedReply
+from .gateways import BufferedReply, OutboxGateway
 from .menus import TelegramMenuService
 
 type GatewayFactory = Callable[[TelegramChannelConfig], ChannelGatewayContract]
@@ -135,11 +136,14 @@ class TelegramTurnProcessor:
         self,
         channel: TelegramChannelConfig,
         messages: tuple[InboundMessage, ...],
+        *,
+        claim: RunClaim | None = None,
+        events: dict[str, UUID] | None = None,
     ) -> None:
         if not messages:
             return
 
-        if len(messages) > 1:
+        if claim is None and len(messages) > 1:
             separate = any(message.interaction_id is not None for message in messages)
             if not separate and (interactions := self.interactions()) is not None:
                 try:
@@ -169,7 +173,7 @@ class TelegramTurnProcessor:
                 if await self._scoped(channel, command, message, actors):
                     scoped.add(index)
                 else:
-                    await self._command(gateway, command, message, channel)
+                    await self._command(gateway, command, message, channel, claim=claim)
             if self.menus is not None:
                 self.menus.schedule(channel, message)
 
@@ -184,16 +188,54 @@ class TelegramTurnProcessor:
         reply = gateway.reply(said[-1])
         try:
             await reply.start()
-            request = await self._request(channel, gateway, said, actors)
+            if claim is not None:
+                await reply.on_run(claim.run)
+            unreadable = list[InboundMessage]()
+            request = await self._request(
+                channel,
+                gateway,
+                said,
+                actors,
+                events=events,
+                unreadable=unreadable,
+            )
+            if claim is not None:
+                request = request.model_copy(
+                    update={
+                        'claim': claim,
+                        'input_events': tuple((events or {}).values()),
+                    },
+                )
             if not request.prompts:
                 if any(message.text for message in said):
                     await reply.finish()
                     return
+                if claim is not None and isinstance(reply, BufferedReply):
+                    await reply.outbox.reject_input(
+                        claim,
+                        said[-1],
+                        _decline_note(said),
+                    )
+                    raise ValueError('Unreadable input')
                 await self._decline(reply, said)
                 return
 
+            if claim is not None and isinstance(reply, BufferedReply):
+                for failed in unreadable:
+                    await reply.outbox.reject_input(
+                        claim,
+                        failed,
+                        _decline_note((failed,)),
+                        terminal=False,
+                    )
             await self.turns.handle(request, reply)
         except Exception:
+            if claim is not None:
+                if (interactions := self.interactions()) is not None:
+                    for message in said:
+                        if message.interaction_id is not None:
+                            await interactions.give_up(message.interaction_id)
+                raise
             self.logger.exception('Turn failed for chat %s', said[-1].chat)
             await self._abandon(gateway, reply, said)
         finally:
@@ -226,6 +268,7 @@ class TelegramTurnProcessor:
         if (
             runs is None
             or message.command is not None
+            or message.attachments
             or message.reply_to is None
             or not message.text
         ):
@@ -244,6 +287,7 @@ class TelegramTurnProcessor:
             UUID(run),
             message.text,
             account,
+            steer_id=uuid5(UUID(run), f'{message.channel}:{message.event}'),
         ):
             await self._say(channel, message, Notice(code='command.steered'))
             return True
@@ -370,6 +414,31 @@ class TelegramTurnProcessor:
     ) -> tuple[PromptAttachment, ...]:
         carried = []
         for attachment in message.attachments:
+            if isinstance(attachment, StoredAttachment):
+                data = b''
+                if attachment.kind != 'audio':
+                    if attachment.blob is None or not isinstance(
+                        gateway,
+                        OutboxGateway,
+                    ):
+                        raise LookupError('Missing stored media')
+                    blob = await gateway.outbox.blobs().load(attachment.blob)
+                    if blob is None or blob.data is None:
+                        raise LookupError('Stored media expired')
+                    data = blob.data
+                carried.append(
+                    PromptAttachment(
+                        kind=attachment.kind,
+                        mime=attachment.mime,
+                        reference=attachment.reference,
+                        unique=attachment.unique,
+                        data=data,
+                        hint=attachment_hint(attachment),
+                        name=attachment.name,
+                        transcript=attachment.transcript,
+                    ),
+                )
+                continue
             if attachment.kind == 'document' and attachment.mime not in SUPPORTED_MIMES:
                 continue
             if (
@@ -402,7 +471,7 @@ class TelegramTurnProcessor:
         document_text = None
         if attachment.kind == 'audio':
             transcript = await self._transcript(attachment, data, message)
-            if transcript is None:
+            if not transcript or not transcript.strip():
                 return None
         elif attachment.kind == 'document':
             reading = await read_document(
@@ -433,8 +502,14 @@ class TelegramTurnProcessor:
         command: InboundCommand,
         message: InboundMessage,
         channel: TelegramChannelConfig | None = None,
+        *,
+        claim: RunClaim | None = None,
     ) -> None:
         self.logger.info('Handling /%s for chat %s', command.name, message.chat)
+        reply = gateway.reply(message)
+        durable = claim is not None and command.name in ('new', 'compact')
+        if durable and isinstance(reply, BufferedReply):
+            await reply.outbox.start_command(claim)
         try:
             if (
                 command.name == 'help'
@@ -467,6 +542,8 @@ class TelegramTurnProcessor:
             else:
                 answer = await self.commands.dispatch(command, message)
         except Exception:
+            if claim is not None:
+                raise
             self.logger.exception(
                 'Command /%s failed for chat %s',
                 command.name,
@@ -475,7 +552,9 @@ class TelegramTurnProcessor:
             await self._abandon(gateway, gateway.reply(message), (message,))
             return
 
-        reply = gateway.reply(message)
+        if durable and isinstance(reply, BufferedReply) and isinstance(answer, Notice):
+            await reply.outbox.finish_command(claim, message, answer)
+            return
         if isinstance(answer, CommandHelp):
             if isinstance(reply, BufferedReply):
                 await reply.emit(
@@ -556,6 +635,9 @@ class TelegramTurnProcessor:
         gateway: ChannelGatewayContract,
         messages: tuple[InboundMessage, ...],
         actors: dict[str, Principal | None] | None = None,
+        *,
+        events: dict[str, UUID] | None = None,
+        unreadable: list[InboundMessage] | None = None,
     ) -> TurnRequest:
         actors = {} if actors is None else actors
         prompts = []
@@ -565,6 +647,8 @@ class TelegramTurnProcessor:
         participants = set[str]()
         for message in messages:
             attachments = await self._attachments(gateway, message)
+            if unreadable is not None and message.attachments and not attachments:
+                unreadable.append(message)
             if not message.text and not attachments:
                 continue
 
@@ -582,7 +666,15 @@ class TelegramTurnProcessor:
             answer_id = None
             answered_by_card = False
             interactions = self.interactions()
-            if interactions is not None and message.command is None:
+            if (
+                interactions is not None
+                and message.command is None
+                and (
+                    message.interaction_id is not None
+                    or not events
+                    or message.event not in events
+                )
+            ):
                 if message.interaction_id is not None:
                     interaction = await interactions.get(message.interaction_id)
                 else:
@@ -607,7 +699,15 @@ class TelegramTurnProcessor:
                             'Could not match an interaction answer',
                             exc_info=True,
                         )
-                if interaction is not None and interaction.status != 'resolved':
+                if (
+                    interaction is not None
+                    and interaction.status != 'resolved'
+                    and not (
+                        interaction.status == 'consumed'
+                        and events
+                        and message.event in events
+                    )
+                ):
                     continue
                 if interaction is not None:
                     denied.update(interaction.denied_tools)
@@ -651,6 +751,10 @@ class TelegramTurnProcessor:
                         if message.callback_query_id is not None
                         else message.id,
                         'language_code': message.language_code,
+                        'update_id': int(message.event) if events is not None else None,
+                        'event_id': events.get(message.event)
+                        if events is not None
+                        else None,
                         'interaction_id': answer_id,
                         'reply_to': message.reply_to,
                         'origin': 'interaction' if answered_by_card else 'user',

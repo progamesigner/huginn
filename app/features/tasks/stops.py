@@ -114,6 +114,31 @@ class StopRepository:
             await lock_chats(self.session, [chat_id])
         return chat_id
 
+    async def waiting(self, runs: Collection[UUID]) -> dict[UUID, int]:
+        inputs = table('turn_input', column('run_id', GUID()), schema='public')
+        queued = list(
+            await self.session.scalars(
+                select(_RUN.c.id)
+                .where(
+                    _RUN.c.id.in_(runs),
+                    _RUN.c.status == 'queued',
+                    select(inputs.c.run_id)
+                    .where(inputs.c.run_id == _RUN.c.id)
+                    .exists(),
+                )
+                .order_by(_RUN.c.id)
+                .with_for_update(key_share=True),
+            ),
+        )
+        if not queued:
+            return {}
+        rows = await self.session.execute(
+            select(inputs.c.run_id, func.count())
+            .where(inputs.c.run_id.in_(queued))
+            .group_by(inputs.c.run_id),
+        )
+        return {run: count for run, count in rows}
+
     async def topic(self, chat_id: UUID, thread_key: str) -> set[UUID]:
         """The unfinished runs of the topic."""
         thread = (

@@ -7,6 +7,7 @@ from app.contracts.channels import (
     ChannelMessageHandlerContract,
     ChannelNotifierContract,
     ChatExclusiveContract,
+    TurnInputsContract,
 )
 from app.contracts.runs import (
     LocalRunsContract,
@@ -63,8 +64,9 @@ _TURN_GRACE = timedelta(seconds=60)
 def _actor(container: ContainerContract) -> TelegramChatActor:
     return TelegramChatActor(
         container.resolve(RedisContract),
-        container.resolve(TelegramTurnProcessor).process,
-        control=container.resolve(TelegramTurnProcessor).control,
+        container.resolve(TelegramTurnProcessor),
+        inputs=lambda: container.resolve(TurnInputsContract),
+        runs=lambda: container.resolve(LocalRunsContract),
         config=lambda: container.resolve(HuginnConfig),
         logger=container.resolve(Logger),
     )

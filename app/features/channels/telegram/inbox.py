@@ -1,20 +1,41 @@
 from typing import Literal
 
-from pydantic import ValidationError
-
 from app.contracts.channels import InboundMessage
 from lib.observability import Logger
-from lib.redis import RedisContract
+from lib.redis import RedisContract, RedisLock
 
 type Progress = Literal['waiting', 'started', 'unknown']
 
 _DEDUPE_TTL = 6 * 60 * 60
 _OPEN = 'telegram:open'
+_IMPORTING = 'telegram:importing'
 _WAITING, _STARTED = b'waiting', b'started'
+
+_ORPHAN = """
+local marker = redis.call('get', KEYS[1])
+if (marker and marker ~= 'waiting') or redis.call('hexists', KEYS[2], ARGV[1]) == 1 then
+    return 0
+end
+return 1
+"""
+
+_TRANSFER = """
+if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end
+local staged = redis.call('hget', KEYS[3], ARGV[2])
+local raw = redis.call('hget', KEYS[2], ARGV[2])
+if (staged or raw) ~= ARGV[3] then return 0 end
+if raw and raw ~= ARGV[3] then return 0 end
+redis.call('lrem', KEYS[5], 0, ARGV[3])
+if not staged and redis.call('get', KEYS[4]) ~= 'waiting' then return 2 end
+redis.call('hset', KEYS[3], ARGV[2], ARGV[3])
+redis.call('hdel', KEYS[2], ARGV[2])
+redis.call('set', KEYS[4], 'started', 'EX', ARGV[4])
+return 1
+"""
 
 
 class TelegramInbox:
-    """The messages Telegram handed over, each kept until its turn is done with it."""
+    """Read v0.18 input and leave its duplicate marker during a rolling upgrade."""
 
     logger: Logger
     redis: RedisContract
@@ -23,37 +44,37 @@ class TelegramInbox:
         self.logger = logger
         self.redis = redis
 
-    async def accept(self, message: InboundMessage) -> bool:
-        """Keep a new message; False for one Telegram delivered before."""
+    async def duplicate(self, message: InboundMessage) -> bool:
         key = _key(message)
         async with self.redis.connect() as client:
-            new = await client.set(key, _WAITING, nx=True, ex=_DEDUPE_TTL)
-            # NOTE: a crash between the two writes acknowledged nothing, so it comes again
-            if new or await client.get(key) == _WAITING:
-                await client.hsetnx(_OPEN, _field(message), message.model_dump_json())
-            return bool(new)
-
-    async def begin(self, message: InboundMessage) -> Progress:
-        """Take the message for a turn, and say whether another took it before."""
-        try:
-            async with self.redis.connect() as client:
-                before = await client.set(
-                    _key(message),
-                    _STARTED,
-                    ex=_DEDUPE_TTL,
-                    get=True,
+            before = await client.get(key)
+            if before == _WAITING:
+                orphan = client.register_script(_ORPHAN)
+                return not await orphan(
+                    keys=[key, _OPEN],
+                    args=[_field(message)],
                 )
-        except Exception:
-            # NOTE: like dedupe, answering beats exactly-once while Redis is away
-            self.logger.warning(
-                'Could not mark %s started',
-                message.event,
-                exc_info=True,
+            return before is not None
+
+    async def transfer(self, message: InboundMessage, lock: RedisLock) -> Progress:
+        field = _field(message)
+        suffix = f':t:{message.thread_key}' if message.thread_key else ''
+        mailbox = f'telegram:{message.channel}:mailbox:{message.chat}{suffix}'
+        async with self.redis.connect() as client:
+            raw = await client.hget(_IMPORTING, field) or await client.hget(
+                _OPEN,
+                field,
             )
-            return 'unknown'
-        if before == _STARTED:
-            return 'started'
-        return 'waiting' if before == _WAITING else 'unknown'
+            if not raw or InboundMessage.model_validate_json(raw) != message:
+                return 'unknown'
+            transfer = client.register_script(_TRANSFER)
+            result = await transfer(
+                keys=[lock.key, _OPEN, _IMPORTING, _key(message), mailbox],
+                args=[lock.token, field, raw, _DEDUPE_TTL],
+            )
+            if result == 1:
+                return 'waiting'
+            return 'started' if result == 2 else 'unknown'
 
     async def settle(self, messages: tuple[InboundMessage, ...]) -> None:
         """Let go of messages that were answered, or whose sender was told."""
@@ -63,6 +84,7 @@ class TelegramInbox:
                     # NOTE: a late copy in the mailbox must not start a second turn
                     await client.set(_key(message), _STARTED, ex=_DEDUPE_TTL)
                     await client.hdel(_OPEN, _field(message))
+                    await client.hdel(_IMPORTING, _field(message))
         except Exception:
             self.logger.warning('Could not settle handled messages', exc_info=True)
 
@@ -70,11 +92,14 @@ class TelegramInbox:
         """Every message no turn is done with yet, oldest first."""
         async with self.redis.connect() as client:
             kept = await client.hgetall(_OPEN)
+            kept.update(await client.hgetall(_IMPORTING))
         messages = []
         for raw in kept.values():
             try:
-                messages.append(InboundMessage.model_validate_json(raw))
-            except ValidationError:
+                message = InboundMessage.model_validate_json(raw)
+                int(message.event)
+                messages.append(message)
+            except ValueError:
                 self.logger.warning('Skipping an unreadable open message')
         return tuple(sorted(messages, key=lambda message: int(message.event)))
 
