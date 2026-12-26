@@ -867,6 +867,7 @@ async def test_interaction_text_is_not_a_request(question: str, label: str) -> N
     from app.features.briefs.tools import _requested
 
     interaction = MagicMock(
+        resolved_by_account_id=_LINKED,
         status='resolved',
         agent='scout',
         chat_turn=False,
@@ -877,7 +878,8 @@ async def test_interaction_text_is_not_a_request(question: str, label: str) -> N
     interactions = AsyncMock()
     interactions.get.return_value = interaction
     turns = FakeTurns()
-    processor = make_processor(turns, FakeIdentities(), FakeGateway())
+    identities = FakeIdentities(linked=frozenset({'77'}))
+    processor = make_processor(turns, identities, FakeGateway())
     processor.interactions = lambda: interactions
     pressed = inbound(1).model_copy(update={'interaction_id': uuid4()})
 
