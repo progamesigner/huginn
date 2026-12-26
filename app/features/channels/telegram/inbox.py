@@ -9,7 +9,13 @@ type Progress = Literal['waiting', 'started', 'unknown']
 _DEDUPE_TTL = 6 * 60 * 60
 _OPEN = 'telegram:open'
 _IMPORTING = 'telegram:importing'
-_WAITING, _STARTED = b'waiting', b'started'
+_WAITING = b'waiting'
+
+_SETTLE = """
+redis.call('set', KEYS[1], 'started', 'EX', ARGV[1])
+redis.call('hdel', KEYS[2], ARGV[2])
+redis.call('hdel', KEYS[3], ARGV[2])
+"""
 
 _ORPHAN = """
 local marker = redis.call('get', KEYS[1])
@@ -81,10 +87,16 @@ class TelegramInbox:
         try:
             async with self.redis.connect() as client:
                 for message in messages:
-                    # NOTE: a late copy in the mailbox must not start a second turn
-                    await client.set(_key(message), _STARTED, ex=_DEDUPE_TTL)
-                    await client.hdel(_OPEN, _field(message))
-                    await client.hdel(_IMPORTING, _field(message))
+                    # A failed SET must leave both recovery hashes intact.
+                    await client.eval(
+                        _SETTLE,
+                        3,
+                        _key(message),
+                        _OPEN,
+                        _IMPORTING,
+                        _DEDUPE_TTL,
+                        _field(message),
+                    )
         except Exception:
             self.logger.warning('Could not settle handled messages', exc_info=True)
 

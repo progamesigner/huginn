@@ -103,23 +103,11 @@ def make_config(channels: dict[str, TelegramChannelConfig]) -> HuginnConfig:
 
 
 def make_redis(store: set[str], *, fail: bool = False) -> MagicMock:
-    async def _set(
-        key: str,
-        value: object,
-        *,
-        nx: bool = False,
-        ex: int | None = None,
-    ) -> bool | None:
-        if nx and key in store:
-            return None
-        store.add(key)
-        return True
-
     client = MagicMock()
-    client.set = _set
+    client.eval = AsyncMock(
+        side_effect=lambda script, count, key, *args: store.add(key),
+    )
     client.get = AsyncMock(side_effect=lambda key: b'started' if key in store else None)
-    client.hsetnx = AsyncMock(return_value=1)
-    client.hdel = AsyncMock(return_value=1)
     connection = MagicMock()
     if fail:
         connection.__aenter__ = AsyncMock(side_effect=RuntimeError('redis unavailable'))
@@ -190,7 +178,8 @@ async def test_accepts_and_dispatches_to_the_handler(http: MockHTTP) -> None:
     store = set()
     config = make_config({'support_bot': telegram('sekret')})
 
-    async with webhook_client(http, config, make_redis(store), handler) as client:
+    redis = make_redis(store)
+    async with webhook_client(http, config, redis, handler) as client:
         response = await client.post(
             _PATH,
             headers={_HEADER: 'sekret'},
@@ -202,6 +191,8 @@ async def test_accepts_and_dispatches_to_the_handler(http: MockHTTP) -> None:
 
     assert handler.calls == ['7']
     assert 'telegram:support_bot:7' in store
+    connection = redis.connect.return_value.__aenter__.return_value
+    connection.eval.assert_awaited_once()
 
 
 async def test_routes_to_the_instance_matching_the_secret(http: MockHTTP) -> None:

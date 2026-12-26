@@ -19,6 +19,7 @@ from app.features.runs.background import TurnWorker
 from app.features.runs.inputs import TurnInputs
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, TurnInputRecord
 from lib.redis import RedisManager
+from tests.helpers.logging import make_logger
 
 from .test_crash_recovery_pg import Bot, Model, Process, eventually, says
 
@@ -108,6 +109,39 @@ async def test_cancel_counts_waiting_messages_once_and_clears_them(bot: Bot) -> 
             assert item.message is None
             assert item.event_id is None
         assert len(model.requests) == 1
+
+
+async def test_failed_marker_write_preserves_both_recovery_payloads(bot: Bot) -> None:
+    message = InboundMessage(
+        channel=bot.name,
+        chat=str(bot.chat),
+        event='1',
+        id='1',
+        kind='telegram',
+        text='waiting',
+    )
+    field = f'{bot.name}:1'
+    key = f'telegram:{field}'
+    payload = message.model_dump_json().encode()
+    redis = RedisManager({None: bot.redis_url})
+    inbox = TelegramInbox(redis, logger=make_logger())
+    try:
+        async with redis.connect() as client:
+            await client.set(key, 'waiting', ex=60)
+            for name in ('telegram:open', 'telegram:importing'):
+                await client.hset(name, field, payload)
+            with patch('app.features.channels.telegram.inbox._DEDUPE_TTL', 0):
+                await inbox.settle((message,))
+            assert await client.get(key) == b'waiting'
+            for name in ('telegram:open', 'telegram:importing'):
+                assert await client.hget(name, field) == payload
+            await inbox.settle((message,))
+            assert await client.get(key) == b'started'
+            assert 21590 <= await client.ttl(key) <= 21600
+            for name in ('telegram:open', 'telegram:importing'):
+                assert not await client.hexists(name, field)
+    finally:
+        await redis.dispose()
 
 
 async def test_import_respects_old_lock_and_keeps_dedupe_after_settlement(
