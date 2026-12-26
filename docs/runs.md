@@ -38,12 +38,21 @@ Cancelling a turn that Huginn answers itself works as follows:
 - Once the cancellation is stored, the turn can't start another tool call, save an answer, post a card, create a run, schedule or callback, or create or change a task. The same holds for a scheduled, trigger or callback turn that another worker has taken over, and for a turn that works inside such a turn: a trigger's turn with a session per delivery, or one delegated to a runner. Every run has a number for this, `agent_run.claim`, which a database trigger raises whenever a worker takes the run. Huginn refuses calls and answers that name an older number. After a takeover, the old worker cannot take unread steers. A runner working inside the old turn gets `cancelled: true` when it tries to renew its lease.
 - A tool call that had already begun is not undone, and may still finish outside Huginn. Its result is kept only if it comes before the run ends.
 
-Omit a tool or API key's `executors` allowlist to permit every executor under every
-configured runner. An explicit empty list permits reading and cancellation without
-queuing runner runs; `schedules.executors: []` still permits native schedules only.
-A key without `runs` gets `403` on every runs request. Huginn rejects executor names
-whose runner is not configured. A `runs` tool with no configured default needs an
-explicit `executor` when creating work.
+An agent can use the `runs` tool to start a background job with `executor: huginn`.
+The same agent works in a separate session, even when the job belongs to a task.
+No runner is required. With the default `notify: finish`, the answer or a failure
+notice returns to the original topic. Use `failure` for failures only or `none`
+for neither. Cancelling a job sends no additional result.
+
+Omit `executors` on the `runs` tool to allow Huginn and all configured runners.
+The tool defaults to `huginn` in that case. A nonempty list allows only the
+listed executors and defaults to the first. An empty list blocks creation.
+Huginn tries a local job up to three times unless you set `max_attempts`.
+
+The `huginn` choice applies only to the `runs` tool. For API keys and schedules,
+omitting `executors` permits every configured runner. An empty list blocks runner
+work but still permits native schedules. A key without `runs` gets `403` on every
+runs request. Huginn rejects executor names whose runner is not configured.
 
 ```yaml
 tools:
@@ -82,7 +91,7 @@ on claim (`null` when unset), including later attempts and detail reads. Runners
 ignore this field keep their existing behavior. Scheduled runner work also preserves
 the selected model. Claim requests continue to list plain executor names.
 
-The `runs` tool takes one `action`: `create` (a `kind` and a `prompt`), `list`, `get`, `cancel` or `steer` (an `id` and the new instruction as `prompt`). `get` also shows the run's latest five events, so the agent can say how the work is going while the chat goes on. The tool manages the work beside the chat: `list` leaves out the chat's own turns, and the tool will not get, cancel or steer one. `create` also takes the id of an open [task](tasks.md) as `task`. Such a run [continues the last one](tasks.md#continuing-the-work) unless it asks for a `fresh` start. A `kind` uses `a-z`, `0-9` and `._:-`, and `turn` is kept for chat turns, for the tool, schedules and HTTP alike. Each run records what its chat hears when it ends: `failure` (the default for HTTP and the CLI), `finish` (the default for agents, which also reports success) or `none`. With `finish`, a run that succeeded also sends the chat the files its runner made, after the message. A file too large for the channel arrives as its `/v1/blobs/{id}` path instead.
+The `runs` tool takes one `action`: `create` (a `kind` and a `prompt`), `list`, `get`, `cancel` or `steer` (an `id` and the new instruction as `prompt`). `get` also shows the run's latest five events, so the agent can say how the work is going while the chat goes on. The tool manages the work beside the chat: `list` leaves out the chat's own turns, and the tool will not get, cancel or steer one. `create` also takes the id of an open [task](tasks.md) as `task`. A runner working on the task [continues the last run](tasks.md#continuing-the-work) unless it asks for a `fresh` start. A `kind` uses `a-z`, `0-9` and `._:-`, and `turn` is kept for chat turns, for the tool, schedules and HTTP alike. Each run records what its chat hears when it ends: `failure` (the default for HTTP and the CLI), `finish` (the default for agents, which also reports success) or `none`. With `finish`, a run that succeeded also sends the chat the files its runner made, after the message. A file too large for the channel arrives as its `/v1/blobs/{id}` path instead.
 
 ## Stopping work
 
