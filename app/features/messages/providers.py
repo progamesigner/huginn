@@ -161,7 +161,7 @@ class MessageProvider(ProviderContract):
                     index=INDEX,
                 ),
                 c.resolve(Logger).bind(component='runs'),
-                c.resolve(HTTPOutcomes).drain,
+                c.resolve(HTTPOutcomes).recover,
             ),
             shared=True,
         )

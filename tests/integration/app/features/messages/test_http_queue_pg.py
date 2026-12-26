@@ -259,7 +259,7 @@ async def test_worker_settlement_survives_a_lost_stream_acknowledgement(
         outcomes = HTTPOutcomes(lambda: service.database, lambda: stream, make_logger())
         transaction = await session.begin_nested()
         if outcome == 'cancelled':
-            reader = RunStream(stream.store, make_logger(), outcomes.drain)
+            reader = RunStream(stream.store, make_logger(), outcomes.recover)
             assert await reader.read(str(run), 'other', 0, 20) is None
             snapshot = await reader.read(str(run), owner, 0, 20)
             assert snapshot is not None
@@ -362,3 +362,82 @@ async def test_committed_http_input_survives_a_lost_response_and_two_claimants(
             assert claimed.count(None) == 1
         finally:
             await database.dispose()
+
+
+async def test_full_index_does_not_block_ending_an_open_stream(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    from app.core.exceptions import InternalServerError
+    from app.features.messages.http_turns import HTTPOutcomes
+    from app.features.runs.entities import ADMIN
+    from app.features.runs.repositories import RunRepository
+    from app.features.runs.streams import RunEvents
+    from tests.architecture.test_migrations import _cloned_db
+
+    async with (
+        _cloned_db(database_url, 'head') as engine,
+        AsyncSession(engine) as session,
+    ):
+        service, caller = http_service(session), principal()
+        owner = caller.client.key
+        redis = RedisManager({None: redis_url})
+        index = 'test:run-stream:' + uuid4().hex
+        store = RedisReplayStore(redis, index=index, capacity=1)
+        stream = RunStream(store, make_logger())
+        outcomes = HTTPOutcomes(lambda: service.database, lambda: stream, make_logger())
+        keys = [index]
+        runs = []
+        try:
+            for name in ('missing', 'open'):
+                receipt, _ = await service.create(
+                    CreateEvent(
+                        text=name,
+                        respond=True,
+                        target=EventTarget(channel='http', chat=uuid4().hex),
+                    ),
+                    caller,
+                    name,
+                )
+                assert receipt.run is not None
+                run = receipt.run.id
+                runs.append(str(run))
+                keys.extend(
+                    f'huginn:turn:{stream_id(str(run))}:{part}'
+                    for part in ('meta', 'events', 'lease')
+                )
+                await RunRepository(session, service.guid).cancel(
+                    ADMIN,
+                    run,
+                    service.clock.now(),
+                )
+            missing, opened = runs
+            await stream.keep(missing, owner)
+            async with redis.connect() as client:
+                await client.delete(f'huginn:turn:{stream_id(missing)}:lease')
+                await client.zrem(index, stream_id(missing))
+            await stream.keep(opened, owner)
+            reader = RunStream(store, make_logger(), outcomes.recover)
+            assert await reader.read(missing, 'foreign', 0, 20) is None
+            detail = await RunRepository(session, service.guid).detail(
+                ADMIN,
+                UUID(missing),
+            )
+            assert detail is not None
+            events = RunEvents(reader)
+            for _ in range(2):
+                with pytest.raises(InternalServerError):
+                    await events.snapshot(detail.run, None, 100)
+            assert await outcomes.drain()
+            frames = await stream.recent(opened, owner, 20)
+            assert [frame.event for frame in frames] == ['cancelled']
+            async with redis.connect() as client:
+                await client.zrem(index, stream_id(opened))
+            assert await outcomes.drain(missing, owner)
+            replay = [frame async for frame in events.follow(detail.run, None)]
+            assert len(replay) == 1
+            assert 'event: cancelled' in replay[0]
+        finally:
+            async with redis.connect() as client:
+                await client.delete(*keys)
+            await redis.dispose()
