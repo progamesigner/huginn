@@ -396,12 +396,25 @@ async def tell_chat(
 ) -> None:
     if run.conversation_id is None:
         return
+    reply_to = None
+    if run.created_by.startswith('telegram:'):
+        reply_to = await events.session.scalar(
+            select(TurnInputRecord.event_id)
+            .join(EventRecord, EventRecord.id == TurnInputRecord.event_id)
+            .where(
+                TurnInputRecord.run_id == run.id,
+                EventRecord.conversation_id == run.conversation_id,
+            )
+            .order_by(TurnInputRecord.update_id)
+            .limit(1),
+        )
     await events.append(
         run.conversation_id,
         [
             EventDraft(
                 kind='notice',
                 author='system',
+                reply_to_id=reply_to,
                 agent_run_id=run.id,
                 body={
                     **notice_body(notice),
