@@ -675,6 +675,12 @@ class TelegramTurnProcessor:
             ):
                 if message.interaction_id is not None:
                     interaction = await interactions.get(message.interaction_id)
+                    principal = actors[key]
+                    if interaction.resolved_by_account_id is not None and (
+                        not isinstance(principal, LinkedPrincipal)
+                        or principal.user_id != interaction.resolved_by_account_id
+                    ):
+                        raise ValueError('Card answerer is no longer linked')
                 else:
                     principal = actors[key]
                     account = (

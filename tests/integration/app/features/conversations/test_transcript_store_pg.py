@@ -538,6 +538,7 @@ async def test_card_answer_waits_for_execution_and_uses_the_start_cutoff(
 ) -> None:
     from uuid import uuid4
 
+    from app.contracts.channels import InboundMessage
     from app.contracts.runs import ScheduledTurnContract
     from app.features.conversations.interaction_anchors import InteractionAnchorService
     from app.features.identities.sources.sqlalchemy import UserRecord
@@ -548,6 +549,7 @@ async def test_card_answer_waits_for_execution_and_uses_the_start_cutoff(
     guid, clock = GUIDManager(), ClockManager()
     turns = AsyncMock(spec=ScheduledTurnContract)
     turns.accepts = lambda _: True
+    queue = AsyncMock(spec=CardQueueContract)
     service = InteractionService(
         lambda: database,
         guid,
@@ -556,7 +558,7 @@ async def test_card_answer_waits_for_execution_and_uses_the_start_cutoff(
         logger=make_logger(),
         anchors=InteractionAnchorService(guid, clock),
         turns=lambda: turns,
-        queue=lambda: AsyncMock(spec=CardQueueContract),
+        queue=lambda: queue,
     )
     account = uuid4()
     store = _store(database)
@@ -588,7 +590,22 @@ async def test_card_answer_waits_for_execution_and_uses_the_start_cutoff(
             ResponseInput(text='yes'),
             channel='support_bot',
             chat=_CHAT,
+            inbound=(
+                InboundMessage(
+                    channel='support_bot',
+                    chat=_CHAT,
+                    event='7',
+                    id='7',
+                    kind='telegram',
+                    text='yes',
+                ),
+                'scout',
+            )
+            if agent is None
+            else None,
         )
+        assert queue.answer.await_count == int(agent is None)
+        assert queue.enqueue_card.await_count == int(agent is not None)
         async with database.session() as session:
             rows = list(
                 await session.scalars(

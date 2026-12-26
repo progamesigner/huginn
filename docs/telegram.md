@@ -80,7 +80,7 @@ Topics share the chat's delivery queue: messages go out in order across all of t
 
 When a [permission rule](permissions.md#tool-permissions) says `ask`, the bot posts a card that shows the tool and its arguments, and the turn ends. The tool runs only after the person whose turn it was presses Approve. If the turn failed, was cancelled or was interrupted, its card no longer works, and pressing it asks the person to send the request again. An approval that is already being carried out is not undone.
 
-Huginn saves a button press and queues its turn together. A typed answer stays with the turn that received it. If a worker stops, another can take over after the lease expires. If the turn fails or you stop it, Huginn withdraws any unused approval.
+Huginn saves a button press and queues its turn together. A typed answer stays with the turn that received it. If a worker stops, another can take over after the lease expires. The worker checks that the Telegram sender still belongs to the account that answered the card. Huginn withdraws any unused approval if the link changed, the turn failed or you stopped it.
 
 ## When something goes wrong
 

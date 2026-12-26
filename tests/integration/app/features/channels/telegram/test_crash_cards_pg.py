@@ -436,3 +436,28 @@ async def test_a_press_before_new_keeps_its_place_and_runs_once(bot: Bot) -> Non
     assert mailed(bot) == 1
     assert bot.sent[2][0] == 'Sent.'
     assert len(bot.sent) == 4
+
+
+async def test_an_answer_cannot_follow_a_changed_telegram_link(bot: Bot) -> None:
+    async with bot.running(
+        crashed := Model(sends(), says('Please approve.')),
+    ) as first:
+        await opened(bot, first)
+        await bot.heard(2)
+        await eventually(first.settled)
+        await first.press(2, 9001)
+        await asyncio.wait_for(crashed.stuck.wait(), 8)
+        await first.die()
+        async with first.database.transaction() as session:
+            await session.execute(
+                text(
+                    "UPDATE identity_link SET external_user_id='43' "
+                    "WHERE provider='telegram' AND realm=:realm AND external_user_id='42'",
+                ),
+                {'realm': bot.name},
+            )
+        async with bot.running(model := Model(says('Done.'))) as second:
+            await eventually(second.settled)
+            assert not model.requests
+            assert await statuses(second) == ['expired']
+    assert mailed(bot) == 0

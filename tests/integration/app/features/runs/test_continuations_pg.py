@@ -325,13 +325,15 @@ async def test_silent_finish_and_answer_without_agent_do_not_start_turns(
         assert sent
         assert card.conversation_id == run.conversation_id
         assert card.conversation_id is not None
-        await h.interactions.resolve(
-            card.id,
-            account,
-            ResponseInput(text='Draft'),
-            channel=origin.channel,
-            chat=origin.chat,
-        )
+        for replay in (False, True):
+            _, replayed = await h.interactions.resolve_once(
+                card.id,
+                account,
+                ResponseInput(text='Draft'),
+                channel=origin.channel,
+                chat=origin.chat,
+            )
+            assert replayed is replay
         async with h.database.session() as session:
             assert not await _turns(session, card.conversation_id)
             answers = await session.scalars(

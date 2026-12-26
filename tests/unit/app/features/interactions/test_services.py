@@ -15,6 +15,7 @@ from app.contracts.auth import ApiClient, ApiMessageTarget
 from app.contracts.channels import (
     ChannelError,
     ChannelNotifierContract,
+    InboundMessage,
     MessageDeliveryUncertainError,
     MessageNotSentError,
     MessageOptions,
@@ -317,8 +318,22 @@ async def test_an_agentless_card_answer_joins_the_conversation_history(
         channel='primary',
         chat='42',
         via='text',
+        inbound=(
+            InboundMessage(
+                channel='primary',
+                chat='42',
+                event='7',
+                id='7',
+                kind='telegram',
+                text='Draft',
+            ),
+            'scout',
+        )
+        if card.chat_turn
+        else None,
     )
 
+    assert queue.answer.await_count == int(card.chat_turn)
     assert queue.enqueue_card.await_count == int(card.agent is not None)
     if recorded:
         answer_event.assert_awaited_once()
