@@ -65,9 +65,10 @@ class RunStream(RunStreamContract):
                     identifier,
                     encoded,
                     close,
+                    frame.checkpoint,
                 )
                 # NOTE: stream may not exist yet or lapsed under a live run; open once and retry
-                if written < 0:
+                if written == -1:
                     found = await self.store.read(identifier, owner, 0, 0)
                     if found is not None and found.state != 'running':
                         return len(frames)
@@ -78,6 +79,7 @@ class RunStream(RunStreamContract):
                             identifier,
                             encoded,
                             close,
+                            frame.checkpoint,
                         )
             except Exception:
                 self.logger.exception('Could not stream an event of run %s', stream)
@@ -86,6 +88,9 @@ class RunStream(RunStreamContract):
             if written == 0:
                 SIGNALS.notify(f'run:stream:{stream}')
                 return len(frames)
+            # A competing publisher already wrote this prefix. Never forward it twice.
+            if written == -2:
+                return index
             if written < 0:
                 if not opened:
                     self.logger.warning(

@@ -397,11 +397,19 @@ class RunDeliveryContract(ABC):
 
 
 # NOTE: one server-sent event of a run; `event` names it the way chat turns do
+@dataclass(frozen=True)
+class RunCheckpoint:
+    key: str
+    sequence: int
+    ttl_ms: int
+
+
 class RunFrame(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
 
     event: str
     data: dict[str, JsonValue]
+    checkpoint: RunCheckpoint | None = Field(default=None, exclude=True)
 
 
 type RunEnding = Literal['done', 'error', 'cancelled']
