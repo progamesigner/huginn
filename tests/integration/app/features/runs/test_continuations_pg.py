@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import pytest
@@ -325,4 +325,67 @@ async def test_silent_finish_and_answer_without_agent_do_not_start_turns(
         )
         async with h.database.session() as session:
             assert not await _turns(session, card.conversation_id)
+        assert all(call.args[2] != origin.chat for call in inline.call_args_list)
+
+
+@pytest.mark.parametrize('failed', [True, False], ids=['notice', 'accepts'])
+async def test_report_replay_preserves_notification_after_postcommit_error(
+    database_url: str,
+    inline: AsyncMock,
+    failed: bool,
+) -> None:
+    async with _harness(database_url) as h:
+        origin, _ = await _crew_origin(h)
+        executor = _EXECUTORS[52]
+        run = await h.create(
+            executor,
+            origin=(origin.channel, origin.chat),
+            origin_scope=origin,
+            notify='failure' if failed else 'finish',
+            max_attempts=1,
+        )
+        assert run.conversation_id is not None
+        claim = (await h.claim(executor)).json()
+        attempt = claim['attempt']['id']
+        status = 'failed' if failed else 'succeeded'
+        with pytest.MonkeyPatch.context() as patch:
+            if failed:
+                patch.setattr(
+                    h.service,
+                    '_notice',
+                    AsyncMock(side_effect=RuntimeError('notice unavailable')),
+                    raising=False,
+                )
+            else:
+                patch.setattr(
+                    ScheduledTurnRunner,
+                    'accepts',
+                    Mock(side_effect=RuntimeError('agent lookup unavailable')),
+                    raising=False,
+                )
+            first = await h.report(attempt, claim['token'], status=status)
+        assert first.json() == {'attempt': status, 'run': status}
+        assert (await h.state(run.id))[0] == status
+        replay = await h.report(attempt, claim['token'], status=status)
+        assert replay.json() == first.json()
+        async with h.database.session() as session:
+            events = await session.scalars(
+                select(EventRecord).where(
+                    EventRecord.conversation_id == run.conversation_id,
+                    EventRecord.agent_run_id == run.id,
+                    EventRecord.kind == 'notice',
+                ),
+            )
+            code = 'run_failed' if failed else 'run_finished'
+            notices = [
+                event
+                for event in events
+                if isinstance(event.body, dict)
+                and event.body.get('code') == code
+                and event.body.get('delivery')
+            ]
+            turns = await _turns(session, run.conversation_id)
+            if failed:
+                assert not turns
+            assert len(notices) + len(turns) == 1
         assert all(call.args[2] != origin.chat for call in inline.call_args_list)
