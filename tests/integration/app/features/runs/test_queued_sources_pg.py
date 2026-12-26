@@ -12,7 +12,7 @@ from app.core.channels import topic_key
 from app.core.streaming import SIGNALS
 from app.features.conversations.providers import EventDraft, EventRepository
 from app.features.conversations.sources.sqlalchemy import EventRecord
-from app.features.runs.entities import ADMIN
+from app.features.runs.entities import ADMIN, RunSpec
 from app.features.runs.repositories import RunRepository
 from app.features.runs.repositories.background import TurnRepository
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, TurnInputRecord
@@ -286,10 +286,10 @@ async def test_a_failed_http_settlement_rolls_back_its_wake_and_payload_clear(
     }
 
 
-@pytest.mark.parametrize('persisted', [False, True])
+@pytest.mark.parametrize('code', [None, 'message_processing_failed', 'command.steered'])
 async def test_only_a_durable_failure_notice_prevents_replay(
     queue: Queue,
-    persisted: bool,
+    code: str | None,
 ) -> None:
     await queue.queue_source('telegram:')
     turn = await queue.take('telegram:')
@@ -299,7 +299,7 @@ async def test_only_a_durable_failure_notice_prevents_replay(
         assert run is not None
         assert run.conversation_id is not None
         marker = uuid4()
-        if persisted:
+        if code:
             (event,) = await EventRepository(
                 session,
                 queue.guid,
@@ -312,7 +312,7 @@ async def test_only_a_durable_failure_notice_prevents_replay(
                         author='system',
                         agent_run_id=run.id,
                         body={
-                            'code': 'message_processing_failed',
+                            'code': code,
                             'params': {},
                             'delivery': {'enabled': True},
                         },
@@ -324,7 +324,7 @@ async def test_only_a_durable_failure_notice_prevents_replay(
     later = queue.clock.now() + TURN_LEASE
     claimed = await queue.take('telegram:', later)
     assert claimed is not None
-    assert claimed.blocked is persisted
+    assert claimed.blocked is (code == 'message_processing_failed')
     async with queue.database.transaction() as session:
         turns = TurnRepository(session, queue.guid)
         await turns.end(claimed, 'refused', later)
@@ -337,5 +337,81 @@ async def test_only_a_durable_failure_notice_prevents_replay(
                 ),
             ),
         )
-        assert len(notices) == 1
+        assert len(notices) == (2 if code == 'command.steered' else 1)
     assert await queue.scrubbed()
+
+
+async def test_telegram_failure_quotes_the_input_even_after_scrubbing(
+    queue: Queue,
+) -> None:
+    await queue.queue_source('telegram:')
+    turn = await queue.take('telegram:')
+    assert turn is not None
+    async with queue.database.transaction() as session:
+        inbound = await session.scalar(
+            select(TurnInputRecord).where(TurnInputRecord.run_id == queue.run),
+        )
+        assert inbound is not None
+        (event,) = await EventRepository(session, queue.guid, queue.clock.now()).append(
+            queue.execution.conversation_id,
+            [
+                EventDraft(
+                    author='user',
+                    actor_external_id='person',
+                    body={'text': 'hello'},
+                ),
+            ],
+        )
+        inbound.event_id = event.id
+    async with queue.database.transaction() as session:
+        await TurnRepository(session, queue.guid).end(
+            turn,
+            'refused',
+            queue.clock.now(),
+        )
+    assert await queue.scrubbed()
+    async with queue.database.session() as session:
+        assert (
+            await session.scalar(
+                select(EventRecord.reply_to_id).where(
+                    EventRecord.agent_run_id == queue.run,
+                    EventRecord.kind == 'notice',
+                ),
+            )
+            == event.id
+        )
+
+
+async def test_takeover_stops_only_the_abandoned_delegation(queue: Queue) -> None:
+    await queue.queue_source('telegram:')
+    first = await queue.take('telegram:')
+    assert first is not None
+    queue.started[-1] = queue.execution.model_copy(update={'claim': first.claim})
+    async with queue.database.transaction() as session:
+        runs = RunRepository(session, queue.guid)
+        children = []
+        for kind in ('turn', 'work'):
+            child, _ = await runs.create(
+                RunSpec(
+                    kind=kind,
+                    executors=(f'claims/codex/{queue.chat}',),
+                    payload={'prompt': 'help'},
+                    origin=('claims', queue.chat),
+                    origin_scope=queue.origin,
+                ),
+                'agent:scout',
+                None,
+                queue.clock.now(),
+            )
+            children.append(child.id)
+    retry = await queue.take('telegram:', queue.clock.now() + TURN_LEASE)
+    assert retry is not None
+    assert not retry.blocked
+    async with queue.database.session() as session:
+        abandoned = await session.get(AgentRunRecord, children[0])
+        independent = await session.get(AgentRunRecord, children[1])
+        assert abandoned is not None
+        assert abandoned.status == 'cancelled'
+        assert abandoned.finished_at is not None
+        assert independent is not None
+        assert independent.status == 'queued'
