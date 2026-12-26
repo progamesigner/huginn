@@ -84,6 +84,6 @@ If the turn that follows the press fails, the bot asks the person to try again a
 
 ## When something goes wrong
 
-If Huginn stops or restarts while it works on a message, the person is asked to send it again. A message whose turn had not started is answered as usual. [Inbound Telegram updates](conversations.md#inbound-telegram-updates) has the exceptions.
+If a worker stops, another worker can [pick up the message](conversations.md#inbound-telegram-updates). Wait for a reply or a failure notice before sending it again. If the notice says that some actions may have finished, check what happened before retrying.
 
 A failed turn posts a system notice in the chat, and a message that Telegram did not confirm is recorded as failed and never sent twice. [Conversations, delivery and failures](conversations.md#how-a-failure-reaches-you) lists each case.
