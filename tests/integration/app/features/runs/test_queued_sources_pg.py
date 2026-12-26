@@ -1,22 +1,26 @@
 """Each source keeps its own lease, retry and delivery rules in the shared queue."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, insert, select
 
 from app.contracts.runs import RUN_LEASE, TURN_LEASE, QueuedTurn
 from app.core.channels import topic_key
 from app.core.streaming import SIGNALS
-from app.features.conversations.providers import EventDraft, EventRepository
+from app.features.conversations.providers import EventDraft, EventRepository, lock_chats
 from app.features.conversations.sources.sqlalchemy import EventRecord
 from app.features.runs.entities import ADMIN, RunSpec
 from app.features.runs.repositories import RunRepository
 from app.features.runs.repositories.background import TurnRepository
+from app.features.runs.services import RunService, Signals
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, TurnInputRecord
 from lib.database import DatabaseManager
+from tests.helpers.logging import make_logger
 from tests.integration.app.features.runs.test_turn_claims_pg import Turn
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures('_migrated')]
@@ -100,7 +104,7 @@ async def test_sweep_leaves_a_replayable_turn_for_takeover(
     assert first.lease == lease
     later = queue.clock.now() + lease
     async with queue.database.transaction() as session:
-        await RunRepository(session, queue.guid)._sweep_local(later)
+        await RunRepository(session, queue.guid).sweep(later)
     second = await queue.take(source, later)
     assert second is not None
     assert second.abandoned
@@ -112,7 +116,7 @@ async def test_sweep_leaves_a_replayable_turn_for_takeover(
         assert not await queue.scrubbed()
     await queue.cancel()
     async with queue.database.transaction() as session:
-        await RunRepository(session, queue.guid)._sweep_local(later + lease)
+        await RunRepository(session, queue.guid).sweep(later + lease)
     assert (await queue.row()).finished_at is not None
     if source == 'telegram:':
         assert await queue.scrubbed()
@@ -249,8 +253,8 @@ async def test_expired_jobs_are_never_claimed(queue: Queue) -> None:
     assert await queue.take('job:') is None
     async with queue.database.transaction() as session:
         runs = RunRepository(session, queue.guid)
-        await runs._sweep_local(now)
-        await runs._sweep_local(now)
+        await runs.sweep(now)
+        await runs.sweep(now)
     assert (await queue.row()).status == 'failed'
     async with queue.database.session() as session:
         assert (
@@ -456,3 +460,88 @@ async def test_takeover_stops_only_the_abandoned_delegation(queue: Queue) -> Non
         assert abandoned.finished_at is not None
         assert independent is not None
         assert independent.status == 'queued'
+
+
+@pytest.mark.parametrize('count', [499, 500])
+@pytest.mark.parametrize('service', [False, True])
+async def test_sweep_skips_a_busy_chat_before_counting_the_batch(
+    queue: Queue,
+    count: int,
+    *,
+    service: bool,
+) -> None:
+    free = Queue(queue.database)
+    await queue.queue_source('job:', keyed=False)
+    await free.queue_source('job:', keyed=False)
+    now = queue.clock.now()
+    earlier = now - timedelta(minutes=2)
+    expired = now - timedelta(minutes=1)
+    await queue.put(not_before_at=earlier, expires_at=expired, notify_policy='none')
+    await free.put(not_before_at=expired, expires_at=expired, notify_policy='none')
+    busy = await queue.row()
+    assert busy.chat_id is not None
+    async with queue.database.transaction() as session:
+        await session.execute(
+            insert(AgentRunRecord),
+            [
+                {
+                    'id': uuid4(),
+                    'chat_id': busy.chat_id,
+                    'conversation_id': busy.conversation_id,
+                    'agent': busy.agent,
+                    'runtime_kind': 'api',
+                    'kind': 'job',
+                    'workspace_key': uuid4().hex,
+                    'prompt': 'go',
+                    'notify_policy': 'none',
+                    'timeout_s': 60,
+                    'created_by': 'job:claims',
+                    'not_before_at': earlier,
+                    'expires_at': expired,
+                    'created_at': earlier,
+                    'updated_at': earlier,
+                }
+                for _ in range(count - 1)
+            ],
+        )
+
+    worker = RunService(
+        queue.database,
+        queue.guid,
+        queue.clock,
+        MagicMock(),
+        None,
+        make_logger(),
+        Signals(),
+        MagicMock(),
+        MagicMock(),
+    )
+
+    async def sweep() -> None:
+        if service:
+            await worker.sweep()
+        else:
+            async with queue.database.transaction() as session:
+                await RunRepository(session, queue.guid).sweep(now)
+
+    try:
+        async with queue.database.transaction() as blocker:
+            await lock_chats(blocker, [busy.chat_id])
+            async with asyncio.timeout(10):
+                await sweep()
+            assert (await free.row()).status == 'failed'
+            assert (await queue.row()).status == 'queued'
+    finally:
+        await sweep()
+    async with queue.database.session() as session:
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(AgentRunRecord)
+                .where(
+                    AgentRunRecord.chat_id == busy.chat_id,
+                    AgentRunRecord.status == 'failed',
+                ),
+            )
+            == count
+        )
