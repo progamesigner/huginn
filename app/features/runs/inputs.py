@@ -4,10 +4,14 @@ from uuid import UUID
 
 from sqlalchemy import select, text
 
-from app.contracts.channels import InboundMessage, TurnInputsContract
+from app.contracts.channels import InboundMessage, StoredAttachment, TurnInputsContract
 from app.contracts.runs import RunOrigin
 from app.core.channels import topic_key
-from app.features.conversations.providers import EventRecord, bind_conversation
+from app.features.conversations.providers import (
+    EventBlobRecord,
+    EventRecord,
+    bind_conversation,
+)
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.temporal import ClockContract
@@ -170,52 +174,55 @@ class TurnInputs(TurnInputsContract):
             ]
             if not any(event for _, event in items):
                 return tuple(items)
-            history = await session.scalars(
-                select(EventRecord)
+            history = await session.execute(
+                select(EventRecord, EventBlobRecord.blob_id)
+                .outerjoin(
+                    EventBlobRecord,
+                    (EventRecord.id == EventBlobRecord.event_id)
+                    & (EventBlobRecord.position == 0),
+                )
                 .where(
                     EventRecord.agent_run_id == run,
                     EventRecord.author == 'user',
                 )
                 .order_by(EventRecord.seq),
             )
-            roots = {event for _, event in items if event}
-            transcripts = dict[UUID, list[str]]()
-            interactions = dict[UUID, UUID]()
+            messages = {event: message for message, event in items if event}
+            media = dict[UUID, list[StoredAttachment]]()
             root = None
-            for part in history:
-                if part.id in roots:
+            for part, blob in history:
+                if part.id in messages:
                     root = part.id
                     if part.interaction_id is not None:
-                        interactions[root] = part.interaction_id
+                        messages[root] = messages[root].model_copy(
+                            update={'interaction_id': part.interaction_id},
+                        )
                 if (
-                    root
-                    and isinstance(part.body, dict)
-                    and part.body.get('media_kind') == 'audio'
+                    root is None
+                    or not isinstance(part.body, dict)
+                    or 'media_kind' not in part.body
                 ):
-                    speech = part.body.get('text')
-                    if isinstance(speech, str):
-                        transcripts.setdefault(root, []).append(speech)
-            restored = []
-            for message, event in items:
-                if event and event in interactions:
-                    message = message.model_copy(
-                        update={'interaction_id': interactions[event]},
-                    )
-                if event and any(item.kind == 'audio' for item in message.attachments):
-                    message = message.model_copy(
-                        update={
-                            'text': '\n'.join(
-                                filter(
-                                    None,
-                                    (message.text, *transcripts.get(event, ())),
-                                ),
+                    continue
+                for original in messages[root].attachments:
+                    if original.reference == part.body.get(
+                        'reference',
+                    ) and original.unique == part.body.get('unique'):
+                        media.setdefault(root, []).append(
+                            StoredAttachment(
+                                **original.model_dump(),
+                                blob=blob,
+                                transcript=str(part.body.get('text') or ''),
                             ),
-                            'attachments': tuple(
-                                item
-                                for item in message.attachments
-                                if item.kind != 'audio'
-                            ),
-                        },
+                        )
+                        break
+            return tuple(
+                (
+                    messages[event].model_copy(
+                        update={'attachments': tuple(media.get(event, ()))},
                     )
-                restored.append((message, event))
-            return tuple(restored)
+                    if event
+                    else message,
+                    event,
+                )
+                for message, event in items
+            )

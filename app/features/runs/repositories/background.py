@@ -251,6 +251,13 @@ class TurnRepository:
             answer = row.output.get('answer')
             if isinstance(answer, str):
                 saved = answer
+        if (
+            source == 'telegram:'
+            and isinstance(row.payload, dict)
+            and row.payload.get('command') == 'done'
+        ):
+            # The command notice and the marker committed together.
+            saved = ''
         if saved is None and (abandoned or failures):
             family = await self._family(row.id)
             # Race the runner for the child row before deciding whether a retry is safe.

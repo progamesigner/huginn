@@ -12,7 +12,8 @@ _IMPORTING = 'telegram:importing'
 _WAITING, _STARTED = b'waiting', b'started'
 
 _ORPHAN = """
-if redis.call('get', KEYS[1]) ~= 'waiting' or redis.call('hexists', KEYS[2], ARGV[1]) == 1 then
+local marker = redis.call('get', KEYS[1])
+if (marker and marker ~= 'waiting') or redis.call('hexists', KEYS[2], ARGV[1]) == 1 then
     return 0
 end
 return 1

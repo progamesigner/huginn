@@ -5,15 +5,18 @@ from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text, update
 
 from app.contracts.channels import InboundAttachment, InboundMessage
 from app.contracts.notices import Notice
+from app.contracts.runs import RunClaim
 from app.core.channels import conversation_lock_key
 from app.features.channels.services import TranscriptionService
 from app.features.channels.telegram.gateways import OutboxGateway
 from app.features.channels.telegram.inbox import TelegramInbox
+from app.features.channels.telegram.outbox import TelegramOutbox
 from app.features.runs.background import TurnWorker
+from app.features.runs.inputs import TurnInputs
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, TurnInputRecord
 from lib.redis import RedisManager
 
@@ -449,6 +452,14 @@ async def test_completed_reset_does_not_repeat_after_crash(
             await first.command(1, command)
             await asyncio.wait_for(blocked.wait(), 8)
             await bot.heard(1)
+            async with first.database.transaction() as session:
+                await session.execute(
+                    update(AgentRunRecord)
+                    .where(
+                        AgentRunRecord.created_by == f'telegram:{bot.name}',
+                    )
+                    .values(attempt_count=AgentRunRecord.max_attempts),
+                )
             await first.die()
     async with bot.running(Model()) as second:
         await eventually(second.settled)
@@ -478,3 +489,98 @@ async def test_unreadable_voice_in_batch_does_not_hide_the_failure(
             assert 'followup' in model.requests[-1].model_dump_json()
             assert sum('voice message' in text for text, _ in await bot.heard(3)) == 1
             assert all(run.status == 'succeeded' for _, run in await inputs(process))
+
+
+async def test_stop_between_command_start_and_reset_preserves_history(bot: Bot) -> None:
+    start = TelegramOutbox.start_command
+    async with bot.running(Model()) as process:
+
+        async def stop(outbox: TelegramOutbox, claim: RunClaim) -> None:
+            await start(outbox, claim)
+            await process.command(2, '/cancel')
+
+        with patch.object(TelegramOutbox, 'start_command', stop):
+            await process.command(1, '/new')
+            await eventually(process.settled)
+        [(_, run)] = await inputs(process)
+        assert run.status == 'cancelled'
+        async with process.database.session() as session:
+            assert (
+                await session.scalar(
+                    text(
+                        'SELECT count(*) FROM conversation WHERE chat_id=:chat',
+                    ),
+                    {'chat': run.chat_id},
+                )
+                == 1
+            )
+
+
+async def test_import_survives_death_before_sql_commit(bot: Bot) -> None:
+    message = InboundMessage(
+        channel=bot.name,
+        chat=str(bot.chat),
+        event='89',
+        id='89',
+        kind='telegram',
+        text='legacy',
+        thread_key='8',
+    )
+    field = f'{bot.name}:89'
+    async with bot.running(model := Model(says('done'))) as process:
+        await process.recovery.dispose()
+        async with process.redis.connect() as client:
+            await client.set(f'telegram:{field}', 'waiting', ex=60)
+            await client.hset('telegram:open', field, message.model_dump_json())
+            mailbox = f'telegram:{bot.name}:mailbox:{bot.chat}:t:8'
+            await client.rpush(mailbox, message.model_dump_json())
+            actor = process.recovery.actor()
+
+            async def recover() -> bool:
+                return await actor.take_up(
+                    bot.name,
+                    str(bot.chat),
+                    frozenset({'89'}),
+                    AsyncMock(),
+                    thread_key='8',
+                )
+
+            with (
+                patch.object(TurnInputs, 'enqueue', side_effect=ConnectionError),
+                pytest.raises(ConnectionError),
+            ):
+                await recover()
+            assert not await inputs(process)
+            assert not await client.llen(mailbox)
+            assert not await client.hexists('telegram:open', field)
+            assert await client.hexists('telegram:importing', field)
+            assert await recover()
+            await eventually(process.settled)
+            assert len(model.requests) == 1
+            assert not await client.hexists('telegram:importing', field)
+
+
+async def test_bound_image_is_read_from_the_event_after_a_crash(bot: Bot) -> None:
+    with patch.object(OutboxGateway, 'fetch', return_value=b'fixture') as download:
+        async with bot.running(model := Model()) as first:
+            picture = voice(first, 1)
+            del picture['voice']
+            picture['photo'] = [
+                {
+                    'file_id': 'synthetic-image',
+                    'file_unique_id': 'image-1',
+                    'width': 20,
+                    'height': 20,
+                },
+            ]
+            await first.update(1, message=picture)
+            await asyncio.wait_for(model.stuck.wait(), 8)
+            [(item, _)] = await inputs(first)
+            assert item.event_id is not None
+            await first.die()
+        download.side_effect = ConnectionError
+        async with bot.running(replay := Model(says('done'))) as second:
+            await eventually(second.settled)
+            assert await bot.heard(1) == [('done', None)]
+            assert replay.requests[0].messages == model.requests[0].messages
+        download.assert_awaited_once()

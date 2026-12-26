@@ -70,11 +70,8 @@ class TelegramChatActor(ChatExclusiveContract):
         await self.inputs().enqueue(message, agent)
 
     async def answer(self, turn: QueuedTurn) -> None:
-        if isinstance(turn.payload, dict):
-            if turn.payload.get('command') == 'done':
-                return
-            if turn.payload.get('command') == 'started':
-                raise RuntimeError('Interrupted command')
+        if isinstance(turn.payload, dict) and turn.payload.get('command') == 'started':
+            raise RuntimeError('Interrupted command')
         items = await self.inputs().load(turn.claim.run)
         if not items:
             raise LookupError('Missing turn input')
@@ -83,26 +80,38 @@ class TelegramChatActor(ChatExclusiveContract):
         if configured is None:
             raise LookupError('Missing channel')
 
-        async def work() -> None:
+        processing = list[asyncio.Task[None]]()
+
+        async def work(_: RedisLock) -> None:
             if not await self.runs().hold(turn.claim):
                 return
             with guided(RunGuidance(self.runs(), turn.claim)):
-                await self.processor.process(
-                    configured,
-                    tuple(item for item, _ in items),
-                    claim=turn.claim,
-                    events={
-                        item.event: event for item, event in items if event is not None
-                    },
+                processing.append(
+                    asyncio.create_task(
+                        self.processor.process(
+                            configured,
+                            tuple(item for item, _ in items),
+                            claim=turn.claim,
+                            events={
+                                item.event: event
+                                for item, event in items
+                                if event is not None
+                            },
+                        ),
+                    ),
                 )
+                try:
+                    await asyncio.shield(processing[0])
+                except asyncio.CancelledError:
+                    processing[0].cancel()
+                    raise
 
-        await self._hold(
-            first.channel,
-            first.chat,
-            lambda _: work(),
-            None,
-            first.thread_key,
-        )
+        try:
+            await self._hold(first.channel, first.chat, work, None, first.thread_key)
+        finally:
+            # A tool that ignores cancellation must not keep renewing the Redis lock.
+            if processing:
+                await asyncio.gather(*processing, return_exceptions=True)
 
     def _channel(self, name: str) -> TelegramChannelConfig | None:
         try:

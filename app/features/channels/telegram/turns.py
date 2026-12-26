@@ -9,6 +9,7 @@ from app.contracts.channels import (
     InboundAttachment,
     InboundCommand,
     InboundMessage,
+    StoredAttachment,
 )
 from app.contracts.notices import Notice
 from app.contracts.runs import ANCHOR, RunClaim, RunControlContract
@@ -39,7 +40,7 @@ from lib.guid import parse_guid
 from lib.observability import Logger
 
 from .config import TelegramChannelConfig
-from .gateways import BufferedReply
+from .gateways import BufferedReply, OutboxGateway
 from .menus import TelegramMenuService
 
 type GatewayFactory = Callable[[TelegramChannelConfig], ChannelGatewayContract]
@@ -413,6 +414,31 @@ class TelegramTurnProcessor:
     ) -> tuple[PromptAttachment, ...]:
         carried = []
         for attachment in message.attachments:
+            if isinstance(attachment, StoredAttachment):
+                data = b''
+                if attachment.kind != 'audio':
+                    if attachment.blob is None or not isinstance(
+                        gateway,
+                        OutboxGateway,
+                    ):
+                        raise LookupError('Missing stored media')
+                    blob = await gateway.outbox.blobs().load(attachment.blob)
+                    if blob is None or blob.data is None:
+                        raise LookupError('Stored media expired')
+                    data = blob.data
+                carried.append(
+                    PromptAttachment(
+                        kind=attachment.kind,
+                        mime=attachment.mime,
+                        reference=attachment.reference,
+                        unique=attachment.unique,
+                        data=data,
+                        hint=attachment_hint(attachment),
+                        name=attachment.name,
+                        transcript=attachment.transcript,
+                    ),
+                )
+                continue
             if attachment.kind == 'document' and attachment.mime not in SUPPORTED_MIMES:
                 continue
             if (
@@ -640,7 +666,15 @@ class TelegramTurnProcessor:
             answer_id = None
             answered_by_card = False
             interactions = self.interactions()
-            if interactions is not None and message.command is None:
+            if (
+                interactions is not None
+                and message.command is None
+                and (
+                    message.interaction_id is not None
+                    or not events
+                    or message.event not in events
+                )
+            ):
                 if message.interaction_id is not None:
                     interaction = await interactions.get(message.interaction_id)
                 else:

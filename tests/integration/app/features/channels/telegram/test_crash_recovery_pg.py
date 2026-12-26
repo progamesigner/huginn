@@ -54,9 +54,6 @@ from tests.unit.app.features.conversations.test_compaction_service import (
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures('_migrated')]
 
 _EXECUTOR = 'workstation/codex/crash'
-_AGAIN = (
-    '[System] I was restarted before I could answer this message. Please send it again.'
-)
 _MIDWAY = (
     '[System] I was restarted while working on this message.'
     ' Some actions may already be done, so please check before you send it again.'

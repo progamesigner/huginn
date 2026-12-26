@@ -1,11 +1,12 @@
 import asyncio
 from collections.abc import AsyncIterator
 from datetime import timedelta
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import SecretStr
 
+from app.contracts.channels import InboundMessage
 from app.core.channels import conversation_lock_key
 from app.core.config.registry import HuginnConfig
 from app.features.channels.config import ChannelConfigList
@@ -85,3 +86,23 @@ async def test_cancellation_releases_legacy_lock(redis: RedisManager) -> None:
         with pytest.raises(asyncio.CancelledError):
             await task
         assert not await client.exists(key)
+
+
+async def test_expiry_between_legacy_lookup_and_orphan_check_keeps_retry(
+    redis: RedisManager,
+) -> None:
+    inbox = actor(redis).inbox
+    message = InboundMessage(
+        channel='support_bot',
+        chat='555',
+        event='999',
+        id='999',
+        kind='telegram',
+        text='retry',
+    )
+    key = 'telegram:support_bot:999'
+    async with redis.connect() as client:
+        await client.set(key, b'waiting', ex=60)
+
+        with patch.object(client, 'get', client.getdel):
+            assert not await inbox.duplicate(message)

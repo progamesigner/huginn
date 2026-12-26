@@ -386,6 +386,13 @@ class CommandPrivacyContract(ABC):
     def sensitive_input(self, text: str) -> bool: ...
 
 
+class StoredAttachment(InboundAttachment):
+    """Media already bound to this input by a previous claim."""
+
+    blob: UUID | None
+    transcript: str
+
+
 class TurnInputsContract(ABC):
     @abstractmethod
     async def enqueue(self, message: InboundMessage, agent: str) -> None: ...

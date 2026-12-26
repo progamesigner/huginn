@@ -147,12 +147,6 @@ async def swept(process: Process) -> None:
     await process.interactions.sweep()
 
 
-async def recovered(process: Process) -> bool:
-    """Look again, as the recovery does on its own until every message is settled."""
-    await process.recovery.recover()
-    return await process.settled()
-
-
 async def age(process: Process) -> None:
     async with process.database.transaction() as session:
         await session.execute(text(_AGED), {'channel': process.bot.name})

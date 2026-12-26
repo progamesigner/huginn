@@ -4,6 +4,7 @@ from uuid import UUID
 
 from pydantic import SecretStr
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import (
     DECISION_DONE,
@@ -24,12 +25,12 @@ from app.core.streaming import SIGNALS
 from app.features.blobs.contracts import BlobServiceContract
 from app.features.channels.config import CHANNELS
 from app.features.conversations.providers import (
-    ConversationRepository,
     Delivery,
     DeliveryError,
     DeliveryRepository,
     DeliveryWorker,
     OutboxService,
+    bind_conversation,
     check_claim,
 )
 from lib.database import DatabaseContract
@@ -77,6 +78,32 @@ class TelegramOutbox:
                 {'run': claim.run},
             )
 
+    async def _bind(
+        self,
+        session: AsyncSession,
+        claim: RunClaim,
+        message: InboundMessage,
+    ) -> None:
+        # A preceding /new may have ended the conversation chosen at enqueue time.
+        chat = await session.scalar(
+            text('SELECT chat_id FROM agent_run WHERE id=:run'),
+            {'run': claim.run},
+        )
+        if chat is None:
+            raise LookupError('Missing turn chat')
+        segment = await bind_conversation(
+            session,
+            self.guid,
+            chat,
+            self.clock.now(),
+            thread_key=message.thread_key,
+        )
+        await check_claim(session, claim, 'write')
+        await session.execute(
+            text('UPDATE agent_run SET conversation_id=:segment WHERE id=:run'),
+            {'segment': segment.id, 'run': claim.run},
+        )
+
     async def finish_command(
         self,
         claim: RunClaim,
@@ -84,22 +111,7 @@ class TelegramOutbox:
         notice: Notice,
     ) -> None:
         async with self.database().transaction() as session:
-            current = await ConversationRepository(
-                session,
-                self.guid,
-                self.clock,
-            ).get_or_create(
-                message.channel,
-                message.chat,
-                message.thread_key,
-            )
-            await check_claim(session, claim, 'write')
-            await session.execute(
-                text(
-                    'UPDATE agent_run SET conversation_id=:segment WHERE id=:run',
-                ),
-                {'segment': current.event_conversation_id, 'run': claim.run},
-            )
+            await self._bind(session, claim, message)
             await self.service().write(
                 session,
                 message.channel,
@@ -108,7 +120,6 @@ class TelegramOutbox:
                 source=message,
                 run_id=claim.run,
             )
-            await check_claim(session, claim, 'write')
             await session.execute(
                 text(
                     "UPDATE agent_run SET payload=payload || jsonb_build_object('command','done') WHERE id=:run",
@@ -133,6 +144,7 @@ class TelegramOutbox:
         }:
             raise ValueError('Expected an input failure')
         async with self.database().transaction() as session:
+            await self._bind(session, claim, message)
             event = await self.service().write(
                 session,
                 message.channel,
@@ -141,7 +153,6 @@ class TelegramOutbox:
                 source=message,
                 run_id=claim.run,
             )
-            await check_claim(session, claim, 'write')
             if not terminal:
                 await session.execute(
                     text(
