@@ -186,7 +186,9 @@ async def test_telegram_failure_after_activity_does_not_report_a_restart(
     if takeover:
         now += TURN_LEASE
         turn = await queue.take('telegram:', now)
-        assert turn is not None and turn.abandoned and turn.blocked
+        assert turn is not None
+        assert turn.abandoned
+        assert turn.blocked
     async with queue.database.transaction() as session:
         await TurnRepository(session, queue.guid).end(turn, 'TimeoutError', now)
         body = await session.scalar(
