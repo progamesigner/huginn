@@ -225,7 +225,7 @@ async def test_worker_settlement_survives_a_lost_stream_acknowledgement(
                     lambda: service.database,
                     lambda: stream,
                     make_logger(),
-                ).drain()
+                ).drain(str(run), owner)
                 expected = ['delta', 'retry', 'routed', 'delta', 'done']
             elif outcome == 'failed':
                 service.turns.plan = AsyncMock(
@@ -255,7 +255,7 @@ async def test_worker_settlement_survives_a_lost_stream_acknowledgement(
             lambda: service.database,
             lambda: unavailable,
             make_logger(),
-        ).drain()
+        ).drain(str(run), owner)
         outcomes = HTTPOutcomes(lambda: service.database, lambda: stream, make_logger())
         transaction = await session.begin_nested()
         if outcome == 'cancelled':
@@ -265,10 +265,10 @@ async def test_worker_settlement_survives_a_lost_stream_acknowledgement(
             assert snapshot is not None
             assert snapshot.state == 'cancelled'
         else:
-            assert await outcomes.drain()
+            assert await outcomes.drain(str(run), owner)
         await transaction.rollback()
-        assert await outcomes.drain()
-        assert not await outcomes.drain()
+        assert await outcomes.drain(str(run), owner)
+        assert not await outcomes.drain(str(run), owner)
         frames = await stream.recent(str(run), owner, 20)
         assert [frame.event for frame in frames] == expected
         assert await stream.read(str(run), 'foreign', 0, 20) is None
