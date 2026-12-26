@@ -76,6 +76,7 @@ from app.features.mcp.entities import MUTATING_TOOLS
 from app.features.mcp.providers import MCPProvider
 from app.features.mcp.sources import MCPToolSource
 from app.features.mcp.worker import WorkerTools
+from app.features.messages.providers import http_source
 from app.features.notices.providers import render_text
 from app.features.permissions.config import PERMISSIONS
 from app.features.permissions.contracts import DocumentServiceContract
@@ -242,6 +243,7 @@ class RunContributions(ProviderContract):
     def __call__(self, container: ContainerContract) -> None:
         container.contribute(TurnSource, _schedules)
         container.contribute(TurnSource, _jobs)
+        container.contribute(TurnSource, http_source)
         for spec in run_sections():
             _section(container, spec)
         container.contribute(

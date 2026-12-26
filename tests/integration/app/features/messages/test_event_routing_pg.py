@@ -5,12 +5,10 @@ from app.features.agents.config import RouterConfig
 from app.features.auth.config import ApiKeyToolsConfig
 from tests.helpers.http_api import (
     _CREDENTIAL,
-    BusyClient,
     StreamingTurns,
     api_key,
     make_config,
 )
-from tests.helpers.redis import make_redis
 
 from .test_event_inbound_pg import inbound_client
 
@@ -247,8 +245,17 @@ async def test_a_second_turn_on_a_busy_conversation_is_rejected(
         session,
         make_config(api_key(agent='scout')),
         turns,
-        make_redis(BusyClient()),
     ) as client:
+        first = await client.post(
+            '/v1/events',
+            headers={'Authorization': f'Bearer {_CREDENTIAL}'},
+            json={
+                'respond': True,
+                'target': {'channel': 'http', 'chat': 'c-1'},
+                'text': 'first',
+            },
+        )
+        assert first.status_code == 201
         response = await client.post(
             '/v1/events',
             headers={'Authorization': f'Bearer {_CREDENTIAL}'},
@@ -261,7 +268,7 @@ async def test_a_second_turn_on_a_busy_conversation_is_rejected(
 
     assert response.status_code == 409
     assert response.json()['error'] == 'CONVERSATION_BUSY'
-    assert turns.requests == []
+    assert [request.prompts[0].text for request in turns.requests] == ['first']
 
 
 async def test_a_request_with_no_message_is_rejected_before_a_turn(

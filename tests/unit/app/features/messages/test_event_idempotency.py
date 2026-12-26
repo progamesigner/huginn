@@ -10,8 +10,7 @@ from app.features.messages.exceptions import (
     ConversationBusyError,
     InvalidAttachmentError,
 )
-from lib.redis.scripts import RELEASE
-from tests.helpers.http_api import BusyClient, api_key, make_config
+from tests.helpers.http_api import api_key, make_config
 from tests.helpers.logging import make_logger
 from tests.helpers.redis import FakeClient, make_redis
 from tests.unit.app.features.messages.test_event_writes import saved_receipt
@@ -38,7 +37,6 @@ def service_for(redis: FakeClient) -> tuple[EventHTTP, EventPrincipal, CreateEve
     service.turns.plan = AsyncMock()
     service.redis = make_redis(redis)
     service.logger = make_logger()
-    service.locks = set()
     caller = EventPrincipal(
         ApiClient(
             key='web',
@@ -60,8 +58,13 @@ def service_for(redis: FakeClient) -> tuple[EventHTTP, EventPrincipal, CreateEve
 async def test_busy_conversation_rechecks_only_a_keyed_replay_before_intake(
     key: str | None,
     repeated: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    redis = BusyClient()
+    monkeypatch.setattr(
+        'app.features.messages.events.topic_busy',
+        AsyncMock(return_value=True),
+    )
+    redis = FakeClient()
     service, caller, body = service_for(redis)
     receipt = saved_receipt()
     assert isinstance(service.replay, AsyncMock)
@@ -82,7 +85,7 @@ async def test_busy_conversation_rechecks_only_a_keyed_replay_before_intake(
 
 
 @pytest.mark.parametrize('key', [None, 'once'])
-async def test_refused_intake_releases_only_the_lock_it_acquired(
+async def test_refused_intake_never_locks_or_starts_a_transaction(
     key: str | None,
 ) -> None:
     redis = FakeClient()
@@ -90,7 +93,7 @@ async def test_refused_intake_releases_only_the_lock_it_acquired(
     assert isinstance(service.intake, MagicMock)
 
     async def refuse(*args: object) -> InvalidAttachmentError:
-        assert len(redis.writes) == 1
+        assert not redis.writes
         assert isinstance(service.database, MagicMock)
         service.database.transaction.assert_not_called()
         return InvalidAttachmentError('refused')
@@ -98,29 +101,23 @@ async def test_refused_intake_releases_only_the_lock_it_acquired(
     service.intake.take.side_effect = refuse
     with pytest.raises(InvalidAttachmentError):
         await service.create(body, caller, key)
-    assert len(redis.writes) == 1
-    lock_key, token, nx, ttl = redis.writes[0]
-    assert nx
-    assert ttl == 30_000
-    assert redis.evaluated == [(RELEASE, (lock_key,), (token,))]
+    assert not redis.writes
     assert isinstance(service.reserve, AsyncMock)
     service.reserve.assert_not_awaited()
     assert isinstance(service.turns, MagicMock)
     service.turns.plan.assert_not_awaited()
 
 
-async def test_acceptance_replay_releases_the_conversation_lock_it_acquired() -> None:
+async def test_acceptance_replay_needs_no_redis_lock() -> None:
     redis = FakeClient()
     service, caller, body = service_for(redis)
     receipt = saved_receipt()
     assert isinstance(service.reserve, AsyncMock)
 
     async def reserve(*args: object) -> object:
-        assert len(redis.writes) == 1
+        assert not redis.writes
         return receipt
 
     service.reserve.side_effect = reserve
     assert await service.create(body, caller, 'once') == (receipt, True)
-    assert len(redis.writes) == 1
-    lock_key, token, _, _ = redis.writes[0]
-    assert redis.evaluated == [(RELEASE, (lock_key,), (token,))]
+    assert not redis.writes

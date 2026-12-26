@@ -20,13 +20,12 @@ from app.features.messages.attachments import AttachmentIntake
 from app.features.messages.events import EventHTTP
 from bin.server import build
 from lib.database import DatabaseContract
-from lib.redis.scripts import RELEASE
 from lib.router import RouterContract
-from tests.helpers.http_api import BusyClient, StreamingTurns, api_key, make_config
+from tests.helpers.http_api import StreamingTurns, api_key, make_config
 from tests.helpers.redis import FakeClient, make_redis
 from tests.unit.app.features.messages.test_http_send import _OTHER, bearer, two_keys
 
-from .test_event_http_pg import http_service
+from .test_event_http_pg import answer_next, http_service
 
 pytestmark = pytest.mark.integration
 _PNG = b'\x89PNG\r\n\x1a\n not really a png'
@@ -78,15 +77,12 @@ async def inbound_client(
         app = application.resolve(RouterContract).app
         assert isinstance(app, FastAPI)
         app.state.container = application
-        try:
-            async with httpx2.AsyncClient(
-                transport=httpx2.ASGITransport(app),
-                base_url='http://huginn',
-            ) as client:
-                yield client
-            await asyncio.gather(*tuple(service.tasks))
-        finally:
-            await service.dispose()
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app),
+            base_url='http://huginn',
+        ) as client:
+            yield client
+        await answer_next(service, session)
 
 
 async def test_an_uploaded_blob_rides_along_with_the_responding_event(
@@ -367,8 +363,17 @@ async def test_a_busy_conversation_is_refused_before_its_attachments_are_read(
         session,
         make_config(api_key(agent='scout')),
         turns,
-        make_redis(BusyClient()),
     ) as client:
+        accepted = await client.post(
+            '/v1/events',
+            headers=bearer(),
+            json={
+                'respond': True,
+                'target': {'channel': 'http', 'chat': 'c-1'},
+                'text': 'first',
+            },
+        )
+        assert accepted.status_code == 201
         response = await client.post(
             '/v1/events',
             headers=bearer(),
@@ -384,7 +389,7 @@ async def test_a_busy_conversation_is_refused_before_its_attachments_are_read(
         409,
         'CONVERSATION_BUSY',
     )
-    assert turns.requests == []
+    assert len(turns.requests) == 1
 
 
 async def test_a_refused_attachment_frees_the_conversation(
@@ -410,13 +415,7 @@ async def test_a_refused_attachment_frees_the_conversation(
         )
 
     assert response.status_code == 400
-    assert len(redis.writes) == 1
-    assert redis.writes[0][0] == 'huginn:conv:web:c-1:lock'
-    assert redis.writes[0][2:] == (True, 30_000)
-    assert [(script, keys) for script, keys, _ in redis.evaluated] == [
-        (RELEASE, ('huginn:conv:web:c-1:lock',)),
-    ]
-    assert redis.evaluated[0][2] == (redis.writes[0][1],)
+    assert not redis.writes
 
 
 async def test_uploaded_and_generated_blobs_belong_to_the_asserted_user(
@@ -477,7 +476,11 @@ async def test_uploaded_and_generated_blobs_belong_to_the_asserted_user(
             },
         )
         assert response.status_code == 201
-        await finished.wait()
+        worker = http_service(session)
+        worker.turns = turns
+        worker.blobs = blobs
+        assert await answer_next(worker, session)
+        assert finished.is_set()
         for identifier in (uploaded.json()['id'], str(generated.id)):
             path = f'/v1/blobs/{identifier}'
             assert (await client.get(path, headers=owner)).status_code == 200
