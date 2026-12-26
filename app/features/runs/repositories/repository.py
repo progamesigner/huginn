@@ -179,6 +179,11 @@ def lease_lapsed(
     return or_(until <= now, until > now + 2 * lease)
 
 
+def _orphaned(run: AgentRunRecord) -> bool:
+    # NOTE: deleting a parent clears the foreign key but leaves its claim behind
+    return run.parent_claim is not None and run.parent_run_id is None
+
+
 def _requeue(run: AgentRunRecord, due: datetime, executors: int) -> None:
     """Queue the run again from `due`, with a fresh window per executor to claim it."""
     run.status = 'queued'
@@ -1100,7 +1105,7 @@ class RunRepository:
             raise AttemptConflictError(
                 f'attempt {id} already ended as {attempt.status}',
             )
-        if not enclosed or (run.parent_claim is not None and run.parent_run_id is None):
+        if not enclosed or _orphaned(run):
             return Lease(lease_until=attempt.lease_until, cancelled=True), run.id
         # NOTE: read once the rows are held, so that waiting takes nothing off the lease
         now = clock.now()
@@ -1231,7 +1236,7 @@ class RunRepository:
             raise AttemptConflictError(
                 f'attempt {id} already ended as {attempt.status}',
             )
-        if record.status == 'running' and not enclosed:
+        if record.status == 'running' and (not enclosed or _orphaned(record)):
             # NOTE: nobody can use the answer any more, so it counts as one that came too late
             record.status = 'cancelled'
 
@@ -2168,8 +2173,7 @@ class RunRepository:
             populate_existing=True,
             with_for_update={'key_share': True},
         )
-        # NOTE: deleting a parent clears the foreign key but leaves its claim behind
-        if record and record.parent_claim is not None and record.parent_run_id is None:
+        if record and _orphaned(record):
             return None
         return record
 

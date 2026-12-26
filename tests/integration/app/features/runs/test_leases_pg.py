@@ -12,7 +12,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import override
+from typing import Literal, override
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
@@ -695,3 +695,34 @@ async def test_a_delegated_turn_cannot_renew_after_takeover(
     held = await child.renew()
     assert await child.until() == before
     assert not held
+
+
+@pytest.mark.parametrize('status', ['succeeded', 'failed'])
+@pytest.mark.parametrize('delegated', [True, False])
+async def test_only_a_delegated_turn_stops_when_its_parent_is_deleted(
+    databases: Databases,
+    delegated: bool,
+    status: Literal['succeeded', 'failed'],
+) -> None:
+    parent, child = Work(*databases), Lent(*databases)
+    await parent.start()
+    await child.start()
+    await child.put(
+        kind='turn' if delegated else 'work',
+        max_attempts=1,
+        parent_run_id=parent.id,
+        parent_claim=parent.claimed.number if delegated else None,
+    )
+    async with child.outside.transaction() as session:
+        await session.execute(
+            delete(AgentRunRecord).where(AgentRunRecord.id == parent.id),
+        )
+    assert await child.renew() is not delegated
+    async with child.outside.transaction() as session:
+        result = await RunRepository(session, child.guid).report(
+            *child.held[-1],
+            status,
+            child.clock.now(),
+        )
+    assert result is not None
+    assert result[0].run == ('cancelled' if delegated else status)
