@@ -1512,9 +1512,20 @@ class TurnHandler(TurnServiceContract):
         *,
         ending: TurnEnding = 'complete',
     ) -> None:
+        execution = request.execution
+        if (
+            execution is not None
+            and request.background
+            and request.parent is not None
+            and ending in ('timeout', 'exhausted')
+        ):
+            # The private ending notice commits later, so takeover needs the ending here.
+            execution = execution.model_copy(
+                update={'answering': {**execution.answering, 'job_ending': ending}},
+            )
         output = (
-            await self.store.output(request.execution, agent, answer, artifacts)
-            if request.execution is not None
+            await self.store.output(execution, agent, answer, artifacts)
+            if execution is not None
             else TranscriptOutput()
         )
         await self._bind_delivery(request, reply, output, agent)

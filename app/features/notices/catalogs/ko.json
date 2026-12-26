@@ -115,6 +115,7 @@
   "message_processing_failed": "메시지를 처리하지 못했습니다. 다시 시도해 주세요.",
   "remote_agent_failed": "원격 agent 실행에 실패했습니다.",
   "run_failed": "{kind} 실행에 실패했습니다.",
+  "run_failed_midway": "{kind} 실행에 실패했습니다. 일부 작업은 이미 완료되었을 수 있습니다. 다시 시도하기 전에 확인해 주세요.",
   "run_finished": "{kind} 실행이 완료되었습니다.",
   "run_finished_with_summary": "{kind} 실행이 완료되었습니다:\n\n{summary}",
   "run_notification": "{text}",

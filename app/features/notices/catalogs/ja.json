@@ -115,6 +115,7 @@
   "message_processing_failed": "このメッセージを処理できませんでした。もう一度お試しください。",
   "remote_agent_failed": "リモート agent の実行に失敗しました。",
   "run_failed": "{kind} の実行に失敗しました。",
+  "run_failed_midway": "{kind} の実行に失敗しました。一部の操作は完了している可能性があります。再試行する前に確認してください。",
   "run_finished": "{kind} の実行が完了しました。",
   "run_finished_with_summary": "{kind} の実行が完了しました：\n\n{summary}",
   "run_notification": "{text}",

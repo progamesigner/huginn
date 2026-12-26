@@ -3,12 +3,15 @@ import json
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select
 
-from app.features.agents.entities import TurnScope
+from app.contracts.channels import TurnEnding
+from app.features.agents.entities import TurnOutput, TurnScope
+from app.features.agents.services import AgentRunner
 from app.features.conversations.events import EventDraft
 from app.features.conversations.repositories.events import EventRepository
 from app.features.conversations.sources.sqlalchemy import (
@@ -111,6 +114,9 @@ async def test_chat_can_queue_and_cancel_a_job_without_a_runner(
     assert queued.startswith('Queued run '), queued
     run = queued.split()[2]
     assert run in await tool.run(RunsParams(action='list'))
+    assert 'next step' in await disabled.run(
+        RunsParams(action='steer', id=run, prompt='check'),
+    )
     assert 'queued' in await tool.run(RunsParams(action='get', id=run))
     async with database.transaction() as session:
         row = await session.get(AgentRunRecord, UUID(run))
@@ -302,7 +308,9 @@ async def test_an_isolated_job_uses_its_steer_and_replies_once_as_the_agent(
 
 
 @pytest.mark.usefixtures('_migrated')
+@pytest.mark.parametrize('explicit', [True, False])
 async def test_a_chat_turn_hands_work_to_its_own_agent_and_task(
+    explicit: bool,
     database_url: str,
     redis_url: str,
     tmp_path: Path,
@@ -347,7 +355,18 @@ async def test_a_chat_turn_hands_work_to_its_own_agent_and_task(
         worker = chat.container.resolve(TurnWorker)
         turn = await worker._claim(False, ('job:',))
         assert turn is not None
-        chat.model.plan = ['job answer']
+        chat.model.plan = [
+            (
+                'runs',
+                {
+                    'action': 'create',
+                    'kind': 'check',
+                    'prompt': 'verify',
+                    **({'task': str(task.id)} if explicit else {}),
+                },
+            ),
+            'job answer',
+        ]
         await worker._process(turn)
         async with chat.database.transaction() as session:
             job = await session.get(AgentRunRecord, turn.claim.run)
@@ -369,6 +388,17 @@ async def test_a_chat_turn_hands_work_to_its_own_agent_and_task(
             assert child.account_id == chat.account
             assert child.agent == job.agent
             assert child.conversation_id != job.conversation_id
+            nested = (
+                await session.scalars(
+                    select(AgentRunRecord).where(
+                        AgentRunRecord.parent_run_id == child.id,
+                    ),
+                )
+            ).one()
+            assert nested.task_id == task.id
+            assert nested.account_id == job.account_id
+            assert nested.conversation_id == job.conversation_id
+            assert nested.depth == 2
 
 
 async def test_stopping_a_job_while_it_answers_leaves_no_reply(
@@ -412,3 +442,134 @@ async def test_stopping_a_job_while_it_answers_leaves_no_reply(
             )
             is None
         )
+
+
+async def test_nested_jobs_report_to_the_original_topic(
+    jobs: tuple[DatabaseManager, RunServiceContract, TurnWorker],
+    model: Model,
+) -> None:
+    database, service, worker = jobs
+    scope = _topic()
+    tool = build_runs(service, RunsToolConfig(kind='runs'), scope)
+    queued = await tool.run(
+        RunsParams(action='create', kind='research', prompt='read', notify='none'),
+    )
+    parent = UUID(queued.split()[2])
+    model.script = [
+        ('runs', {'action': 'create', 'kind': 'check', 'prompt': 'verify'}),
+        ('runs', {'action': 'list'}),
+        'private',
+        'verified',
+    ]
+    for _ in range(2):
+        turn = await worker._claim(False, ('job:',))
+        assert turn is not None
+        await worker._process(turn)
+    async with database.transaction() as session:
+        root = await session.get(AgentRunRecord, parent)
+        assert root is not None
+        result = (
+            await session.scalars(
+                select(EventRecord)
+                .join(EventMessageRecord, EventMessageRecord.event_id == EventRecord.id)
+                .where(EventRecord.conversation_id == root.conversation_id),
+            )
+        ).one()
+        assert isinstance(result.body, dict)
+        assert result.body['text'] == 'verified'
+        assert result.agent_run_id != parent
+        listed = str(model.requests[2].messages[-1].segments)
+        assert str(result.agent_run_id) in listed
+        assert str(parent) not in listed
+
+
+@pytest.mark.parametrize(
+    ('ending', 'text'),
+    [('timeout', ''), ('exhausted', 'partial')],
+)
+@pytest.mark.parametrize(
+    ('notify', 'recover'),
+    [('finish', False), ('failure', True), ('none', True)],
+)
+async def test_an_interrupted_job_reports_failure_even_after_takeover(
+    jobs: tuple[DatabaseManager, RunServiceContract, TurnWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    ending: TurnEnding,
+    text: str,
+    notify: RunNotify,
+    recover: bool,
+) -> None:
+    database, service, worker = jobs
+    tool = build_runs(service, RunsToolConfig(kind='runs'), _topic())
+    queued = await tool.run(
+        RunsParams(action='create', kind='read', prompt='read', notify=notify),
+    )
+    run = UUID(queued.split()[2])
+    answer = AsyncMock(return_value=TurnOutput(text=text, ending=ending))
+    monkeypatch.setattr(AgentRunner, 'run', answer)
+    turn = await worker._claim(False, ('job:',))
+    assert turn is not None
+    assert turn.claim.run == run
+    assert await worker._answer(turn) is None
+    if recover:
+        await worker._hand_over(turn)
+        turn = await worker._claim(False, ('job:',))
+        assert turn is not None
+        assert turn.saved == text
+        assert await worker._answer(turn) is None
+    await worker._end(turn, 'TimeoutError' if notify == 'none' else None)
+    answer.assert_awaited_once()
+    async with database.transaction() as session:
+        job = await session.get(AgentRunRecord, run)
+        assert job is not None
+        assert job.status == 'failed'
+        assert job.error == f'turn_{ending}'
+        messages = await session.execute(
+            select(EventRecord.kind, EventMessageRecord.status)
+            .join(EventMessageRecord, EventMessageRecord.event_id == EventRecord.id)
+            .where(EventRecord.agent_run_id == run),
+        )
+        assert messages.all() == ([] if notify == 'none' else [('notice', 'pending')])
+
+
+async def test_job_timeout_after_activity_does_not_claim_a_restart(
+    jobs: tuple[DatabaseManager, RunServiceContract, TurnWorker],
+) -> None:
+    database, service, worker = jobs
+    tool = build_runs(service, RunsToolConfig(kind='runs'), _topic())
+    queued = await tool.run(RunsParams(action='create', kind='read', prompt='read'))
+    run = UUID(queued.split()[2])
+    turn = await worker._claim(False, ('job:',))
+    assert turn is not None
+    assert turn.claim.run == run
+    async with database.transaction() as session:
+        row = await session.get(AgentRunRecord, run)
+        assert row is not None
+        assert row.conversation_id is not None
+        await EventRepository(session, worker.guid, worker.clock).append(
+            row.conversation_id,
+            [
+                EventDraft(
+                    author='agent',
+                    agent=row.agent,
+                    agent_run_id=run,
+                    body={
+                        'text': 'partial',
+                        'complete': False,
+                        'delivery': {'enabled': False},
+                    },
+                ),
+            ],
+        )
+    await worker._end(turn, 'TimeoutError')
+    async with database.transaction() as session:
+        notice = (
+            await session.scalars(
+                select(EventRecord).where(
+                    EventRecord.agent_run_id == run,
+                    EventRecord.kind == 'notice',
+                ),
+            )
+        ).one()
+        assert isinstance(notice.body, dict)
+        assert notice.body['code'] == 'run_failed_midway'

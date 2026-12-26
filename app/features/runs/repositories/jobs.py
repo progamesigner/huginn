@@ -34,13 +34,15 @@ async def settle_job(
         )
     elif run.status == 'failed' and run.notify_policy != 'none':
         label = run.payload.get('kind') if isinstance(run.payload, dict) else None
-        notice = (
-            Notice(code='message_interrupted_midway')
-            if acted
-            else Notice(
-                code='run_failed',
-                params={'kind': label if isinstance(label, str) else run.kind},
-            )
+        reason = (
+            (Notice(code=run.error),)
+            if run.error in ('turn_timeout', 'turn_exhausted')
+            else ()
+        )
+        notice = Notice(
+            code='run_failed_midway' if acted else 'run_failed',
+            params={'kind': label if isinstance(label, str) else run.kind},
+            lines=reason,
         )
         event = EventDraft(
             kind='notice',

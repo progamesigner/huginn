@@ -30,6 +30,7 @@ from app.contracts.runs import (
 )
 from app.features.conversations.providers import (
     DeliveryRepository,
+    Event,
     EventConversationRecord,
     EventRecord,
     EventRepository,
@@ -358,12 +359,12 @@ class TurnRepository:
         if run.status == 'cancelled':
             await self.runs.finish_local(turn.claim, 'cancelled', None, now)
         elif error is None:
-            answer = turn.saved
-            if turn.source == 'job:' and answer is None:
-                event = await events.completed_output(await self._family(run.id))
-                if event is not None and isinstance(event.body, dict):
-                    answer = str(event.body.get('text', ''))
-            await self._success(turn, run, answer, now)
+            saved = (
+                await events.completed_output(await self._family(run.id))
+                if turn.source == 'job:'
+                else None
+            )
+            await self._success(turn, run, saved, now)
             return ()
         else:
             family = await self._family(run.id)
@@ -378,10 +379,7 @@ class TurnRepository:
                     # The isolated answer still needs its result event in the original chat.
                     await self.hand_over(turn, now)
                 else:
-                    answer = turn.saved
-                    if saved is not None and isinstance(saved.body, dict):
-                        answer = str(saved.body.get('text', ''))
-                    await self._success(turn, run, answer, now)
+                    await self._success(turn, run, saved, now)
                 return ()
             acted = await self._acted(run, family)
             tries = turn.failures + int(not turn.blocked)
@@ -431,27 +429,34 @@ class TurnRepository:
         self,
         turn: QueuedTurn,
         run: AgentRunRecord,
-        answer: str | None,
+        saved: Event | None,
         now: datetime,
     ) -> None:
-        if turn.source == 'job:' and answer is None:
+        if turn.source != 'job:':
+            await self.runs.finish_local(turn.claim, 'succeeded', None, now)
+            return
+        body = saved.body if saved is not None and isinstance(saved.body, dict) else {}
+        answer = str(body.get('text', '')) if saved is not None else turn.saved
+        answering = body.get('answering')
+        ending = answering.get('job_ending') if isinstance(answering, dict) else None
+        interrupted = ending in ('timeout', 'exhausted')
+        if interrupted or answer is None:
             await self.runs.finish_local(
                 turn.claim,
                 'failed',
-                'job ended without an answer',
+                f'turn_{ending}' if interrupted else 'job ended without an answer',
                 now,
             )
         else:
             await self.runs.finish_local(turn.claim, 'succeeded', None, now)
-        if turn.source == 'job:':
-            await settle_job(
-                self.session,
-                self.guid,
-                run,
-                answer=answer,
-                acted=False,
-                now=now,
-            )
+        await settle_job(
+            self.session,
+            self.guid,
+            run,
+            answer=answer,
+            acted=interrupted and await self._acted(run, await self._family(run.id)),
+            now=now,
+        )
 
     async def _failure_recorded(self, run: AgentRunRecord) -> bool:
         if not run.created_by.startswith('telegram:') or not isinstance(

@@ -373,6 +373,16 @@ def _visible(scope: RunScope) -> ColumnElement[bool]:
             .scalar_subquery()
         )
         seen = and_(seen, func.coalesce(thread, '') == scope.thread_key)
+    if scope.job_turn is not None:
+        # A private turn can manage its own jobs without seeing the rest of the public chat.
+        seen = or_(
+            seen,
+            and_(
+                AgentRunRecord.parent_run_id == scope.job_turn,
+                AgentRunRecord.runtime_kind == 'api',
+                AgentRunRecord.kind == 'job',
+            ),
+        )
     return seen
 
 
@@ -534,6 +544,47 @@ class RunRepository:
             if existing is not None:
                 return await self._repeat(spec, existing)
         run_id = self.guid.generate()
+        origin = spec.origin_scope
+        binding = origin.run_id if origin else None
+        if (
+            spec.job
+            and origin
+            and origin.channel == 'job'
+            and origin.depth > 1
+            and binding is not None
+        ):
+            # Bind to the public job's topic but keep the private turn as the acting parent.
+            child = aliased(AgentRunRecord)
+            parent = await self.session.scalar(
+                select(AgentRunRecord)
+                .join(child, child.parent_run_id == AgentRunRecord.id)
+                .where(
+                    child.id == binding,
+                    child.parent_claim == AgentRunRecord.claim,
+                    AgentRunRecord.id == parse_guid(origin.chat),
+                    AgentRunRecord.runtime_kind == 'api',
+                    AgentRunRecord.kind == 'job',
+                    AgentRunRecord.account_id.is_not_distinct_from(
+                        parse_guid(origin.account),
+                    ),
+                ),
+            )
+            if parent is None:
+                raise InvalidRunError('The originating job is unavailable.')
+            topic = RunOrigin.model_validate(parent.origin_scope, strict=False)
+            binding = parent.id
+            spec = spec.model_copy(
+                update={
+                    'origin': (topic.channel, topic.chat),
+                    'origin_scope': origin.model_copy(
+                        update={
+                            'channel': topic.channel,
+                            'chat': topic.chat,
+                            'thread_key': topic.thread_key,
+                        },
+                    ),
+                },
+            )
         chat_id = None
         if spec.origin and spec.origin[0]:
             chat_id = await upsert_conversation(
@@ -561,7 +612,7 @@ class RunRepository:
                 conversation_id=spec.origin_scope.conversation_id
                 if spec.origin_scope
                 else None,
-                parent_run_id=spec.origin_scope.run_id if spec.origin_scope else None,
+                parent_run_id=binding,
                 thread_key=spec.origin_scope.thread_key
                 if spec.origin_scope
                 else spec.thread_key,

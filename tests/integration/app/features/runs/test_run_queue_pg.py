@@ -1043,7 +1043,8 @@ async def test_an_agent_manages_runs_in_its_own_conversation(database_url: str) 
             RunsParams(action='create', kind='x', prompt='y'),
         )
         assert (
-            refused == 'This agent may not queue runs, only list, read and cancel them.'
+            refused
+            == 'This agent may not queue runs. It can list, read, steer and cancel them.'
         )
 
 
