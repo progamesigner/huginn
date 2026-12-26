@@ -55,8 +55,8 @@ pytestmark = [pytest.mark.integration, pytest.mark.usefixtures('_migrated')]
 
 _EXECUTOR = 'workstation/codex/crash'
 _MIDWAY = (
-    '[System] I was restarted while working on this message.'
-    ' Some actions may already be done, so please check before you send it again.'
+    '[System] I could not finish this request. Some actions may have completed.'
+    ' Please check before trying again.'
 )
 _CONFIG = """
 defaults: {{model: openai/gpt-5-mini}}

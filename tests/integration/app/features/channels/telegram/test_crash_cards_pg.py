@@ -19,6 +19,7 @@ from tests.unit.app.features.mcp.test_bridge import FakeClient
 
 from .test_crash_recovery_pg import (
     _EXECUTOR,
+    _MIDWAY,
     Bot,
     Model,
     Process,
@@ -124,8 +125,8 @@ def mailed(bot: Bot) -> int:
     return len(bot.mcp.calls)
 
 
-def resends(bot: Bot) -> list[str | None]:
-    return [quoted for told, quoted in bot.sent if 'I was restarted' in told]
+def warnings_sent(bot: Bot) -> list[str | None]:
+    return [quoted for told, quoted in bot.sent if told.startswith(_MIDWAY)]
 
 
 async def statuses(process: Process) -> list[str]:
@@ -175,7 +176,7 @@ async def test_a_card_left_open_by_a_crash_asks_once_and_runs_nothing(
             await swept(second)
             await asyncio.sleep(1)
             assert await statuses(second) == ['cancelled']
-    assert (resends(bot), mailed(bot), idle.requests) == (['1'], 0, [])
+    assert (warnings_sent(bot), mailed(bot), idle.requests) == (['1'], 0, [])
     assert any('no longer valid' in hint for hint in bot.hints)
 
 
@@ -191,7 +192,7 @@ async def test_a_press_cannot_restart_a_turn_that_already_called_a_tool(
             await eventually(second.settled)
             assert await statuses(second) == ['cancelled']
             assert not idle.requests
-    assert (resends(bot), mailed(bot)) == (['1'], 0)
+    assert (warnings_sent(bot), mailed(bot)) == (['1'], 0)
 
 
 async def test_a_press_lost_after_the_turn_ended_well_is_carried_out(
@@ -208,12 +209,12 @@ async def test_a_press_lost_after_the_turn_ended_well_is_carried_out(
         await first.die()
         async with bot.running(Model(sends(), says('Sent.'))) as second:
             await eventually(second.settled)
-            assert resends(bot) == []
+            assert warnings_sent(bot) == []
             await swept(second)
             await bot.heard(3)
             await second.interactions.sweep()
             await asyncio.sleep(1)
-    assert (resends(bot), mailed(bot)) == ([], 1)
+    assert (warnings_sent(bot), mailed(bot)) == ([], 1)
 
 
 async def test_a_press_during_the_asking_turn_dies_with_it(bot: Bot) -> None:
@@ -228,7 +229,7 @@ async def test_a_press_during_the_asking_turn_dies_with_it(bot: Bot) -> None:
             await swept(second)
             await asyncio.sleep(1)
             assert await statuses(second) == ['cancelled']
-    assert (resends(bot), mailed(bot), idle.requests) == (['1'], 0, [])
+    assert (warnings_sent(bot), mailed(bot), idle.requests) == (['1'], 0, [])
 
 
 async def test_a_sweep_cannot_revive_an_unspent_approval_after_takeover(
@@ -245,7 +246,7 @@ async def test_a_sweep_cannot_revive_an_unspent_approval_after_takeover(
             await second.interactions.sweep()
             assert await statuses(second) == ['cancelled']
             assert not idle.requests
-    assert (resends(bot), mailed(bot)) == (['1'], 0)
+    assert (warnings_sent(bot), mailed(bot)) == (['1'], 0)
 
 
 @pytest.mark.parametrize('pressed', [False, True])
@@ -297,7 +298,7 @@ async def test_a_runners_card_dies_with_the_turn_around_it(
                         text(planned),
                         {'channel': bot.name},
                     )
-    assert (resends(bot), mailed(bot)) == (['1'], 0)
+    assert (warnings_sent(bot), mailed(bot)) == (['1'], 0)
 
 
 @pytest.mark.parametrize('pressed', [False, True])
@@ -315,7 +316,7 @@ async def test_an_orderly_stop_asks_once_and_runs_nothing(
         await swept(second)
         assert await statuses(second) == ['cancelled']
         assert (await second.runs())[0] == ('api', 'failed', True)
-    assert (resends(bot), mailed(bot), idle.requests) == (['1'], 0, [])
+    assert (warnings_sent(bot), mailed(bot), idle.requests) == (['1'], 0, [])
 
 
 async def test_a_crash_while_the_approved_tool_runs_warns_and_never_repeats_it(
@@ -336,8 +337,10 @@ async def test_a_crash_while_the_approved_tool_runs_warns_and_never_repeats_it(
             await eventually(second.settled)
             await swept(second)
             await asyncio.sleep(1)
-    assert 'Some actions may already be done' in bot.sent[-1][0]
-    assert (len(resends(bot)), mailed(bot), idle.requests) == (1, 1, [])
+    assert bot.sent[-1][0] == (
+        f'{_MIDWAY}\nI cannot confirm whether {_SEND} finished. Please check before trying again.'
+    )
+    assert (len(warnings_sent(bot)), mailed(bot), idle.requests) == (1, 1, [])
 
 
 async def test_a_typed_answer_lost_in_a_crash_is_not_asked_for_again(
@@ -356,7 +359,7 @@ async def test_a_typed_answer_lost_in_a_crash_is_not_asked_for_again(
         await first.die()
         async with bot.running(model := Model(says('Booked.'))) as second:
             await eventually(second.settled)
-            assert resends(bot) == []
+            assert warnings_sent(bot) == []
             await swept(second)
             await bot.heard(3)
             await asyncio.sleep(1)
