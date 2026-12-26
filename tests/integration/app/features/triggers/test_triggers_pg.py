@@ -1120,3 +1120,68 @@ async def test_deleting_the_source_does_not_turn_a_delivery_into_a_named_trigger
     claimed = await repo.delivery(turn.claim)
     assert claimed is not None
     assert not claimed.named
+
+
+@pytest.mark.parametrize('acted', [False, True])
+async def test_ordinary_failure_settles_under_the_claim_that_ran_the_last_try(
+    session: AsyncSession,
+    acted: bool,
+) -> None:
+    from app.features.conversations.providers import (
+        EventDraft,
+        EventRecord,
+        EventRepository,
+    )
+
+    now = datetime(2000, 1, 1, tzinfo=UTC)
+    run = uuid4()
+    target = _config().section(TRIGGERS).root['repo_a']
+    await DeliveryRepository(session).accept(
+        run,
+        'repo_a',
+        uuid4(),
+        'digest',
+        target,
+        'test',
+        now,
+    )
+    turns = TurnRepository(session, GUIDManager())
+    limit = 1 if acted else 3
+    for attempt in range(1, limit + 1):
+        turn = await turns.claim(now, sources=('trigger:',))
+        assert turn is not None
+        assert turn.claim.run == run
+        assert not turn.blocked
+        if acted:
+            active = await session.get(AgentRunRecord, run)
+            assert active is not None
+            assert active.conversation_id is not None
+            await EventRepository(session, GUIDManager(), now).append(
+                active.conversation_id,
+                [
+                    EventDraft(
+                        kind='tool_call',
+                        author='agent',
+                        agent='scout',
+                        agent_run_id=run,
+                        body={'name': 'write', 'call_id': 'one'},
+                    ),
+                ],
+            )
+        await turns.end(turn, 'error', now)
+        await session.flush()
+        row = await session.get(AgentRunRecord, run, populate_existing=True)
+        assert row is not None
+        assert row.claim == turn.claim.number
+        assert row.attempt_count == attempt
+        assert row.status == ('queued' if attempt < limit else 'failed')
+        assert (row.finished_at is not None) == (attempt == limit)
+        now += timedelta(seconds=30)
+    assert await turns.claim(now, sources=('trigger:',)) is None
+    notices = await session.scalars(
+        select(EventRecord.id).where(
+            EventRecord.agent_run_id == run,
+            EventRecord.kind == 'notice',
+        ),
+    )
+    assert len(list(notices)) == 1

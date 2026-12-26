@@ -339,15 +339,17 @@ class TurnRepository:
                 return ()
             acted = await self._acted(run, family)
             tries = turn.failures + int(not turn.blocked)
-            run.attempt_count = tries
             if not acted and tries < run.max_attempts:
+                run.attempt_count = tries
                 run.status = 'queued'
                 run.error = error
                 run.not_before_at = now + RETRY
                 run.updated_at = now
                 await self.runs.wake('queued')
             else:
+                # Increasing the counter on a running row would mint another claim.
                 await self.runs.finish_local(turn.claim, 'failed', error, now)
+                run.attempt_count = tries
                 await self._tell(run, acted=acted, events=events, family=family)
         return tuple(
             await self.session.scalars(
