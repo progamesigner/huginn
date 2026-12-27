@@ -2,14 +2,15 @@ from datetime import timedelta
 from typing import override
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import func, insert, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import InboundMessage, StoredAttachment, TurnInputsContract
-from app.contracts.runs import CardQueueContract, RunClaim, RunOrigin
+from app.contracts.runs import RUN_CHANNEL, CardQueueContract, RunClaim, RunOrigin
 from app.core.channels import topic_key
 from app.features.conversations.providers import (
     EventBlobRecord,
+    EventConversationRecord,
     EventRecord,
     bind_conversation,
     check_claim,
@@ -20,8 +21,59 @@ from lib.temporal import ClockContract
 
 from .entities import TURN
 from .repositories.background import TurnRepository
-from .repositories.repository import RunRepository, _workspace, upsert_conversation
+from .repositories.repository import _workspace, upsert_conversation
 from .sources.sqlalchemy import AgentRunRecord, TurnInputRecord
+
+# Only the chat creator can prove there is no prior segment, pending interaction or tail.
+_ADMIT = text("""
+    WITH created AS (
+        INSERT INTO chat (id, channel, external_id, created_at, updated_at)
+        VALUES (:chat, :channel, :external, :now, :now)
+        ON CONFLICT (channel, external_id) DO NOTHING
+        RETURNING id
+    ), segment AS (
+        INSERT INTO conversation (id, chat_id, thread_key, started_at, last_seq)
+        SELECT :segment, id, :thread, :now, 0 FROM created
+        RETURNING id, chat_id
+    ), queued AS (
+        INSERT INTO agent_run (
+            id, chat_id, conversation_id, topic_key, agent, runtime_kind, kind,
+            workspace_key, prompt, payload, origin_scope, notify_policy, timeout_s,
+            max_attempts, not_before_at, created_by, created_at, updated_at
+        )
+        SELECT :run, chat_id, id, :topic, :agent, 'api', :kind,
+               :workspace, '', jsonb_build_object('batch', CAST(:batch AS boolean)),
+               CAST(:origin AS jsonb), 'none', 300, 3, :now, :creator, :now, :now
+        FROM segment
+        WHERE NOT EXISTS (
+            SELECT FROM turn_input WHERE channel = :channel AND update_id = :update
+        )
+        RETURNING id
+    ), accepted AS (
+        INSERT INTO turn_input (id, channel, update_id, run_id, message)
+        SELECT :input, :channel, :update, id, CAST(:message AS jsonb) FROM queued
+        RETURNING id
+    )
+    SELECT EXISTS (SELECT FROM created),
+           (SELECT id FROM chat WHERE channel = :channel AND external_id = :external),
+           (SELECT pg_notify(:wake, 'queued') FROM accepted)
+""")
+
+
+def _origin(
+    message: InboundMessage,
+    agent: str,
+    conversation: UUID | None,
+) -> RunOrigin:
+    return RunOrigin(
+        agent=agent,
+        actor='',
+        channel=message.channel,
+        chat=message.chat,
+        thread_key=message.thread_key,
+        conversation_id=conversation,
+        message_id=message.id,
+    )
 
 
 class TurnInputs(TurnInputsContract, CardQueueContract):
@@ -55,7 +107,43 @@ class TurnInputs(TurnInputsContract, CardQueueContract):
     @override
     async def enqueue(self, message: InboundMessage, agent: str) -> None:
         async with self.database.transaction() as session:
-            await self._insert(session, message, agent)
+            if message.interaction_id is not None:
+                await self._insert(session, message, agent)
+                return
+            chat = self.guid.generate()
+            segment = EventConversationRecord(
+                id=self.guid.generate(),
+                chat_id=chat,
+                thread_key=message.thread_key,
+            )
+            created, existing, _ = (
+                await session.execute(
+                    _ADMIT,
+                    {
+                        'chat': chat,
+                        'channel': message.channel,
+                        'external': message.chat,
+                        'now': self.clock.now(),
+                        'segment': segment.id,
+                        'thread': message.thread_key,
+                        'run': self.guid.generate(),
+                        'topic': topic_key(chat, message.thread_key),
+                        'agent': agent,
+                        'kind': TURN,
+                        'workspace': _workspace(segment),
+                        'batch': message.command is None,
+                        'origin': _origin(message, agent, None).model_dump_json(),
+                        'creator': f'telegram:{message.channel}',
+                        'input': self.guid.generate(),
+                        'update': int(message.event),
+                        'message': message.model_dump_json(),
+                        'wake': RUN_CHANNEL,
+                    },
+                )
+            ).one()
+            if not created:
+                # A concurrent winner can be invisible until the next statement.
+                await self._insert(session, message, agent, chat=existing)
 
     @override
     async def answer(
@@ -99,8 +187,10 @@ class TurnInputs(TurnInputsContract, CardQueueContract):
         conversation: UUID | None = None,
         task: UUID | None = None,
         account: UUID | None = None,
+        *,
+        chat: UUID | None = None,
     ) -> None:
-        chat = await upsert_conversation(
+        chat = chat or await upsert_conversation(
             session,
             self.guid,
             message.channel,
@@ -178,15 +268,7 @@ class TurnInputs(TurnInputsContract, CardQueueContract):
             previous = None
             now = self.clock.now()
             run = self.guid.generate()
-            origin = RunOrigin(
-                agent=agent,
-                actor='',
-                channel=message.channel,
-                chat=message.chat,
-                thread_key=message.thread_key,
-                conversation_id=conversation,
-                message_id=message.id,
-            )
+            origin = _origin(message, agent, conversation)
             session.add(
                 AgentRunRecord(
                     id=run,
@@ -218,17 +300,17 @@ class TurnInputs(TurnInputsContract, CardQueueContract):
         identifier = self.guid.generate()
         if previous is not None and previous.int >= identifier.int:
             identifier = UUID(int=previous.int + 1)
-        session.add(
-            TurnInputRecord(
+        await session.execute(
+            insert(TurnInputRecord)
+            .values(
                 id=identifier,
                 channel=message.channel,
                 update_id=update,
                 run_id=run,
                 message=message.model_dump(mode='json'),
-            ),
+            )
+            .returning(func.pg_notify(RUN_CHANNEL, 'queued')),
         )
-        await session.flush()
-        await RunRepository(session, self.guid).wake('queued')
 
     @override
     async def load(self, run: UUID) -> tuple[tuple[InboundMessage, UUID | None], ...]:
