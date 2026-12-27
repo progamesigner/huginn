@@ -39,11 +39,11 @@ _ADMIT = text("""
         INSERT INTO agent_run (
             id, chat_id, conversation_id, topic_key, agent, runtime_kind, kind,
             workspace_key, prompt, payload, origin_scope, notify_policy, timeout_s,
-            max_attempts, not_before_at, created_by, created_at, updated_at
+            max_attempts, not_before_at, created_by, created_at, updated_at, output
         )
         SELECT :run, chat_id, id, :topic, :agent, 'api', :kind,
                :workspace, '', jsonb_build_object('batch', CAST(:batch AS boolean)),
-               CAST(:origin AS jsonb), 'none', 300, 3, :now, :creator, :now, :now
+               CAST(:origin AS jsonb), 'none', 300, 3, :now, :creator, :now, :now, 'null'::jsonb
         FROM segment
         WHERE NOT EXISTS (
             SELECT FROM turn_input WHERE channel = :channel AND update_id = :update

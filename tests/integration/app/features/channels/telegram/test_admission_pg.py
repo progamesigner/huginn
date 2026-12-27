@@ -79,16 +79,11 @@ async def test_admission_statements_and_wake(admission: Admission) -> None:
 
 async def test_concurrent_first_updates_share_one_batch(admission: Admission) -> None:
     database, queue, first = admission
-    await asyncio.gather(
-        *(
-            queue.enqueue(
-                first.model_copy(update={'event': str(i), 'id': str(i)}),
-                'fixture',
-            )
-            for i in range(1, 7)
-            for _ in range(2)
-        ),
-    )
+    async with asyncio.TaskGroup() as group:
+        for i in range(1, 7):
+            item = first.model_copy(update={'event': str(i), 'id': str(i)})
+            for _ in range(2):
+                group.create_task(queue.enqueue(item, 'fixture'))
     async with database.session() as session:
         rows = (
             await session.execute(
@@ -105,6 +100,13 @@ async def test_concurrent_first_updates_share_one_batch(admission: Admission) ->
         assert run.status == 'queued'
         assert run.payload == {'batch': True}
         assert isinstance(run.origin_scope, dict)
+        assert (
+            await session.scalar(
+                text('SELECT jsonb_typeof(output) FROM agent_run WHERE id = :id'),
+                {'id': run.id},
+            )
+            == 'null'
+        )
         assert all(isinstance(item.message, dict) for item, _ in rows)
 
 
