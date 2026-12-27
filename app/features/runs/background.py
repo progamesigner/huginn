@@ -12,7 +12,7 @@ from lib.observability import Logger
 from lib.temporal import ClockContract
 
 from .contracts import RunServiceContract
-from .entities import ADMIN
+from .entities import ADMIN, Run
 from .exceptions import RunConflictError, RunNotFoundError
 from .repositories.background import TurnRepository
 from .services import POLL, Signals
@@ -194,6 +194,10 @@ class TurnWorker:
                 self.guid,
                 self.interactions(),
             ).end(turn, error, self.clock.now())
-        for run in left:
-            with suppress(RunConflictError, RunNotFoundError):
-                await self.runs().cancel(ADMIN, run)
+            # A failure notice can go out as soon as this transaction commits.
+            stopped = list[Run]()
+            for run in left:
+                with suppress(RunConflictError, RunNotFoundError):
+                    stopped.append(await self.runs().stop(session, ADMIN, run))
+        for child in stopped:
+            await self.runs().stopped(child)

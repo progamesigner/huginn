@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import delete, func, insert, select
@@ -27,7 +27,8 @@ from app.features.conversations.sources.sqlalchemy import (
     ConversationRecord,
     EventRecord,
 )
-from app.features.runs.entities import ADMIN, RunSpec
+from app.features.runs.background import TurnWorker
+from app.features.runs.entities import ADMIN, Run, RunSpec
 from app.features.runs.inputs import TurnInputs
 from app.features.runs.repositories import RunRepository
 from app.features.runs.repositories.background import TurnRepository
@@ -74,6 +75,19 @@ class Queue(Turn):
                 topic=source != 'job:',
                 sources=(source,),
             )
+
+    def service(self) -> RunService:
+        return RunService(
+            self.database,
+            self.guid,
+            self.clock,
+            MagicMock(),
+            None,
+            make_logger(),
+            Signals(),
+            MagicMock(),
+            MagicMock(),
+        )
 
     async def row(self) -> AgentRunRecord:
         async with self.database.session() as session:
@@ -579,7 +593,7 @@ async def test_telegram_failure_quotes_the_input_even_after_scrubbing(
         )
 
 
-async def test_takeover_stops_only_the_abandoned_delegation(queue: Queue) -> None:
+async def _delegations(queue: Queue) -> tuple[QueuedTurn, list[UUID]]:
     await queue.queue_source('telegram:')
     first = await queue.take('telegram:')
     assert first is not None
@@ -601,6 +615,64 @@ async def test_takeover_stops_only_the_abandoned_delegation(queue: Queue) -> Non
                 queue.clock.now(),
             )
             children.append(child.id)
+    return first, children
+
+
+async def test_failure_and_runner_stop_commit_together(queue: Queue) -> None:
+    turn, (child, independent) = await _delegations(queue)
+    async with queue.database.transaction() as session:
+        claimed = await RunRepository(session, queue.guid).claim(
+            'claims',
+            [f'claims/codex/{queue.chat}'],
+            queue.clock.now(),
+            RUN_LEASE,
+        )
+        assert claimed is not None
+        assert claimed.run.id == child
+
+    service = queue.service()
+    worker = TurnWorker(
+        (),
+        lambda: queue.database,
+        lambda: service,
+        lambda: None,
+        service.signals,
+        queue.guid,
+        queue.clock,
+        make_logger(),
+    )
+
+    async def statuses() -> list[str]:
+        async with queue.database.session() as session:
+            rows = await session.execute(
+                select(AgentRunRecord.id, AgentRunRecord.status).where(
+                    AgentRunRecord.id.in_([queue.run, child, independent]),
+                ),
+            )
+            states = dict(rows.tuples().all())
+            return [states[queue.run], states[child], states[independent]]
+
+    async def committed(run: Run) -> None:
+        assert run.id == child
+        assert await statuses() == ['failed', 'cancelled', 'queued']
+
+    with patch.object(service, 'stopped', side_effect=committed) as stopped:
+        with (
+            patch.object(service, '_queue_controls', side_effect=ConnectionError),
+            pytest.raises(ConnectionError),
+        ):
+            await worker._end(turn, 'TimeoutError')
+        stopped.assert_not_awaited()
+        assert await statuses() == ['running', 'running', 'queued']
+        assert not await queue.scrubbed()
+        await worker._end(turn, 'TimeoutError')
+        await worker._end(turn, 'TimeoutError')
+        stopped.assert_awaited_once()
+        assert await queue.scrubbed()
+
+
+async def test_takeover_stops_only_the_abandoned_delegation(queue: Queue) -> None:
+    _, children = await _delegations(queue)
     retry = await queue.take('telegram:', queue.clock.now() + TURN_LEASE)
     assert retry is not None
     assert not retry.blocked
@@ -657,17 +729,7 @@ async def test_sweep_skips_a_busy_chat_before_counting_the_batch(
             ],
         )
 
-    worker = RunService(
-        queue.database,
-        queue.guid,
-        queue.clock,
-        MagicMock(),
-        None,
-        make_logger(),
-        Signals(),
-        MagicMock(),
-        MagicMock(),
-    )
+    worker = queue.service()
 
     async def sweep() -> None:
         if service:
