@@ -97,6 +97,13 @@ class Person:
             await self.put(claim.run, task_id=task, schedule_id=schedule)
         return origin.model_copy(update={'run_id': claim.run, 'run_claim': claim})
 
+    async def private_job(self, job: RunOrigin) -> RunOrigin:
+        assert job.run_id is not None
+        await self.put(job.run_id, kind='job')
+        private = job.model_copy(update={'channel': 'job', 'chat': str(job.run_id)})
+        child = await self.local.start(private, 'work', source='chat', timeout_s=600)
+        return private.model_copy(update={'run_id': child.run, 'run_claim': child})
+
     async def put(self, run: UUID, **values: object) -> None:
         async with self.chat.database.transaction() as session:
             await session.execute(
@@ -143,8 +150,8 @@ class Person:
         issued = await self.callbacks.issue(
             CallbackSpec(
                 agent='scout',
-                channel='assistant',
-                chat=self.chat.name,
+                channel=origin.channel,
+                chat=origin.chat,
                 account=self.chat.account,
                 run_claim=origin.run_claim,
                 max_uses=5,
@@ -359,11 +366,15 @@ async def test_an_approval_cannot_issue_a_callback_after_its_task_stops(
 
 
 @pytest.mark.parametrize('stop_first', [True, False])
+@pytest.mark.parametrize('private', [True, False])
 async def test_callback_issuance_and_stop_lock_the_same_chat(
     person: Person,
     stop_first: bool,
+    private: bool,
 ) -> None:
     turn = await person.turn()
+    if private:
+        turn = await person.private_job(turn)
     held, release = asyncio.Event(), asyncio.Event()
     waiting = asyncio.get_running_loop().create_future()
 
@@ -921,3 +932,19 @@ async def test_task_cancellation_on_either_side_of_card_answer(
         assert (await chat.interactions.get(card.id)).status == 'cancelled'
     elif approval:
         assert (await chat.interactions.get(card.id)).status == 'expired'
+
+
+@pytest.mark.parametrize('stop_task', [False, True])
+async def test_stopping_work_revokes_its_private_job_callback(
+    person: Person,
+    stop_task: bool,
+) -> None:
+    task = await person.chat.make() if stop_task else None
+    job = await person.turn(task=task.id if task else None)
+    token = await person.hand_out(await person.private_job(job))
+    other = await person.hand_out(await person.turn(thread_key='other'))
+
+    await person.stop(task.id if task else job.run_id)
+
+    assert await person.call(token) is None
+    assert await person.call(other) is not None

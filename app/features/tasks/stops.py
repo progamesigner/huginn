@@ -5,6 +5,7 @@ from typing import cast
 from uuid import UUID
 
 from sqlalchemy import (
+    BigInteger,
     ColumnElement,
     Text,
     and_,
@@ -37,6 +38,7 @@ _RUN = table(
     column('chat_id', GUID()),
     column('conversation_id', GUID()),
     column('parent_run_id', GUID()),
+    column('parent_claim', BigInteger()),
     column('schedule_id', GUID()),
     column('callback_id', GUID()),
     column('interaction_id', GUID()),
@@ -285,17 +287,28 @@ class StopRepository:
         now: datetime,
     ) -> None:
         # NOTE: a run of the task that ended long ago may have handed one out too
-        makers = select(_RUN.c.id).where(
-            or_(_RUN.c.id.in_(sources.runs), _RUN.c.task_id.in_(tasks)),
+        makers = (
+            select(_RUN.c.id)
+            .where(or_(_RUN.c.id.in_(sources.runs), _RUN.c.task_id.in_(tasks)))
+            .cte('makers', recursive=True)
+        )
+        # A job's private turn holds its parent claim but belongs to another chat.
+        makers = makers.union(
+            select(_RUN.c.id).where(
+                _RUN.c.parent_run_id == makers.c.id,
+                _RUN.c.parent_claim.is_not(None),
+            ),
         )
         await self.session.execute(
             update(_CALLBACK)
             .where(
-                _CALLBACK.c.chat_id == chat_id,
                 _CALLBACK.c.revoked_at.is_(None),
                 or_(
-                    _CALLBACK.c.parent_run_id.in_(makers),
-                    _CALLBACK.c.id.in_(sources.callbacks),
+                    _CALLBACK.c.parent_run_id.in_(select(makers.c.id)),
+                    and_(
+                        _CALLBACK.c.chat_id == chat_id,
+                        _CALLBACK.c.id.in_(sources.callbacks),
+                    ),
                 ),
             )
             .values(revoked_at=now),

@@ -82,6 +82,7 @@ _AGENT_RUN = table(
     column('webhook_id', GUID()),
     column('callback_id', GUID()),
     column('parent_run_id', GUID()),
+    column('parent_claim', BigInteger()),
     column('task_id', GUID()),
     column('output', Json()),
     column('created_at', Timestamp()),
@@ -321,8 +322,28 @@ class DeliveryRepository:
         now: datetime,
     ) -> None:
         chat_id = await self._upsert_conversation(channel, chat, now)
-        # A stop must see this callback when it revokes the run's URLs.
-        await lock_chats(self.session, [chat_id])
+        # A job issues URLs in a private chat, but a stop locks the run's original chat.
+        chats = [chat_id]
+        if run is not None:
+            columns = (
+                _AGENT_RUN.c.chat_id,
+                _AGENT_RUN.c.parent_run_id,
+                _AGENT_RUN.c.parent_claim,
+            )
+            chain = (
+                select(*columns)
+                .where(_AGENT_RUN.c.id == run)
+                .cte('makers', recursive=True)
+            )
+            chain = chain.union(
+                select(*columns).where(
+                    _AGENT_RUN.c.id == chain.c.parent_run_id,
+                    chain.c.parent_claim.is_not(None),
+                ),
+            )
+            parents = await self.session.scalars(select(chain.c.chat_id))
+            chats.extend(parent for parent in parents if isinstance(parent, UUID))
+        await lock_chats(self.session, chats)
         # An approval can outlive both its successful turn and the task it worked on.
         if run is not None and await self.session.scalar(
             select(_TASK.c.id).where(
