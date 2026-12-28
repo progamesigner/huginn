@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from app.contracts.channels import ActionButton, ContentBlock, MessageUrgency
 from app.core.schema import AppResponse
 from app.features.interactions.entities import Choice, InteractionContent
+from lib.llm import Effort
 
 from .conversation_schemas import EventView, TargetRequest
 from .schemas import AttachmentInput, EditMessageRequest
@@ -24,6 +25,8 @@ class CreateEvent(BaseModel):
     target: EventTarget | None = None
     text: Annotated[str, Field(max_length=8000)] = ''
     respond: bool = False
+    model: str | None = Field(default=None, pattern=r'^[^/\s]+/\S+$', exclude_if=not_)
+    effort: Effort | None = Field(default=None, exclude_if=not_)
     agent: Annotated[str | None, Field(min_length=1)] = None
     context: dict[str, JsonValue] = Field(default_factory=dict)
     blocks: tuple[ContentBlock, ...] = ()
@@ -35,6 +38,8 @@ class CreateEvent(BaseModel):
 
     @model_validator(mode='after')
     def valid(self) -> Self:
+        if not self.respond and (self.model is not None or self.effort is not None):
+            raise ValueError('model and effort require respond: true')
         if not self.text and not self.attachments:
             raise ValueError('An event requires content')
         if self.kind == 'card' and (

@@ -1463,6 +1463,7 @@ class FakeLocalRuns(LocalRunsContract):
         *,
         source: str,
         timeout_s: int,
+        options: dict[str, str] | None = None,
         session: AsyncSession | None = None,
     ) -> UUID:
         self.started.append((origin, prompt, source))

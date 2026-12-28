@@ -64,6 +64,7 @@ from app.features.interactions.providers import InteractionApprovalRecord
 from app.features.runs.entities import (
     SCHEDULED,
     TURN,
+    AnsweringModel,
     Attempt,
     AttemptStatus,
     ClaimedAttempt,
@@ -657,7 +658,26 @@ class RunRepository:
         )
         hydrated = await self._hydrate_one(run)
         choices = (await self._executor_choices_for([run.id])).get(run.id, {})
+        answering = None
+        if run.runtime_kind == 'api' and run.finished_at is not None:
+            events = EventRepository(self.session, self.guid, run.finished_at)
+            output = await events.completed_output([run.id])
+            body = output.body if output is not None else None
+            info = body.get('answering') if isinstance(body, dict) else None
+            if (
+                isinstance(info, dict)
+                and isinstance(provider := info.get('provider'), str)
+                and isinstance(model := info.get('model'), str)
+            ):
+                answering = AnsweringModel(
+                    provider=provider,
+                    model=model,
+                    effort=level
+                    if isinstance(level := info.get('effort'), str)
+                    else None,
+                )
         return RunDetail(
+            answering=answering,
             run=hydrated,
             attempts=tuple(
                 _to_attempt(
@@ -1963,6 +1983,7 @@ class RunRepository:
         creator: str,
         timeout_s: int,
         now: datetime,
+        options: dict[str, str] | None = None,
     ) -> UUID:
         """A running API run for a turn this process answers now."""
         chat_id = await upsert_conversation(
@@ -2006,7 +2027,7 @@ class RunRepository:
                 status='running',
                 workspace_key=_workspace(conversation),
                 prompt=prompt,
-                payload={},
+                payload=options or {},
                 origin_scope=origin.model_dump(mode='json'),
                 depth=origin.depth,
                 notify_policy='none',

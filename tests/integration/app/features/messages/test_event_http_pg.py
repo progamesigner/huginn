@@ -1345,3 +1345,38 @@ def test_a_request_outside_topics_keeps_its_idempotency_fingerprint() -> None:
     assert 'thread_key' not in EventTarget(channel='http', chat='c').model_dump()
     asked = CreateInteraction(kind='ask_user', prompt='Why?')
     assert 'thread_key' not in asked.model_dump(mode='json')
+
+
+async def test_run_detail_reports_the_model_that_completed_the_answer(
+    session: AsyncSession,
+) -> None:
+    from app.features.runs.entities import ADMIN, AnsweringModel
+    from app.features.runs.repositories import RunRepository
+
+    service = http_service(session)
+    try:
+        receipt, _ = await service.create(
+            CreateEvent(
+                text='hello',
+                respond=True,
+                target=EventTarget(channel='http', chat=uuid4().hex),
+            ),
+            principal(),
+            None,
+        )
+        await asyncio.gather(*tuple(service.tasks))
+        assert receipt.run is not None
+        assert isinstance(service.turns, MagicMock)
+        accepted = service.turns.handle.await_args.args[0]
+        answering = {'provider': 'p', 'model': 'fallback', 'effort': 'low'}
+        execution = accepted.execution.model_copy(update={'answering': answering})
+        await service.transcript.output(execution, 'scout', 'done')
+        await service.runs.finish(receipt.run.id, 'succeeded')
+        detail = await RunRepository(session, service.guid).detail(
+            ADMIN,
+            receipt.run.id,
+        )
+        assert detail is not None
+        assert detail.answering == AnsweringModel.model_validate(answering)
+    finally:
+        await service.dispose()

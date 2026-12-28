@@ -44,6 +44,7 @@ class LocalRuns(LocalRunsContract):
         *,
         source: str,
         timeout_s: int,
+        options: dict[str, str] | None = None,
         session: AsyncSession | None = None,
     ) -> UUID:
         if session is not None:
@@ -51,6 +52,7 @@ class LocalRuns(LocalRunsContract):
                 origin,
                 prompt,
                 creator=f'{source}:{origin.channel}',
+                options=options,
                 timeout_s=timeout_s,
                 now=self.clock.now(),
             )
@@ -59,6 +61,7 @@ class LocalRuns(LocalRunsContract):
                 origin,
                 prompt,
                 creator=f'{source}:{origin.channel}',
+                options=options,
                 timeout_s=timeout_s,
                 now=self.clock.now(),
             )

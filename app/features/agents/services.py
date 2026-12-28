@@ -126,6 +126,7 @@ from .exceptions import (
     BudgetSpentError,
     DelegationError,
     MalformedToolCallError,
+    MissingModelError,
     ScopedCommandError,
     ToolRecordingError,
     UnservableModelError,
@@ -847,7 +848,9 @@ class TurnHandler(TurnServiceContract):
         )
         client = None
         first = agent.config.use[0] if agent.config.use else None
-        if agent.config.use is None:
+        if request.model is not None:
+            first = request.model
+        elif agent.config.use is None:
             ref = resolve_selection(None, self.defaults)
             first = f'{ref.provider}/{ref.model}'
         if isinstance(first, str):
@@ -1006,18 +1009,24 @@ class TurnHandler(TurnServiceContract):
         agent: RoutedAgent,
         initial_client: LLMClient | None = None,
     ) -> None:
+        selection = (
+            parse_model_ref(request.model) if request.model is not None else None
+        )
         if request.execution is not None:
             try:
                 prepared = await self.store.prepare(
                     request.execution,
                     agent.name,
-                    resolve_agent_selection(agent.config, self.defaults),
+                    selection or resolve_agent_selection(agent.config, self.defaults),
                     # NOTE: steps never see the history, and a summary costs model calls
                     compact=request.workflow is None,
                 )
                 request = request.model_copy(update={'execution': prepared})
             except Exception:
                 self.logger.exception('Could not prepare conversation %s', request.chat)
+        if selection is not None:
+            await self._native(request, reply, agent, selection, initial_client)
+            return
         if request.workflow is not None:
             # NOTE: steps use the API model subagents use, never the chain's executors
             await self._native(
@@ -1107,6 +1116,7 @@ class TurnHandler(TurnServiceContract):
                 f'model {ref.model!r} has no configured provider',
             )
 
+        effort = request.effort or agent.config.effort
         if request.execution is not None:
             request = request.model_copy(
                 update={
@@ -1116,12 +1126,19 @@ class TurnHandler(TurnServiceContract):
                                 'provider': ref.provider,
                                 'model': ref.model,
                                 'executor': None,
+                                **({'effort': effort} if effort is not None else {}),
                             },
                         },
                     ),
                 },
             )
-        await self._run(request, reply, agent, ref, _ChainClient(client))
+        await self._run(
+            request,
+            reply,
+            agent,
+            ref,
+            client if request.model is not None else _ChainClient(client),
+        )
 
     async def _run(
         self,
@@ -1153,11 +1170,16 @@ class TurnHandler(TurnServiceContract):
                 or agent.config.max_completion_tokens
                 or self.default_max_completion_tokens
             )
+            try:
+                parent = resolve_agent_selection(agent.config, self.defaults)
+            except MissingModelError:
+                # A runner-only agent may have no native model until the caller selects one.
+                parent = ref
             context = ExecutionContext(
                 deadline=asyncio.get_running_loop().time() + budget.turn_timeout,
                 semaphore=asyncio.Semaphore(agent.config.subagents.max_concurrency),
                 scope=scope,
-                model=resolve_agent_selection(agent.config, self.defaults),
+                model=parent,
                 budget=budget,
                 max_completion_tokens=limit,
                 tools={},
@@ -1264,7 +1286,7 @@ class TurnHandler(TurnServiceContract):
                             previous_at=request.execution.previous_at
                             if request.execution
                             else None,
-                            effort=agent.config.effort,
+                            effort=request.effort or agent.config.effort,
                             max_completion_tokens=(
                                 request.max_completion_tokens
                                 or agent.config.max_completion_tokens

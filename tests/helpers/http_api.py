@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import override
 
 import httpx2
@@ -7,7 +8,9 @@ from fastapi import FastAPI
 from pydantic import SecretStr
 
 from app.contracts.channels import ChannelReplyContract, ReplyArtifact, TurnEnding
-from app.contracts.runs import RunOrigin
+from app.contracts.runs import ExecutorSelection, RunOrigin
+from app.core.config.llm import ProviderConfig
+from app.core.config.providers import PROVIDERS, ProviderConfigList
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import (
     AGENTS,
@@ -23,6 +26,7 @@ from app.features.auth.config import (
     API_KEYS,
     ApiKeyConfig,
     ApiKeyConfigList,
+    ApiKeyRunsConfig,
     ApiKeyToolsConfig,
 )
 from app.features.blobs.config import BLOBS, BlobsConfig
@@ -213,3 +217,39 @@ async def asgi_app(
         assert isinstance(app, FastAPI)
         async with app.router.lifespan_context(app):
             yield app
+
+
+def model_config(*, runner: bool = False) -> HuginnConfig:
+    key = api_key(agent='scout', agents=('scout',)).model_copy(
+        update={
+            'models': ('gateway/vendor/model', 'google/gemini-2.5-pro'),
+            'runs': ApiKeyRunsConfig(executors=()),
+        },
+    )
+    config = make_config(key)
+    providers = ProviderConfigList(
+        {
+            'gateway': ProviderConfig(adapter='openai', api_key=SecretStr('test')),
+            'google': ProviderConfig(adapter='gemini', api_key=SecretStr('test')),
+        },
+    )
+    fallback = (
+        ExecutorSelection(executor='host/tool/one')
+        if runner
+        else 'google/gemini-2.5-pro'
+    )
+    agent = (
+        config.section(AGENTS)
+        .root['scout']
+        .model_copy(
+            update={'use': ('gateway/default', fallback), 'effort': 'medium'},
+        )
+    )
+    return replace(
+        config,
+        sections={
+            **config.sections,
+            PROVIDERS.key: providers,
+            AGENTS.key: AgentConfigList({'scout': agent}),
+        },
+    )

@@ -390,3 +390,111 @@ async def test_agent_effort_applies_to_each_api_attempt(effort: str | None) -> N
         effort=effort,
     ).handle(request('hello'), RecordingReply())
     assert [item.effort for item in llm.requests] == [effort] * 2
+
+
+async def test_model_and_effort_only_apply_to_the_requested_turn() -> None:
+    llm = FailingModel(503)
+    store = FakeStore()
+    handler = configured_handler(llm, store, use=('openai/default',), effort='high')
+    selected = request('hello').model_copy(
+        update={'model': 'openai/other', 'effort': 'none'},
+    )
+    plan = await handler.plan(selected)
+    await handler.handle(plan.request, RecordingReply())
+    await handler.handle(request('again'), RecordingReply())
+    assert [(call.model, call.effort) for call in llm.requests] == [
+        ('other', 'none'),
+        ('default', 'high'),
+    ]
+    assert [entry[-1].model for entry in store.prepared] == ['other', 'default']
+
+
+async def test_pinned_model_failure_never_triggers_a_fallback() -> None:
+    llm = FailingModel(503)
+    handler = configured_handler(llm, FakeStore(), use=('openai/second',))
+    with pytest.raises(ProviderFailure):
+        await handler.handle(
+            request('hello').model_copy(update={'model': 'openai/first'}),
+            RecordingReply(),
+        )
+    assert [call.model for call in llm.requests] == ['first']
+
+
+async def test_effort_override_follows_fallback_without_changing_model_order() -> None:
+    llm = FailingModel(503)
+    store = FakeStore()
+    handler = configured_handler(
+        llm,
+        store,
+        use=('openai/first', 'openai/second'),
+        effort='low',
+    )
+    await handler.handle(
+        request('hello').model_copy(update={'effort': 'max'}),
+        RecordingReply(),
+    )
+    assert [(call.model, call.effort) for call in llm.requests] == [
+        ('first', 'max'),
+        ('second', 'max'),
+    ]
+    assert store.outputs[-1].answering['effort'] == 'max'
+
+
+async def test_explicit_model_can_answer_without_a_default_or_runner() -> None:
+    delegate = FakeDelegate(RunnerUnavailableError('offline'))
+    llm = FailingModel(503)
+    handler = delegated_handler(FakeStore(), delegate, llm)
+    await handler.handle(
+        request('hello').model_copy(update={'model': 'openai/pinned'}),
+        RecordingReply(),
+    )
+    assert [call.model for call in llm.requests] == ['pinned']
+    assert not delegate.calls
+
+
+async def test_concurrent_model_choices_survive_tool_calls() -> None:
+    import asyncio
+
+    barrier = asyncio.Barrier(2)
+
+    class ConcurrentModel(FakeLLM):
+        @override
+        async def stream(
+            self,
+            request: CompletionRequest,
+        ) -> AsyncIterator[CompletionChunk]:
+            self.requests.append(request)
+            if any(message.role == 'tool' for message in request.messages):
+                yield TextChunk(text='done')
+                yield FinishChunk(reason='stop')
+                return
+            await asyncio.wait_for(barrier.wait(), timeout=5)
+            yield ToolCallChunk(
+                index=0,
+                id='call',
+                name='echo',
+                arguments='{"text":"tool result"}',
+            )
+
+    llm = ConcurrentModel([])
+    handler = configured_handler(
+        llm,
+        FakeStore(),
+        FakeSource('echo'),
+        use=('openai/default',),
+    )
+    choices = [('a', 'low'), ('b', 'high')]
+    await asyncio.gather(
+        *(
+            handler.handle(
+                request('hello').model_copy(
+                    update={'model': f'openai/{name}', 'effort': level, 'chat': name},
+                ),
+                RecordingReply(),
+            )
+            for name, level in choices
+        ),
+    )
+    assert sorted((call.model, call.effort) for call in llm.requests) == sorted(
+        choices * 2,
+    )

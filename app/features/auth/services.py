@@ -33,6 +33,7 @@ def _client(name: str, key: ApiKeyConfig) -> ApiClient:
         ),
         agents=frozenset(key.agents),
         agent=key.agent,
+        models=key.models,
         routing=(
             None
             if key.router is None

@@ -40,3 +40,4 @@ class Code(IntEnum):
     TASK_CONFLICT = 36
     INVALID_TASK = 37
     RUN_CANCELLED = 38
+    INVALID_MODEL_OPTIONS = 39

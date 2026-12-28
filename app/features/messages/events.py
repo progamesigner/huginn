@@ -64,6 +64,7 @@ from .exceptions import (
     MessageNotFoundError,
     UnroutableRequestError,
 )
+from .model_options import validate_options
 from .receipts import MessageReceipts
 from .repositories import PushRepository
 from .routing import routing_policy
@@ -334,6 +335,8 @@ class EventHTTP:
         key: str | None,
     ) -> tuple[EventReceipt, bool]:
         client = principal.client
+        if body.model is not None and body.model not in client.models:
+            raise ForbiddenTargetError('API key may not select this model')
         if body.agent is not None and body.agent not in client.agents:
             raise ForbiddenAgentError('API key may not target this agent')
         if (
@@ -467,6 +470,8 @@ class EventHTTP:
             ),
             prompts=(prompt,),
             denied_tools=principal.client.denied_tools,
+            model=body.model,
+            effort=body.effort,
             max_completion_tokens=body.max_completion_tokens,
         )
         snapshot = None
@@ -499,6 +504,8 @@ class EventHTTP:
         if snapshot is not None:
             request = request.model_copy(update={'conversation_id': snapshot[0]})
         plan = await self.turns.plan(request) if body.respond else None
+        if plan is not None and (body.model is not None or body.effort is not None):
+            validate_options(self.config, plan.origin.agent, plan.request)
         execution_request = None
         async with self.database.transaction() as session:
             replay = await self.reserve(session, namespace, key, fingerprint)
@@ -556,6 +563,10 @@ class EventHTTP:
                     body.text,
                     source='http',
                     timeout_s=plan.timeout_s,
+                    options=body.model_dump(
+                        include={'model', 'effort'},
+                        exclude_none=True,
+                    ),
                     session=session,
                 )
             content = body.model_dump(
@@ -565,6 +576,8 @@ class EventHTTP:
                     'respond',
                     'kind',
                     'attachments',
+                    'model',
+                    'effort',
                     'max_completion_tokens',
                 },
             )

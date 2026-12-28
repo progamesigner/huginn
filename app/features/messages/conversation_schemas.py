@@ -101,7 +101,8 @@ def event_view(
         if event.kind == 'message' and isinstance(answering, dict):
             content['answering'] = {
                 name: value
-                for name in ('provider', 'model', 'executor')
+                for name in ('provider', 'model', 'executor', 'effort')
+                if name != 'effort' or name in answering
                 if isinstance(value := answering.get(name), str) or value is None
             }
         if 'text' in _CONTENT_FIELDS.get(event.kind, ()) and isinstance(

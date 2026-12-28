@@ -44,6 +44,36 @@
         ],
         "type": "string"
       },
+      "AnsweringModel": {
+        "additionalProperties": false,
+        "properties": {
+          "effort": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effort"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "model"
+        ],
+        "title": "AnsweringModel",
+        "type": "object"
+      },
       "Artifact": {
         "additionalProperties": false,
         "properties": {
@@ -763,6 +793,16 @@
             "title": "Context",
             "type": "object"
           },
+          "effort": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Effort"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "kind": {
             "default": "message",
             "enum": [
@@ -783,6 +823,18 @@
               }
             ],
             "title": "Max Completion Tokens"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "pattern": "^[^/\\s]+/\\S+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
           },
           "respond": {
             "default": false,
@@ -1251,6 +1303,18 @@
         ],
         "title": "DeliveryReceipt",
         "type": "object"
+      },
+      "Effort": {
+        "enum": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "type": "string"
       },
       "EventReceipt": {
         "additionalProperties": false,
@@ -1984,6 +2048,89 @@
         ],
         "type": "string"
       },
+      "ModelChoice": {
+        "additionalProperties": false,
+        "properties": {
+          "efforts": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Efforts",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "efforts"
+        ],
+        "title": "ModelChoice",
+        "type": "object"
+      },
+      "ModelDefaults": {
+        "additionalProperties": false,
+        "properties": {
+          "effort": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Effort"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "efforts": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Efforts",
+            "type": "array"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          }
+        },
+        "required": [
+          "model",
+          "effort",
+          "efforts"
+        ],
+        "title": "ModelDefaults",
+        "type": "object"
+      },
+      "ModelOptions": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ModelChoice"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "defaults": {
+            "$ref": "#/components/schemas/ModelDefaults"
+          }
+        },
+        "required": [
+          "data",
+          "defaults"
+        ],
+        "title": "ModelOptions",
+        "type": "object"
+      },
       "Outcome": {
         "additionalProperties": false,
         "properties": {
@@ -2533,6 +2680,16 @@
       "RunDetail": {
         "additionalProperties": false,
         "properties": {
+          "answering": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnsweringModel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "attempts": {
             "items": {
               "$ref": "#/components/schemas/Attempt"
@@ -4921,6 +5078,45 @@
           }
         },
         "summary": "Cancel"
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "operationId": "models_v1_models_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "agent",
+            "required": true,
+            "schema": {
+              "title": "Agent",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelOptions"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Models"
       }
     },
     "/v1/runs": {

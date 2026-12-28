@@ -337,3 +337,18 @@ def test_unknown_bound_message_channel_is_a_startup_error() -> None:
     )
     with pytest.raises(ConfigError, match=r'api_keys.web.messages.channel.*missing'):
         validate(make_config({'web': configured}))
+
+
+@pytest.mark.parametrize('model', ['bare', 'unknown/model', 'gateway/other'])
+def test_api_key_models_must_be_valid_chat_models(model: str) -> None:
+    provider = ProviderConfig(
+        adapter='openai',
+        api_key=SecretStr('test'),
+        models={'allowed': {}},
+    )
+    config = make_config(
+        {'web': key().model_copy(update={'models': (model,)})},
+        providers={'gateway': provider},
+    )
+    with pytest.raises(ConfigError, match=r'api_keys.web.models\[0\]'):
+        validate(config)

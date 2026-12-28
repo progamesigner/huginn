@@ -14,6 +14,7 @@ from tests.helpers.http_api import api_key, make_config
 
 DOCS = frozenset({'/docs', '/redoc', '/openapi.json', '/docs/oauth2-redirect'})
 RESHAPED = {
+    ('GET', '/v1/models'),
     ('POST', '/v1/events'),
     ('GET', '/v1/events/{identifier}'),
     ('POST', '/v1/events/{identifier}/revisions'),

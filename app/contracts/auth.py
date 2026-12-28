@@ -37,6 +37,7 @@ class ApiClient:
     run_executors: frozenset[str] | Literal['*'] | None = None
     run_executor_models: tuple[tuple[str, str | None], ...] = ()
     messages: ApiMessageTarget | None = None
+    models: tuple[str, ...] = ()
 
 
 class AuthContract(ABC):

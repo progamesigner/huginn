@@ -6,6 +6,8 @@ This page covers the `providers` section, how a model is named everywhere else i
 
 Every chat or decision model reference uses `provider/model`: the prefix names a configured provider, and the remainder names the model. Huginn splits at the first slash, so `bifrost/openai/gpt-5.6-sol` selects provider `bifrost` and model `openai/gpt-5.6-sol`. This applies to defaults, agent `use` chains and profiles, subagent definitions, routers, and router shadows. Decision routers and shadows require a decision provider; chat models require an LLM provider. Bare model names and separate `provider` fields are rejected. An agent without `use` answers with `defaults.model`.
 
+HTTP clients can [choose a model and effort for one reply](http-api.md#choosing-a-model-and-effort).
+
 ## Agent reasoning effort
 
 Omit `agents.<name>.effort` to keep the API default. Huginn then sends no effort or thinking setting. Setting `effort: none` explicitly sends `none` to an OpenAI-compatible API that accepts it.

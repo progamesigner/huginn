@@ -9,7 +9,9 @@ from app.core.executors import ExecutorChoices
 from app.features.agents.config import (
     AGENTS,
     RouterConfig,
+    parse_model_ref,
     validate_router_selection,
+    validate_selection,
 )
 from app.features.agents.exceptions import (
     UnknownAgentReferenceError,
@@ -46,6 +48,7 @@ class ApiKeyConfig(ConfigValue):
     agent: Annotated[str | None, Field()] = None
     router: Annotated[RouterConfig | None, Field()] = None
     tools: Annotated[ApiKeyToolsConfig | None, Field()] = None
+    models: Annotated[tuple[str, ...], Field()] = ()
     runs: Annotated[ApiKeyRunsConfig | None, Field()] = None
 
 
@@ -115,6 +118,10 @@ def _validate_api_keys(config: HuginnConfig) -> None:
                 f'{base}.agents: at least one agent is required',
             )
         _validate_agent_names(config, key.agents, f'{base}.agents')
+
+        for index, model in enumerate(key.models):
+            path = f'{base}.models[{index}]'
+            validate_selection(config, path, parse_model_ref(model, path))
 
         if key.agent is not None and key.router is not None:
             raise ConflictingApiKeyAgentError(

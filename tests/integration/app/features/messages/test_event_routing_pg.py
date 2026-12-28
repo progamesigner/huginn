@@ -1,3 +1,4 @@
+import httpx2
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -310,3 +311,49 @@ async def test_an_unknown_field_in_the_request_is_rejected(
 
     assert response.status_code == 422
     assert turns.requests == []
+
+
+async def test_model_choices_survive_replay_and_only_create_one_run(
+    session: AsyncSession,
+) -> None:
+    from uuid import UUID
+
+    from app.features.runs.sources.sqlalchemy import AgentRunRecord
+    from tests.helpers.http_api import model_config
+
+    turns = StreamingTurns()
+    headers = {'Authorization': f'Bearer {_CREDENTIAL}', 'Idempotency-Key': 'options'}
+    body = {
+        'target': {'channel': 'http', 'chat': 'options'},
+        'text': 'hello',
+        'respond': True,
+        'model': 'google/gemini-2.5-pro',
+        'effort': 'none',
+    }
+    async with inbound_client(session, model_config(), turns) as client:
+
+        async def send(**changes: str) -> httpx2.Response:
+            return await client.post(
+                '/v1/events',
+                headers=headers,
+                json={**body, **changes},
+            )
+
+        assert (await send(model='gateway/hidden')).status_code == 403
+        assert (await send()).status_code == 422
+        first = await send(model='gateway/vendor/model')
+        assert first.status_code == 201
+        replay = await send(model='gateway/vendor/model')
+        assert replay.status_code == 200
+        assert first.json()['run'] == replay.json()['run']
+        for change in (
+            {'model': 'gateway/vendor/model', 'effort': 'high'},
+            {'effort': 'high'},
+        ):
+            assert (await send(**change)).json()['error'] == 'IDEMPOTENCY_MISMATCH'
+    assert len(turns.requests) == 1
+    turn = turns.requests[0]
+    assert (turn.model, turn.effort) == ('gateway/vendor/model', 'none')
+    run = await session.get(AgentRunRecord, UUID(first.json()['run']['id']))
+    assert run is not None
+    assert run.payload == {'model': turn.model, 'effort': turn.effort}

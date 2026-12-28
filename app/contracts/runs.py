@@ -305,6 +305,7 @@ class LocalRunsContract(ABC):
         *,
         source: str,
         timeout_s: int,
+        options: dict[str, str] | None = None,
         session: AsyncSession | None = None,
     ) -> UUID:
         """Record a running run for the turn and answer its id."""

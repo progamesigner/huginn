@@ -149,7 +149,17 @@ class Steer(AppEntity):
     created_at: Annotated[datetime, Field()]
 
 
+class AnsweringModel(AppValue):
+    provider: str
+    model: str
+    effort: str | None = None
+
+
 class RunDetail(AppEntity):
+    answering: AnsweringModel | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
     run: Annotated[Run, Field()]
     attempts: Annotated[tuple[Attempt, ...], Field()]
     # NOTE: steers the run ended before taking, so a steer never vanishes without a trace

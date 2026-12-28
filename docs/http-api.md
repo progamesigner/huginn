@@ -41,6 +41,56 @@ On a Telegram channel the `thread_key` is the number of a [topic](telegram.md#to
 
 A foreign resource UUID and a missing UUID both return 404. Conversation and event reads enforce target binding and agent access. Run reads also enforce run permissions and executor access. Attempt credentials can access only their run's conversation; they cannot create schedules, manage conversation lifecycle, or change service-owned cards.
 
+## Choosing a model and effort
+
+A client can choose how the agent answers one message. Switching models keeps the conversation, identity, instructions and tools. The next message uses the agent's normal settings unless the client sends its choices again.
+
+To let callers select models, list their [model references](models.md#model-references) in `api_keys.<key>.models`. For example, add the following to a key with reply permission.
+
+```yaml
+models: [gateway/quick, gateway/vendor/deep]
+```
+
+Every agent available to this key can use each listed model, even one outside its `use` chain. Only list providers allowed to receive those conversations. Huginn checks the provider and its model restrictions when it loads the config. Omitting `models` or setting it to `[]` allows no explicit model selection. A caller with reply permission can still choose an effort for the normal chain.
+
+Call `GET /v1/models?agent=scout` with the same API key to populate a picker. The agent is required and must be available to the key. For example, an OpenAI-compatible gateway might return
+
+```json
+{
+  "data": [
+    {"id": "gateway/quick", "efforts": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
+    {"id": "gateway/vendor/deep", "efforts": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]}
+  ],
+  "defaults": {
+    "model": "gateway/quick",
+    "effort": "medium",
+    "efforts": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+  }
+}
+```
+
+Only `data` lists selectable models. For an “Automatic” option, omit `model` and offer `defaults.efforts`, the levels common to the entire chain. The list is empty if a runner can take the turn. `defaults.model` names the first model or is null for a runner first. The adapter determines the listed levels. An individual model or gateway may still reject one.
+
+Send the selection with `POST /v1/events`.
+
+```json
+{
+  "target": {"channel": "http", "chat": "design"},
+  "text": "Check the assumptions in this proposal.",
+  "agent": "scout",
+  "respond": true,
+  "model": "gateway/vendor/deep",
+  "effort": "high"
+}
+```
+
+- With `model`, only that model may answer. An upstream failure fails the run. Omit `model` for the agent's usual order and fallbacks.
+- With `effort`, each call in the agent's loop uses the chosen level, including calls after tools and on fallback. Omitting it inherits [the agent's effort](models.md#agent-reasoning-effort). A null default leaves the decision to the provider. The string `"none"` explicitly requests that level. If a selected model cannot take the inherited level, send a supported level with it.
+- Both options require a message with `respond: true`. Routing and configured subagent models keep their settings. When a runner-only agent has no default API model, subagents without their own model inherit the selected one. Workflow commands cannot override these settings. If a router picks the agent, Huginn checks the effective options against that agent before accepting the event.
+- A model outside the key's list returns 403. Invalid input or an incompatible selection returns 422. Changing either choice while retrying a write changes the request for idempotency purposes.
+
+Read the requested values in `run.payload` on `GET /v1/runs/{id}`. When a native model completes a reply, the top-level `answering` object gives the provider, model and effort used. A provider default appears as null. The reply event also carries `content.answering`.
+
 ## Writing events and starting replies
 
 | Request | Result |

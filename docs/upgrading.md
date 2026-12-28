@@ -5,6 +5,10 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
+## From v0.18 to v0.19
+
+Existing requests and configuration keep their defaults. No migration is needed for [per-reply model and effort choices](http-api.md#choosing-a-model-and-effort). A key with reply permission can now select an effort. To allow explicit model selection, add `api_keys.<key>.models`. Review the list for every agent the key can use.
+
 ## From v0.18.2 to v0.18.3
 
 The runs of a task now [continue from each other](tasks.md#continuing-the-work). The config and the database stay as they are.

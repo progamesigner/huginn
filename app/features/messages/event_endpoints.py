@@ -1,12 +1,15 @@
 from typing import Annotated
 from uuid import UUID
 
-from app.core.dependencies import Provide
+from app.contracts.auth import ApiClient
+from app.core.config.registry import HuginnConfig
+from app.core.dependencies import Authenticated, Provide
 from lib.router import Depends, Header, Response, Router
 
 from .event_auth import EventPrincipal, event_principal
 from .event_schemas import CreateEvent, EventReceipt, Reaction, Revision
 from .events import EventHTTP
+from .model_options import ModelOptions, model_options
 
 router = Router()
 type Principal = Annotated[EventPrincipal, Depends(event_principal)]
@@ -20,6 +23,17 @@ type Key = Annotated[
         pattern=r'^[\x21-\x7e]+$',
     ),
 ]
+
+
+@router.get('/v1/models')
+async def models(
+    agent: str,
+    client: Annotated[ApiClient, Depends(Authenticated())],
+    config: Annotated[HuginnConfig, Depends(Provide(HuginnConfig))],
+    response: Response,
+) -> ModelOptions:
+    response.headers['Cache-Control'] = 'no-store'
+    return model_options(config, client, agent)
 
 
 @router.post('/v1/events', status_code=201)

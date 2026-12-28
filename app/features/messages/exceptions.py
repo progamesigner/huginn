@@ -4,6 +4,11 @@ from app.core.exceptions import AppError, ForbiddenAgentError, ForbiddenTargetEr
 __all__ = ('ForbiddenAgentError', 'ForbiddenTargetError')
 
 
+class InvalidModelOptionsError(AppError):
+    status = 422
+    code = Code.INVALID_MODEL_OPTIONS
+
+
 class ConversationBusyError(AppError):
     status = 409
     code = Code.CONVERSATION_BUSY

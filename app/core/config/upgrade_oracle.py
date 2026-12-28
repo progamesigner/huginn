@@ -82,7 +82,7 @@ _COVERAGE_GROUPS = (
         _expand_fields(
             'api_keys',
             {
-                'ApiKeyConfig': 'agent agents messages router runs tools',
+                'ApiKeyConfig': 'agent agents messages models router runs tools',
                 'ApiKeyMessagesConfig': 'channel chat',
                 'ApiKeyRunsConfig': 'executors',
                 'ApiKeyToolsConfig': 'deny',
@@ -1085,6 +1085,7 @@ def _api_access(data: Document) -> Document:
             'agents': key.get('agents', []),
             'agent': key.get('agent'),
             'messages': key.get('messages'),
+            'models': key.get('models', []),
             'deny': _mapping(tools).get('deny', []) if isinstance(tools, dict) else [],
         }
     return result
