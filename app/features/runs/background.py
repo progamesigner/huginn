@@ -78,7 +78,6 @@ class TurnWorker:
                     await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
                 woken = self.signals.queued.current()
                 try:
-                    await self.signals.accepted()
                     turn = await self._claim(topic, sources)
                     if turn is not None:
                         task = asyncio.create_task(self._process(turn))
@@ -96,6 +95,8 @@ class TurnWorker:
                     )
                 with suppress(TimeoutError):
                     await asyncio.wait_for(woken.wait(), POLL)
+                # NOTE: once per wake, or a run of webhooks would delay every turn that waits
+                await self.signals.accepted()
         finally:
             for task in active:
                 task.cancel()

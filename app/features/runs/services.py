@@ -98,7 +98,7 @@ RETRY = 0.2
 ANNOUNCE = 5.0
 CANCEL = 'Cancel'
 PROGRESS_DELAY = 30.0
-# NOTE: a claim waits this long for webhooks to finish, so a slow Redis stops no turn
+# NOTE: a woken worker waits this long for webhooks, so a slow Redis stops no turn
 SETTLE = 0.05
 
 
