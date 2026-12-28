@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Coroutine, Iterable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -16,11 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import InboundCommand, InboundMessage
 from app.contracts.notices import Notice
-from app.contracts.runs import LocalRunsContract, RunOrigin
+from app.contracts.runs import LocalRunsContract, RunClaim, RunOrigin
 from app.core.exceptions import RunCancelledError
-from app.features.agents.entities import CUT_OFF
+from app.features.agents.contracts import TranscriptServiceContract
+from app.features.agents.entities import CUT_OFF, RoutingPolicy, TurnPrompt, TurnRequest
 from app.features.conversations.outbox import OutboxService
 from app.features.conversations.providers import EventDraft, EventRepository, lock_chats
+from app.features.conversations.repositories.bindings import bind_conversation
 from app.features.conversations.sources.sqlalchemy import (
     ConversationRecord,
     EventConversationRecord,
@@ -116,7 +118,7 @@ class Person:
             kind='work',
             executors=(EXECUTOR,),
             payload={'prompt': 'Look it up'},
-            origin=('assistant', self.chat.name),
+            origin=(origin.channel, origin.chat),
             origin_scope=origin,
         )
         run, _ = await self.chat.runs.create(
@@ -379,6 +381,14 @@ async def test_callback_issuance_and_stop_lock_the_same_chat(
     waiting = asyncio.get_running_loop().create_future()
 
     async def ordered(session: AsyncSession, ids: Iterable[UUID]) -> None:
+        if private and not await session.scalar(
+            select(ConversationRecord.id).where(
+                ConversationRecord.id.in_(tuple(ids)),
+                ConversationRecord.channel == 'job',
+            ),
+        ):
+            await lock_chats(session, ids)
+            return
         if not held.is_set():
             await lock_chats(session, ids)
             held.set()
@@ -948,3 +958,147 @@ async def test_stopping_work_revokes_its_private_job_callback(
 
     assert await person.call(token) is None
     assert await person.call(other) is not None
+
+
+@pytest.mark.parametrize('stop_task', [False, True])
+@pytest.mark.parametrize('finished', [True, False])
+async def test_stop_reaches_runner_and_callback_in_a_private_job(
+    person: Person,
+    stop_task: bool,
+    finished: bool,
+) -> None:
+    task = await person.chat.make() if stop_task else None
+    job = await person.turn(task=task.id if task else None)
+    private = await person.private_job(job)
+    runner = await person.work(private)
+    token = await person.hand_out(private)
+    queued = await person.call(token)
+    assert queued is not None
+    called = await person.call(token)
+    assert called is not None
+    await person.put(called, status='running', attempt_count=1)
+    async with person.chat.database.session() as session:
+        row = await session.get(AgentRunRecord, called)
+        assert row is not None
+        claim = RunClaim(run=called, number=row.claim)
+    followup = await person.hand_out(
+        private.model_copy(update={'run_id': called, 'run_claim': claim}),
+    )
+
+    if finished:
+        await person.put(
+            called,
+            status='succeeded',
+            finished_at=person.chat.clock.now(),
+        )
+        later = await person.call(followup)
+        assert later is not None
+        called = later
+    await person.stop(task.id if task else job.run_id)
+
+    assert await person.status(runner) == 'cancelled'
+    assert await person.status(queued) == 'cancelled'
+    assert await person.status(called) == 'cancelled'
+    assert await person.call(followup) is None
+
+
+async def test_stop_racing_a_private_callback_leaves_no_queued_turn(
+    person: Person,
+) -> None:
+    job = await person.turn()
+    token = await person.hand_out(await person.private_job(job))
+    async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+        call = group.create_task(person.call(token))
+        group.create_task(person.stop(job.run_id))
+    if (run := call.result()) is not None:
+        assert await person.status(run) == 'cancelled'
+    assert await person.call(token) is None
+
+
+async def test_a_finished_nested_job_still_leads_to_its_private_work(
+    person: Person,
+) -> None:
+    job = await person.turn()
+    private = await person.private_job(job)
+    nested = await person.turn()
+    assert nested.run_id is not None
+    await person.put(nested.run_id, parent_run_id=private.run_id)
+    runner = await person.work(await person.private_job(nested))
+    await person.put(
+        nested.run_id,
+        status='succeeded',
+        finished_at=person.chat.clock.now(),
+    )
+    await person.stop(job.run_id)
+    assert await person.status(runner) == 'cancelled'
+
+
+async def test_stop_reaches_a_job_started_inside_a_private_callback(
+    person: Person,
+) -> None:
+    job = await person.turn()
+    private = await person.private_job(job)
+    called = await person.call(await person.hand_out(private))
+    assert called is not None
+    await person.put(called, status='running', attempt_count=1)
+    nested = await person.local.start(private, 'nested', source='job', timeout_s=600)
+    await person.put(nested.run, parent_run_id=called, parent_claim=None)
+    inside = private.model_copy(update={'run_id': nested.run, 'run_claim': nested})
+    runner = await person.work(await person.private_job(inside))
+
+    await person.stop(job.run_id)
+
+    assert await person.status(nested.run) == 'cancelled'
+    assert await person.status(runner) == 'cancelled'
+
+
+async def test_private_transcript_locks_the_job_chat_before_binding(
+    person: Person,
+) -> None:
+    job = await person.turn()
+    assert job.run_id is not None
+    await person.private_job(job)
+    request = TurnRequest(
+        channel='job',
+        chat=str(job.run_id),
+        parent=job.run_claim,
+        policy=RoutingPolicy(agent='scout'),
+        prompts=(TurnPrompt(actor='person', text='work'),),
+    )
+    origin = job.model_copy(
+        update={
+            'channel': request.channel,
+            'chat': request.chat,
+            'run_id': None,
+            'run_claim': None,
+        },
+    )
+    store = person.chat.container.resolve(TranscriptServiceContract)
+
+    async def observe(*args: object, **kwargs: object) -> object:
+        async with person.chat.database.transaction() as session:
+            unlocked = await session.scalar(
+                select(ConversationRecord.id)
+                .where(
+                    ConversationRecord.id
+                    == select(AgentRunRecord.chat_id)
+                    .where(AgentRunRecord.id == job.run_id)
+                    .scalar_subquery(),
+                )
+                .with_for_update(skip_locked=True),
+            )
+            assert unlocked is None
+        return DEFAULT
+
+    with patch(
+        'app.features.conversations.services.bind_conversation',
+        wraps=bind_conversation,
+        side_effect=observe,
+    ):
+        await store.start(
+            request,
+            'scout',
+            origin=origin,
+            timeout_s=600,
+            runs=person.local,
+        )

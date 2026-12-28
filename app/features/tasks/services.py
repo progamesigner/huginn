@@ -337,7 +337,7 @@ class TaskService(TaskServiceContract):
                 account=owner.account,
             )
         paused, others = await stops.pause(chat_id, sources, owner, now)
-        await stops.revoke(chat_id, sources, work.tasks, now)
+        await stops.revoke(work.chats, sources, work.tasks, now)
         waiting = await stops.waiting(work.runs)
         cancelled = await self._cancel(session, work.runs)
         return Stop(

@@ -85,6 +85,7 @@ class Work:
     """What one stop ends together."""
 
     runs: tuple[UUID, ...]
+    chats: tuple[UUID, ...]
     tasks: tuple[UUID, ...]
     # NOTE: a task or schedule of someone else goes on
     others: bool
@@ -149,12 +150,12 @@ class StopRepository:
             .scalar_subquery()
         )
         return await self._runs(
-            chat_id,
+            (chat_id,),
             func.coalesce(thread, '') == thread_key,
         )
 
     async def named(self, chat_id: UUID, id: UUID) -> set[UUID]:
-        return await self._runs(chat_id, _RUN.c.id == id)
+        return await self._runs((chat_id,), _RUN.c.id == id)
 
     async def task(self, chat_id: UUID, id: UUID) -> bool:
         return (
@@ -177,6 +178,7 @@ class StopRepository:
     ) -> Work:
         """Everything unfinished that belongs to these runs and tasks, and to each other."""
         known = set[UUID](runs)
+        chats = {chat_id}
         while True:
             named = {
                 task
@@ -199,11 +201,34 @@ class StopRepository:
                 for row in found
                 if owner.everyone or row.account_id in (None, owner.account)
             }
-            grown = known | await self._family(chat_id, known)
-            grown |= await self._runs(chat_id, _RUN.c.task_id.in_(mine))
+            # Follow finished jobs too. Their private chats may still have work in flight.
+            related = or_(self._family(known), _RUN.c.task_id.in_(mine))
+            jobs = select(_RUN.c.id.cast(Text)).where(
+                _RUN.c.chat_id.in_(chats),
+                _RUN.c.kind == 'job',
+                _RUN.c.runtime_kind == 'api',
+                related,
+            )
+            private = (
+                set(
+                    await self.session.scalars(
+                        select(ConversationRecord.id).where(
+                            ConversationRecord.channel == 'job',
+                            ConversationRecord.chat_id.in_(jobs),
+                        ),
+                    ),
+                )
+                - chats
+            )
+            if private:
+                await lock_chats(self.session, private)
+                chats.update(private)
+                continue
+            grown = known | await self._runs(chats, related)
             if grown == known:
                 return Work(
                     runs=tuple(sorted(known)),
+                    chats=tuple(sorted(chats)),
                     tasks=tuple(sorted(mine)),
                     others=len(mine) < len(found),
                 )
@@ -281,7 +306,7 @@ class StopRepository:
 
     async def revoke(
         self,
-        chat_id: UUID,
+        chats: Collection[UUID],
         sources: Sources,
         tasks: Collection[UUID],
         now: datetime,
@@ -306,7 +331,7 @@ class StopRepository:
                 or_(
                     _CALLBACK.c.parent_run_id.in_(select(makers.c.id)),
                     and_(
-                        _CALLBACK.c.chat_id == chat_id,
+                        _CALLBACK.c.chat_id.in_(chats),
                         _CALLBACK.c.id.in_(sources.callbacks),
                     ),
                 ),
@@ -314,13 +339,17 @@ class StopRepository:
             .values(revoked_at=now),
         )
 
-    async def _runs(self, chat_id: UUID, where: ColumnElement[bool]) -> set[UUID]:
+    async def _runs(
+        self,
+        chats: Collection[UUID],
+        where: ColumnElement[bool],
+    ) -> set[UUID]:
         rows = await self.session.scalars(
-            select(_RUN.c.id).where(_RUN.c.chat_id == chat_id, _LIVE, where),
+            select(_RUN.c.id).where(_RUN.c.chat_id.in_(chats), _LIVE, where),
         )
         return {run for run in rows if isinstance(run, UUID)}
 
-    async def _family(self, chat_id: UUID, runs: Collection[UUID]) -> set[UUID]:
+    def _family(self, runs: Collection[UUID]) -> ColumnElement[bool]:
         """The turns that wait for these runs, and whatever all of them started."""
         columns = (
             _RUN.c.id,
@@ -349,4 +378,4 @@ class StopRepository:
                 started.c.id.in_((_RUN.c.parent_run_id, _CALLBACK.c.parent_run_id)),
             ),
         )
-        return await self._runs(chat_id, _RUN.c.id.in_(select(started.c.id)))
+        return _RUN.c.id.in_(select(started.c.id))

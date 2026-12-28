@@ -460,6 +460,14 @@ class ConversationTranscriptStore(TranscriptServiceContract):
         EventConversationRecord,
         dict[UUID, Event],
     ]:
+        if request.channel == 'job' and request.parent is not None:
+            # Stop takes the parent chat before the job's private chat.
+            parent = await session.scalar(
+                text('SELECT chat_id FROM agent_run WHERE id = :id'),
+                {'id': request.parent.run},
+            )
+            if parent is not None:
+                await lock_chats(session, [parent])
         repository = self._repository(session)
         chat = await repository.get_or_create(
             request.channel,
