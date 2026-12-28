@@ -9,12 +9,14 @@ from sqlalchemy import select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.runs import (
+    QueuedTurn,
     RunClaim,
     RunFrame,
     RunOrigin,
     RunStreamContract,
 )
 from app.core.channels import topic_key
+from app.core.claims import unscripted
 from app.core.exceptions import InternalServerError
 from app.core.schema import AppValue
 from app.core.streaming import SIGNALS
@@ -77,6 +79,16 @@ class HTTPInput(AppValue):
             attachments.append(item.model_copy(update={'data': blob.data}))
         prompt = prompt.model_copy(update={'attachments': tuple(attachments)})
         return self.request.model_copy(update={'claim': claim, 'prompts': (prompt,)})
+
+
+def fixed_route(turn: QueuedTurn) -> bool:
+    """Whether the turn starts without asking a model which agent answers it."""
+    # NOTE: a claim asks this, so a payload it cannot read must not raise
+    match turn.payload:
+        case {'request': {'policy': {'agent': str()}}}:
+            return unscripted(turn)
+        case _:
+            return False
 
 
 async def topic_busy(

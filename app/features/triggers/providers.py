@@ -2,6 +2,7 @@ from typing import override
 
 from app.contracts.channels import ChannelNotifierContract
 from app.contracts.runs import LocalRunsContract, TurnSource
+from app.core.claims import unscripted
 from app.core.config.registry import HuginnConfig
 from app.core.providers.config import ConfigProvider
 from app.core.providers.database import DatabaseProvider
@@ -50,7 +51,7 @@ def trigger_source(container: ContainerContract) -> TurnSource:
         ),
     )
     # Database webhooks and outstanding callbacks can arrive without a named trigger.
-    return TurnSource('trigger:', lambda: True, turns.answer)
+    return TurnSource('trigger:', lambda: True, turns.answer, unscripted)
 
 
 class TriggerProvider(ProviderContract):

@@ -1,8 +1,8 @@
 import asyncio
 import hmac
 import json
-from collections.abc import Awaitable, Callable, Sequence
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Generator, Sequence
+from contextlib import contextmanager, suppress
 from datetime import timedelta
 from typing import Literal, override
 from uuid import UUID
@@ -22,6 +22,7 @@ from app.contracts.notices import Notice
 from app.contracts.runs import (
     ANCHOR,
     RUN_LEASE,
+    ClaimGateContract,
     ExecutorTarget,
     RunEnding,
     RunFrame,
@@ -97,6 +98,8 @@ RETRY = 0.2
 ANNOUNCE = 5.0
 CANCEL = 'Cancel'
 PROGRESS_DELAY = 30.0
+# NOTE: a claim waits this long for webhooks to finish, so a slow Redis stops no turn
+SETTLE = 0.05
 
 
 class Wakeup:
@@ -113,15 +116,33 @@ class Wakeup:
         self.event = asyncio.Event()
 
 
-class Signals:
+class Signals(ClaimGateContract):
     queued: Wakeup
     finished: Wakeup
     cancelled: Wakeup
+    webhooks: set[asyncio.Future[None]]
 
     def __init__(self) -> None:
+        self.webhooks = set()
         self.queued = Wakeup()
         self.finished = Wakeup()
         self.cancelled = Wakeup()
+
+    @override
+    @contextmanager
+    def accepting(self) -> Generator[None]:
+        settled = asyncio.get_running_loop().create_future()
+        self.webhooks.add(settled)
+        try:
+            yield
+        finally:
+            self.webhooks.discard(settled)
+            settled.set_result(None)
+
+    async def accepted(self) -> None:
+        """Wait for the webhooks under way now, not for those that follow."""
+        if self.webhooks:
+            await asyncio.wait(self.webhooks, timeout=SETTLE)
 
 
 def _owner(run: UUID) -> str:

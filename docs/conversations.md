@@ -40,6 +40,8 @@ One chat turn runs at a time in a chat or in each [topic](telegram.md#topics). H
 
 If a worker stops, another worker can take over after the lease expires. It can use a saved answer or try the turn again if it is safe to do so. If an action may have started, check its outcome before trying again. Messages left in Redis by v0.18.4 still depend on Redis for recovery. Huginn imports waiting messages and can ask the sender to resend an interrupted one.
 
+If PostgreSQL itself crashes, it keeps every message Huginn accepted, provided the server runs with `fsync` and `synchronous_commit` on, as it does by default. A turn that a worker took just before the crash and had not started yet can go back to the queue. Another worker then takes it, and the first one can no longer write anything for it.
+
 ### HTTP writes
 
 Event acceptance, the idempotency reservation and the delivery plan share one transaction. A failure before acceptance rolls all three back. A client that retries with the same `Idempotency-Key` gets the original event and run back, with no second event and no second model call. [Idempotency and delivery](http-api.md#idempotency-and-delivery) has the rules.

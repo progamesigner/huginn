@@ -15,6 +15,7 @@ from .contracts import RunServiceContract
 from .entities import ADMIN, Run
 from .exceptions import RunConflictError, RunNotFoundError
 from .repositories.background import TurnRepository
+from .repositories.repository import defer_flush
 from .services import POLL, Signals
 
 # NOTE: how many turns one process answers beside its chats
@@ -77,6 +78,7 @@ class TurnWorker:
                     await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
                 woken = self.signals.queued.current()
                 try:
+                    await self.signals.accepted()
                     turn = await self._claim(topic, sources)
                     if turn is not None:
                         task = asyncio.create_task(self._process(turn))
@@ -116,11 +118,19 @@ class TurnWorker:
     ) -> QueuedTurn | None:
         async with self.database().transaction() as session:
             await session.connection()
-            return await TurnRepository(session, self.guid).claim(
+            turn = await TurnRepository(session, self.guid).claim(
                 self.clock.now(),
                 topic=topic,
                 sources=sources,
             )
+            # NOTE: a takeover may have stopped runner work, so it waits for the disk
+            if (
+                turn is not None
+                and not (turn.abandoned or turn.failures)
+                and self.sources[turn.source].deferred(turn)
+            ):
+                await defer_flush(session)
+            return turn
 
     async def process(self, *, topic: bool | None = None) -> bool:
         """Take one turn as far as it goes; False when none waits."""
@@ -174,6 +184,7 @@ class TurnWorker:
 
     async def _lost(self, turn: QueuedTurn) -> bool:
         async with self.database().transaction() as session:
+            await defer_flush(session)
             return not await TurnRepository(session, self.guid).hold(
                 turn,
                 turn.lease,

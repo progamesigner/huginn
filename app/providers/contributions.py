@@ -16,6 +16,7 @@ from app.contracts.runs import (
     TurnSource,
     WorkerToolsContract,
 )
+from app.core.claims import unscripted
 from app.core.config.limits import LIMITS
 from app.core.config.providers import PROVIDERS
 from app.core.config.registry import HuginnConfig, SectionSpec
@@ -222,7 +223,12 @@ def _jobs(container: ContainerContract) -> TurnSource:
             container.resolve(IdentityResolutionServiceContract),
         )
 
-    return TurnSource('job:', lambda: container.bound(TurnServiceContract), answer)
+    return TurnSource(
+        'job:',
+        lambda: container.bound(TurnServiceContract),
+        answer,
+        unscripted,
+    )
 
 
 def _continuations(container: ContainerContract) -> TurnSource:
@@ -237,6 +243,7 @@ def _continuations(container: ContainerContract) -> TurnSource:
         'continuation:',
         lambda: container.bound(ScheduledTurnContract),
         answer,
+        unscripted,
     )
 
 
@@ -248,6 +255,7 @@ def _schedules(container: ContainerContract) -> TurnSource:
             and container.resolve(ScheduledTurnContract).enabled()
         ),
         _continuations(container).answer,
+        unscripted,
     )
 
 
@@ -363,6 +371,8 @@ class ChannelContributions(ProviderContract):
                     )
                 ),
                 lambda turn: c.resolve(TelegramChatActor).answer(turn),
+                # NOTE: only its messages tell what it needs, so the actor holds it durably
+                lambda _: True,
             ),
         )
         for spec in channel_sections(lambda: container.resolve(ChannelRegistry)):

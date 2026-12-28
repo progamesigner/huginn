@@ -81,7 +81,10 @@ def _assets(client: Vault) -> AssetsService:
 async def test_a_schedule_reads_documents_as_its_owner_stands_now(
     database_url: str,
     change: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # NOTE: without the random step, the number counts the claims
+    monkeypatch.setattr('app.features.runs.repositories.background._STEP', 1)
     database = DatabaseManager({None: database_url})
     guid, clock = GUIDManager(), ClockManager()
     first, second = f'lib-{uuid4().hex}', f'lib-{uuid4().hex}'

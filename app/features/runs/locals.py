@@ -20,6 +20,7 @@ from lib.guid import GUIDContract
 from lib.temporal import ClockContract
 
 from .repositories import RunRepository
+from .repositories.repository import defer_flush
 from .services import Signals
 
 
@@ -85,8 +86,10 @@ class LocalRuns(LocalRunsContract):
             return await RunRepository(session, self.guid).status(run) == 'cancelled'
 
     @override
-    async def hold(self, claim: RunClaim) -> bool:
+    async def hold(self, claim: RunClaim, *, durable: bool = False) -> bool:
         async with self.database.transaction() as session:
+            if not durable:
+                await defer_flush(session)
             return await RunRepository(session, self.guid).hold_local(
                 claim,
                 TURN_LEASE,

@@ -590,7 +590,10 @@ async def test_no_number_names_two_claims_on_a_run(
 async def test_a_claim_that_waited_for_a_connection_grants_a_whole_lease(
     databases: Databases,
     kind: type[Work],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # NOTE: without the random step, the number counts the claims
+    monkeypatch.setattr('app.features.runs.repositories.background._STEP', 1)
     work = kind(*databases)
     await work.start()
     await work.queue()

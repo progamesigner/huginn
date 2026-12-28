@@ -5,6 +5,7 @@ from starlette.routing import Route
 from app.contracts.channels import ChannelNotifierContract
 from app.contracts.messages import PushRetentionContract
 from app.contracts.runs import (
+    ClaimGateContract,
     LocalRunsContract,
     RunControlContract,
     RunDeliveryContract,
@@ -189,6 +190,7 @@ class RunProvider(ProviderContract):
     def __call__(self, container: ContainerContract) -> None:
         container.bind(RunDeliveryContract, constructor=RunDelivery, shared=True)
         container.bind(Signals, constructor=Signals, shared=True)
+        container.bind(ClaimGateContract, factory=lambda c: c.resolve(Signals))
         container.bind(RunServiceContract, factory=_service, shared=True)
         container.bind(ScheduleServiceContract, factory=_schedules, shared=True)
         container.bind(

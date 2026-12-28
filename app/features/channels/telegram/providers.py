@@ -10,6 +10,7 @@ from app.contracts.channels import (
     TurnInputsContract,
 )
 from app.contracts.runs import (
+    ClaimGateContract,
     LocalRunsContract,
     RunControlContract,
     RunDeliveryContract,
@@ -141,6 +142,7 @@ def _handler(container: ContainerContract) -> TelegramMessageHandler:
         clock=container.resolve(ClockContract),
         actor=container.resolve(TelegramChatActor),
         menus=container.resolve(TelegramMenuService),
+        accepting=lambda: container.resolve(ClaimGateContract).accepting(),
         supervisor=container.resolve(TaskSupervisorContract),
         logger=container.resolve(Logger),
         identities=lambda: container.resolve(IdentityResolutionServiceContract),

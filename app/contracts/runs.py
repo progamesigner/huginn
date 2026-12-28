@@ -1,6 +1,7 @@
 import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from operator import not_
@@ -338,8 +339,12 @@ class LocalRunsContract(ABC):
     async def cancelled(self, run: UUID) -> bool: ...
 
     @abstractmethod
-    async def hold(self, claim: RunClaim) -> bool:
-        """Renew the lease of a turn `start` began; False once it was stopped or ended."""
+    async def hold(self, claim: RunClaim, *, durable: bool = False) -> bool:
+        """Renew the lease of a turn `start` began; False once it was stopped or ended.
+
+        A crash of PostgreSQL may take the renewal back. A `durable` one also puts the
+        claim itself on disk, for a turn that reaches outside before it starts.
+        """
 
     @abstractmethod
     def stopping(self) -> asyncio.Event:
@@ -455,8 +460,16 @@ class QueuedTurn:
     payload: JsonValue = None
 
 
+class ClaimGateContract(ABC):
+    @abstractmethod
+    def accepting(self) -> AbstractContextManager[None]:
+        """Hold back this process's claims while a webhook queues input and answers."""
+
+
 @dataclass(frozen=True)
 class TurnSource:
     prefix: str
     enabled: Callable[[], bool]
     answer: Callable[[QueuedTurn], Coroutine[object, object, None]]
+    # NOTE: only if `answer` commits synchronously before it reaches outside for this turn
+    deferred: Callable[[QueuedTurn], bool] = lambda _: False

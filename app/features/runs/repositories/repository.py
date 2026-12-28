@@ -26,6 +26,7 @@ from sqlalchemy import (
     or_,
     select,
     table,
+    text,
     true,
     tuple_,
     update,
@@ -186,10 +187,15 @@ def _requested(payload: JsonValue, prompt: str) -> JsonValue:
     }
 
 
+async def defer_flush(session: AsyncSession) -> None:
+    """Let this transaction commit before it is on disk; a crash may still undo it."""
+    await session.execute(text('SET LOCAL synchronous_commit = off'))
+
+
 def lease_lapsed(
     until: InstrumentedAttribute[datetime],
     lease: timedelta,
-    now: datetime,
+    now: datetime | ColumnElement[datetime],
 ) -> ColumnElement[bool]:
     """Whether whoever holds a run until then has lost it; never ask it of a queued run."""
     # NOTE: no healthy lease is that far ahead, so a wrong clock wrote it

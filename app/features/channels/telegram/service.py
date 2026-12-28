@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from typing import override
 from uuid import uuid4
 
@@ -57,7 +58,9 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             None
         ),
         interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
+        accepting: Callable[[], AbstractContextManager[None]] = nullcontext,
     ) -> None:
+        self.accepting = accepting
         self.menus = menus
         self.identities = identities
         self.interactions = interactions
@@ -130,11 +133,12 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             )
             return
 
-        if message.interaction_id is not None:
-            await self._interaction_press(channel, message)
-        else:
-            await self.actor.handle(channel, message)
-        await self.inbox.settle((message,))
+        with self.accepting():
+            if message.interaction_id is not None:
+                await self._interaction_press(channel, message)
+            else:
+                await self.actor.handle(channel, message)
+            await self.inbox.settle((message,))
 
     async def _answer_press(
         self,

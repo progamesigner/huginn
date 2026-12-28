@@ -1478,7 +1478,7 @@ class FakeLocalRuns(LocalRunsContract):
         return self.cancel
 
     @override
-    async def hold(self, claim: RunClaim) -> bool:
+    async def hold(self, claim: RunClaim, *, durable: bool = False) -> bool:
         return not self.cancel and not self.lapsed
 
     @override

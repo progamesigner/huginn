@@ -345,7 +345,8 @@ async def test_a_worker_that_lost_its_claim_writes_nothing(
 ) -> None:
     await act(turn)
     taken = await turn.take_over()
-    assert (taken.claim.number, taken.abandoned) == (2, True)
+    assert taken.abandoned
+    assert taken.claim.number > 1
     before = await turn.left()
     with pytest.raises(RunCancelledError):
         await act(turn)

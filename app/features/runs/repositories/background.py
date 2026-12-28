@@ -1,10 +1,15 @@
+import secrets
 from datetime import datetime, timedelta
+from functools import lru_cache
 from uuid import UUID
 
 from sqlalchemy import (
     ColumnElement,
+    DateTime,
+    Select,
     Text,
     and_,
+    bindparam,
     case,
     cast,
     column,
@@ -60,6 +65,7 @@ from .repository import (
 
 MAX_ATTEMPTS = 3
 RETRY = timedelta(seconds=30)
+_STEP = 2**32
 
 _ACCOUNT = table('identity_account', column('id', GUID()), schema='public')
 
@@ -79,6 +85,91 @@ def _topic(run: type[AgentRunRecord]) -> ColumnElement[str]:
         ),
     )
     return func.coalesce(run.topic_key, legacy)
+
+
+@lru_cache(maxsize=8)
+def _claimable(
+    topic: bool | None,
+    sources: tuple[str, ...],
+) -> Select[AgentRunRecord, str]:
+    # Building this costs far more than running it, so only the time changes per claim.
+    now = bindparam('now', type_=DateTime(timezone=True))
+    run = AgentRunRecord
+    other = aliased(AgentRunRecord)
+    key = _topic(run)
+    earlier = tuple_(other.created_at, other.id) < tuple_(run.created_at, run.id)
+    # SKIP LOCKED skips candidates only. A locked predecessor still holds its place.
+    waiting = exists().where(
+        other.runtime_kind == 'api',
+        other.finished_at.is_(None),
+        other.id != run.id,
+        _topic(other) == key,
+        or_(
+            other.status == 'cancelled',
+            # Old processes could lease several NULL-key deliveries in one topic.
+            # Drain the indexed holder first, then the oldest abandoned delivery.
+            and_(
+                other.status == 'running',
+                or_(
+                    run.status == 'queued',
+                    other.topic_key.is_not(None),
+                    ~lease_lapsed(other.not_before_at, DELIVERY_LEASE, now),
+                    and_(run.topic_key.is_(None), earlier),
+                ),
+            ),
+            and_(run.status == 'queued', earlier),
+        ),
+    )
+    delivery = run.created_by.startswith('trigger:')
+    schedule = run.created_by.startswith(SCHEDULED)
+    job = run.created_by.startswith('job:')
+    chat = or_(
+        run.created_by.startswith('continuation:'),
+        run.created_by.startswith('http:'),
+        run.created_by.startswith('telegram:'),
+    )
+    lapsed = or_(
+        and_(delivery, lease_lapsed(run.not_before_at, DELIVERY_LEASE, now)),
+        and_(or_(schedule, job), lease_lapsed(run.not_before_at, RUN_LEASE, now)),
+        and_(
+            ~delivery,
+            ~schedule,
+            ~job,
+            lease_lapsed(run.not_before_at, TURN_LEASE, now),
+        ),
+    )
+    query = select(run, key).where(
+        run.runtime_kind == 'api',
+        or_(
+            and_(run.kind == TURN, ~job, or_(~chat, run.topic_key.is_not(None))),
+            and_(
+                job,
+                run.kind == 'job',
+                run.topic_key.is_(None),
+                or_(
+                    run.status == 'running',
+                    run.expires_at.is_(None),
+                    run.expires_at > now,
+                ),
+            ),
+        ),
+        run.parent_claim.is_(None),
+        run.finished_at.is_(None),
+        or_(*(run.created_by.startswith(prefix) for prefix in sources)),
+        or_(
+            and_(run.status == 'queued', run.not_before_at <= now),
+            and_(run.status == 'running', lapsed),
+        ),
+    )
+    if topic is not None:
+        query = query.where(key.is_not(None) if topic else key.is_(None))
+    if topic is not False:
+        query = query.where(or_(key.is_(None), ~waiting))
+    return (
+        query.order_by(run.not_before_at, run.id)
+        .limit(1)
+        .with_for_update(key_share=True, of=run, skip_locked=True)
+    )
 
 
 class TurnRepository:
@@ -224,83 +315,8 @@ class TurnRepository:
         topic: bool | None = None,
         sources: tuple[str, ...] = (SCHEDULED, 'trigger:'),
     ) -> QueuedTurn | None:
-        run = AgentRunRecord
-        other = aliased(AgentRunRecord)
-        key = _topic(run)
-        earlier = tuple_(other.created_at, other.id) < tuple_(run.created_at, run.id)
-        # SKIP LOCKED skips candidates only. A locked predecessor still holds its place.
-        waiting = exists().where(
-            other.runtime_kind == 'api',
-            other.finished_at.is_(None),
-            other.id != run.id,
-            _topic(other) == key,
-            or_(
-                other.status == 'cancelled',
-                # Old processes could lease several NULL-key deliveries in one topic.
-                # Drain the indexed holder first, then the oldest abandoned delivery.
-                and_(
-                    other.status == 'running',
-                    or_(
-                        run.status == 'queued',
-                        other.topic_key.is_not(None),
-                        ~lease_lapsed(other.not_before_at, DELIVERY_LEASE, now),
-                        and_(run.topic_key.is_(None), earlier),
-                    ),
-                ),
-                and_(run.status == 'queued', earlier),
-            ),
-        )
-        delivery = run.created_by.startswith('trigger:')
-        schedule = run.created_by.startswith(SCHEDULED)
-        job = run.created_by.startswith('job:')
-        chat = or_(
-            run.created_by.startswith('continuation:'),
-            run.created_by.startswith('http:'),
-            run.created_by.startswith('telegram:'),
-        )
-        lapsed = or_(
-            and_(delivery, lease_lapsed(run.not_before_at, DELIVERY_LEASE, now)),
-            and_(or_(schedule, job), lease_lapsed(run.not_before_at, RUN_LEASE, now)),
-            and_(
-                ~delivery,
-                ~schedule,
-                ~job,
-                lease_lapsed(run.not_before_at, TURN_LEASE, now),
-            ),
-        )
-        query = select(run, key).where(
-            run.runtime_kind == 'api',
-            or_(
-                and_(run.kind == TURN, ~job, or_(~chat, run.topic_key.is_not(None))),
-                and_(
-                    job,
-                    run.kind == 'job',
-                    run.topic_key.is_(None),
-                    or_(
-                        run.status == 'running',
-                        run.expires_at.is_(None),
-                        run.expires_at > now,
-                    ),
-                ),
-            ),
-            run.parent_claim.is_(None),
-            run.finished_at.is_(None),
-            or_(*(run.created_by.startswith(prefix) for prefix in sources)),
-            or_(
-                and_(run.status == 'queued', run.not_before_at <= now),
-                and_(run.status == 'running', lapsed),
-            ),
-        )
-        if topic is not None:
-            query = query.where(key.is_not(None) if topic else key.is_(None))
-        if topic is not False:
-            query = query.where(or_(key.is_(None), ~waiting))
         found = (
-            await self.session.execute(
-                query.order_by(run.not_before_at, run.id)
-                .limit(1)
-                .with_for_update(key_share=True, of=run, skip_locked=True),
-            )
+            await self.session.execute(_claimable(topic, sources), {'now': now})
         ).one_or_none()
         if found is None:
             return None
@@ -388,9 +404,18 @@ class TurnRepository:
         )
         row.not_before_at = now + lease
         await self.session.flush()
-        await self.session.refresh(row, ['claim'])
+        # A crash can take this claim back; a random step keeps its number from recurring.
+        number = await self.session.scalar(
+            update(AgentRunRecord)
+            .where(AgentRunRecord.id == row.id)
+            .values(claim=AgentRunRecord.claim + secrets.randbelow(_STEP))
+            .returning(AgentRunRecord.claim)
+            .execution_options(synchronize_session=False),
+        )
+        if number is None:
+            raise LookupError('Missing claimed turn')
         return QueuedTurn(
-            claim=RunClaim(run=row.id, number=row.claim),
+            claim=RunClaim(run=row.id, number=number),
             source=source,
             prompt=row.prompt,
             origin=row.origin_scope,

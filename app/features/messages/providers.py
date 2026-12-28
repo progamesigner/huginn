@@ -45,7 +45,7 @@ from lib.temporal import ClockContract
 from .attachments import AttachmentIntake
 from .blobs import BlobHTTP
 from .events import EventHTTP
-from .http_turns import HTTPOutcomes
+from .http_turns import HTTPOutcomes, fixed_route
 from .interactions import InteractionHTTP
 from .push_store import PushStore
 from .receipts import MessageReceipts
@@ -57,7 +57,7 @@ def http_source(container: ContainerContract) -> TurnSource:
     async def answer(turn: QueuedTurn) -> None:
         await container.resolve(EventHTTP).answer(turn)
 
-    return TurnSource('http:', lambda: container.bound(EventHTTP), answer)
+    return TurnSource('http:', lambda: container.bound(EventHTTP), answer, fixed_route)
 
 
 class MessageProvider(ProviderContract):

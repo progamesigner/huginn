@@ -1,9 +1,16 @@
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.channels import InboundCommand, InboundMessage, TurnInputsContract
+from app.contracts.channels import (
+    InboundAttachment,
+    InboundCommand,
+    InboundMessage,
+    TurnInputsContract,
+)
+from app.contracts.runs import QueuedTurn, RunClaim
 from app.core.config.registry import HuginnConfig
 from app.features.channels.config import ChannelConfigList
 from app.features.channels.telegram.actor import TelegramChatActor
@@ -11,6 +18,8 @@ from app.features.channels.telegram.config import TelegramChannelConfig
 from lib.redis import RedisLock
 from tests.helpers.logging import make_logger
 from tests.helpers.redis import FakeClient, make_redis
+
+_VOICE = InboundAttachment(kind='audio', mime='audio/ogg', reference='v', unique='v')
 
 
 def channel() -> TelegramChannelConfig:
@@ -100,3 +109,45 @@ async def test_busy_legacy_topic_never_runs_work(
     work = AsyncMock()
     assert not await chat.run('support_bot', '555', work)
     work.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ('agent', 'update', 'durable'),
+    [
+        ('fixture', {}, False),
+        (None, {}, True),
+        ('fixture', {'text': '/plan trip'}, True),
+        ('fixture', {'command': InboundCommand(name='new', args='')}, True),
+        (
+            'fixture',
+            {'attachments': (_VOICE,)},
+            True,
+        ),
+    ],
+    ids=['plain', 'router', 'slash', 'command', 'voice'],
+)
+async def test_claim_is_durable_before_the_turn_reaches_outside(
+    agent: str | None,
+    update: dict[str, object],
+    durable: bool,
+) -> None:
+    configured = channel().model_copy(update={'agent': agent})
+    config = HuginnConfig(
+        sections={'channels': ChannelConfigList({'support_bot': configured})},
+    )
+    order = list[str]()
+    chat = actor()
+    chat.config = lambda: config
+    inputs, runs = chat.inputs(), MagicMock()
+    assert isinstance(inputs, AsyncMock)
+    inputs.load.return_value = ((inbound(1).model_copy(update=update), None),)
+    runs.hold = AsyncMock(side_effect=lambda *_, **__: order.append('hold') or True)
+    chat.runs = lambda: runs
+    assert isinstance(chat.processor.process, AsyncMock)
+    chat.processor.process.side_effect = lambda *_, **__: order.append('process')
+    claim = RunClaim(run=uuid4(), number=1)
+    await chat.answer(
+        QueuedTurn(claim, 'telegram:', '', None, abandoned=False, failures=0),
+    )
+    runs.hold.assert_awaited_once_with(claim, durable=durable)
+    assert order == ['hold', 'process']

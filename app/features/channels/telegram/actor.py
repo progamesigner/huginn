@@ -27,6 +27,19 @@ _LOCK_WAIT_ATTEMPTS = 60
 _LOCK_WAIT_INTERVAL = 1.0
 
 
+def _reaches_outside(
+    channel: TelegramChannelConfig,
+    messages: tuple[InboundMessage, ...],
+) -> bool:
+    """Whether the turn calls a model, Telegram or a command library before it starts."""
+    return channel.agent is None or any(
+        message.attachments
+        or message.command is not None
+        or message.text.startswith('/')
+        for message in messages
+    )
+
+
 class TelegramChatActor(ChatExclusiveContract):
     """Serialize claimed turns with older workers while Redis still holds legacy input."""
 
@@ -83,7 +96,10 @@ class TelegramChatActor(ChatExclusiveContract):
         processing = list[asyncio.Task[None]]()
 
         async def work(_: RedisLock) -> None:
-            if not await self.runs().hold(turn.claim):
+            if not await self.runs().hold(
+                turn.claim,
+                durable=_reaches_outside(configured, tuple(item for item, _ in items)),
+            ):
                 return
             with guided(RunGuidance(self.runs(), turn.claim)):
                 processing.append(
