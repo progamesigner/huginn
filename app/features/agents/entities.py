@@ -162,6 +162,7 @@ class TurnRequest(AppValue):
     denied_tools: Annotated[frozenset[str], Field()] = frozenset()
     # NOTE: accounts of the turn that led to this one; their limits still apply
     participants: Annotated[tuple[str, ...], Field()] = ()
+    group: bool = False
     max_completion_tokens: Annotated[int | None, Field()] = None
 
 
@@ -322,6 +323,7 @@ class TurnInput(AppValue):
     prior_turns: Annotated[tuple[Message, ...], Field()] = ()
     input_headers: tuple[str, ...] = ()
     input_order: tuple[int | Message, ...] = ()
+    group: bool = False
     time_zone: str | None = None
     previous_at: datetime | None = None
     dynamic_instructions: Annotated[tuple[str, ...], Field()] = ()

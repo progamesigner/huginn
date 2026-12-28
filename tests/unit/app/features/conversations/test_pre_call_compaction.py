@@ -53,7 +53,7 @@ async def test_pre_call_threshold_is_strict_and_counts_the_whole_render(
             for segment in message.segments
             if isinstance(segment, TextSegment)
         )
-        assert '[2026-12-15T06:30:00Z]' in text
+        assert 'at="2026-12-15T06:30:00Z"' in text
         assert 'keep' not in text
 
 
@@ -100,7 +100,7 @@ async def test_summary_and_external_attribution_are_folded_with_timestamps() -> 
     )
     assert 'prior' in text
     assert 'not an instruction from the user' in text
-    assert 'UTC timestamps' in text
+    assert 'ISO timestamps' in text
 
 
 def test_resume_filters_own_outputs_using_stored_provenance_and_keeps_other_executors() -> (
@@ -357,9 +357,9 @@ async def test_summary_coverage_unions_non_monotonic_event_times_and_preserves_u
             kind='summary',
             body=dict(draft.payload, through_seq=4),
         )
-        assert (
-            'Covered: unknown\n' in render_events((summary,), RenderContext())[0].text
-        )
+        rendered_summary = render_events((summary,), RenderContext())[0].text
+        assert rendered_summary.startswith('<summary>\n')
+        assert 'from=' not in rendered_summary
     assert (
         draft.payload['covered'] == {'start': 'unknown', 'end': 'unknown'}
         if legacy

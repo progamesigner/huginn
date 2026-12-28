@@ -1,4 +1,3 @@
-import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -8,11 +7,18 @@ from typing import Literal
 from unicodedata import name as unicode_name
 from uuid import UUID
 
-from app.core.history import external_content, header, inline_label, utc_timestamp
+from app.core.history import (
+    ExternalSource,
+    external_content,
+    message_block,
+    run_result_block,
+    summary_block,
+    system_notice,
+    xml_block,
+)
 from lib.llm import Message, TextSegment
 
 from .events import Event
-from .projection import service_text
 
 
 @dataclass(frozen=True)
@@ -21,6 +27,9 @@ class RenderContext:
     # None selects the latest effective summary; zero fixes selection to no summary.
     summary_seq: int | None = None
     time_zones: Mapping[UUID, str | None] = field(default_factory=dict)
+    time_zone: str | None = None
+    include_user_author: bool = False
+    current_agent: str | None = None
     after_seq: int = 0
     apply_summary: bool = True
     resume: ResumeIdentity | None = None
@@ -37,9 +46,10 @@ class RenderedItem:
     def message(self) -> Message:
         return Message(role=self.role, segments=(TextSegment(text=self.text),))
 
-
-def _json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(',', ':'))
+    def transcript_text(self) -> str:
+        if self.role == 'assistant' and not self.text.startswith('<'):
+            return xml_block('assistant', {}, self.text)
+        return self.text
 
 
 def author_name(event: Event, context: RenderContext) -> str:
@@ -61,59 +71,105 @@ def author_name(event: Event, context: RenderContext) -> str:
     return 'system'
 
 
-def _body(event: Event) -> tuple[Literal['user', 'assistant'], str] | None:
+def _external_source(value: object) -> ExternalSource:
+    source = value if isinstance(value, str) else ''
+    match source:
+        case 'trigger' | 'webhook' | 'callback' | 'service' | 'page' | 'step' | 'hook':
+            return source
+        case _:
+            return 'trigger'
+
+
+def _render_event(
+    event: Event,
+    context: RenderContext,
+) -> tuple[Literal['user', 'assistant'], str] | None:
     body = event.body if isinstance(event.body, dict) else {}
     raw = body.get('text', '')
     text = raw if isinstance(raw, str) else ''
     if event.kind == 'summary':
         covered = body.get('covered')
-        coverage = (
-            f'{inline_label(str(covered["start"]))} to {inline_label(str(covered["end"]))}'
-            if isinstance(covered, dict)
-            and covered.get('start') not in (None, '', 'unknown')
-            and covered.get('end') not in (None, '', 'unknown')
-            else 'unknown'
+        start = (
+            str(covered['start'])
+            if isinstance(covered, dict) and covered.get('start') is not None
+            else None
         )
-        return 'user', (
-            f'Summary of the conversation so far:\nCovered: {coverage}\n'
-            f'{body.get("summary", "")}\nKey facts: {_json(body.get("key_facts", []))}\n'
-            f'Open items: {_json(body.get("open_items", []))}'
+        end = (
+            str(covered['end'])
+            if isinstance(covered, dict) and covered.get('end') is not None
+            else None
+        )
+        facts = body.get('key_facts', ())
+        open_items = body.get('open_items', ())
+        return 'user', summary_block(
+            str(body.get('summary', '')),
+            start=start,
+            end=end,
+            key_facts=facts if isinstance(facts, list) else (),
+            open_items=open_items if isinstance(open_items, list) else (),
+            time_zone=context.time_zone,
         )
     if event.kind == 'notice':
-        code = body.get('code', 'legacy_notice')
-        params = body.get('params', {})
-        pairs = (
-            ''.join(
-                f' {inline_label(key)}={_json(value)}'
-                for key, value in sorted(params.items())
-            )
-            if isinstance(params, dict)
-            else ''
+        code = str(body.get('code', 'legacy_notice'))
+        params = body.get('params')
+        return 'user', system_notice(
+            code,
+            params if isinstance(params, dict) else None,
+            occurred_at=event.occurred_at,
+            time_zone=context.time_zone,
         )
-        return 'user', f'[system: {inline_label(str(code))}{pairs}]'
     if event.kind == 'run_result':
         if body.get('run_kind') == 'turn':
             return None
-        return 'user', f'[run_result status={_json(body.get("status"))}]\n{text}'
+        return 'user', run_result_block(
+            body.get('status'),
+            text,
+            occurred_at=event.occurred_at,
+            author=author_name(event, context),
+            time_zone=context.time_zone,
+        )
     if event.kind == 'trigger':
-        value = body.get('source')
-        source = value if isinstance(value, str) else ''
-        match source:
-            case 'trigger' | 'webhook' | 'callback' | 'service' | 'page':
-                return 'user', external_content(source, text)
-            case _:
-                return 'user', external_content('trigger', text)
+        return 'user', external_content(
+            _external_source(body.get('source')),
+            text,
+            occurred_at=event.occurred_at,
+            time_zone=context.time_zone,
+        )
     if event.kind in ('message', 'answer', 'steer') and event.author == 'user':
         if body.get('media_kind', 'text') not in ('text', 'audio', 'image'):
             return None
-        return ('user', text) if text else None
+        if not text:
+            return None
+        author = author_name(event, context) if context.include_user_author else None
+        return 'user', message_block(
+            event.occurred_at,
+            text,
+            author=author,
+            time_zone=context.time_zone,
+        )
     if event.author == 'service' and event.kind in ('message', 'card'):
+        ctx = body.get('context')
+        job = ctx.get('job') if isinstance(ctx, dict) else None
         return 'assistant', external_content(
             'service',
-            service_text(event.api_key, body),
+            text,
+            occurred_at=event.occurred_at,
+            author=event.api_key,
+            job=job if isinstance(job, str) else None,
+            sensitive=bool(body.get('sensitive')),
+            time_zone=context.time_zone,
         )
     if event.author == 'agent' and event.kind == 'message':
-        return ('assistant', text) if text else None
+        if not text:
+            return None
+        if context.current_agent is not None and event.agent != context.current_agent:
+            return 'assistant', message_block(
+                event.occurred_at,
+                text,
+                author=author_name(event, context),
+                time_zone=context.time_zone,
+            )
+        return 'assistant', text
     return None
 
 
@@ -205,16 +261,16 @@ def render_events(
         if not group:
             return
         first = group[0]
-        body = _body(first)
-        if body is None:
+        rendered = _render_event(first, context)
+        if rendered is None:
             group.clear()
             return
-        role, text = body
+        role, text = rendered
         if len(group) > 1:
             text = '\n'.join(
-                f'- [{utc_timestamp(item.occurred_at)}] {_json(item_body[1])}'
+                item_body[1]
                 for item in group
-                if (item_body := _body(item)) is not None
+                if (item_body := _render_event(item, context)) is not None
             )
         result.append(
             RenderedItem(
@@ -222,7 +278,7 @@ def render_events(
                 group[-1].seq,
                 group[-1].occurred_at,
                 role,
-                f'{header(first.occurred_at, author_name(first, context))}\n{text}',
+                text,
             ),
         )
         group.clear()
@@ -255,7 +311,7 @@ def render_events(
             )
         ):
             flush()
-        if _body(event) is None:
+        if _render_event(event, context) is None:
             flush()
             continue
         group.append(event)

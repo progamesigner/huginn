@@ -603,11 +603,14 @@ async def test_a_turn_with_every_server_reachable_says_nothing_extra() -> None:
     )
 
     instructions = llm.requests[0].messages[0]
-    assert [
+    texts = [
         segment.text
         for segment in instructions.segments
         if isinstance(segment, TextSegment)
-    ] == ['be helpful']
+    ]
+    assert len(texts) == 1
+    assert texts[0].startswith('be helpful')
+    assert 'Unavailable for this turn' not in texts[0]
 
 
 async def test_a_turn_never_offers_the_model_a_denied_tool() -> None:
@@ -1071,8 +1074,8 @@ async def test_every_user_message_of_the_round_carries_the_same_header() -> None
         if isinstance(segment, TextSegment)
     ]
     assert headers == [
-        '[2026-03-04T12:30:00Z] user:1:\n',
-        '[2026-03-04T12:30:00Z] user:1:\n',
+        '<message at="2026-03-04T12:30:00Z"/>\n',
+        '<message at="2026-03-04T12:30:00Z" day="Wed" tz="UTC"/>\n',
     ]
 
 
@@ -1254,15 +1257,16 @@ async def test_a_runner_runtime_agent_answers_through_its_executor() -> None:
             'history': '',
             'first_seq': 1,
             'summary_seq': None,
-            'instructions': 'be helpful',
+            'instructions': delegate.calls[0]['instructions'],
             'resume': False,
             'timeout_s': 60,
             'files': (),
             'steers': (),
         },
     ]
-    assert 'user:1:\nfix it' in str(delegate.calls[0]['prompt'])
-    assert 'previous none' in str(delegate.calls[0]['prompt'])
+    assert str(delegate.calls[0]['instructions']).startswith('be helpful')
+    assert '/>\nfix it' in str(delegate.calls[0]['prompt'])
+    assert 'tz="UTC"/>\nnow' in str(delegate.calls[0]['prompt'])
     assert reply.routed == ['scout']
     assert reply.fragments == ['done remotely']
     assert reply.finished
@@ -1293,7 +1297,7 @@ async def test_a_runner_runtime_agent_hands_the_chats_files_to_the_run() -> None
     assert delegate.calls[0]['files'] == (
         RunFile(mime='image/png', data=b'png', name='shot.png'),
     )
-    assert 'user:1:\nlook\n[image]\nnow ' in str(delegate.calls[0]['prompt'])
+    assert 'tz="UTC"/>\nlook\n[image]' in str(delegate.calls[0]['prompt'])
 
 
 async def test_a_runner_runtime_agent_resumes_once_the_chat_has_history() -> None:
@@ -1428,8 +1432,8 @@ async def test_a_runner_runtime_agent_reads_attachments_as_their_text() -> None:
     await delegated_handler(FakeStore(), delegate).handle(turn, RecordingReply())
 
     prompt = str(delegate.calls[0]['prompt'])
-    assert 'user:1:\n[image 800x600]' in prompt
-    assert 'user:1:\nand this\nfix the build\nnow ' in prompt
+    assert '/>\n[image 800x600]' in prompt
+    assert 'tz="UTC"/>\nand this\nfix the build' in prompt
 
 
 class FakeLocalRuns(LocalRunsContract):

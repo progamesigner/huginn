@@ -773,7 +773,7 @@ async def test_a_schedule_starts_a_workflow_and_marks_its_input_external() -> No
     )
     assert len(setup.llm.requests) == 2
     sent = str(setup.llm.requests[0].messages)
-    assert 'external content: trigger' in sent
+    assert '<external source="trigger">' in sent
     assert 'cats' in sent
 
 

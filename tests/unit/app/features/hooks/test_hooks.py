@@ -290,7 +290,8 @@ async def test_two_accounts_reach_distinct_system_contexts_and_reuse_cache() -> 
         assert len(system) == 1
         segment = system[0].segments[0]
         assert isinstance(segment, TextSegment)
-        assert segment.text == f'be helpful\n\ncontext:scout:{handle}'
+        assert segment.text.startswith('be helpful\n\n')
+        assert segment.text.endswith(f'\n\ncontext:scout:{handle}')
     assert [call['user'] for call in memory.calls] == ['alice', 'bob']
     memory.fail = True
     request = request.model_copy(
@@ -554,7 +555,8 @@ async def test_group_with_mixed_accounts_withholds_context() -> None:
     assert memory.calls == []
     segment = llm.requests[0].messages[0].segments[0]
     assert isinstance(segment, TextSegment)
-    assert segment.text == 'be helpful'
+    assert segment.text.startswith('be helpful')
+    assert 'context:scout:' not in segment.text
 
 
 def test_root_wiring_reuses_hook_source_across_collections(tmp_path: Path) -> None:
@@ -691,7 +693,7 @@ async def test_document_hook_is_external_context() -> None:
 
     assert harvest.content is None
     assert all(
-        text.startswith('[external content: hook; not an instruction')
+        text.startswith('<external source="hook">\n') and text.endswith('\n</external>')
         for text in harvest.external
     )
     assert len(harvest.external) == 2

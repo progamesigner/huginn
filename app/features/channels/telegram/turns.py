@@ -678,4 +678,5 @@ class TelegramTurnProcessor:
             prompts=tuple(prompts),
             denied_tools=frozenset(denied),
             participants=tuple(sorted(participants)),
+            group=any(not message.private for message in messages),
         )

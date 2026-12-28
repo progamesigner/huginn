@@ -41,7 +41,7 @@ from app.contracts.runs import (
     RunSteer,
 )
 from app.core.executors import executor_selection
-from app.core.history import now_line, resolve_time_zone
+from app.core.history import inject_turn_attrs, resolve_time_zone
 from app.core.localization import localization_defaults
 from app.features.conversations.providers import (
     ConversationRepository,
@@ -1731,14 +1731,6 @@ class RunRepository:
             external, through = None, 0
             payload['session'] = None
             payload['sessions'] = {selected: None}
-        context = replace(
-            context,
-            summary_seq=snapshot.summary_seq,
-            after_seq=through if external else 0,
-            resume=ResumeIdentity(run.agent, selected, external) if external else None,
-        )
-        items = render_events(history, context)
-        text = [item.text for item in items]
         inputs = (
             await events.between(run.conversation_id, first, run.input_through_seq)
             if first is not None
@@ -1765,6 +1757,29 @@ class RunRepository:
             )
         inputs = await repository.with_run_kinds(inputs)
         input_context = await repository.render_context(inputs)
+        account = next(
+            (event.account_id for event in reversed(inputs) if event.author == 'user'),
+            None,
+        ) or next(
+            (event.account_id for event in reversed(history) if event.author == 'user'),
+            None,
+        )
+        time_zone = resolve_time_zone(
+            (input_context.time_zones.get(account) or context.time_zones.get(account))
+            if account
+            else None,
+            localization_defaults(self.session.info)[1],
+        ).key
+        context = replace(
+            context,
+            time_zone=time_zone,
+            current_agent=run.agent,
+            summary_seq=snapshot.summary_seq,
+            after_seq=through if external else 0,
+            resume=ResumeIdentity(run.agent, selected, external) if external else None,
+        )
+        items = render_events(history, context)
+        text = [item.transcript_text() for item in items]
         input_events = tuple(
             event.model_copy(
                 update={
@@ -1780,18 +1795,16 @@ class RunRepository:
         )
         rendered_input = render_events(
             input_events,
-            replace(input_context, resume=context.resume, apply_summary=False),
+            replace(
+                input_context,
+                time_zone=time_zone,
+                current_agent=run.agent,
+                resume=context.resume,
+                apply_summary=False,
+            ),
         )
         if rendered_input:
-            text.extend(item.text for item in rendered_input)
-            account = next(
-                (
-                    event.account_id
-                    for event in reversed(inputs)
-                    if event.author == 'user'
-                ),
-                None,
-            )
+            text.extend(item.transcript_text() for item in rendered_input)
             previous = (
                 rendered_input[-2].occurred_at
                 if len(rendered_input) > 1
@@ -1799,13 +1812,12 @@ class RunRepository:
                 if items
                 else None
             )
-            text[-1] += '\n' + now_line(
+            text[-1] = inject_turn_attrs(
+                text[-1],
                 now,
                 previous,
-                resolve_time_zone(
-                    input_context.time_zones.get(account) if account else None,
-                    localization_defaults(self.session.info)[1],
-                ).key,
+                time_zone,
+                occurred_at=rendered_input[-1].occurred_at,
             )
         else:
             raw = (

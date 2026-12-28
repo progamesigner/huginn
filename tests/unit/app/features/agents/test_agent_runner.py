@@ -768,11 +768,10 @@ async def test_guidance_reaches_the_model_before_its_next_call() -> None:
     with guided(Guidance([], ['use the v2 API', 'skip docs'])):
         await runner.run(make_turn(), discard())
 
-    note = 'New guidance while you work on this: {}'
-    assert not any('New guidance' in text for text in _texts(llm.requests[0]))
+    assert not any('<guidance>' in text for text in _texts(llm.requests[0]))
     assert _texts(llm.requests[1])[-2:] == [
-        note.format('use the v2 API'),
-        note.format('skip docs'),
+        '<guidance>\nuse the v2 API\n</guidance>',
+        '<guidance>\nskip docs\n</guidance>',
     ]
 
 
@@ -790,9 +789,7 @@ async def test_guidance_sent_while_the_answer_streamed_gets_one_more_round() -> 
 
     assert output.text == 'short answer'
     assert len(llm.requests) == 2
-    assert _texts(llm.requests[1])[-1] == (
-        'New guidance while you work on this: keep it short'
-    )
+    assert _texts(llm.requests[1])[-1] == '<guidance>\nkeep it short\n</guidance>'
 
 
 async def test_guidance_sent_during_the_last_allowed_round_is_left_for_the_run() -> (
@@ -952,8 +949,8 @@ async def test_an_attached_image_reaches_the_model_beside_its_caption() -> None:
 
     await runner.run(make_turn(prompts=(prompt,)), discard())
 
-    # NOTE: segments[0] is the current-time stamp every user message carries
-    segments = llm.requests[0].messages[-1].segments[1:-1]
+    # NOTE: segments[0] is the <message .../> header every user message carries
+    segments = llm.requests[0].messages[-1].segments[1:]
     assert [type(segment) for segment in segments] == [TextSegment, ImageSegment]
     image = segments[1]
     assert isinstance(image, ImageSegment)
@@ -970,8 +967,8 @@ async def test_a_photo_without_a_caption_is_still_a_message() -> None:
 
     # NOTE: the old shape built the message from text alone, so a caption-less photo
     # reached the model as an empty turn and answered nothing. segments[0] is the
-    # current-time stamp every user message carries.
-    segments = llm.requests[0].messages[-1].segments[1:-1]
+    # <message .../> header every user message carries.
+    segments = llm.requests[0].messages[-1].segments[1:]
     assert [type(segment) for segment in segments] == [ImageSegment]
 
 
@@ -990,7 +987,7 @@ async def test_a_model_without_vision_gets_the_image_hint(
             discard(),
         )
 
-    assert llm.requests[0].messages[-1].segments[1:-1] == (
+    assert llm.requests[0].messages[-1].segments[1:] == (
         TextSegment(text='[image: image/jpeg 8x8]'),
     )
     assert 'kind=image reason=no_vision' in caplog.text
@@ -1021,7 +1018,7 @@ async def test_a_pdf_reaches_the_model_as_a_document_only_when_it_reads_them(
             discard(),
         )
 
-    segments = llm.requests[0].messages[-1].segments[1:-1]
+    segments = llm.requests[0].messages[-1].segments[1:]
     if documents:
         assert segments == (
             DocumentSegment(
@@ -1047,8 +1044,8 @@ async def test_a_transcribed_voice_note_arrives_as_what_it_said() -> None:
 
     await runner.run(make_turn(prompts=(prompt,)), discard())
 
-    # NOTE: segments[0] is the current-time stamp every user message carries
-    assert llm.requests[0].messages[-1].segments[1:-1] == (
+    # NOTE: segments[0] is the <message .../> header every user message carries
+    assert llm.requests[0].messages[-1].segments[1:] == (
         TextSegment(text='remind me at six'),
     )
 
@@ -1061,8 +1058,8 @@ async def test_an_attachment_the_model_cannot_take_arrives_as_its_hint() -> None
 
     await runner.run(make_turn(prompts=(prompt,)), discard())
 
-    # NOTE: segments[0] is the current-time stamp every user message carries
-    assert llm.requests[0].messages[-1].segments[1:-1] == (
+    # NOTE: segments[0] is the <message .../> header every user message carries
+    assert llm.requests[0].messages[-1].segments[1:] == (
         TextSegment(text='[audio: audio/ogg 12s]'),
     )
 

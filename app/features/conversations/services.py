@@ -21,7 +21,12 @@ from app.contracts.channels import ReplyArtifact
 from app.contracts.notices import Notice
 from app.contracts.runs import LocalRunsContract, RunOrigin
 from app.core.config.registry import HuginnConfig
-from app.core.history import header, resolve_time_zone
+from app.core.history import (
+    iso_timestamp,
+    message_tag,
+    open_tag,
+    resolve_time_zone,
+)
 from app.core.localization import config_localization_defaults
 from app.features.agents.config import (
     AGENTS,
@@ -863,11 +868,6 @@ class ConversationTranscriptStore(TranscriptServiceContract):
         )
         transcript.conversation = snapshot
         prior_events = await repository.read_events(snapshot)
-        prior = render_events(
-            prior_events,
-            await repository.render_context(prior_events),
-        )
-        history = tuple(item.message() for item in prior)
         resolved_roots = tuple(
             events[root] if isinstance(root, int) else root for root in roots
         )
@@ -882,6 +882,31 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             await repository.events.between(segment.id, first_seq, last_input_seq),
         )
         context = await repository.render_context(batch)
+        account = next(
+            (
+                event.account_id
+                for event in reversed(input_events)
+                if event.author == 'user'
+            ),
+            None,
+        )
+        time_zone = resolve_time_zone(
+            context.time_zones.get(account) if account is not None else None,
+            config_localization_defaults(self.config)[1],
+        ).key
+        include_user_author = request.group or len(request.participants) > 1
+        prior_context = replace(
+            await repository.render_context(prior_events),
+            time_zone=time_zone,
+            include_user_author=include_user_author,
+        )
+        prior = render_events(prior_events, prior_context)
+        history = tuple(item.message() for item in prior)
+        context = replace(
+            context,
+            time_zone=time_zone,
+            include_user_author=include_user_author,
+        )
         own_seqs = {
             *(event.seq for event in events),
             *(event.seq for event in inputs.values()),
@@ -920,24 +945,30 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                 )
         input_headers = []
         for prompt, own in zip(request.prompts, resolved_roots, strict=True):
-            input_headers.append(
-                header(own.occurred_at, author_name(own, context))
-                if own
-                else header(
-                    self.clock.now(),
-                    'system'
-                    if prompt.source is not None
-                    else prompt.display_name or prompt.actor or 'unknown',
-                ),
-            )
-        account = next(
-            (
-                event.account_id
-                for event in reversed(input_events)
-                if event.author == 'user'
-            ),
-            None,
-        )
+            occurred = own.occurred_at if own else self.clock.now()
+            if prompt.source is not None:
+                input_headers.append(
+                    open_tag(
+                        'external',
+                        {
+                            'source': prompt.source,
+                            'at': iso_timestamp(occurred, time_zone),
+                        },
+                    ),
+                )
+            else:
+                author = (
+                    (
+                        author_name(own, context)
+                        if own
+                        else prompt.display_name or prompt.actor or 'unknown'
+                    )
+                    if include_user_author
+                    else None
+                )
+                input_headers.append(
+                    message_tag(occurred, author=author, time_zone=time_zone),
+                )
         documents = await repository.load_document_blob_ids(snapshot)
         return TranscriptExecution(
             conversation_id=segment.id,
@@ -949,10 +980,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             history=history,
             input_headers=tuple(input_headers),
             input_order=tuple(input_order),
-            time_zone=resolve_time_zone(
-                context.time_zones.get(account) if account is not None else None,
-                config_localization_defaults(self.config)[1],
-            ).key,
+            time_zone=time_zone,
             previous_at=ordered_times[-2]
             if len(ordered_times) > 1
             else prior[-1].occurred_at
