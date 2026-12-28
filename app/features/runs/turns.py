@@ -92,6 +92,7 @@ class TurnDelegate(TurnDelegateContract):
         guidance: Callable[[], Awaitable[Sequence[RunSteer]]] | None = None,
         on_run: Callable[[UUID], Awaitable[None]] | None = None,
         isolated: bool = False,
+        group: bool = False,
     ) -> DelegatedTurn:
         await self._usable(executors)
         inputs = await self._keep(origin, files)
@@ -117,6 +118,7 @@ class TurnDelegate(TurnDelegateContract):
                     'history': history,
                     'first_seq': first_seq,
                     'summary_seq': summary_seq,
+                    **({'group': True} if group else {}),
                     'instructions': instructions,
                     'session': None,
                     'sessions': dict.fromkeys(

@@ -1576,3 +1576,55 @@ async def test_preparing_without_compaction_changes_nothing_else(
         assert len(compacted.history) < len(plain.history)
     finally:
         await database.dispose()
+
+
+async def test_preparing_keeps_the_senders_and_local_times_of_a_group(
+    database_url: str,
+) -> None:
+    database, clock = DatabaseManager({None: database_url}), ClockManager()
+    account = uuid4()
+    llm = FakeLLM([[TextChunk(text='{"summary":"short"}')]])
+    ref = ModelRef(model='parent', provider='upstream')
+    prompt = TurnPrompt(
+        text='long history ' * 3000,
+        actor='user:1',
+        account=str(account),
+    )
+    request = _request(prompt).model_copy(update={'group': True})
+    origin = RunOrigin(
+        agent='scout',
+        actor='user:1',
+        channel='support_bot',
+        chat=_CHAT,
+    )
+    try:
+        async with database.transaction() as session:
+            session.add(
+                UserRecord(
+                    id=account,
+                    handle=_CHAT,
+                    display_name='Person',
+                    time_zone='Asia/Taipei',
+                    created_at=clock.now(),
+                    updated_at=clock.now(),
+                ),
+            )
+        store = _store(database, Models(llm))
+        for _ in range(15):
+            turn = await store.start(request, 'scout', origin=origin, timeout_s=60)
+            await store.output(turn, 'scout', 'answer')
+        current = await store.start(request, 'scout', origin=origin, timeout_s=60)
+        plain = await store.prepare(current, 'scout', ref, compact=False)
+        assert plain.history == current.history
+        first = str(plain.history[0])
+        assert 'from="Person"' in first
+        assert '+08:00"' in first
+
+        compacted = await store.prepare(current, 'scout', ref)
+        for told in (llm.requests[0].messages[1:-1], compacted.history):
+            asked = [str(item) for item in told if '<message ' in str(item)]
+            assert asked
+            assert all('from="Person"' in item for item in asked)
+            assert all('+08:00"' in item for item in asked)
+    finally:
+        await database.dispose()

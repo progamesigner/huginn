@@ -1770,9 +1770,12 @@ class RunRepository:
             else None,
             localization_defaults(self.session.info)[1],
         ).key
+        # NOTE: the prompt is rendered again here, so the turn has to say it is for a group
+        group = run.kind == TURN and payload.get('group') is True
         context = replace(
             context,
             time_zone=time_zone,
+            include_user_author=group,
             current_agent=run.agent,
             summary_seq=snapshot.summary_seq,
             after_seq=through if external else 0,
@@ -1798,6 +1801,7 @@ class RunRepository:
             replace(
                 input_context,
                 time_zone=time_zone,
+                include_user_author=group,
                 current_agent=run.agent,
                 resume=context.resume,
                 apply_summary=False,

@@ -221,11 +221,13 @@ class TurnDelegateContract(ABC):
         guidance: Callable[[], Awaitable[Sequence[RunSteer]]] | None = None,
         on_run: Callable[[UUID], Awaitable[None]] | None = None,
         isolated: bool = False,
+        group: bool = False,
     ) -> DelegatedTurn:
         """The runner's answer; `guidance` yields steers given to an outer run meanwhile.
 
         `on_run` hears the id of the run once it is queued. An `isolated` turn gets a
         workspace and session of its own, so it neither waits for the chat's nor joins it.
+        In a `group` the prompt names who sent each message.
         """
 
 

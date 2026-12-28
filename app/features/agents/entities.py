@@ -365,6 +365,7 @@ class TranscriptExecution(AppValue):
     answering: dict[str, JsonValue] = Field(default_factory=dict)
     input_headers: tuple[str, ...] = ()
     input_order: tuple[int | Message, ...] = ()
+    group: bool = False
     time_zone: str | None = None
     previous_at: datetime | None = None
     last_input_seq: int = 0

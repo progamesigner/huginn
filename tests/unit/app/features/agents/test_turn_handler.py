@@ -1181,6 +1181,7 @@ class FakeDelegate(TurnDelegateContract):
         guidance: Callable[[], Awaitable[Sequence[RunSteer]]] | None = None,
         on_run: Callable[[UUID], Awaitable[None]] | None = None,
         isolated: bool = False,
+        group: bool = False,
     ) -> DelegatedTurn:
         self.calls.append(
             {

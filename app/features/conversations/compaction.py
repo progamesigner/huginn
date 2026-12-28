@@ -202,7 +202,13 @@ class ConversationCompactor:
             service,
         )
 
-    async def read(self, conversation: Conversation) -> PreparedHistory:
+    async def read(
+        self,
+        conversation: Conversation,
+        *,
+        time_zone: str | None = None,
+        include_user_author: bool = False,
+    ) -> PreparedHistory:
         async with self.database.session() as session:
             repository = ConversationRepository(session, self.guid, self.clock)
             current = await repository.for_segment(
@@ -216,6 +222,8 @@ class ConversationCompactor:
             context = replace(
                 await repository.render_context(events),
                 summary_seq=current.summary_seq,
+                time_zone=time_zone,
+                include_user_author=include_user_author,
             )
             coverage = await repository.summary_coverage(current.event_conversation_id)
             return PreparedHistory(current, events, context, coverage=coverage)
@@ -226,9 +234,15 @@ class ConversationCompactor:
         ref: ModelRef,
         *,
         force: bool = False,
+        time_zone: str | None = None,
+        include_user_author: bool = False,
     ) -> PreparedHistory:
         for _ in range(2):
-            snapshot = await self.read(conversation)
+            snapshot = await self.read(
+                conversation,
+                time_zone=time_zone,
+                include_user_author=include_user_author,
+            )
             if snapshot.conversation.ended_at is not None:
                 return snapshot
             draft = await self.service.summarize(
@@ -267,4 +281,8 @@ class ConversationCompactor:
                         True,
                         draft.folded[-1].seq,
                     )
-        return await self.read(conversation)
+        return await self.read(
+            conversation,
+            time_zone=time_zone,
+            include_user_author=include_user_author,
+        )

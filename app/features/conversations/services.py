@@ -980,6 +980,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             history=history,
             input_headers=tuple(input_headers),
             input_order=tuple(input_order),
+            group=include_user_author,
             time_zone=time_zone,
             previous_at=ordered_times[-2]
             if len(ordered_times) > 1
@@ -1132,10 +1133,20 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             agent,
             self.logger,
         )
+        zone, group = execution.time_zone, execution.group
         prepared = (
-            await compactor.prepare(conversation, ref)
+            await compactor.prepare(
+                conversation,
+                ref,
+                time_zone=zone,
+                include_user_author=group,
+            )
             if compact
-            else await compactor.read(conversation)
+            else await compactor.read(
+                conversation,
+                time_zone=zone,
+                include_user_author=group,
+            )
         )
         return execution.model_copy(
             update={
