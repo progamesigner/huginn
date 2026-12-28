@@ -6,6 +6,29 @@ This page covers the `providers` section, how a model is named everywhere else i
 
 Every chat or decision model reference uses `provider/model`: the prefix names a configured provider, and the remainder names the model. Huginn splits at the first slash, so `bifrost/openai/gpt-5.6-sol` selects provider `bifrost` and model `openai/gpt-5.6-sol`. This applies to defaults, agent `use` chains and profiles, subagent definitions, routers, and router shadows. Decision routers and shadows require a decision provider; chat models require an LLM provider. Bare model names and separate `provider` fields are rejected. An agent without `use` answers with `defaults.model`.
 
+## Agent reasoning effort
+
+Omit `agents.<name>.effort` to keep the API default. Huginn then sends no effort or thinking setting. Setting `effort: none` explicitly sends `none` to an OpenAI-compatible API that accepts it.
+
+```yaml
+agents:
+  scout:
+    description: Research assistant
+    instructions: Summarize the evidence.
+    effort: medium
+```
+
+The level applies to every API call in the agent's own loop, including calls after tool results and attempts with fallback models. Runner executors, routers and separate subagent definitions keep their own defaults.
+
+| Adapter | Accepted settings | What Huginn sends |
+| --- | --- | --- |
+| [OpenAI](https://developers.openai.com/api/docs/guides/reasoning) | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `reasoning.effort` |
+| [Anthropic](https://platform.claude.com/docs/en/build-with-claude/effort) | `low`, `medium`, `high`, `xhigh`, `max` | Adaptive thinking and `output_config.effort` |
+| Gemini 2.5 | `low`, `medium`, `high` | A thinking budget of 1,024, 8,192 or 24,576 tokens, respectively |
+| [Other Gemini models](https://ai.google.dev/gemini-api/docs/thinking) | `minimal`, `low`, `medium`, `high`, `xhigh` | `thinking_level` in uppercase |
+
+Huginn checks the setting against each API adapter in the agent's `use` chain, or the adapter for `defaults.model` when the agent omits `use`. Individual models and gateways can accept fewer levels. Check the models you use before choosing a level. If the API rejects it, Huginn does not silently substitute a different level.
+
 ## LLM providers
 
 A provider has an `adapter` (`openai`, `anthropic` or `gemini`), an `api_key`, and optionally a `base_url` for a gateway that speaks the same protocol. Each adapter's SDK is an optional extra: the container image installs all of them, and a local install needs `huginn[openai]`, `huginn[anthropic]` or `huginn[gemini]`. `uv sync` in a checkout installs every extra.

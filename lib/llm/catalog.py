@@ -15,3 +15,20 @@ def model_capabilities(model: str) -> ModelCapabilities | None:
         if name.startswith(prefixes):
             return capabilities
     return None
+
+
+GEMINI_THINKING_BUDGETS = {'low': 1024, 'medium': 8192, 'high': 24576}
+
+
+def uses_thinking_budget(model: str) -> bool:
+    return model.removeprefix('models/').startswith('gemini-2.5')
+
+
+def supported_efforts(adapter: str, model: str) -> tuple[str, ...]:
+    if adapter == 'anthropic':
+        return ('low', 'medium', 'high', 'xhigh', 'max')
+    if adapter == 'gemini':
+        if uses_thinking_budget(model):
+            return tuple(GEMINI_THINKING_BUDGETS)
+        return ('minimal', 'low', 'medium', 'high', 'xhigh')
+    return ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')

@@ -575,6 +575,8 @@ def alternative(value: JsonValue, schema: dict[str, Any], field: str) -> JsonVal
                 'model': 'p/child',
             },
         }
+    if field == 'effort':
+        return 'high' if value != 'high' else 'low'
     if field == 'locale':
         return 'ja'
     if field == 'time_zone':

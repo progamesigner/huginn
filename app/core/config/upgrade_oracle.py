@@ -60,7 +60,7 @@ _COVERAGE_GROUPS = (
             'agents',
             {
                 'AgentConfig': (
-                    'assets brief claim_timeout commands description hooks instructions '
+                    'assets brief claim_timeout commands description effort hooks instructions '
                     'instructions_file max_completion_tokens max_iterations mcp skills '
                     'subagents tool_timeout tools turn_timeout'
                 ),
@@ -1140,6 +1140,7 @@ def _project(
         agents[name] = {
             'chain': chain,
             'compaction_model': compaction_model,
+            'effort': agent.get('effort'),
             'budget': _budget(agent, _section(data, 'defaults')),
             'tools': _tool_refs(data, agent, aliases, registry, tool_cache),
             'mcp': _mcp(data, agent, legacy),

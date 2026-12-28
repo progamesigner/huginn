@@ -2,6 +2,7 @@ from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
 from typing import cast
 
+import pytest
 from httpx2 import Timeout
 from openai import AsyncOpenAI, omit
 from openai.types.responses import (
@@ -515,7 +516,7 @@ def _provider(cache: bool | None = None) -> ProviderConfig:
 
 def _request(
     max_completion_tokens: int | None = None,
-    effort: Effort = 'none',
+    effort: Effort | None = None,
     output_schema: OutputSchema | None = None,
     tools: tuple[JsonValue, ...] = (),
 ) -> CompletionRequest:
@@ -700,9 +701,11 @@ async def test_stream_omits_max_completion_tokens_when_unset() -> None:
     )
 
     assert recorded['max_output_tokens'] is omit
+    assert recorded['reasoning'] is omit
 
 
-async def test_stream_forwards_reasoning_effort_with_tools() -> None:
+@pytest.mark.parametrize('effort', ['none', 'minimal', 'high', 'xhigh', 'max'])
+async def test_stream_forwards_reasoning_effort_with_tools(effort: Effort) -> None:
     recorded = {}
 
     await _drain(
@@ -711,10 +714,10 @@ async def test_stream_forwards_reasoning_effort_with_tools() -> None:
             HTTPClientManager(),
             client_factory=_fake_client(recorded),
         ),
-        _request(effort='high', tools=(_TOOL,)),
+        _request(effort=effort, tools=(_TOOL,)),
     )
 
-    assert recorded['reasoning'] == {'effort': 'high'}
+    assert recorded['reasoning'] == {'effort': effort}
     assert recorded['tools'] == list(build_tools((_TOOL,)))
 
 

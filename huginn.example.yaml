@@ -289,6 +289,8 @@ agents:
       # writers: []
 
   concierge:
+    # Omit for the API default. See docs/models.md for levels by adapter.
+    # effort: medium
     description: Fallback agent for chats with no specific binding.
     instructions: |
       You are concierge. Greet the user and hand off to scout for

@@ -279,7 +279,7 @@ class OpenAIAdapter:
                 ),
                 tools=list(build_tools(request.tools)) if request.tools else omit,
                 reasoning=(
-                    {'effort': request.effort} if request.effort != 'none' else omit
+                    {'effort': request.effort} if request.effort is not None else omit
                 ),
                 max_output_tokens=request.max_completion_tokens or omit,
                 text=text,

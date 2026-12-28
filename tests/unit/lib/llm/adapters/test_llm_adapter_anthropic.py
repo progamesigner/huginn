@@ -371,7 +371,7 @@ def _provider() -> ProviderConfig:
 
 def _request(
     max_completion_tokens: int | None = None,
-    effort: Effort = 'none',
+    effort: Effort | None = None,
     output_schema: OutputSchema | None = None,
 ) -> CompletionRequest:
     return CompletionRequest(
@@ -497,7 +497,7 @@ async def test_stream_sets_format_independent_of_effort() -> None:
             HTTPClientManager(),
             client_factory=_fake_client(recorded),
         ),
-        _request(effort='none', output_schema=output_schema),
+        _request(output_schema=output_schema),
     )
 
     assert recorded['output_config'] == {
@@ -517,11 +517,11 @@ async def test_stream_sets_both_effort_and_format_when_both_requested() -> None:
             HTTPClientManager(),
             client_factory=_fake_client(recorded),
         ),
-        _request(effort='high', output_schema=output_schema),
+        _request(effort='max', output_schema=output_schema),
     )
 
     assert recorded['output_config'] == {
-        'effort': 'high',
+        'effort': 'max',
         'format': {'type': 'json_schema', 'schema': {'type': 'object'}},
     }
 

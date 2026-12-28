@@ -13,7 +13,7 @@ from app.contracts.workflows import WorkflowStart
 from app.core.config.types import ScalarValue, parse_service_binding
 from app.core.history import ExternalSource
 from app.core.schema import AppEntity, AppValue
-from lib.llm import Message, ModelCapabilities
+from lib.llm import Effort, Message, ModelCapabilities
 
 from .config import (
     AgentConfig,
@@ -329,6 +329,7 @@ class TurnInput(AppValue):
     dynamic_instructions: Annotated[tuple[str, ...], Field()] = ()
     # NOTE: external content for this turn, outside the system instructions
     context: Annotated[tuple[str, ...], Field()] = ()
+    effort: Annotated[Effort | None, Field()] = None
     max_completion_tokens: Annotated[int | None, Field()] = None
     budget: Annotated[TurnBudget, Field()] = Field(default_factory=TurnBudget)
 

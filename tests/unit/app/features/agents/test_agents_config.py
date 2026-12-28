@@ -144,3 +144,23 @@ def test_inject_and_bind_cannot_share_a_key(ref: type[ToolRef | MCPRef]) -> None
                 'bind': {'user': 'handle'},
             },
         )
+
+
+def test_omitted_effort_uses_the_api_default() -> None:
+    assert AgentConfig(description='x').effort is None
+    assert AgentConfig(description='x', effort=None).effort is None
+
+
+@pytest.mark.parametrize(
+    'effort',
+    ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+)
+def test_agent_effort_preserves_the_level(effort: str) -> None:
+    agent = AgentConfig.model_validate({'description': 'x', 'effort': effort})
+    assert agent.effort == effort
+
+
+@pytest.mark.parametrize('value', ['unknown', '', 1])
+def test_agent_rejects_invalid_effort(value: object) -> None:
+    with pytest.raises(ValidationError, match='effort'):
+        AgentConfig.model_validate({'description': 'x', 'effort': value})

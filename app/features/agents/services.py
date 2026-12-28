@@ -705,6 +705,7 @@ class AgentRunner:
                         model=turn.model,
                         messages=_rolling_breakpoint(history),
                         tools=self.tools.schemas(),
+                        effort=turn.effort,
                         max_completion_tokens=turn.max_completion_tokens,
                     )
                     if shared is None:
@@ -1263,6 +1264,7 @@ class TurnHandler(TurnServiceContract):
                             previous_at=request.execution.previous_at
                             if request.execution
                             else None,
+                            effort=agent.config.effort,
                             max_completion_tokens=(
                                 request.max_completion_tokens
                                 or agent.config.max_completion_tokens

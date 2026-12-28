@@ -26,7 +26,8 @@ from app.core.config.types import BindingExpr, DurationSeconds, ScalarValue
 from app.core.executors import unique_executor_targets
 from app.core.localization import LocaleSetting, TimeZoneSetting
 from lib.decision import MAX_CHOICES
-from lib.llm import ModelRef
+from lib.llm import Effort, ModelRef
+from lib.llm.catalog import supported_efforts
 
 from .exceptions import (
     AgentError,
@@ -219,6 +220,7 @@ class AgentConfig(ConfigValue):
     vars: Annotated[dict[str, ScalarValue], Field()] = Field(default_factory=dict)
     description: Annotated[str, Field()]
     use: Annotated[UseChain | None, Field()] = None
+    effort: Annotated[Effort | None, Field()] = None
     claim_timeout: Annotated[DurationSeconds, Field()] = 45.0
     max_completion_tokens: Annotated[int | None, Field(gt=0)] = None
     max_iterations: Annotated[int | None, Field(gt=0)] = None
@@ -284,11 +286,16 @@ def _validate_agents(config: HuginnConfig) -> None:
         entries = agent.use
         if entries is None:
             ref = resolve_selection(None, config.section(DEFAULTS), f'{base}.use')
-            validate_selection(config, f'{base}.use', ref)
+            validate_selection(config, f'{base}.use', ref, effort=agent.effort)
         for index, entry in enumerate(entries or ()):
             if isinstance(entry, str):
                 path = f'{base}.use[{index}]'
-                validate_selection(config, path, parse_model_ref(entry, path))
+                validate_selection(
+                    config,
+                    path,
+                    parse_model_ref(entry, path),
+                    effort=agent.effort,
+                )
         for name, entry in agent.subagents.definitions.items():
             if entry.model is not None:
                 path = f'{base}.subagents.definitions.{name}.model'
@@ -340,7 +347,13 @@ def resolve_agent_selection(
     return resolve_selection(model, defaults, path)
 
 
-def validate_selection(config: HuginnConfig, path: str, ref: ModelRef) -> None:
+def validate_selection(
+    config: HuginnConfig,
+    path: str,
+    ref: ModelRef,
+    *,
+    effort: Effort | None = None,
+) -> None:
     providers = llm_providers(config)
     if (provider := providers.get(ref.provider or '')) is None:
         raise UnknownProviderReferenceError(
@@ -350,6 +363,13 @@ def validate_selection(config: HuginnConfig, path: str, ref: ModelRef) -> None:
         raise ProviderModelMismatchError(
             f'{path}: provider {ref.provider!r} does not list {ref.model!r}',
         )
+
+    if effort is not None:
+        levels = supported_efforts(provider.adapter, ref.model)
+        if effort not in levels:
+            raise InvalidConfigError(
+                f'{path}: {provider.adapter} effort must be one of {", ".join(levels)}',
+            )
 
 
 def validate_router_selection(

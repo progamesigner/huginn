@@ -375,3 +375,18 @@ async def test_input_span_interleaves_context_for_api_and_runner(
         < prompt.index('other output')
         < prompt.index('new input')
     )
+
+
+@pytest.mark.parametrize(
+    'effort',
+    [None, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+)
+async def test_agent_effort_applies_to_each_api_attempt(effort: str | None) -> None:
+    llm = FailingModel(429)
+    await configured_handler(
+        llm,
+        FakeStore(),
+        use=('openai/first', 'openai/second'),
+        effort=effort,
+    ).handle(request('hello'), RecordingReply())
+    assert [item.effort for item in llm.requests] == [effort] * 2

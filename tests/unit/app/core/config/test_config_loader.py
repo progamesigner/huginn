@@ -6,6 +6,7 @@ import pytest
 from pydantic import Field, HttpUrl, JsonValue, SecretStr, ValidationError
 
 from app.core.config.exceptions import (
+    InvalidConfigError,
     InvalidValueReferenceError,
     MissingConfigFileError,
     MissingEnvironmentVariableError,
@@ -1005,7 +1006,6 @@ def test_removed_key_hints_apply_to_any_section(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from app.core.config import loader
-    from app.core.config.exceptions import InvalidConfigError
     from app.core.config.schema import ConfigValue
 
     monkeypatch.setattr(
@@ -1030,3 +1030,32 @@ def test_removed_key_hints_preserve_other_validation_errors(tmp_path: Path) -> N
     path.write_text('custom: []\n')
     with pytest.raises(ValidationError, match='ConfigValue'):
         load_config(path, SectionRegistry((SectionSpec('custom', ConfigValue),)))
+
+
+def test_effort_is_checked_against_fallback_adapters() -> None:
+    agent = build_agent(
+        use=('openai/test-model', 'anthropic/claude-sonnet-5'),
+        effort='minimal',
+    )
+    with pytest.raises(InvalidConfigError, match=r'use\[1\].*effort'):
+        _validate_agents(build_app_config(agents={'scout': agent}))
+
+
+@pytest.mark.parametrize(
+    ('model', 'effort'),
+    [
+        ('gemini-3-flash', 'max'),
+        ('gemini-3-flash', 'none'),
+        ('models/gemini-2.5-pro', 'xhigh'),
+    ],
+)
+def test_effort_is_checked_against_the_default_model(model: str, effort: str) -> None:
+    config = build_app_config(
+        agents={'scout': build_agent(effort=effort)},
+        defaults=DefaultsConfig(model=f'google/{model}'),
+        providers={
+            'google': ProviderConfig(adapter='gemini', api_key=SecretStr('key')),
+        },
+    )
+    with pytest.raises(InvalidConfigError, match='effort'):
+        _validate_agents(config)

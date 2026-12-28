@@ -233,10 +233,11 @@ class AnthropicAdapter:
         request: CompletionRequest,
     ) -> AsyncIterator[CompletionChunk]:
         thinking = omit
-        effort = None
-        if request.effort != 'none':
+        effort = request.effort
+        if effort in ('none', 'minimal'):
+            raise ValueError('Unsupported Anthropic effort')
+        if effort is not None:
             thinking = ThinkingConfigAdaptiveParam(type='adaptive')
-            effort = request.effort
 
         output_format = None
         if request.output_schema is not None:

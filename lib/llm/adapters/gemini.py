@@ -9,6 +9,7 @@ from google.genai import types
 from httpx2 import Timeout
 from pydantic import JsonValue
 
+from lib.llm.catalog import GEMINI_THINKING_BUDGETS, uses_thinking_budget
 from lib.llm.client import ProviderConfig
 from lib.llm.contracts import HTTPConnector
 from lib.llm.types import (
@@ -125,12 +126,10 @@ def build_config(request: CompletionRequest) -> types.GenerateContentConfig:
             ),
         )
     thinking = None
-    if request.effort != 'none':
-        if request.model.removeprefix('models/').startswith('gemini-2.5'):
+    if request.effort is not None:
+        if uses_thinking_budget(request.model):
             thinking = types.ThinkingConfig(
-                thinking_budget={'low': 1024, 'medium': 8192, 'high': 24576}[
-                    request.effort
-                ],
+                thinking_budget=GEMINI_THINKING_BUDGETS[request.effort],
             )
         else:
             thinking = types.ThinkingConfig(thinking_level=request.effort.upper())

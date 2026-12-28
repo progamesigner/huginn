@@ -246,7 +246,7 @@ async def test_run_returns_text_immediately_when_no_tool_calls() -> None:
     assert len(llm.requests) == 1
 
 
-async def test_run_sends_the_token_limit_on_every_tool_loop_iteration() -> None:
+async def test_run_sends_token_limit_and_effort_on_every_tool_loop_iteration() -> None:
     llm = FakeLLM(
         [
             [
@@ -263,11 +263,12 @@ async def test_run_sends_the_token_limit_on_every_tool_loop_iteration() -> None:
     )
 
     await AgentRunner(llm, make_toolset(), ClockManager(), logger=make_logger()).run(
-        make_turn(max_completion_tokens=4096),
+        make_turn(max_completion_tokens=4096).model_copy(update={'effort': 'low'}),
         discard(),
     )
 
     assert [request.max_completion_tokens for request in llm.requests] == [4096, 4096]
+    assert [request.effort for request in llm.requests] == ['low', 'low']
 
 
 def breakpoints(request: CompletionRequest) -> list[int]:

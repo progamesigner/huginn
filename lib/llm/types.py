@@ -4,7 +4,7 @@ from typing import Annotated, Literal, cast
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 type Role = Literal['system', 'user', 'assistant', 'tool']
-type Effort = Literal['none', 'low', 'medium', 'high']
+type Effort = Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 type CapabilityOverrides = dict[Literal['vision', 'documents', 'cache'], bool]
 type FinishReason = Literal['stop', 'tool_calls', 'length', 'error']
 
@@ -115,7 +115,7 @@ class CompletionRequest(LLMValue):
     model: Annotated[str, Field()]
     messages: Annotated[tuple[Message, ...], Field()]
     tools: Annotated[tuple[JsonValue, ...], Field()] = ()
-    effort: Annotated[Effort, Field()] = 'none'
+    effort: Annotated[Effort | None, Field()] = None
     max_completion_tokens: Annotated[int | None, Field()] = None
     output_schema: Annotated[OutputSchema | None, Field()] = None
     # NOTE: False sends one HTTP request at most, for callers that count them
