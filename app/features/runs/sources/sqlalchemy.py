@@ -278,7 +278,7 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
     # NOTE: how long each executor in order waits unclaimed before the next may claim
     claim_timeout_s: Mapped[Annotated[int, mapped_column(server_default=text('45'))]]
     attempt_count: Mapped[Annotated[int, mapped_column(server_default=text('0'))]]
-    # NOTE: a database trigger raises it when a worker claims the run; never write it here
+    # NOTE: a trigger adds 1 per claim, TurnRepository.claim a random step; write nowhere else
     claim: Mapped[Annotated[int, mapped_column(BigInteger, server_default=text('1'))]]
     max_attempts: Mapped[Annotated[int, mapped_column(server_default=text('1'))]]
     not_before_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]

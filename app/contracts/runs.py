@@ -45,7 +45,7 @@ class RunClaim:
     """One worker's hold on a run; only starting or taking over a run makes one."""
 
     run: UUID
-    # NOTE: a database trigger raises it at every claim, so no number comes twice
+    # NOTE: random steps keep a claim that a PostgreSQL crash undid from sharing its number
     number: int
 
 

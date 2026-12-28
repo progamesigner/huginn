@@ -7,6 +7,7 @@ its own for ten seconds, so a kill loses each commit that no synchronous one fol
 import asyncio
 from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
+from typing import override
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -42,9 +43,13 @@ from app.features.runs.services import Signals
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, TurnInputRecord
 from lib.database import DatabaseManager
 from lib.guid import GUIDManager
+from lib.llm import CompletionChunk, CompletionRequest
 from lib.temporal import ClockManager
 from tests.helpers.logging import make_logger
 from tests.helpers.records import mapped_tables
+from tests.integration.app.features.channels.telegram import (
+    test_crash_recovery_pg as harness,
+)
 from tests.integration.app.features.conversations.test_transcript_store_pg import _store
 
 pytestmark = pytest.mark.integration
@@ -298,3 +303,88 @@ async def test_a_takeover_and_the_runner_work_it_stops_survive(topic: Topic) -> 
     async with topic.database.session() as session:
         stopped = await session.get_one(AgentRunRecord, child.id)
     assert stopped.status == 'cancelled'
+
+
+async def test_a_router_is_asked_only_once_the_claim_is_on_disk(
+    server: Server,
+    redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixed = '    agent: {agent}\n'
+    assert fixed in harness._CONFIG
+    routed = (
+        '    agents: [scout, mails]\n'
+        '    router: {{model: openai/gpt-5-mini, fallback: scout}}\n'
+    )
+    monkeypatch.setattr(harness, '_CONFIG', harness._CONFIG.replace(fixed, routed))
+    database = DatabaseManager({None: server.url})
+    claims, seen = list[str](), list[tuple[str, bool]]()
+    claim, hold = TurnWorker._claim, LocalRuns.hold
+
+    async def on_disk() -> bool:
+        async with database.session() as session:
+            return bool(
+                await session.scalar(
+                    text(
+                        'SELECT pg_current_wal_flush_lsn()'
+                        ' >= CAST(CAST(:claim AS text) AS pg_lsn)',
+                    ),
+                    {'claim': claims[0]},
+                ),
+            )
+
+    async def claiming(
+        worker: TurnWorker,
+        topic: bool | None,
+        sources: tuple[str, ...],
+    ) -> QueuedTurn | None:
+        turn = await claim(worker, topic, sources)
+        if turn is not None:
+            async with database.session() as session:
+                position = await session.scalar(
+                    text('SELECT CAST(pg_current_wal_insert_lsn() AS text)'),
+                )
+            claims.append(str(position))
+            seen.append(('claim', await on_disk()))
+        return turn
+
+    async def holding(
+        runs: LocalRuns,
+        held: RunClaim,
+        *,
+        durable: bool = False,
+    ) -> bool:
+        kept = await hold(runs, held, durable=durable)
+        # Later renewals say nothing about the first question.
+        if len(seen) == 1:
+            seen.append(('hold', await on_disk()))
+        return kept
+
+    class Model(harness.Model):
+        @override
+        async def stream(
+            self,
+            request: CompletionRequest,
+        ) -> AsyncIterator[CompletionChunk]:
+            seen.append(('model', await on_disk()))
+            async for chunk in super().stream(request):
+                yield chunk
+
+    monkeypatch.setattr(TurnWorker, '_claim', claiming)
+    monkeypatch.setattr(LocalRuns, 'hold', holding)
+    bot = harness.Bot(server.url, redis_url)
+    try:
+        async with bot.running(
+            Model(harness.says('scout'), harness.says('hi')),
+        ) as process:
+            await process.receive(1, 'hello')
+            await bot.heard(1)
+    finally:
+        await database.dispose()
+    # The first model call is the router's question, the second the answer.
+    assert seen == [
+        ('claim', False),
+        ('hold', True),
+        ('model', True),
+        ('model', True),
+    ]
