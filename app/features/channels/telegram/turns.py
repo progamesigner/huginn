@@ -550,7 +550,11 @@ class TelegramTurnProcessor:
             await self._abandon(gateway, gateway.reply(message), (message,))
             return
 
-        if durable and isinstance(reply, BufferedReply) and isinstance(answer, Notice):
+        if (
+            claim is not None
+            and isinstance(reply, BufferedReply)
+            and isinstance(answer, Notice)
+        ):
             await reply.outbox.finish_command(claim, message, answer)
             return
         if isinstance(answer, CommandHelp):

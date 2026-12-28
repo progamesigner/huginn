@@ -488,8 +488,8 @@ async def test_repeated_stop_cannot_cancel_a_later_arrival(bot: Bot) -> None:
         assert bot.sent[1:] == [('done', None)]
 
 
-@pytest.mark.parametrize('command', ['/new', '/compact'])
-async def test_completed_reset_does_not_repeat_after_crash(
+@pytest.mark.parametrize('command', ['/new', '/compact', '/unknown'])
+async def test_completed_command_does_not_repeat_after_crash(
     bot: Bot,
     command: str,
 ) -> None:
