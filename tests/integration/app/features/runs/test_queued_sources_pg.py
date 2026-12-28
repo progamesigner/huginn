@@ -48,7 +48,7 @@ class Queue(Turn):
             row = await session.get(AgentRunRecord, self.run)
             assert row is not None
             assert row.chat_id is not None
-            row.created_by = source + 'claims'
+            row.created_by = source + (self.chat if source == 'telegram:' else 'claims')
             row.kind = 'job' if source == 'job:' else 'turn'
             row.topic_key = topic_key(row.chat_id, '') if keyed else None
             row.status = 'queued'
@@ -73,7 +73,7 @@ class Queue(Turn):
             return await TurnRepository(session, self.guid).claim(
                 now or self.clock.now(),
                 topic=source != 'job:',
-                sources=(source,),
+                sources=(source + self.chat if source == 'telegram:' else source,),
             )
 
     def service(self) -> RunService:
@@ -130,7 +130,7 @@ async def claimed_update(queue: Queue) -> AsyncIterator[TurnRequest]:
         text='hello',
     )
     await TurnInputs(queue.database, queue.guid, queue.clock).enqueue(message, 'scout')
-    first = await queue.take(f'telegram:{queue.chat}')
+    first = await queue.take('telegram:')
     assert first is not None
     yield TurnRequest(
         channel=message.channel,
@@ -195,7 +195,7 @@ async def test_fixed_route_rechecks_ownership_before_linking_input(
                 )
         else:
             second = await queue.take(
-                f'telegram:{queue.chat}',
+                'telegram:',
                 queue.clock.now() + TURN_LEASE,
             )
             assert second is not None

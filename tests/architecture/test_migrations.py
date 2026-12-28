@@ -946,3 +946,32 @@ async def test_downgrade_waits_for_jobs_and_http_outcomes(
                 ),
             )
         await _drive(engine, 'down', 'b4c5d6e7f814')
+
+
+@_integration
+async def test_v019_http_options_survive_upgrade_and_rollback(
+    database_url: str,
+) -> None:
+    previous = 'a3b4c5d6e713'
+    async with _cloned_db(database_url, previous) as engine:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("""
+                insert into agent_run
+                    (id, agent, runtime_kind, kind, workspace_key, prompt, timeout_s,
+                     created_by, status, created_at, updated_at, finished_at, payload)
+                values (gen_random_uuid(), 'a', 'api', 'turn', 'w', 'p', 60,
+                        'http:test', 'succeeded', now(), now(), now(),
+                        jsonb_build_object('model', 'gateway/example', 'effort', 'none'))
+                """),
+            )
+        for direction, revision in (('up', 'head'), ('down', previous)):
+            await _drive(engine, direction, revision)
+            async with engine.connect() as connection:
+                row = await connection.execute(
+                    text('select status, payload from agent_run'),
+                )
+                assert row.one() == (
+                    'succeeded',
+                    {'model': 'gateway/example', 'effort': 'none'},
+                )

@@ -1352,7 +1352,9 @@ async def test_run_detail_reports_the_model_that_completed_the_answer(
     detail = await RunRepository(session, service.guid).detail(ADMIN, receipt.run.id)
     assert detail is not None
     assert detail.answering == AnsweringModel(
-        provider='p', model='fallback', effort='low'
+        provider='p',
+        model='fallback',
+        effort='low',
     )
 
 
