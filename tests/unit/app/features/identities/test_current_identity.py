@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from app.contracts.runs import RunOrigin
+from app.contracts.runs import RunClaim, RunOrigin
 from app.features.agents.config import AGENTS, AgentConfig, AgentConfigList
 from app.features.agents.contracts import ToolSource
 from app.features.agents.entities import TurnScope
@@ -16,7 +16,7 @@ from app.features.identities.exceptions import IdentityUnavailableError
 from app.features.mcp.worker import WorkerTools
 from app.features.tools.schedules.runner import ScheduledTurnRunner
 from app.features.triggers.repositories.deliveries import ClaimedDelivery
-from app.features.triggers.services import TriggerWorker
+from app.features.triggers.services import TriggerTurns
 
 
 class Identities(IdentityResolutionServiceContract):
@@ -118,19 +118,23 @@ async def test_a_schedule_of_an_unreadable_account_does_not_run(
     runner = ScheduledTurnRunner(
         MagicMock(),
         lambda: turns,
-        lambda: None,
+        runs=MagicMock,
         identities=lambda: identities,
     )
     with pytest.raises(IdentityUnavailableError):
-        await runner.run('scout', 'tg', '42', 'p', _origin(str(uuid4())))
+        await runner.answer(
+            RunClaim(run=UUID(int=1), number=1),
+            'p',
+            _origin(str(uuid4())),
+        )
     turns.handle.assert_not_awaited()
 
 
 async def test_an_origin_without_an_account_keeps_its_values_as_shared() -> None:
     turns = MagicMock()
     turns.handle = AsyncMock()
-    runner = ScheduledTurnRunner(MagicMock(), lambda: turns, lambda: None)
-    await runner.run('scout', 'tg', '42', 'p', _origin(None))
+    runner = ScheduledTurnRunner(MagicMock(), lambda: turns, runs=MagicMock)
+    await runner.answer(RunClaim(run=UUID(int=1), number=1), 'p', _origin(None))
 
     prompt = turns.handle.call_args.args[0].prompts[0]
     assert (prompt.memory_scope, prompt.exclusive_bindings) == ('old', ())
@@ -138,7 +142,7 @@ async def test_an_origin_without_an_account_keeps_its_values_as_shared() -> None
 
 def _callback(account: UUID) -> ClaimedDelivery:
     return ClaimedDelivery(
-        id=uuid4(),
+        claim=RunClaim(run=uuid4(), number=2),
         trigger_name='callback',
         delivery=uuid4(),
         agent='scout',
@@ -147,7 +151,6 @@ def _callback(account: UUID) -> ClaimedDelivery:
         session_mode='shared',
         prompt='p',
         answer=None,
-        failures=0,
         account=account,
     )
 
@@ -156,8 +159,7 @@ def _callback(account: UUID) -> ClaimedDelivery:
 async def test_a_callback_of_an_unreadable_account_fails(
     identities: Identities | None,
 ) -> None:
-    worker = TriggerWorker(
-        lambda: False,
+    worker = TriggerTurns(
         MagicMock(),
         MagicMock(),
         MagicMock(),
@@ -168,3 +170,29 @@ async def test_a_callback_of_an_unreadable_account_fails(
     )
     with pytest.raises(IdentityUnavailableError):
         await worker._resolve_prompt(_callback(uuid4()))
+
+
+@pytest.mark.parametrize('name', ['webhook:fixture', 'callback:fixture'])
+async def test_named_trigger_prefix_does_not_change_its_identity(name: str) -> None:
+    from dataclasses import replace
+
+    config = MagicMock()
+    config.section.return_value.root = {name: MagicMock(as_handle='alice')}
+    identities = AsyncMock()
+    identities.find_by_handle.return_value = _user('named')
+    turns = TriggerTurns(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        config=lambda: config,
+        identities=lambda: identities,
+    )
+    claimed = replace(_callback(uuid4()), trigger_name=name, account=None)
+    prompt = await turns._resolve_prompt(claimed)
+    assert prompt.memory_scope == 'named'
+    anonymous = await turns._resolve_prompt(replace(claimed, named=False))
+    assert anonymous.memory_scope is None
+    identities.find_by_handle.assert_awaited_once_with('alice')

@@ -14,6 +14,7 @@ from app.contracts.channels import (
     MessageOptions,
     MessageUrgency,
 )
+from app.core.claims import acting_claim
 from app.core.exceptions import AppError
 from app.features.agents.contracts import ToolOutput, ToolParams, TypedTool
 from app.features.agents.entities import TurnScope
@@ -294,7 +295,7 @@ class PresentOptionsTool(ModelAuthoredTool[PresentOptionsParams]):
                 expires_in_s=params.expires_in_s,
                 agent=self.turn.agent,
                 account=UUID(self.turn.account) if self.turn.account else None,
-                agent_run_id=self.turn.run_id,
+                run_claim=acting_claim(self.turn),
             ),
         )
 
@@ -334,7 +335,7 @@ class AskUserTool(ModelAuthoredTool[AskUserParams]):
                 expires_in_s=params.expires_in_s,
                 agent=self.turn.agent if worker_attempt is None else None,
                 account=account,
-                agent_run_id=self.turn.run_id,
+                run_claim=acting_claim(self.turn),
                 worker_attempt=worker_attempt,
             ),
         )
@@ -385,7 +386,7 @@ class ProposeActionTool(ModelAuthoredTool[ProposeActionParams]):
             denied_tools=tuple(sorted(self.turn.denied_tools)),
             participants=self.turn.participants,
             account=account,
-            agent_run_id=self.turn.run_id,
+            run_claim=acting_claim(self.turn),
             worker_attempt=self.turn.worker_attempt,
             prompt='Action approval requested',
             payload=params.payload,

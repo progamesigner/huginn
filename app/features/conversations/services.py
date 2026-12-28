@@ -34,7 +34,11 @@ from app.features.agents.config import (
     load_instructions,
     resolve_agent_selection,
 )
-from app.features.agents.contracts import TranscriptServiceContract
+from app.features.agents.contracts import (
+    RunGuidance,
+    TranscriptServiceContract,
+    current_guidance,
+)
 from app.features.agents.entities import (
     PromptAttachment,
     RoutingContext,
@@ -66,6 +70,7 @@ from .rendering import author_name, render_events
 from .repositories import ConversationRepository
 from .repositories.anchors import AnchorRepository
 from .repositories.bindings import bind_conversation, lock_chats
+from .repositories.claims import check_claim
 from .repositories.delivery import DeliveryRepository
 from .sources.sqlalchemy import (
     EventConversationRecord,
@@ -324,6 +329,8 @@ class ConversationControl(ConversationServiceContract):
             if conversation is None:
                 return False
             reset = await repository.reset(conversation, conversation.compact_version)
+            if isinstance(guidance := current_guidance(), RunGuidance):
+                await check_claim(session, guidance.claim, 'write')
 
         return reset is not None
 
@@ -475,12 +482,12 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             if owner is None or (bound is not None and bound != owner):
                 raise ValueError('Batch inputs must belong to the same conversation')
             bound = owner
-        if request.parent_run_id is not None:
+        if request.parent is not None:
             previous = await session.scalar(
                 text(
                     'SELECT conversation_id FROM agent_run WHERE parent_run_id = :parent AND chat_id = :chat ORDER BY created_at, id LIMIT 1',
                 ),
-                {'parent': request.parent_run_id, 'chat': chat.id},
+                {'parent': request.parent.run, 'chat': chat.id},
             )
             if previous is not None:
                 bound = previous
@@ -490,8 +497,9 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             chat.id,
             self.clock.now(),
             conversation_id=bound,
-            parent_run_id=(request.agent_run_id or origin.run_id)
+            parent_run_id=(request.run_id or origin.run_id)
             if bound is None
+            and not any(p.update_id is not None for p in request.prompts)
             else None,
             thread_key=request.thread_key,
         )
@@ -507,13 +515,13 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             ):
                 if row.interaction_id is not None:
                     inputs.setdefault(row.interaction_id, Event.model_validate(row))
-        logical = request.parent_run_id or request.agent_run_id
+        logical = request.parent.run if request.parent else request.run_id
         if logical is not None and any(
             prompt.source is not None for prompt in request.prompts
         ):
             parents = (
                 [logical]
-                if request.parent_run_id is None
+                if request.parent is None
                 else list(
                     await session.scalars(
                         text(
@@ -541,7 +549,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                     select(EventRecord).where(
                         EventRecord.id.in_(request.input_events),
                         EventRecord.conversation_id == segment.id,
-                        EventRecord.agent_run_id == request.agent_run_id,
+                        EventRecord.agent_run_id == request.run_id,
                     ),
                 ),
             )
@@ -593,6 +601,25 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                 runs,
                 *prepared,
             )
+        # Admission bound these updates. A fixed agent needs no history or prior input checks.
+        if (
+            route is not None
+            and request.policy.agent is not None
+            and request.claim is not None
+            and request.parent is None
+            and request.conversation_id is None
+            and not request.input_events
+            and request.prompts
+            and all(
+                prompt.update_id is not None
+                and prompt.event_id is None
+                and prompt.interaction_id is None
+                and prompt.source is None
+                for prompt in request.prompts
+            )
+        ):
+            origin, timeout_s = await route(RoutingContext(current=request.prompts))
+            route = None
         if route is None:
             async with self.database.transaction() as transaction:
                 prepared = await self._prepare_start(transaction, request, origin)
@@ -692,11 +719,37 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                     ),
                     {'id': identifier},
                 )
-                if status != 'failed':
+                if status != 'failed' and not (
+                    request.claim is not None
+                    and inputs[identifier].agent_run_id == request.claim.run
+                ):
                     raise ValueError('Interaction execution has already started')
-        run_id = request.agent_run_id or origin.run_id
+        claim = request.claim
+        if claim is not None:
+            await check_claim(session, claim, 'write')
+        if claim is not None and any(p.update_id is not None for p in request.prompts):
+            routed = origin.model_copy(
+                update={'conversation_id': segment.id, 'run_id': None},
+            )
+            await session.execute(
+                text(
+                    'UPDATE agent_run SET agent=:agent, account_id=:account, conversation_id=:segment, '
+                    'workspace_key=:workspace, timeout_s=:timeout, origin_scope=CAST(:origin AS jsonb), '
+                    'interaction_id=:interaction, task_id=(SELECT task_id FROM interaction WHERE id=:interaction) WHERE id=:run',
+                ),
+                {
+                    'agent': origin.agent,
+                    'account': UUID(origin.account) if origin.account else None,
+                    'segment': segment.id,
+                    'timeout': timeout_s,
+                    'origin': routed.model_dump_json(),
+                    'interaction': interaction_ids[0] if interaction_ids else None,
+                    'workspace': f'conv:{segment.id if segment.thread_key else chat.id}',
+                    'run': claim.run,
+                },
+            )
         if runs is not None:
-            run_id = await runs.start(
+            claim = await runs.start(
                 origin.model_copy(
                     update={
                         'conversation_id': segment.id,
@@ -704,7 +757,10 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                         'interaction_id': interaction_ids[0]
                         if interaction_ids
                         else None,
-                        'run_id': request.parent_run_id or origin.run_id,
+                        'run_id': request.parent.run
+                        if request.parent
+                        else origin.run_id,
+                        'run_claim': request.parent,
                     },
                 ),
                 '\n\n'.join(prompt.text for prompt in request.prompts),
@@ -723,7 +779,8 @@ class ConversationTranscriptStore(TranscriptServiceContract):
         roots = list[Event | int | None]()
         interaction_roots = dict[UUID, Event | int | None]()
         seen = set[UUID]()
-        trigger_input = request.parent_run_id or request.agent_run_id
+        run_id = None if claim is None else claim.run
+        trigger_input = request.parent.run if request.parent else request.run_id
         for prompt in request.prompts:
             if prompt.event_id is not None:
                 if prompt.event_id not in inputs:
@@ -841,7 +898,10 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                             [
                                 event.agent_run_id
                                 for event in inputs.values()
-                                if event.kind == 'trigger'
+                                if (
+                                    event.kind == 'trigger'
+                                    or event.id in request.input_events
+                                )
                                 and event.agent_run_id is not None
                             ],
                         ),
@@ -872,6 +932,20 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             events[root] if isinstance(root, int) else root for root in roots
         )
         for prompt, event in zip(request.prompts, resolved_roots, strict=True):
+            if (
+                prompt.update_id is not None
+                and event is not None
+                and prompt.event_id is None
+            ):
+                bound = await session.scalar(
+                    text(
+                        'UPDATE turn_input SET event_id=:event WHERE run_id=:run AND update_id=:update '
+                        'AND event_id IS NULL RETURNING id',
+                    ),
+                    {'run': run_id, 'update': prompt.update_id, 'event': event.id},
+                )
+                if bound is None:
+                    raise ValueError('Missing or already bound turn input')
             if prompt.message_id is not None and event is not None:
                 await DeliveryRepository(session, self.guid).received(
                     event.id,
@@ -910,6 +984,11 @@ class ConversationTranscriptStore(TranscriptServiceContract):
         own_seqs = {
             *(event.seq for event in events),
             *(event.seq for event in inputs.values()),
+            *(
+                reused
+                if any(prompt.update_id is not None for prompt in request.prompts)
+                else ()
+            ),
         }
         root_indices = {
             event.seq: index
@@ -974,7 +1053,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             conversation_id=segment.id,
             first_seq=first_seq,
             last_input_seq=last_input_seq,
-            run_id=run_id,
+            claim=claim,
             trigger_schedule_id=request.trigger_schedule_id,
             interaction_id=interaction_ids[0] if interaction_ids else None,
             history=history,
@@ -1042,6 +1121,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                 execution.conversation_id,
                 drafts,
             )
+            await check_claim(session, execution.claim, 'write')
             has_text = bool(answer or complete)
             return TranscriptOutput(
                 text=events[0].id if has_text else None,
@@ -1060,7 +1140,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             conversation_id=execution.conversation_id
             if execution
             else request.conversation_id,
-            run_id=execution.run_id if execution else request.agent_run_id,
+            run_id=execution.run_id if execution else request.run_id,
             first_seq=execution.first_seq if execution else None,
             thread_key=request.thread_key,
             non_replay=notice.code.startswith('command.'),
@@ -1084,6 +1164,11 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             await self._repository(session).events.append(
                 execution.conversation_id,
                 drafts,
+            )
+            await check_claim(
+                session,
+                execution.claim,
+                'write' if results is None else 'result',
             )
 
     @override

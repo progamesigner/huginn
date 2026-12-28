@@ -820,7 +820,7 @@ async def test_anonymous_run_notices_keep_the_original_language_in_a_shared_chat
                 EventDraft(
                     kind='notice',
                     author='system',
-                    agent_run_id=run,
+                    agent_run_id=run.run,
                     body=notice_body(
                         Notice(code='run_still_running', params={'executor': 'local'}),
                     ),

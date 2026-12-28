@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import override
@@ -17,6 +18,7 @@ from app.contracts.runs import (
     Interruption,
     LocalOutcome,
     LocalRunsContract,
+    RunClaim,
     RunFile,
     RunnerUnavailableError,
     RunOrigin,
@@ -52,6 +54,7 @@ from app.features.agents.entities import (
 )
 from app.features.agents.exceptions import (
     MalformedToolCallError,
+    TurnLostError,
     UnservableModelError,
 )
 from app.features.agents.router import Router
@@ -180,9 +183,9 @@ class FakeStore(TranscriptServiceContract):
         identifier = UUID(int=len(self.inputs) + 1)
         self.inputs[identifier] = request.prompts
         self.targets[identifier] = (request.channel, request.chat)
-        run_id = None
+        claim = None
         if runs is not None:
-            run_id = await runs.start(
+            claim = await runs.start(
                 origin,
                 '\n\n'.join(prompt.text for prompt in request.prompts),
                 source='chat',
@@ -192,7 +195,7 @@ class FakeStore(TranscriptServiceContract):
         return TranscriptExecution(
             conversation_id=identifier,
             first_seq=1,
-            run_id=run_id,
+            claim=claim,
             history=history,
         )
 
@@ -1449,10 +1452,11 @@ class FakeLocalRuns(LocalRunsContract):
         raise NotImplementedError
 
     def __init__(self, *steers: str, cancel: bool = False) -> None:
-        self.run = UUID(int=7)
+        self.claim = RunClaim(run=UUID(int=7), number=1)
         self.started = list[tuple[RunOrigin, str, str]]()
         self.steers = list(steers)
         self.cancel = cancel
+        self.lapsed = False
         self.ended = list[tuple[LocalOutcome, str | None]]()
 
     @override
@@ -1463,14 +1467,13 @@ class FakeLocalRuns(LocalRunsContract):
         *,
         source: str,
         timeout_s: int,
-        options: dict[str, str] | None = None,
         session: AsyncSession | None = None,
-    ) -> UUID:
+    ) -> RunClaim:
         self.started.append((origin, prompt, source))
-        return self.run
+        return self.claim
 
     @override
-    async def take_steers(self, run: UUID) -> Sequence[RunSteer]:
+    async def take_steers(self, claim: RunClaim) -> Sequence[RunSteer]:
         taken = tuple(RunSteer(text=text) for text in self.steers)
         self.steers.clear()
         return taken
@@ -1480,9 +1483,17 @@ class FakeLocalRuns(LocalRunsContract):
         return self.cancel
 
     @override
+    async def hold(self, claim: RunClaim, *, durable: bool = False) -> bool:
+        return not self.cancel and not self.lapsed
+
+    @override
+    def stopping(self) -> asyncio.Event:
+        return asyncio.Event()
+
+    @override
     async def finish(
         self,
-        run: UUID,
+        claim: RunClaim,
         outcome: LocalOutcome,
         error: str | None = None,
     ) -> None:
@@ -1541,6 +1552,21 @@ async def test_cancelling_a_native_turns_run_stops_the_turn() -> None:
     assert runs.ended == [('cancelled', None)]
     assert reply.endings == ['cancelled']
     assert reply.finished
+
+
+async def test_a_turn_whose_lease_lapsed_stops_and_fails() -> None:
+    runs = FakeLocalRuns()
+    runs.lapsed = True
+    reply = RecordingReply()
+
+    with pytest.raises(TurnLostError):
+        await tracked_handler(StallingLLM('half '), runs).handle(
+            request('hello'),
+            reply,
+        )
+
+    assert runs.ended[0][0] == 'failed'
+    assert reply.endings == []
 
 
 async def test_a_native_turn_that_fails_fails_its_run() -> None:

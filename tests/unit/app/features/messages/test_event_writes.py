@@ -289,7 +289,7 @@ async def test_unreadable_attachment_only_event_is_rejected_before_planning() ->
             'c-1',
             {'author': 'service'},
             None,
-            None,
+            '',
         )
     service.turns.plan.assert_not_awaited()
     service.database.transaction.assert_not_called()

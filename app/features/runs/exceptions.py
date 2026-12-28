@@ -29,11 +29,6 @@ class AttemptConflictError(AppError):
     code = Code.ATTEMPT_CONFLICT
 
 
-class RunCancelledError(AppError):
-    status = 403
-    code = Code.RUN_CANCELLED
-
-
 class InvalidRunError(AppError):
     status = 400
     code = Code.INVALID_RUN

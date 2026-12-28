@@ -103,6 +103,24 @@ async def test_schedule_crud_and_page_cursors_are_scoped(session: AsyncSession) 
     assert await session.get(TriggerScheduleRecord, first.id) is None
 
 
+async def test_http_pause_edit_and_resume_preserve_the_schedule(
+    session: AsyncSession,
+) -> None:
+    http, caller = service(session), client()
+    job = await http.create(body(), caller)
+    assert job.status == 'active'
+    assert job.next_run_at is not None
+    paused = await http.patch(job.id, PatchSchedule(status='paused'), caller)
+    assert (paused.status, paused.next_run_at) == ('paused', None)
+    edited = await http.patch(job.id, PatchSchedule(prompt='Changed'), caller)
+    assert (edited.status, edited.next_run_at) == ('paused', None)
+    with pytest.raises(RunNotFoundError):
+        await http.patch(job.id, PatchSchedule(status='active'), client())
+    resumed = await http.patch(job.id, PatchSchedule(status='active'), caller)
+    assert resumed.prompt == 'Changed'
+    assert (resumed.status, resumed.next_run_at) == ('active', job.next_run_at)
+
+
 async def test_schedule_permission_agent_and_executor_checks(
     session: AsyncSession,
 ) -> None:

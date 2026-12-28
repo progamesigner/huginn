@@ -21,6 +21,8 @@ type RunStatus = Literal[
     'cancelled',
 ]
 
+type ScheduleStatus = Literal['active', 'cancelled', 'completed', 'paused']
+
 type AttemptStatus = Literal[
     'running',
     'waiting_for_input',
@@ -35,6 +37,13 @@ TURN = 'turn'
 # NOTE: starts the creator of a turn that a schedule started beside the chat
 SCHEDULED = 'schedule:'
 KIND = re.compile(r'[a-z0-9._:-]{1,64}')
+_EXCERPT = 80
+
+
+def job_title(prompt: str) -> str:
+    """What a notice calls the work: the first line of what it was asked to do."""
+    line = prompt.strip().partition('\n')[0]
+    return line if len(line) <= _EXCERPT else f'{line[: _EXCERPT - 1]}…'
 
 
 def check_kind(kind: str) -> None:
@@ -93,6 +102,7 @@ class Run(AppEntity):
     # NOTE: a cancelled run keeps its running attempt until the runner reports
     status: Annotated[RunStatus, Field()]
     attempt: Annotated[int, Field()] = 0
+    claim: Annotated[int, Field(exclude=True)] = 1
     max_attempts: Annotated[int, Field()]
     not_before: Annotated[datetime, Field()]
     expires_at: Annotated[datetime | None, Field()] = None
@@ -202,8 +212,9 @@ class Outcome(AppEntity):
 
 
 class RunScope(AppValue):
+    job_turn: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
     creator: Annotated[str, Field()]
-    # None permits every configured runner; an empty set permits reads and cancellation only.
+    # None permits all executors. An empty set blocks creation.
     executors: Annotated[frozenset[str] | None, Field()]
     executor_models: Annotated[dict[str, str | None], Field()] = Field(
         default_factory=dict,
@@ -240,6 +251,7 @@ ADMIN = RunScope(creator='cli', executors=None)
 
 
 class RunSpec(AppValue):
+    job: bool = False
     schedule_id: Annotated[UUID | None, Field(exclude=True)] = None
     # NOTE: a task named by the caller; a run inherits the task of whatever started it
     task_id: Annotated[UUID | None, Field(exclude=True)] = None
@@ -289,7 +301,9 @@ class Schedule(AppEntity):
     chat: Annotated[str, Field()]
     rrule: Annotated[str, Field()]
     timezone: Annotated[str, Field()]
-    next_run: Annotated[datetime, Field()]
+    status: Annotated[ScheduleStatus, Field()] = 'active'
+    # NOTE: empty while the schedule is paused
+    next_run: Annotated[datetime | None, Field()]
     executor: Annotated[ExecutorTarget | None, Field()] = None
     kind: Annotated[str, Field()]
     prompt: Annotated[str, Field()]

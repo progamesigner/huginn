@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from app.contracts.runs import ExecutorTarget, RunFrame, RunOrigin
+from app.contracts.runs import RunFrame, RunOrigin
 from app.core.exceptions import AppError
 from app.core.executors import executor_selection
 from app.features.agents.contracts import ToolParams, TypedTool
@@ -25,7 +25,7 @@ from app.features.runs.exceptions import InvalidRunError
 from app.features.tools.exceptions import ToolError
 from lib.guid import parse_guid
 
-from .config import RunsToolConfig
+from .config import RunExecutor, RunsToolConfig
 
 _EVENT_CHARS = 300
 
@@ -49,15 +49,15 @@ class RunsParams(ToolParams):
         str | None,
         Field(
             description=(
-                'For create: the full instructions the remote agent follows.'
+                'For create: the full instructions for the job.'
                 ' For steer: the new instruction'
             ),
         ),
     ] = None
     executor: Annotated[
-        ExecutorTarget | None,
+        RunExecutor | None,
         Field(
-            description='For create: executor name or {executor, model}; default the first configured',
+            description='For create: huginn or a runner target. Defaults to the first configured executor or huginn.',
         ),
     ] = None
     not_before: Annotated[
@@ -94,6 +94,10 @@ class RunsParams(ToolParams):
     ] = None
 
 
+def _name(value: RunExecutor) -> str:
+    return value if isinstance(value, str) else value.executor
+
+
 def _line(run: Run) -> str:
     when = run.finished_at or run.created_at
     return (
@@ -105,9 +109,9 @@ def _line(run: Run) -> str:
 class RunsTool(TypedTool[RunsParams]):
     name = 'runs'
     description = (
-        'Queue long work for an agent on another machine, then check on it or cancel'
+        'Queue work in a separate session with huginn or on a runner, then check or cancel'
         ' it. Use it for slow research, writing or chores that should not hold up'
-        ' this chat. The remote agent can message this chat while it works.'
+        ' this chat. Use get to read the result.'
     )
     params = RunsParams
 
@@ -128,7 +132,7 @@ class RunsTool(TypedTool[RunsParams]):
         self.config = config
         self.origin = origin
         if config.executors:
-            self.description = f'{RunsTool.description} Executors: {", ".join(executor_selection(value).executor for value in config.executors)}.'
+            self.description = f'{RunsTool.description} Executors: {", ".join(_name(value) for value in config.executors)}.'
 
     @override
     async def run(self, params: RunsParams) -> str:
@@ -147,7 +151,7 @@ class RunsTool(TypedTool[RunsParams]):
                         return 'No runs from this conversation.'
                     return '\n'.join(_line(run) for run in page.runs)
                 case 'get':
-                    id = await self._background(params)
+                    id = (await self._background(params)).id
                     return self._detail(
                         await self.service.get(self.scope, id),
                         await self.service.recent(self.scope, id),
@@ -155,46 +159,56 @@ class RunsTool(TypedTool[RunsParams]):
                 case 'cancel':
                     run = await self.service.cancel(
                         self.scope,
-                        await self._background(params),
+                        (await self._background(params)).id,
                     )
-                    if run.finished_at is None:
+                    if run.finished_at is None and run.runtime == 'runner':
                         return f'Cancelled {run.id}; its remote agent is being stopped.'
                     return f'Cancelled {run.id}.'
                 case 'steer':
                     if not params.prompt:
                         return 'steer needs the new instruction as prompt.'
+                    target = await self._background(params)
                     await self.service.steer(
                         self.scope,
-                        await self._background(params),
+                        target.id,
                         params.prompt,
                         None
                         if self.origin is None
                         else parse_guid(self.origin.account),
                     )
+                    if target.runtime == 'api':
+                        return 'The agent gets that before its next step.'
                     return 'The remote agent gets that before its next step.'
         except AppError as error:
             return f'The runs tool could not do that: {error.message}'
 
     async def _create(self, params: RunsParams) -> str:
         if self.config.executors == ():
-            return 'This agent may not queue runs, only list, read and cancel them.'
+            return 'This agent may not queue runs. It can list, read, steer and cancel them.'
         if not params.kind or not params.prompt:
             return 'create needs a kind and a prompt.'
         check_kind(params.kind)
         executor = params.executor or (
-            self.config.executors[0] if self.config.executors else None
+            self.config.executors[0] if self.config.executors else 'huginn'
         )
-        if executor is None:
-            return 'create needs an executor when no default is configured.'
-        executor = self.scope.select(executor)
+        job = executor == 'huginn'
         run, _ = await self.service.create(
             self.scope,
             RunSpec(
-                kind=params.kind,
-                executors=(executor,),
-                payload={'prompt': params.prompt},
+                job=job,
+                kind='job' if job else params.kind,
+                executors=() if job else (self.scope.select(executor),),
+                payload={
+                    'prompt': params.prompt,
+                    'kind': params.kind,
+                    'timeout_s': self.config.timeout_s,
+                }
+                if job
+                else {'prompt': params.prompt},
                 timeout_s=self.config.timeout_s,
-                max_attempts=self.config.max_attempts,
+                max_attempts=3
+                if job and 'max_attempts' not in self.config.model_fields_set
+                else self.config.max_attempts,
                 not_before=params.not_before,
                 expires_after=timedelta(days=1),
                 origin=(self.scope.channel or '', self.scope.chat),
@@ -203,10 +217,10 @@ class RunsTool(TypedTool[RunsParams]):
                 notify=params.notify or self.config.notify,
                 # NOTE: work beside the chat gets its own workspace, so the chat's turns go on
                 session_mode='isolated',
-                continues=not params.fresh,
+                continues=not job and not params.fresh,
             ),
         )
-        queued = f'Queued run {run.id} ({run.kind}) for {executor_selection(executor).executor}.'
+        queued = f'Queued run {run.id} ({run.kind}) for {_name(executor)}.'
         if run.session_mode == 'shared':
             queued += ' It continues the earlier work on its task, one run at a time.'
         return queued
@@ -231,12 +245,13 @@ class RunsTool(TypedTool[RunsParams]):
             lines.extend(['output:', output])
         return '\n'.join(lines)
 
-    async def _background(self, params: RunsParams) -> UUID:
+    async def _background(self, params: RunsParams) -> Run:
         """The id of a run beside the chat; a chat turn, even this one, is not the tool's."""
         id = self._id(params)
-        if (await self.service.get(self.scope, id)).run.kind == TURN:
+        run = (await self.service.get(self.scope, id)).run
+        if run.kind == TURN:
             raise InvalidRunError(f'{id} is a chat turn, not a run this tool manages')
-        return id
+        return run
 
     @staticmethod
     def _id(params: RunsParams) -> UUID:
@@ -267,18 +282,19 @@ def build_runs(
     return RunsTool(
         service,
         RunScope(
+            job_turn=scope.run_id if scope.channel == 'job' else None,
             creator=f'agent:{scope.agent}',
             executors=None
             if config.executors is None
-            else frozenset(
-                executor_selection(value).executor for value in config.executors
-            ),
+            else frozenset(_name(value) for value in config.executors),
             executor_models={
                 executor_selection(value).executor: executor_selection(value).model
                 for value in reversed(config.executors or ())
+                if value != 'huginn'
             },
             channel=scope.channel,
             chat=scope.chat,
+            thread_key=scope.thread_key,
         ),
         config,
         scope.run_origin(),

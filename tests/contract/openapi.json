@@ -2249,6 +2249,21 @@
             ],
             "title": "Rrule"
           },
+          "status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "active",
+                  "paused"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
           "target": {
             "anyOf": [
               {
@@ -3054,6 +3069,15 @@
         ],
         "type": "string"
       },
+      "ScheduleStatus": {
+        "enum": [
+          "active",
+          "cancelled",
+          "completed",
+          "paused"
+        ],
+        "type": "string"
+      },
       "ScheduleView": {
         "additionalProperties": false,
         "properties": {
@@ -3105,6 +3129,9 @@
             "title": "Rrule",
             "type": "string"
           },
+          "status": {
+            "$ref": "#/components/schemas/ScheduleStatus"
+          },
           "target": {
             "$ref": "#/components/schemas/TargetRequest-Output"
           },
@@ -3124,6 +3151,7 @@
           "prompt",
           "rrule",
           "timezone",
+          "status",
           "next_run_at",
           "executor",
           "kind",
@@ -5890,6 +5918,46 @@
           }
         },
         "summary": "Listing"
+      }
+    },
+    "/v1/tasks/{task}/cancellation": {
+      "put": {
+        "operationId": "cancel_v1_tasks__task__cancellation_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Task",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel"
       }
     },
     "/v1/triggers/{name}": {

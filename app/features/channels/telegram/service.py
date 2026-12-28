@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from typing import override
 from uuid import uuid4
 
@@ -12,14 +13,14 @@ from app.contracts.channels import (
 )
 from app.contracts.notices import Notice
 from app.core.config.registry import HuginnConfig
-from app.core.exceptions import AppError
+from app.core.exceptions import AppError, InternalServerError
 from app.core.history import resolve_time_zone
 from app.core.localization import config_localization_defaults, resolve_locale
 from app.features.channels.config import CHANNELS
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import LinkedPrincipal, Principal
 from app.features.interactions.contracts import InteractionServiceContract
-from app.features.interactions.entities import Interaction, ResponseInput
+from app.features.interactions.entities import ResponseInput
 from app.features.interactions.exceptions import InteractionRefusedError
 from app.features.notices.providers import render_text
 from lib.concurrency import TaskSupervisorContract
@@ -57,7 +58,9 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             None
         ),
         interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
+        accepting: Callable[[], AbstractContextManager[None]] = nullcontext,
     ) -> None:
+        self.accepting = accepting
         self.menus = menus
         self.identities = identities
         self.interactions = interactions
@@ -89,6 +92,17 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
     async def handle(self, message: InboundMessage) -> None:
         # NOTE: the clock starts here, before dedupe, so the measured acknowledgement
         # covers everything this service does rather than only the vendor call
+        try:
+            with bound_contextvars(turn_id=uuid4().hex):
+                await self._accept(message)
+        except Exception as failure:
+            self.logger.exception(
+                'Telegram acceptance failed',
+                exc_info=(RuntimeError, RuntimeError(type(failure).__name__), None),
+            )
+            raise InternalServerError('Message could not be accepted') from None
+
+    async def _accept(self, message: InboundMessage) -> None:
         timer = self.clock.timer()
         channel = self._channel(message.channel)
         if channel is None:
@@ -101,7 +115,7 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
         if message.callback_query_id is not None and message.interaction_id is None:
             await self._acknowledge(self.gateway(channel), message, timer)
 
-        if not await self._reserve(message):
+        if await self.inbox.duplicate(message):
             if (
                 message.interaction_id is not None
                 and message.callback_query_id is not None
@@ -119,15 +133,12 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             )
             return
 
-        if message.interaction_id is not None:
-            interaction = await self._interaction_press(self.gateway(channel), message)
-            if interaction is None:
-                await self.inbox.settle((message,))
-                return
-            # NOTE: Telegram leaves the topic out of a press on a message it no longer shows
-            message = message.model_copy(update={'thread_key': interaction.thread_key})
-
-        self.supervisor.spawn(self._process(message, channel))
+        with self.accepting():
+            if message.interaction_id is not None:
+                await self._interaction_press(channel, message)
+            else:
+                await self.actor.handle(channel, message)
+            await self.inbox.settle((message,))
 
     async def _answer_press(
         self,
@@ -167,10 +178,10 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
 
     async def _interaction_press(
         self,
-        gateway: ChannelGatewayContract,
+        channel: TelegramChannelConfig,
         message: InboundMessage,
-    ) -> Interaction | None:
-        """The answered interaction, when its answer starts a turn."""
+    ) -> None:
+        gateway = self.gateway(channel)
         principal = None
         try:
             service, identities = self.interactions(), self.identities()
@@ -196,13 +207,17 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
                     message.user,
                     message.language_code,
                 )
-            interaction = await service.resolve(
+            fallback = channel.agent or (
+                channel.router.fallback if channel.router else None
+            )
+            await service.resolve(
                 message.interaction_id,
                 account,
                 ResponseInput(index=message.interaction_choice_index),
                 channel=message.channel,
                 chat=message.chat,
                 via='button',
+                inbound=(message, fallback or ''),
             )
         except AppError as error:
             await self._answer_press(
@@ -219,17 +234,7 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
                 True,
                 principal,
             )
-            return None
-        except Exception:
-            self.logger.exception('Could not resolve interaction press')
-            await self._answer_press(
-                gateway,
-                message,
-                Notice(code='callback.failed'),
-                True,
-                principal,
-            )
-            return None
+            return
         await self._answer_press(
             gateway,
             message,
@@ -237,22 +242,6 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             False,
             principal,
         )
-        starts = interaction.agent is not None or interaction.chat_turn
-        return interaction if starts else None
-
-    async def _abandon(
-        self,
-        gateway: ChannelGatewayContract,
-        message: InboundMessage,
-    ) -> None:
-        try:
-            interactions = self.interactions()
-            # NOTE: first, or the sweep would still run what the person sends again
-            if message.interaction_id is not None and interactions is not None:
-                await interactions.give_up(message.interaction_id)
-            await gateway.abandon(message)
-        except Exception:
-            self.logger.exception('Could not report the failed turn')
 
     async def _acknowledge(
         self,
@@ -279,29 +268,3 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
     def _channel(self, name: str) -> TelegramChannelConfig | None:
         channel = self.config.section(CHANNELS).root.get(name)
         return channel if isinstance(channel, TelegramChannelConfig) else None
-
-    async def _process(
-        self,
-        message: InboundMessage,
-        channel: TelegramChannelConfig,
-    ) -> None:
-        gateway = self.gateway(channel)
-        with bound_contextvars(turn_id=uuid4().hex):
-            try:
-                await self.actor.handle(channel, message)
-            except Exception:
-                self.logger.exception('Turn failed for %s', message.channel)
-                await self._abandon(gateway, message)
-                await self.inbox.settle((message,))
-
-    async def _reserve(self, message: InboundMessage) -> bool:
-        try:
-            return await self.inbox.accept(message)
-        except Exception as error:
-            # NOTE: dedupe is best-effort; availability beats exactly-once here
-            self.logger.warning(
-                'Dedupe unavailable; processing without it: %s',
-                error,
-                exc_info=True,
-            )
-            return True

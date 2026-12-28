@@ -45,10 +45,11 @@ async def test_prune_skips_run_held_by_event_fk_without_waiting(
                 'old',
                 creator='chat:prune-race',
                 timeout_s=60,
-                now=old,
+                lease=timedelta(seconds=30),
+                clock=FakeClock(old),
             )
             await runs.finish_local(run, 'succeeded', None, old)
-            stored = await session.get(AgentRunRecord, run)
+            stored = await session.get(AgentRunRecord, run.run)
             assert stored is not None
             chat_id = stored.chat_id
             conversation_id = stored.conversation_id
@@ -56,7 +57,7 @@ async def test_prune_skips_run_held_by_event_fk_without_waiting(
         async with AsyncSession(engine) as holder, holder.begin():
             await EventRepository(holder, guid, clock).append(
                 conversation_id,
-                [EventDraft(author='system', agent_run_id=run)],
+                [EventDraft(author='system', agent_run_id=run.run)],
             )
             async with AsyncSession(engine) as pruner, pruner.begin():
                 await pruner.execute(text("SET LOCAL lock_timeout = '250ms'"))
@@ -66,15 +67,15 @@ async def test_prune_skips_run_held_by_event_fk_without_waiting(
                 )
                 assert (
                     await pruner.scalar(
-                        select(AgentRunRecord.id).where(AgentRunRecord.id == run),
+                        select(AgentRunRecord.id).where(AgentRunRecord.id == run.run),
                     )
-                    == run
+                    == run.run
                 )
         async with AsyncSession(engine) as pruner, pruner.begin():
             await RunRepository(pruner, guid)._prune(clock.now())
             assert (
                 await pruner.scalar(
-                    select(AgentRunRecord.id).where(AgentRunRecord.id == run),
+                    select(AgentRunRecord.id).where(AgentRunRecord.id == run.run),
                 )
                 is None
             )

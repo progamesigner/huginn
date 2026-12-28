@@ -58,3 +58,8 @@ class ForbiddenTargetError(AppError):
 class ForbiddenAgentError(AppError):
     status = 403
     code = Code.FORBIDDEN_AGENT
+
+
+class RunCancelledError(AppError):
+    status = 403
+    code = Code.RUN_CANCELLED

@@ -1,5 +1,5 @@
 import json
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import timedelta
 from typing import override
 
@@ -38,7 +38,13 @@ class RunStream(RunStreamContract):
     store: RedisReplayStore
     logger: Logger
 
-    def __init__(self, store: RedisReplayStore, logger: Logger) -> None:
+    def __init__(
+        self,
+        store: RedisReplayStore,
+        logger: Logger,
+        recover: Callable[[str, str], Awaitable[bool]] | None = None,
+    ) -> None:
+        self.recover = recover
         self.store = store
         self.logger = logger
 
@@ -65,9 +71,10 @@ class RunStream(RunStreamContract):
                     identifier,
                     encoded,
                     close,
+                    frame.checkpoint,
                 )
                 # NOTE: stream may not exist yet or lapsed under a live run; open once and retry
-                if written < 0:
+                if written == -1:
                     found = await self.store.read(identifier, owner, 0, 0)
                     if found is not None and found.state != 'running':
                         return len(frames)
@@ -78,6 +85,7 @@ class RunStream(RunStreamContract):
                             identifier,
                             encoded,
                             close,
+                            frame.checkpoint,
                         )
             except Exception:
                 self.logger.exception('Could not stream an event of run %s', stream)
@@ -86,6 +94,9 @@ class RunStream(RunStreamContract):
             if written == 0:
                 SIGNALS.notify(f'run:stream:{stream}')
                 return len(frames)
+            # A competing publisher already wrote this prefix. Never forward it twice.
+            if written == -2:
+                return index
             if written < 0:
                 if not opened:
                     self.logger.warning(
@@ -132,7 +143,15 @@ class RunStream(RunStreamContract):
         after: int,
         limit: int,
     ) -> Snapshot | None:
-        return await self.store.read(stream_id(stream), owner, after, limit)
+        identifier = stream_id(stream)
+        found = await self.store.read(identifier, owner, after, limit)
+        if self.recover is not None and (
+            found is None or (found.state == 'running' and not found.alive)
+        ):
+            # A run can commit its ending before the stream publisher wakes.
+            await self.recover(stream, owner)
+            found = await self.store.read(identifier, owner, after, limit)
+        return found
 
     @override
     async def recent(

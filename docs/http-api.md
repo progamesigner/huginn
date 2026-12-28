@@ -8,7 +8,7 @@ The complete method-and-path inventory is [routes.json](../tests/contract/routes
 | --- | --- |
 | `/v1/runs`, `/v1/attempts`, `/v1/worker/mcp` | [Runs and runners](runs.md) |
 | `/v1/schedules`, `/v1/triggers/{name}`, `/v1/webhooks/{webhook_id}`, `/v1/callbacks/{token}`, `/webhooks/github/{name}` | [Schedules, triggers and callbacks](automation.md) |
-| `/v1/tasks` | [Tasks](tasks.md#tasks-over-http) |
+| `/v1/tasks`, `/v1/tasks/{id}/cancellation` | [Tasks](tasks.md#tasks-over-http) |
 | `/v1/identity` | [Identities](identities.md#registering-over-http) |
 
 Clients moving from the v0.13 routes should read [Upgrading](upgrading.md#breaking-changes).
@@ -86,8 +86,8 @@ Send the selection with `POST /v1/events`.
 
 - With `model`, only that model may answer. An upstream failure fails the run. Omit `model` for the agent's usual order and fallbacks.
 - With `effort`, each call in the agent's loop uses the chosen level, including calls after tools and on fallback. Omitting it inherits [the agent's effort](models.md#agent-reasoning-effort). A null default leaves the decision to the provider. The string `"none"` explicitly requests that level. If a selected model cannot take the inherited level, send a supported level with it.
-- Both options require a message with `respond: true`. Routing and configured subagent models keep their settings. When a runner-only agent has no default API model, subagents without their own model inherit the selected one. Workflow commands cannot override these settings. If a router picks the agent, Huginn checks the effective options against that agent before accepting the event.
-- A model outside the key's list returns 403. Invalid input or an incompatible selection returns 422. Changing either choice while retrying a write changes the request for idempotency purposes.
+- Both options require a message with `respond: true`. Routing and configured subagent models keep their settings. When a runner-only agent has no default API model, subagents without their own model inherit the selected one. Workflow commands cannot override these settings. Huginn checks known settings before accepting the event. If the router must first choose an agent or a command starts a workflow, the worker checks the remaining settings before answering. An incompatible choice at that point fails the run.
+- A model outside the key's list returns 403. Invalid input or a selection known to be incompatible at submission returns 422. Changing either choice while retrying a write changes the request for idempotency purposes.
 
 Read the requested values in `run.payload` on `GET /v1/runs/{id}`. When a native model completes a reply, the top-level `answering` object gives the provider, model and effort used. A provider default appears as null. The reply event also carries `content.answering`.
 
@@ -170,7 +170,7 @@ Streams send a heartbeat comment every 15 seconds, `Cache-Control: no-store`, an
 
 `POST /v1/interactions` creates an `options` or `ask_user` interaction. It accepts `prompt`, choices with `label` and `value`, optional free text, links, agent, recipient account handle, expiry, context, and urgency. Target binding and idempotency apply. `GET /v1/interactions/{id}?wait=0..30` can wait for an answer, expiry, or cancellation.
 
-`PUT /v1/interactions/{id}/answer` accepts a zero-based `{index}` or `{text}` and requires a linked `X-Huginn-User` authorized for that recipient. Repeating the same terminal answer succeeds without continuing the agent again; a conflicting terminal answer returns 409. Script-created interactions without an agent remain resolved.
+`PUT /v1/interactions/{id}/answer` accepts a zero-based `{index}` or `{text}` and requires a linked `X-Huginn-User` authorized for that recipient. Repeating the same terminal answer succeeds without continuing the agent again; a conflicting terminal answer returns 409. Huginn saves the answer and queues the agent’s turn in one transaction. An answer submitted here without an agent stays in the conversation without starting a turn.
 
 `PUT /v1/interactions/{id}/cancellation` closes an owned pending interaction without starting a turn. An optional `{label}` sets the button label; otherwise a localized handled label is used. Repeated cancellation preserves the first label. Answered, consumed, or expired interactions return `409 INTERACTION_REFUSED`. Cancellation returns an `EventReceipt`, and button delivery may remain pending after the interaction is closed.
 

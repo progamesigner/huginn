@@ -4,8 +4,10 @@ from typing import Annotated, Literal, override
 
 from pydantic import BaseModel, Field, HttpUrl, JsonValue
 
+from app.core.claims import acting_claim
 from app.features.agents.contracts import ToolParams, TypedTool
 from app.features.agents.entities import TurnScope
+from app.features.conversations.providers import check_claim
 from app.features.tools.config import ToolConfig
 from app.features.tools.exceptions import ToolError
 from lib.database import DatabaseContract
@@ -50,11 +52,14 @@ class CallbackService(CallbackServiceContract):
                 spec.channel,
                 spec.chat,
                 spec.account,
+                spec.run_claim.run if spec.run_claim else None,
                 context,
                 spec.max_uses,
                 spec.expires_at,
                 self.clock.now(),
             )
+            # NOTE: after the chat, which every other writer locks before the run
+            await check_claim(session, spec.run_claim, 'work')
         return IssuedCallback(
             id=id,
             token=token,
@@ -122,6 +127,7 @@ class CreateCallbackTool(TypedTool[CallbackParams]):
                 chat=self.scope.chat,
                 thread_key=self.scope.thread_key,
                 account=parse_guid(self.scope.account),
+                run_claim=acting_claim(self.scope),
                 note=params.note,
                 denied_tools=tuple(sorted(self.scope.denied_tools)),
                 participants=self.scope.participants,

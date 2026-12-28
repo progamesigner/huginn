@@ -84,6 +84,7 @@ async def test_executor_model_is_stored_and_returned_in_claim_payload(
     )
     record = AgentRunRecord(
         id=UUID(int=1),
+        claim=1,
         kind='work',
         runtime_kind='runner',
         agent='scout',

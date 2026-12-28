@@ -1,4 +1,5 @@
 from collections.abc import Callable, Collection
+from contextlib import suppress
 from datetime import datetime, time, timedelta
 from typing import override
 from uuid import UUID
@@ -7,17 +8,21 @@ from zoneinfo import ZoneInfo
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.contracts.channels import ChannelCapabilitiesContract
+from app.contracts.channels import ChannelCapabilitiesContract, InboundMessage
 from app.contracts.notices import Notice
 from app.contracts.runs import RunOrigin
+from app.core.claims import acting_claim
 from app.core.config.registry import HuginnConfig
 from app.core.history import resolve_time_zone
 from app.core.localization import config_localization_defaults
 from app.features.conversations.contracts import InteractionAnchorServiceContract
 from app.features.conversations.providers import (
+    DeliveryRepository,
     EventDraft,
     EventRepository,
+    OutboxService,
     bind_conversation,
+    check_claim,
     lock_chats,
 )
 from app.features.identities.contracts import IdentityResolutionServiceContract
@@ -25,7 +30,8 @@ from app.features.interactions.entities import TaskReview
 from app.features.interactions.providers import InteractionRepository
 from app.features.notices.providers import notice_body
 from app.features.runs.contracts import RunServiceContract
-from app.features.runs.entities import ADMIN, TURN
+from app.features.runs.entities import ADMIN, TURN, Run
+from app.features.runs.exceptions import RunConflictError, RunNotFoundError
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract, parse_guid
 from lib.observability import Logger
@@ -48,9 +54,10 @@ from .entities import (
     WaitingItem,
 )
 from .exceptions import InvalidTaskError, TaskConflictError, TaskNotFoundError
-from .notices import DIGEST, waiting_notice
+from .notices import DIGEST, Stop, stop_notice, waiting_notice
 from .repositories import OPEN, TaskRepository
 from .sources.sqlalchemy import TaskRecord
+from .stops import Owner, StopRepository
 
 # NOTE: a process that was down at the set time still sends the digest within this
 _DIGEST_WINDOW = timedelta(hours=1)
@@ -80,6 +87,7 @@ class TaskService(TaskServiceContract):
         runs: Callable[[], RunServiceContract],
         channels: Callable[[], ChannelCapabilitiesContract | None],
         logger: Logger,
+        outbox: OutboxService,
     ) -> None:
         self.database = database
         self.guid = guid
@@ -90,6 +98,7 @@ class TaskService(TaskServiceContract):
         self.runs = runs
         self.channels = channels
         self.logger = logger
+        self.outbox = outbox
 
     @override
     async def create(
@@ -105,6 +114,7 @@ class TaskService(TaskServiceContract):
         async with self.database.transaction() as session:
             tasks = TaskRepository(session, self.guid)
             chat_id = await self._lock_chat(session, origin)
+            await check_claim(session, acting_claim(origin), 'work')
             suggested = suggested or not await tasks.attended(origin.run_id)
             record, created = await tasks.create(
                 chat_id,
@@ -191,12 +201,171 @@ class TaskService(TaskServiceContract):
                 detail={'reason': reason},
             )
             running = await tasks.background_runs(id)
+            stopped = await self._cancel(
+                session,
+                [run for run in running if run != origin.run_id],
+            )
             task = await self._read(tasks, id, now)
-        # NOTE: one left by a crash here finds the task closed in its brief
-        for run in running:
-            if run != origin.run_id:
-                await self.runs().cancel(ADMIN, run)
+        await self._stopped(stopped)
         return task
+
+    @override
+    async def get(self, id: UUID) -> Task:
+        async with self.database.session() as session:
+            return await self._read(
+                TaskRepository(session, self.guid),
+                id,
+                self.clock.now(),
+            )
+
+    @override
+    async def close(self, id: UUID, account: UUID | None = None) -> Task:
+        now = self.clock.now()
+        async with self.database.transaction() as session:
+            tasks = TaskRepository(session, self.guid)
+            task = await self._read(tasks, id, now)
+            chat_id = await StopRepository(session).lock(task.channel, task.chat)
+            task = await self._read(tasks, id, now)
+            if chat_id is None or task.status == 'cancelled':
+                return task
+            if task.status not in OPEN:
+                raise TaskConflictError(f'This task is already {task.status}.')
+            owner = Owner(account=account, everyone=True)
+            stop = await self._stop(session, chat_id, (), (id,), owner, now)
+            task = await self._read(tasks, id, now)
+        await self._stopped(stop.runs)
+        return task
+
+    @override
+    async def stop(
+        self,
+        message: InboundMessage,
+        account: UUID | None,
+        id: UUID | None = None,
+    ) -> None:
+        now = self.clock.now()
+        async with self.database.transaction() as session:
+            stops = StopRepository(session)
+            chat_id = await stops.lock(message.channel, message.chat)
+            if message.command is not None and message.callback_query_id is None:
+                if chat_id is None:
+                    chat_id = await self.anchors.prepare(
+                        session,
+                        message.channel,
+                        message.chat,
+                    )
+                    await lock_chats(session, [chat_id])
+                receipt = await DeliveryRepository(session, self.guid).lookup(
+                    message.channel,
+                    message.chat,
+                    message.id,
+                )
+                if receipt is not None and receipt.direction == 'in':
+                    return
+            stop = Stop()
+            if chat_id is not None:
+                runs = (
+                    await stops.topic(chat_id, message.thread_key)
+                    if id is None
+                    else await stops.named(chat_id, id)
+                )
+                tasks = (
+                    (id,) if id is not None and await stops.task(chat_id, id) else ()
+                )
+                if runs or tasks:
+                    stop = await self._stop(
+                        session,
+                        chat_id,
+                        runs,
+                        tasks,
+                        Owner(account),
+                        now,
+                    )
+            active = (
+                [
+                    task
+                    for task in await TaskRepository(session, self.guid).page(
+                        now,
+                        channel=message.channel,
+                        chat=message.chat,
+                        statuses=('active',),
+                    )
+                    if task.thread_key == message.thread_key
+                    and task.account_id in (None, account)
+                ]
+                if id is None and not stop.runs
+                else ()
+            )
+            notice, options = stop_notice(stop, active)
+            # NOTE: stored with the stop, so a crash cannot lose the way back to a schedule
+            await self.outbox.write(
+                session,
+                message.channel,
+                message.chat,
+                notice,
+                options,
+                source=message,
+            )
+        await self._stopped(stop.runs)
+
+    async def _stop(
+        self,
+        session: AsyncSession,
+        chat_id: UUID,
+        runs: Collection[UUID],
+        tasks: Collection[UUID],
+        owner: Owner,
+        now: datetime,
+    ) -> Stop:
+        """End the work with all that would start it again; the chat is locked."""
+        stops = StopRepository(session)
+        work = await stops.gather(chat_id, runs, tasks, owner)
+        await stops.lock_conversations(work.runs)
+        sources = await stops.sources(work.runs)
+        closed = []
+        for id in work.tasks:
+            record = await TaskRepository(session, self.guid).locked(id)
+            if record is None or record.status not in OPEN:
+                continue
+            closed.append(record.title)
+            await self._close(
+                session,
+                record,
+                'cancelled',
+                'user',
+                now,
+                account=owner.account,
+            )
+        paused, others = await stops.pause(chat_id, sources, owner, now)
+        await stops.revoke(chat_id, sources, work.tasks, now)
+        waiting = await stops.waiting(work.runs)
+        cancelled = await self._cancel(session, work.runs)
+        return Stop(
+            runs=cancelled,
+            dropped={run.id: waiting[run.id] for run in cancelled if run.id in waiting},
+            tasks=tuple(closed),
+            paused=tuple(paused),
+            others=others or work.others,
+        )
+
+    async def _cancel(
+        self,
+        session: AsyncSession,
+        runs: Collection[UUID],
+    ) -> tuple[Run, ...]:
+        stopped = []
+        for run in runs:
+            # NOTE: one may have ended between the look and the lock
+            with suppress(RunConflictError, RunNotFoundError):
+                stopped.append(await self.runs().stop(session, ADMIN, run))
+        return tuple(stopped)
+
+    async def _stopped(self, runs: Collection[Run]) -> None:
+        for run in runs:
+            try:
+                await self.runs().stopped(run)
+            except Exception:
+                self.logger.exception('Could not close the stream of run %s', run.id)
 
     @override
     async def settle(
@@ -405,6 +574,7 @@ class TaskService(TaskServiceContract):
     ) -> TaskRecord:
         """The open task of this chat, with the chat locked before it."""
         chat_id = await self._lock_chat(session, origin)
+        await check_claim(session, acting_claim(origin), 'work')
         record = await TaskRepository(session, self.guid).locked(id)
         if record is None or record.chat_id != chat_id:
             raise TaskNotFoundError(f'Task {id} does not exist in this chat.')
@@ -452,7 +622,7 @@ class TaskService(TaskServiceContract):
                 expires_in_s=max(1, int((record.until_at - now).total_seconds())),
                 account=record.account_id,
                 agent=record.agent,
-                agent_run_id=origin.run_id,
+                run_claim=acting_claim(origin),
                 denied_tools=origin.denied_tools,
                 participants=origin.participants,
             ),

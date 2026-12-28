@@ -12,15 +12,17 @@ from app.contracts.channels import (
     ActionButton,
     ChannelError,
     ChannelNotifierContract,
+    InboundMessage,
     MessageDeliveryUncertainError,
     MessageMutationUnavailableError,
     MessageNotSentError,
     MessageOptions,
 )
-from app.contracts.runs import RunOrigin, ScheduledTurnContract
+from app.contracts.runs import CardQueueContract, RunOrigin, ScheduledTurnContract
 from app.contracts.tasks import TaskLifecycleContract
 from app.core.exceptions import InvalidRequestError
 from app.core.streaming import SIGNALS
+from app.features.agents.contracts import RunGuidance, current_guidance
 from app.features.agents.entities import SelectionPolicy
 from app.features.conversations.contracts import InteractionAnchorServiceContract
 from app.features.conversations.providers import (
@@ -29,8 +31,8 @@ from app.features.conversations.providers import (
     EventRepository,
     OutboxService,
     bind_conversation,
+    check_claim,
 )
-from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.notices.providers import render_label
 from lib.database import DatabaseContract
 from lib.decision import DecisionContract
@@ -57,11 +59,6 @@ from .repositories import CHANNEL, InteractionRepository
 
 _lock_deadline = asyncio.timeout
 _LOCK_TIMEOUT = 5
-# NOTE: longer than the chat lock wait plus a turn, so queued presses keep their own turn
-_RETRY_AFTER = timedelta(minutes=5)
-# NOTE: past this no sweep continues an answer; an unspent approval is given up
-_RETRY_WINDOW = timedelta(minutes=15)
-_SWEEP_MARGIN = timedelta(minutes=1)
 
 
 class InteractionService(InteractionServiceContract):
@@ -79,13 +76,11 @@ class InteractionService(InteractionServiceContract):
         decisions: Callable[[], DecisionContract | None] = lambda: None,
         turns: Callable[[], ScheduledTurnContract | None] = lambda: None,
         inline: Callable[[str], bool] = lambda _: True,
-        identities: Callable[[], IdentityResolutionServiceContract | None] = lambda: (
-            None
-        ),
+        queue: Callable[[], CardQueueContract] | None = None,
         tasks: Callable[[], TaskLifecycleContract] | None = None,
     ) -> None:
         self.tasks = tasks
-        self.identities = identities
+        self.queue = queue
         self.decisions = decisions
         self.anchors = anchors
         self.database = database
@@ -95,8 +90,6 @@ class InteractionService(InteractionServiceContract):
         self.turns = turns
         self.inline = inline
         self.logger = logger
-        self._tasks = set[asyncio.Task[None]]()
-        self._unstarted = dict[UUID, Interaction]()
         self._listener_task = None
         self._listener_ready = asyncio.Event()
         self._waiters = 0
@@ -392,7 +385,7 @@ class InteractionService(InteractionServiceContract):
                     self.guid,
                     chat_id,
                     now,
-                    parent_run_id=spec.agent_run_id,
+                    parent_run_id=spec.run_claim.run if spec.run_claim else None,
                 )
             target = await OutboxService(self.database(), self.guid, self.clock).target(
                 session,
@@ -591,6 +584,7 @@ class InteractionService(InteractionServiceContract):
         channel: str,
         chat: str,
         via: str = 'api',
+        inbound: tuple[InboundMessage, str] | None = None,
     ) -> Interaction:
         result, replayed = await self.resolve_once(
             identifier,
@@ -599,6 +593,7 @@ class InteractionService(InteractionServiceContract):
             channel=channel,
             chat=chat,
             via=via,
+            inbound=inbound,
         )
         if replayed:
             raise InteractionRefusedError('already answered', reason='already_answered')
@@ -614,6 +609,8 @@ class InteractionService(InteractionServiceContract):
         channel: str,
         chat: str,
         via: str = 'api',
+        inbound: tuple[InboundMessage, str] | None = None,
+        origin: RunOrigin | None = None,
     ) -> tuple[Interaction, bool]:
         interaction = await self._get(identifier)
         self.check_target(interaction, channel, chat)
@@ -688,8 +685,66 @@ class InteractionService(InteractionServiceContract):
                     account,
                     approved=answer.index == 0,
                 )
-            if resolved.agent is None and not resolved.chat_turn:
+            if resolved.agent is None and (not resolved.chat_turn or inbound is None):
                 await self._answer_event(session, resolved, account)
+            elif inbound is not None:
+                if self.queue is None:
+                    raise RuntimeError('Card queue is unavailable')
+                message, fallback = inbound
+                guidance = current_guidance()
+                await self.queue().answer(
+                    session,
+                    message.model_copy(
+                        update={
+                            'interaction_id': resolved.id,
+                            'thread_key': resolved.thread_key,
+                        },
+                    ),
+                    resolved.agent or fallback,
+                    resolved.conversation_id,
+                    resolved.task_id,
+                    account,
+                    guidance.claim if isinstance(guidance, RunGuidance) else None,
+                )
+            elif resolved.agent is not None:
+                if self.queue is None or resolved.chat_id is None:
+                    raise RuntimeError('Card queue is unavailable')
+                actor = origin or RunOrigin(
+                    agent=resolved.agent,
+                    actor=f'user:{account}',
+                    channel=channel,
+                    chat=chat,
+                    account=str(account),
+                )
+                await self.queue().enqueue_card(
+                    session,
+                    resolved.chat_id,
+                    actor.model_copy(
+                        update={
+                            'account': str(account),
+                            'agent': resolved.agent,
+                            'channel': channel,
+                            'chat': chat,
+                            'conversation_id': resolved.conversation_id,
+                            'interaction_id': resolved.id,
+                            'thread_key': resolved.thread_key,
+                            'denied_tools': tuple(
+                                sorted(
+                                    set(actor.denied_tools)
+                                    | set(resolved.denied_tools),
+                                ),
+                            ),
+                            'participants': tuple(
+                                sorted(
+                                    set(actor.participants)
+                                    | set(resolved.participants),
+                                ),
+                            ),
+                        },
+                    ),
+                    resolved.answer_text(),
+                    resolved.task_id,
+                )
         label = (
             interaction.choices[answer.index].label
             if answer.index is not None
@@ -738,6 +793,7 @@ class InteractionService(InteractionServiceContract):
         reply_to: str | None,
         selection: SelectionPolicy | None,
         thread_key: str = '',
+        inbound: tuple[InboundMessage, str] | None = None,
     ) -> Interaction | None:
         if account is None:
             return None
@@ -787,135 +843,13 @@ class InteractionService(InteractionServiceContract):
                 channel=channel,
                 chat=chat,
                 via=via,
+                inbound=inbound,
             )
         except InteractionRefusedError:
             return None
 
-    @override
-    async def continue_turn(
-        self,
-        interaction: Interaction,
-        origin: RunOrigin | None,
-    ) -> Interaction:
-        if interaction.agent is None:
-            return interaction
-        turns = self.turns()
-        if turns is None or not turns.accepts(interaction.agent):
-            raise InvalidRequestError('continuation agent is unavailable')
-        agent = interaction.agent
-        if interaction.id in self._unstarted:
-            raise InteractionRefusedError(
-                'continuation is already queued',
-                reason='already_queued',
-            )
-        self._unstarted[interaction.id] = interaction
-        task = asyncio.create_task(
-            self._continue_turn(turns, agent, interaction, origin),
-        )
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-        return interaction
-
-    async def _continue_turn(
-        self,
-        turns: ScheduledTurnContract,
-        agent: str,
-        interaction: Interaction,
-        origin: RunOrigin | None,
-    ) -> None:
-        ran = False
-        try:
-            ran = await turns.run(
-                agent,
-                interaction.channel,
-                interaction.chat,
-                interaction.answer_text(),
-                (
-                    origin
-                    or RunOrigin(
-                        agent=agent,
-                        actor=f'user:{interaction.resolved_by_account_id}',
-                        channel=interaction.channel,
-                        chat=interaction.chat,
-                        account=str(interaction.resolved_by_account_id)
-                        if interaction.resolved_by_account_id
-                        else None,
-                    )
-                ).model_copy(
-                    update={
-                        'conversation_id': interaction.conversation_id,
-                        'interaction_id': interaction.id,
-                        'thread_key': interaction.thread_key,
-                        'denied_tools': tuple(
-                            sorted(
-                                {
-                                    *interaction.denied_tools,
-                                    *(origin.denied_tools if origin else ()),
-                                },
-                            ),
-                        ),
-                        'participants': tuple(
-                            sorted(
-                                {
-                                    *interaction.participants,
-                                    *(origin.participants if origin else ()),
-                                },
-                            ),
-                        ),
-                    },
-                ),
-            )
-        except Exception:
-            self.logger.exception(
-                'Interaction continuation failed for %s',
-                interaction.id,
-            )
-        finally:
-            self._unstarted.pop(interaction.id, None)
-            if not ran:
-                await asyncio.shield(self._restore(interaction))
-
-    async def _restore(self, interaction: Interaction) -> None:
-        async with self.database().transaction() as session:
-            await InteractionRepository(session, self.guid, self.anchors).restore(
-                interaction,
-                self.clock.now(),
-            )
-
-    async def _origin(self, interaction: Interaction) -> RunOrigin | None:
-        account = interaction.resolved_by_account_id
-        if account is None or interaction.agent is None:
-            return None
-        origin = RunOrigin(
-            agent=interaction.agent,
-            actor=f'user:{account}',
-            channel=interaction.channel,
-            chat=interaction.chat,
-            account=str(account),
-        )
-        identities = self.identities()
-        user = await identities.find_by_id(account) if identities is not None else None
-        if user is None:
-            return origin
-        return origin.model_copy(
-            update={
-                'handle': user.handle,
-                'display_name': user.display_name,
-                'memory_scope': user.memory_scope,
-                'bindings': user.bindings,
-            },
-        )
-
     async def dispose(self) -> None:
-        tasks = tuple(self._tasks)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._tasks.clear()
-        for interaction in tuple(self._unstarted.values()):
-            await self._restore(interaction)
-        self._unstarted.clear()
+        self._stop_listener()
 
     @override
     async def cancel_one(self, identifier: UUID) -> None:
@@ -938,6 +872,8 @@ class InteractionService(InteractionServiceContract):
                 self.clock.now(),
                 thread_key,
             )
+            if isinstance(guidance := current_guidance(), RunGuidance):
+                await check_claim(session, guidance.claim, 'write')
         if not self.durable:
             for interaction in cancelled:
                 await self.lock(interaction, '', label_code='label.cancelled')
@@ -950,21 +886,23 @@ class InteractionService(InteractionServiceContract):
                 session,
                 self.guid,
                 self.anchors,
-                # NOTE: too close to the end of the window, no sweep may come in time
-            ).retries(
-                interaction,
-                now - (_RETRY_WINDOW - _SWEEP_MARGIN),
-                now + _RETRY_AFTER + _SWEEP_MARGIN,
-                now,
-            )
+            ).retries(interaction, now)
 
     @override
-    async def give_up(self, interaction: UUID) -> None:
-        async with self.database().transaction() as session:
-            await InteractionRepository(session, self.guid, self.anchors).give_up(
-                interaction,
-                self.clock.now(),
-            )
+    async def give_up(
+        self,
+        interaction: UUID,
+        *,
+        session: AsyncSession | None = None,
+    ) -> None:
+        if session is None:
+            async with self.database().transaction() as transaction:
+                await self.give_up(interaction, session=transaction)
+            return
+        await InteractionRepository(session, self.guid, self.anchors).give_up(
+            interaction,
+            self.clock.now(),
+        )
 
     @override
     async def release(self, session: AsyncSession, runs: Sequence[UUID]) -> bool:
@@ -986,48 +924,6 @@ class InteractionService(InteractionServiceContract):
         if not self.durable:
             for interaction in expired:
                 await self.lock(interaction, '', label_code='label.expired')
-        await self._lapse()
-        async with self.database().session() as session:
-            retryable = await InteractionRepository(
-                session,
-                self.guid,
-                self.anchors,
-            ).retryable(
-                self.clock.now() - _RETRY_WINDOW,
-                self.clock.now() - _RETRY_AFTER,
-                self.clock.now(),
-            )
-        for interaction in retryable:
-            try:
-                await self.continue_turn(interaction, await self._origin(interaction))
-            except InteractionRefusedError:
-                continue
-            except Exception:
-                self.logger.exception('Could not retry interaction %s', interaction.id)
-
-    async def _lapse(self) -> None:
-        now = self.clock.now()
-        try:
-            async with self.database().session() as session:
-                cards = await InteractionRepository(
-                    session,
-                    self.guid,
-                    self.anchors,
-                ).lapsed(now - _RETRY_WINDOW)
-        except Exception:
-            self.logger.exception('Could not look for answers that no turn took up')
-            return
-        for card in cards:
-            # NOTE: one at a time, so that a card that cannot be closed holds up no other
-            try:
-                async with self.database().transaction() as session:
-                    await InteractionRepository(
-                        session,
-                        self.guid,
-                        self.anchors,
-                    ).lapse(card, now - _RETRY_WINDOW, now)
-            except Exception:
-                self.logger.exception('Could not close interaction %s', card)
 
     @override
     async def lock(

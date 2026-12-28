@@ -7,7 +7,6 @@ from pydantic import JsonValue
 from sqlalchemy import (
     ColumnElement,
     Text,
-    and_,
     column,
     exists,
     false,
@@ -18,16 +17,12 @@ from sqlalchemy import (
     type_coerce,
     update,
 )
-from sqlalchemy import (
-    cast as cast_sql,
-)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import InstrumentedAttribute, aliased
+from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.dml import Update
 
 from app.contracts.channels import DECISION_DONE, ActionButton, MessageOptions
-from app.contracts.notices import Notice
 from app.features.conversations.contracts import InteractionAnchorServiceContract
 from app.features.conversations.providers import (
     DeliveryRepository,
@@ -35,6 +30,7 @@ from app.features.conversations.providers import (
     EventDraft,
     EventRepository,
     bind_conversation,
+    check_claim,
     lock_chats,
 )
 from app.features.notices.providers import notice_body
@@ -66,12 +62,6 @@ _EVENT = table(
     column('interaction_id', GUID()),
     schema='public',
 )
-_MAPPING = table(
-    'conversation_event_message',
-    column('delivery', JSONB()),
-    schema='public',
-)
-
 _RUN = table(
     'agent_run',
     column('id', GUID()),
@@ -88,15 +78,6 @@ _RUN = table(
 _TOOL_CALL = func.coalesce(
     type_coerce(InteractionRecord.options, JSONB)['tool_call'].as_boolean(),
     false(),
-)
-
-_LAST_RUN_FAILED = (InteractionRecord.status == 'consumed') & (
-    select(_RUN.c.status)
-    .where(_RUN.c.interaction_id == InteractionRecord.id)
-    .order_by(_RUN.c.created_at.desc(), _RUN.c.id.desc())
-    .limit(1)
-    .scalar_subquery()
-    .in_(('failed',))
 )
 
 
@@ -168,6 +149,7 @@ class InteractionRepository:
         conversation_id: UUID | None = None,
         thread_key: str = '',
     ) -> tuple[Interaction, tuple[Interaction, ...]]:
+        run = None if spec.run_claim is None else spec.run_claim.run
         if (
             isinstance(spec, InteractionSpec)
             and spec.api_key is not None
@@ -196,7 +178,7 @@ class InteractionRepository:
                     chat,
                     spec.agent,
                     spec.account,
-                    spec.agent_run_id,
+                    run,
                     spec.chat_turn,
                 ):
                     raise ValueError('Idempotency conflict')
@@ -228,10 +210,11 @@ class InteractionRepository:
             self.guid,
             conversation,
             now,
-            parent_run_id=spec.agent_run_id,
+            parent_run_id=run,
             conversation_id=conversation_id,
             thread_key=thread_key,
         )
+        await check_claim(self.session, spec.run_claim, 'work')
         options = dict[str, JsonValue](
             choices=[choice.model_dump() for choice in spec.choices],
             free_text=spec.free_text,
@@ -246,13 +229,10 @@ class InteractionRepository:
             options['tool_call'] = True
         if (
             spec.account is not None
-            and spec.agent_run_id is not None
+            and run is not None
             and spec.worker_attempt is not None
         ):
-            if (
-                await self.worker_input(spec.agent_run_id, spec.worker_attempt)
-                is not None
-            ):
+            if await self.worker_input(run, spec.worker_attempt) is not None:
                 raise InteractionRefusedError(
                     'This run attempt already has a blocking interaction.',
                 )
@@ -284,13 +264,11 @@ class InteractionRepository:
             chat_id=conversation,
             conversation_id=binding.id,
             account_id=spec.account,
-            agent_run_id=spec.agent_run_id,
+            agent_run_id=run,
             # NOTE: a question asked while working on a task belongs to that task
             task_id=spec.task
             if isinstance(spec, TaskReview)
-            else select(_RUN.c.task_id)
-            .where(_RUN.c.id == spec.agent_run_id)
-            .scalar_subquery(),
+            else select(_RUN.c.task_id).where(_RUN.c.id == run).scalar_subquery(),
             kind=spec.kind,
             status='pending',
             prompt=spec.prompt,
@@ -341,7 +319,7 @@ class InteractionRepository:
                     else None,
                     actor_name=author.actor_name if author is not None else None,
                     interaction_id=record.id,
-                    agent_run_id=spec.agent_run_id,
+                    agent_run_id=run,
                     idempotency_key=spec.idempotency_key
                     if isinstance(spec, InteractionSpec)
                     else None,
@@ -580,59 +558,20 @@ class InteractionRepository:
         await self.changed()
         return await self.get(identifier)
 
-    async def restore(self, interaction: Interaction, now: datetime) -> None:
-        restored = await self.session.scalar(
-            update(InteractionRecord)
-            .where(
-                InteractionRecord.id == interaction.id,
-                InteractionRecord.status == 'consumed',
-                InteractionRecord.consumed_at == interaction.consumed_at,
-                ~exists(
-                    select(_EVENT.c.id).where(
-                        _EVENT.c.kind == 'answer',
-                        _EVENT.c.interaction_id == InteractionRecord.id,
-                    ),
-                ),
-            )
-            .values(status='resolved', consumed_at=None, updated_at=now)
-            .returning(InteractionRecord.id),
-        )
-        if restored is not None:
-            await self.changed()
-
-    async def retryable(
-        self,
-        after: datetime,
-        before: datetime,
-        now: datetime,
-    ) -> tuple[Interaction, ...]:
-        ids = await self.session.scalars(
-            select(InteractionRecord.id)
-            .where(*_continuable(after, now), InteractionRecord.resolved_at < before)
-            .order_by(InteractionRecord.resolved_at, InteractionRecord.id),
-        )
-        return tuple([await self.get(identifier) for identifier in ids])
-
-    async def retries(
-        self,
-        identifier: UUID,
-        after: datetime,
-        swept: datetime,
-        now: datetime,
-    ) -> bool:
-        """Whether nobody has to ask again; an answer given up here never runs later."""
+    async def retries(self, identifier: UUID, now: datetime) -> bool:
+        """Legacy recovery may stand down only when another turn owns the answer."""
         try:
             card = await self.get(identifier, for_update=True)
         except InteractionNotFoundError:
             return False
-        # NOTE: whoever cancelled the card has told the person
         if card.status == 'cancelled' and await self._lets_a_tool_run(identifier):
             return True
         if await self.session.scalar(
-            select(InteractionRecord.id).where(
-                InteractionRecord.id == identifier,
-                # NOTE: an approval that expires before the sweep comes helps nobody
-                *_continuable(after, swept),
+            select(
+                exists().where(
+                    _RUN.c.interaction_id == identifier,
+                    _RUN.c.status.in_(('queued', 'running')),
+                ),
             ),
         ):
             return True
@@ -640,7 +579,7 @@ class InteractionRepository:
         return False
 
     async def give_up(self, identifier: UUID, now: datetime) -> None:
-        """Close an approval that nothing has spent, so that no sweep carries it out."""
+        """Close an unspent approval when its turn ends unsuccessfully."""
         try:
             await self.get(identifier, for_update=True)
         except InteractionNotFoundError:
@@ -846,58 +785,6 @@ class InteractionRepository:
             now=now,
         )
 
-    async def lapsed(self, before: datetime) -> tuple[UUID, ...]:
-        """The answered cards that no turn could take up before their window closed."""
-        ids = await self.session.scalars(
-            select(InteractionRecord.id)
-            .where(_lapsed(before))
-            .order_by(InteractionRecord.resolved_at, InteractionRecord.id),
-        )
-        return tuple(ids.all())
-
-    async def lapse(self, identifier: UUID, before: datetime, now: datetime) -> None:
-        """Close such a card, and ask the person to resend what they approved."""
-        # NOTE: locked before it is judged, as a turn of another chat may be spending it
-        await self.get(identifier, for_update=True)
-        for item in await self._change(
-            update(InteractionRecord)
-            .where(InteractionRecord.id == identifier, _lapsed(before))
-            # NOTE: not expired, which tells the recovery that nobody has asked the person
-            .values(status='cancelled', updated_at=now)
-            .returning(InteractionRecord.id),
-            now=now,
-        ):
-            # NOTE: whoever rejected the call has nothing to send again
-            if item.response is not None and item.response.value == 'approve':
-                await self._ask_again(item, now)
-
-    async def _ask_again(self, interaction: Interaction, now: datetime) -> None:
-        anchors = await self.anchors.find(self.session, identifier=interaction.id)
-        if interaction.conversation_id is None or not anchors:
-            return
-        await EventRepository(self.session, self.guid, now).append(
-            interaction.conversation_id,
-            [
-                EventDraft(
-                    kind='notice',
-                    author='system',
-                    # NOTE: an ended conversation takes only events of work it already has
-                    interaction_id=interaction.id,
-                    reply_to_id=anchors[0].event_id,
-                    body={
-                        **notice_body(Notice(code='callback.run_ended')),
-                        'non_replay': True,
-                        'delivery': {
-                            'enabled': True,
-                            'recipient': {
-                                'account': str(interaction.resolved_by_account_id),
-                            },
-                        },
-                    },
-                ),
-            ],
-        )
-
     async def _change(
         self,
         statement: Update,
@@ -986,61 +873,3 @@ class InteractionRepository:
                 ),
             ],
         )
-
-
-def _lapsed(before: datetime) -> ColumnElement[bool]:
-    running = aliased(EventConversationRecord)
-    return and_(
-        _TOOL_CALL,
-        InteractionRecord.resolved_at <= before,
-        or_(InteractionRecord.status == 'resolved', _LAST_RUN_FAILED),
-        ~spent(InteractionRecord.id),
-        # NOTE: a turn may outlive the window, and the press may still wait behind it
-        ~exists(
-            select(_RUN.c.id)
-            .join(running, running.id == _RUN.c.conversation_id)
-            .where(
-                _RUN.c.chat_id == InteractionRecord.chat_id,
-                _in_thread(running.thread_key),
-                _RUN.c.runtime_kind == 'api',
-                _RUN.c.status == 'running',
-            ),
-        ),
-    )
-
-
-def _continuable(after: datetime, at: datetime) -> tuple[ColumnElement[bool], ...]:
-    """The answers whose turn the sweep still runs, asked by it and by the recovery."""
-    return (
-        or_(
-            InteractionRecord.status == 'resolved',
-            _LAST_RUN_FAILED,
-        ),
-        or_(
-            InteractionRecord.kind != 'propose_action',
-            # NOTE: only one that nothing has spent, or its tool could run twice
-            and_(
-                _TOOL_CALL,
-                InteractionRecord.expires_at > at,
-                ~spent(InteractionRecord.id),
-            ),
-        ),
-        InteractionRecord.resolved_at > after,
-        or_(
-            exists(
-                select(_EVENT.c.interaction_id).where(
-                    _EVENT.c.interaction_id == InteractionRecord.id,
-                    _EVENT.c.kind == 'card',
-                    _EVENT.c.body['delivery']['agent'].as_string().is_not(None),
-                ),
-            ),
-            exists(
-                select(_MAPPING.c.delivery).where(
-                    _MAPPING.c.delivery['legacy'].as_boolean().is_(True),
-                    _MAPPING.c.delivery['interaction_id'].as_string()
-                    == cast_sql(InteractionRecord.id, Text()),
-                    _MAPPING.c.delivery['agent'].as_string().is_not(None),
-                ),
-            ),
-        ),
-    )

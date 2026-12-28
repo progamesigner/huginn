@@ -2,22 +2,35 @@ import hashlib
 import hmac
 import json
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import cast
 from uuid import UUID, uuid7
 
 from pydantic import JsonValue
-from sqlalchemy import Integer, Text, column, func, select, table, update
+from sqlalchemy import (
+    BigInteger,
+    ColumnElement,
+    Integer,
+    Text,
+    column,
+    func,
+    select,
+    table,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.contracts.runs import RUN_CHANNEL
+from app.contracts.runs import RUN_CHANNEL, RunClaim
+from app.core.channels import topic_key
+from app.core.exceptions import RunCancelledError
 from app.features.conversations.providers import (
     AnchorRepository,
     EventConversationRecord,
     EventDraft,
     EventRepository,
     bind_conversation,
+    lock_chats,
 )
 from app.features.triggers.config import TriggerConfig
 from app.features.triggers.sources.sqlalchemy import (
@@ -37,6 +50,13 @@ _CHAT = table(
     schema='public',
 )
 
+_TASK = table(
+    'task',
+    column('id', GUID()),
+    column('status', Text()),
+    schema='public',
+)
+
 _AGENT_RUN = table(
     'agent_run',
     column('id', GUID()),
@@ -49,10 +69,12 @@ _AGENT_RUN = table(
     column('session_mode', Text()),
     column('status', Text()),
     column('workspace_key', Text()),
+    column('topic_key', Text()),
     column('prompt', Text()),
     column('payload', Json()),
     column('timeout_s', Integer()),
     column('attempt_count', Integer()),
+    column('claim', BigInteger()),
     column('max_attempts', Integer()),
     column('not_before_at', Timestamp()),
     column('idempotency_key', Text()),
@@ -73,7 +95,7 @@ _DEFAULT_TRIGGER_TIMEOUT_S = 300
 
 @dataclass(frozen=True)
 class ClaimedDelivery:
-    id: UUID
+    claim: RunClaim
     trigger_name: str
     delivery: UUID
     agent: str
@@ -82,7 +104,7 @@ class ClaimedDelivery:
     session_mode: str
     prompt: str
     answer: str | None
-    failures: int
+    named: bool = True
     account: UUID | None = None
     event_id: UUID | None = None
     denied_tools: tuple[str, ...] = ()
@@ -92,6 +114,10 @@ class ClaimedDelivery:
 
 def _names(value: object) -> tuple[str, ...]:
     return tuple(map(str, value)) if isinstance(value, list) else ()
+
+
+def _held(claim: RunClaim) -> tuple[ColumnElement[bool], ...]:
+    return _AGENT_RUN.c.id == claim.run, _AGENT_RUN.c.claim == claim.number
 
 
 class DeliveryRepository:
@@ -140,7 +166,7 @@ class DeliveryRepository:
         now: datetime,
         webhook_id: UUID | None = None,
         callback_id: UUID | None = None,
-        parent_run_id: UUID | None = None,
+        maker_run_id: UUID | None = None,
         denied_tools: tuple[str, ...] = (),
         participants: tuple[str, ...] = (),
         thread_key: str = '',
@@ -158,7 +184,6 @@ class DeliveryRepository:
             GUIDManager(),
             chat_id,
             now,
-            parent_run_id=parent_run_id,
             thread_key=thread_key,
         )
         normalized_mode = 'shared' if session_mode == 'shared' else 'isolated'
@@ -167,17 +192,16 @@ class DeliveryRepository:
         workspace_key = (
             f'run:{id}' if normalized_mode == 'isolated' else f'conv:{owner}'
         )
-        parent = _AGENT_RUN.alias()
+        maker = _AGENT_RUN.alias()
         await self.session.execute(
             insert(_AGENT_RUN)
             .values(
                 id=id,
                 chat_id=chat_id,
                 conversation_id=conversation.id,
-                parent_run_id=parent_run_id,
                 # NOTE: a callback made for a task reports back to that task
-                task_id=select(parent.c.task_id)
-                .where(parent.c.id == parent_run_id)
+                task_id=select(maker.c.task_id)
+                .where(maker.c.id == maker_run_id)
                 .scalar_subquery(),
                 account_id=account_id,
                 agent=agent,
@@ -186,12 +210,21 @@ class DeliveryRepository:
                 session_mode=normalized_mode,
                 status='queued',
                 workspace_key=workspace_key,
+                topic_key=topic_key(chat_id, thread_key)
+                if normalized_mode == 'shared'
+                else None,
                 prompt=prompt,
                 payload={
                     'trigger_name': trigger_name,
                     'delivery': str(delivery),
                     'digest': digest,
                 }
+                # A deleted webhook or callback clears its FK but must never borrow a YAML identity.
+                | (
+                    {'named': False}
+                    if webhook_id is not None or callback_id is not None
+                    else {}
+                )
                 | ({'denied_tools': list(denied_tools)} if denied_tools else {})
                 | ({'participants': list(participants)} if participants else {}),
                 timeout_s=_DEFAULT_TRIGGER_TIMEOUT_S,
@@ -281,16 +314,30 @@ class DeliveryRepository:
         channel: str,
         chat: str,
         account: UUID | None,
+        run: UUID | None,
         context: dict[str, JsonValue],
         max_uses: int,
         expires_at: datetime,
         now: datetime,
     ) -> None:
+        chat_id = await self._upsert_conversation(channel, chat, now)
+        # A stop must see this callback when it revokes the run's URLs.
+        await lock_chats(self.session, [chat_id])
+        # An approval can outlive both its successful turn and the task it worked on.
+        if run is not None and await self.session.scalar(
+            select(_TASK.c.id).where(
+                _AGENT_RUN.c.id == run,
+                _TASK.c.id == _AGENT_RUN.c.task_id,
+                _TASK.c.status == 'cancelled',
+            ),
+        ):
+            raise RunCancelledError('The task was stopped')
         self.session.add(
             TriggerCallbackRecord(
                 id=id,
-                chat_id=await self._upsert_conversation(channel, chat, now),
+                chat_id=chat_id,
                 account_id=account,
+                parent_run_id=run,
                 agent=agent,
                 token_hash=hashlib.sha256(token.encode()).digest(),
                 context=context,
@@ -357,32 +404,26 @@ class DeliveryRepository:
             prompt=full_prompt,
             now=now,
             callback_id=record.id,
-            parent_run_id=record.parent_run_id,
+            maker_run_id=record.parent_run_id,
             denied_tools=_names(denied),
             participants=_names(participants),
             thread_key=thread_key if isinstance(thread_key, str) else '',
         )
         return 'accepted'
 
-    async def claim_due(
-        self,
-        now: datetime,
-        lease: timedelta,
-    ) -> ClaimedDelivery | None:
-        """A queued run, or a running one whose lease lapsed, now running for `lease`."""
+    async def delivery(self, claim: RunClaim) -> ClaimedDelivery | None:
         row = (
             await self.session.execute(
                 select(
                     _AGENT_RUN.c.id,
                     _AGENT_RUN.c.account_id,
+                    _AGENT_RUN.c.webhook_id,
+                    _AGENT_RUN.c.callback_id,
                     _AGENT_RUN.c.agent,
                     _AGENT_RUN.c.session_mode,
                     _AGENT_RUN.c.prompt,
                     _AGENT_RUN.c.payload,
                     _AGENT_RUN.c.output,
-                    _AGENT_RUN.c.attempt_count,
-                    _AGENT_RUN.c.max_attempts,
-                    _AGENT_RUN.c.status,
                     _CHAT.c.channel,
                     _CHAT.c.external_id,
                     func.coalesce(
@@ -398,42 +439,16 @@ class DeliveryRepository:
                     _CHAT,
                     _AGENT_RUN.c.chat_id == _CHAT.c.id,
                 )
-                .where(
-                    _AGENT_RUN.c.runtime_kind == 'api',
-                    _AGENT_RUN.c.status.in_(('queued', 'running')),
-                    _AGENT_RUN.c.created_by.startswith('trigger:'),
-                    _AGENT_RUN.c.not_before_at <= now,
-                )
-                .order_by(_AGENT_RUN.c.not_before_at, _AGENT_RUN.c.id)
-                .limit(1)
-                .with_for_update(key_share=True, of=_AGENT_RUN, skip_locked=True),
+                .where(*_held(claim), _AGENT_RUN.c.status == 'running'),
             )
         ).one_or_none()
         if row is None:
             return None
-        failures = row.attempt_count
-        # NOTE: a lapsed lease means the worker died mid-turn, so it counts as a failed try
-        if row.status == 'running':
-            failures += 1
-            if failures >= row.max_attempts:
-                await self._end(row.id, 'failed', failures, now)
-                return await self.claim_due(now, lease)
-        # NOTE: lease the run before committing so no DB transaction stays open during LLM work
-        await self.session.execute(
-            update(_AGENT_RUN)
-            .where(_AGENT_RUN.c.id == row.id)
-            .values(
-                status='running',
-                not_before_at=now + lease,
-                attempt_count=failures,
-                updated_at=now,
-            ),
-        )
         payload = row.payload if isinstance(row.payload, dict) else {}
         output = row.output if isinstance(row.output, dict) else {}
         answer = output.get('answer')
         return ClaimedDelivery(
-            id=row.id,
+            claim=claim,
             trigger_name=str(payload.get('trigger_name', '')),
             delivery=UUID(str(payload.get('delivery', row.id))),
             agent=row.agent,
@@ -442,7 +457,12 @@ class DeliveryRepository:
             session_mode=row.session_mode,
             prompt=row.prompt,
             answer=answer if isinstance(answer, str) else None,
-            failures=failures,
+            named=(
+                row.webhook_id is None
+                and row.callback_id is None
+                and row.account_id is None
+                and payload.get('named') is not False
+            ),
             account=row.account_id,
             denied_tools=_names(payload.get('denied_tools')),
             participants=_names(payload.get('participants')),
@@ -452,40 +472,13 @@ class DeliveryRepository:
             else None,
         )
 
-    async def renew_lease(self, id: UUID, due: datetime, now: datetime) -> None:
-        await self.session.execute(
-            update(_AGENT_RUN)
-            .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
-            .values(not_before_at=due, updated_at=now),
-        )
-
-    async def recover_answer(self, id: UUID, now: datetime) -> str | None:
-        children = list(
-            await self.session.scalars(
-                select(_AGENT_RUN.c.id).where(_AGENT_RUN.c.parent_run_id == id),
-            ),
-        )
-        saved = await EventRepository(
-            self.session,
-            GUIDManager(),
-            now,
-        ).completed_output([id, *children])
-        if saved is None:
-            return None
-        answer = saved.body.get('text') if isinstance(saved.body, dict) else None
-        return (
-            answer.strip() or 'Trigger event processed.'
-            if isinstance(answer, str)
-            else None
-        )
-
     async def record_answer(
         self,
-        id: UUID,
+        claim: RunClaim,
         answer: str,
-        due: datetime,
         now: datetime,
     ) -> None:
+        id = claim.run
         parent = (
             await self.session.execute(
                 select(
@@ -519,11 +512,12 @@ class DeliveryRepository:
             checkpoint['event_id'] = parent.output['event_id']
         kept = await self.session.scalar(
             update(_AGENT_RUN)
-            .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
+            .where(
+                *_held(claim),
+                _AGENT_RUN.c.status == 'running',
+            )
             .values(
                 output=checkpoint,
-                not_before_at=due,
-                attempt_count=0,
                 updated_at=now,
             )
             .returning(_AGENT_RUN.c.id),
@@ -575,99 +569,46 @@ class DeliveryRepository:
                     output={'answer': answer, 'event_id': str(event_id)},
                 ),
             )
-        # NOTE: cancelled while the turn answered, so it ends now instead of at its lease
-        if kept is None:
-            await self._finish_cancelled(id, now)
-            await self._wake('finished')
 
-    async def mark_notified(
+    async def anchor(
         self,
-        id: UUID,
+        claim: RunClaim,
         now: datetime,
-        external_id: str | None = None,
+        external_id: str,
     ) -> None:
-        if external_id is not None:
-            row = (
-                await self.session.execute(
-                    select(
-                        _CHAT.c.channel,
-                        _CHAT.c.external_id,
-                        _AGENT_RUN.c.agent,
-                        _AGENT_RUN.c.output,
-                    )
-                    .join(_AGENT_RUN, _AGENT_RUN.c.chat_id == _CHAT.c.id)
-                    .where(_AGENT_RUN.c.id == id),
-                )
-            ).one_or_none()
-            if (
-                row is not None
-                and isinstance(row.output, dict)
-                and isinstance(row.output.get('event_id'), str)
-            ):
-                await AnchorRepository(self.session, GUIDManager()).record(
-                    row.channel,
-                    row.external_id,
-                    external_id,
-                    'turn_reply',
-                    now,
-                    event_id=UUID(row.output['event_id']),
-                    agent=row.agent,
-                )
-        await self._end(id, 'succeeded', 0, now)
-
-    async def record_failure(
-        self,
-        id: UUID,
-        failures: int,
-        now: datetime,
-        *,
-        max_attempts: int = 3,
-    ) -> None:
-        if failures >= max_attempts:
-            await self._end(id, 'failed', failures, now)
+        chat_id = await self.session.scalar(
+            select(_AGENT_RUN.c.chat_id).where(*_held(claim)),
+        )
+        if chat_id is None:
             return
-        # NOTE: a cancel while the turn failed wins; the run is not queued again
-        requeued = await self.session.scalar(
-            update(_AGENT_RUN)
-            .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
-            .values(
-                status='queued',
-                attempt_count=failures,
-                not_before_at=now + timedelta(seconds=30 * failures),
-                updated_at=now,
+        await lock_chats(self.session, [chat_id])
+        row = (
+            await self.session.execute(
+                select(
+                    _CHAT.c.channel,
+                    _CHAT.c.external_id,
+                    _AGENT_RUN.c.agent,
+                    _AGENT_RUN.c.output,
+                )
+                .join(_AGENT_RUN, _AGENT_RUN.c.chat_id == _CHAT.c.id)
+                .where(*_held(claim), _AGENT_RUN.c.status == 'running')
+                .with_for_update(key_share=True, of=_AGENT_RUN),
             )
-            .returning(_AGENT_RUN.c.id),
-        )
-        if requeued is not None:
-            await self._wake('queued')
-        else:
-            await self._end(id, 'cancelled', failures, now)
-
-    async def _end(self, id: UUID, status: str, failures: int, now: datetime) -> None:
-        """End a running run as `status`; one cancelled meanwhile stays cancelled."""
-        await self.session.execute(
-            update(_AGENT_RUN)
-            .where(_AGENT_RUN.c.id == id, _AGENT_RUN.c.status == 'running')
-            .values(
-                status=status,
-                attempt_count=failures,
-                finished_at=now,
-                updated_at=now,
-            ),
-        )
-        await self._finish_cancelled(id, now)
-        await self._wake('finished')
-
-    async def _finish_cancelled(self, id: UUID, now: datetime) -> None:
-        await self.session.execute(
-            update(_AGENT_RUN)
-            .where(
-                _AGENT_RUN.c.id == id,
-                _AGENT_RUN.c.status == 'cancelled',
-                _AGENT_RUN.c.finished_at.is_(None),
+        ).one_or_none()
+        if (
+            row is not None
+            and isinstance(row.output, dict)
+            and isinstance(row.output.get('event_id'), str)
+        ):
+            await AnchorRepository(self.session, GUIDManager()).record(
+                row.channel,
+                row.external_id,
+                external_id,
+                'turn_reply',
+                now,
+                event_id=UUID(row.output['event_id']),
+                agent=row.agent,
             )
-            .values(finished_at=now, updated_at=now),
-        )
 
     async def _wake(self, signal: str) -> None:
         # NOTE: delivered on commit, so a woken waiter sees the run

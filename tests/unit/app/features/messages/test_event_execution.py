@@ -7,7 +7,7 @@ import pytest
 from starlette.types import Message
 
 from app.contracts.channels import ChannelReplyContract
-from app.contracts.runs import STOPPED
+from app.contracts.runs import RunClaim
 from app.features.agents.entities import TranscriptExecution, TurnRequest
 from tests.helpers.event_execution import execution, run_client
 from tests.helpers.http_api import StreamingTurns, events
@@ -25,7 +25,7 @@ async def test_accepted_run_streams_its_lifecycle_and_partial_failures(
     turns: StreamingTurns,
     names: list[str],
 ) -> None:
-    async with execution(turns) as (service, task, lock, run):
+    async with execution(turns) as (service, task, run):
         await task
         async with run_client(service, run) as (_, client):
             path = f'/v1/runs/{run.id}/events'
@@ -41,21 +41,10 @@ async def test_accepted_run_streams_its_lifecycle_and_partial_failures(
                 headers={'Last-Event-ID': f'epoch:{len(names)}'},
             )
             assert resumed.json()['data'] == []
-        lock.release.assert_awaited_once()
-        assert service.locks == set()
         assert len(turns.requests) == 1
-        assert isinstance(service.runs, MagicMock)
-        if turns.fail:
-            service.runs.finish.assert_awaited_once_with(
-                run.id,
-                'failed',
-                'Execution failed',
-            )
 
 
-async def test_shutdown_fails_an_accepted_run_and_publishes_its_terminal_frame() -> (
-    None
-):
+async def test_interrupted_producer_leaves_partial_stream_open_for_takeover() -> None:
     started = asyncio.Event()
     stopped = asyncio.Event()
     turns = StreamingTurns()
@@ -69,20 +58,16 @@ async def test_shutdown_fails_an_accepted_run_and_publishes_its_terminal_frame()
             stopped.set()
 
     turns.handle = AsyncMock(side_effect=handle)
-    async with execution(turns) as (service, task, lock, run):
+    async with execution(turns) as (service, task, run):
         await started.wait()
-        await service.dispose()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         assert task.cancelled()
         assert stopped.is_set()
-        assert isinstance(service.runs, MagicMock)
-        service.runs.finish.assert_awaited_once_with(run.id, 'failed', STOPPED)
-        lock.release.assert_awaited_once()
-        assert service.locks == set()
         async with run_client(service, run) as (_, client):
             page = await client.get(f'/v1/runs/{run.id}/events')
         assert [frame['event'] for frame in page.json()['data']] == [
             'delta',
-            'cancelled',
         ]
 
 
@@ -103,7 +88,7 @@ async def test_disconnected_run_reader_can_resume_without_restarting_the_produce
             stopped.set()
 
     turns.handle = AsyncMock(side_effect=handle)
-    async with execution(turns) as (service, task, lock, run):
+    async with execution(turns) as (service, task, run):
         await started.wait()
         async with run_client(service, run) as (app, client):
             path = f'/v1/runs/{run.id}/events'
@@ -135,7 +120,6 @@ async def test_disconnected_run_reader_can_resume_without_restarting_the_produce
             assert delivered.is_set()
             assert not task.done()
             assert not stopped.is_set()
-            lock.release.assert_not_awaited()
             proceed.set()
             await task
             resumed = await client.get(
@@ -153,7 +137,6 @@ async def test_disconnected_run_reader_can_resume_without_restarting_the_produce
             ]
             assert stopped.is_set()
             turns.handle.assert_awaited_once()
-            lock.release.assert_awaited_once()
 
 
 async def test_cancelling_the_accepted_run_stops_the_native_model_and_ends_its_stream() -> (
@@ -171,7 +154,7 @@ async def test_cancelling_the_accepted_run_stops_the_native_model_and_ends_its_s
     )
 
     runs = FakeLocalRuns()
-    runs.run = uuid4()
+    runs.claim = RunClaim(run=uuid4(), number=1)
     llm = StallingLLM('partial answer')
     started = asyncio.Event()
     stream = llm.stream
@@ -187,7 +170,7 @@ async def test_cancelling_the_accepted_run_stops_the_native_model_and_ends_its_s
             'execution': TranscriptExecution(
                 conversation_id=UUID(int=1),
                 first_seq=1,
-                run_id=runs.run,
+                claim=runs.claim,
             ),
         },
     )
@@ -195,7 +178,7 @@ async def test_cancelling_the_accepted_run_stops_the_native_model_and_ends_its_s
     turns.store.inputs = {UUID(int=1): accepted.prompts}
     turns.store.targets[UUID(int=1)] = (accepted.channel, accepted.chat)
     async with (
-        execution(turns, accepted) as (service, task, lock, run),
+        execution(turns, accepted) as (service, task, run),
         asyncio.timeout(2),
     ):
         await started.wait()
@@ -209,8 +192,6 @@ async def test_cancelling_the_accepted_run_stops_the_native_model_and_ends_its_s
         assert runs.started == []
         assert runs.ended == [('cancelled', None)]
         assert len(llm.requests) == 1
-        lock.release.assert_awaited_once()
-        assert service.locks == set()
 
 
 async def test_run_progress_budget_stops_a_busy_native_producer(
@@ -218,17 +199,10 @@ async def test_run_progress_budget_stops_a_busy_native_producer(
 ) -> None:
     monkeypatch.setattr('app.features.messages.event_reply._MAX_BYTES', 512)
     turns = StreamingTurns(*['x' * 100] * 1024)
-    async with execution(turns) as (service, task, lock, run), asyncio.timeout(2):
+    async with execution(turns) as (service, task, run), asyncio.timeout(2):
         await task
         async with run_client(service, run) as (_, client):
             response = await client.get(f'/v1/runs/{run.id}/events')
         frames = response.json()['data']
         assert frames[-1]['event'] == 'error'
         assert len(frames) < 10
-        assert isinstance(service.runs, MagicMock)
-        service.runs.finish.assert_awaited_once_with(
-            run.id,
-            'failed',
-            'Execution failed',
-        )
-        lock.release.assert_awaited_once()

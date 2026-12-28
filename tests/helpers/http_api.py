@@ -98,22 +98,6 @@ class StreamingTurns(TurnServiceContract):
         await reply.finish()
 
 
-class BusyClient(FakeClient):
-    @override
-    async def set(
-        self,
-        key: str,
-        value: bytes,
-        *,
-        nx: bool = False,
-        px: int | None = None,
-        ex: int | None = None,
-        get: bool = False,
-    ) -> bool | None:
-        # NOTE: what redis answers when the key is already there and nx was asked for
-        return None
-
-
 def api_key(
     *,
     agents: tuple[str, ...] = ('scout', 'concierge'),

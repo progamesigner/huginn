@@ -66,19 +66,26 @@ def model_options(config: HuginnConfig, client: ApiClient, agent: str) -> ModelO
     )
 
 
-def validate_options(config: HuginnConfig, name: str, request: TurnRequest) -> None:
+def validate_options(
+    config: HuginnConfig,
+    name: str | None,
+    request: TurnRequest,
+) -> None:
+    if request.model is None and request.effort is None:
+        return
     if request.workflow is not None:
         raise InvalidModelOptionsError('Workflows cannot override model or effort')
-    agent = config.section(AGENTS).root[name]
-    effort = request.effort or agent.effort
-    if effort is None:
+    effort = request.effort
+    if request.model is not None:
+        if effort is None and name is not None:
+            effort = config.section(AGENTS).root[name].effort
+        levels = _efforts(config, request.model)
+    elif name is not None:
+        levels = _defaults(config, config.section(AGENTS).root[name]).efforts
+    else:
+        # The worker will check the chain after routing.
         return
-    levels = (
-        _efforts(config, request.model)
-        if request.model is not None
-        else _defaults(config, agent).efforts
-    )
-    if effort not in levels:
+    if effort is not None and effort not in levels:
         raise InvalidModelOptionsError(
             'This reply does not support the selected effort',
         )

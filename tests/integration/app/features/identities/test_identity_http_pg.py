@@ -1,4 +1,3 @@
-import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -13,7 +12,7 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.auth import ApiClient
-from app.contracts.runs import LocalRunsContract, RunStreamContract
+from app.contracts.runs import RunStreamContract
 from app.core.channels import conversation_channel
 from app.core.config.providers import PROVIDERS, ProviderConfigList
 from app.core.config.registry import HuginnConfig
@@ -28,6 +27,8 @@ from app.features.identities.registration import RegistrationService
 from app.features.identities.repositories import IdentityRepository
 from app.features.identities.tokens import IdentityTokenCodec
 from app.features.messages.events import EventHTTP
+from app.features.messages.http_turns import HTTPOutcomes
+from app.features.runs.background import TurnWorker
 from app.features.runs.supervisor import RunSupervisor
 from bin.server import build
 from lib.database import DatabaseContract, DatabaseManager
@@ -109,115 +110,114 @@ async def test_http_registration_display_name_link_and_chat_share_real_identity(
         application.use(TurnServiceContract, turns),
         application.use(RunStreamContract, stream),
         application.use(RunSupervisor, AsyncMock(spec=RunSupervisor)),
+        application.use(TurnWorker, AsyncMock(spec=TurnWorker)),
+        application.use(HTTPOutcomes, AsyncMock(spec=HTTPOutcomes)),
     ):
         app = application.resolve(RouterContract).app
         assert isinstance(app, FastAPI)
         service = application.resolve(EventHTTP)
-        try:
-            async with (
-                app.router.lifespan_context(app),
-                httpx2.AsyncClient(
-                    transport=httpx2.ASGITransport(app),
-                    base_url='http://huginn',
-                ) as client,
-            ):
-                headers = {
-                    'Authorization': 'Bearer web-key',
-                    'X-Huginn-User': external,
-                }
-                claimed = await client.post(
-                    '/v1/identity/claim',
-                    headers=headers,
-                    json={'code': invitation.token, 'handle': handle},
-                )
-                assert claimed.status_code == 200
-                account = claimed.json()['account']
-                renamed = await client.patch(
-                    '/v1/identity',
-                    headers=headers,
-                    json={'display_name': 'Fictional Display Name'},
-                )
-                assert renamed.status_code == 200
-                assert renamed.json()['display_name'] == 'Fictional Display Name'
-                assert renamed.json()['account'] == account
-                configured = await client.patch(
-                    '/v1/identity',
-                    headers=headers,
-                    json={'locale': 'ZH-tw', 'time_zone': 'Asia/Taipei'},
-                )
-                assert configured.status_code == 200
-                assert configured.json()['locale'] == 'zh-TW'
-                assert configured.json()['time_zone'] == 'Asia/Taipei'
-                refresh.refresh_account.assert_awaited_once_with(UUID(account))
-                refused = await client.patch(
-                    '/v1/identity',
-                    headers=headers,
-                    json={'display_name': 'Must not be saved', 'time_zone': '+08:00'},
-                )
-                assert refused.status_code == 422
-                preserved = await client.get('/v1/identity', headers=headers)
-                assert preserved.json()['display_name'] == 'Fictional Display Name'
-                link = await client.post(
-                    '/v1/identity/invite',
-                    headers=headers,
-                    json={'target': 'http:web'},
-                )
-                assert link.status_code == 200
-                other = {**headers, 'X-Huginn-User': 'second-' + external}
-                linked = await client.post(
-                    '/v1/identity/link',
-                    headers=other,
-                    json={'code': link.json()['code']},
-                )
-                assert linked.status_code == 200
-                assert linked.json()['account'] == account
-                assert linked.json()['locale'] == 'zh-TW'
-                assert linked.json()['time_zone'] == 'Asia/Taipei'
-                cleared = await client.patch(
-                    '/v1/identity',
-                    headers=other,
-                    json={'locale': None},
-                )
-                assert cleared.status_code == 200
-                assert cleared.json()['locale'] is None
-                assert refresh.refresh_account.await_count == 2
-                assert cleared.json()['time_zone'] == 'Asia/Taipei'
-                response = await client.post(
-                    '/v1/events',
-                    headers=other,
-                    json={
-                        'text': 'hello',
-                        'respond': True,
-                        'target': {'channel': 'http', 'chat': suffix},
-                    },
-                )
-                assert response.status_code == 201
-                assert response.json()['event']['author'] == 'user'
-                await asyncio.gather(*tuple(application.resolve(EventHTTP).tasks))
-                await application.resolve(LocalRunsContract).finish(
-                    UUID(response.json()['run']['id']),
-                    'succeeded',
-                )
-                principal = turns.requests[0].prompts[0]
-                assert (
-                    principal.account,
-                    principal.handle,
-                    principal.memory_scope,
-                ) == (account, handle, memory)
-                wrong_target = await client.post(
-                    '/v1/identity/invite',
-                    headers=headers,
-                    json={'target': 'absent-bot'},
-                )
-                assert wrong_target.status_code == 400
-                unlinked = await client.post(
-                    '/v1/identity/invite',
-                    headers={**headers, 'X-Huginn-User': 'anonymous-' + external},
-                    json={'target': 'other-bot'},
-                )
-                assert unlinked.status_code == 400
-        finally:
-            await service.dispose()
+        async with (
+            app.router.lifespan_context(app),
+            httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app),
+                base_url='http://huginn',
+            ) as client,
+        ):
+            headers = {
+                'Authorization': 'Bearer web-key',
+                'X-Huginn-User': external,
+            }
+            claimed = await client.post(
+                '/v1/identity/claim',
+                headers=headers,
+                json={'code': invitation.token, 'handle': handle},
+            )
+            assert claimed.status_code == 200
+            account = claimed.json()['account']
+            renamed = await client.patch(
+                '/v1/identity',
+                headers=headers,
+                json={'display_name': 'Fictional Display Name'},
+            )
+            assert renamed.status_code == 200
+            assert renamed.json()['display_name'] == 'Fictional Display Name'
+            assert renamed.json()['account'] == account
+            configured = await client.patch(
+                '/v1/identity',
+                headers=headers,
+                json={'locale': 'ZH-tw', 'time_zone': 'Asia/Taipei'},
+            )
+            assert configured.status_code == 200
+            assert configured.json()['locale'] == 'zh-TW'
+            assert configured.json()['time_zone'] == 'Asia/Taipei'
+            refresh.refresh_account.assert_awaited_once_with(UUID(account))
+            refused = await client.patch(
+                '/v1/identity',
+                headers=headers,
+                json={'display_name': 'Must not be saved', 'time_zone': '+08:00'},
+            )
+            assert refused.status_code == 422
+            preserved = await client.get('/v1/identity', headers=headers)
+            assert preserved.json()['display_name'] == 'Fictional Display Name'
+            link = await client.post(
+                '/v1/identity/invite',
+                headers=headers,
+                json={'target': 'http:web'},
+            )
+            assert link.status_code == 200
+            other = {**headers, 'X-Huginn-User': 'second-' + external}
+            linked = await client.post(
+                '/v1/identity/link',
+                headers=other,
+                json={'code': link.json()['code']},
+            )
+            assert linked.status_code == 200
+            assert linked.json()['account'] == account
+            assert linked.json()['locale'] == 'zh-TW'
+            assert linked.json()['time_zone'] == 'Asia/Taipei'
+            cleared = await client.patch(
+                '/v1/identity',
+                headers=other,
+                json={'locale': None},
+            )
+            assert cleared.status_code == 200
+            assert cleared.json()['locale'] is None
+            assert refresh.refresh_account.await_count == 2
+            assert cleared.json()['time_zone'] == 'Asia/Taipei'
+            response = await client.post(
+                '/v1/events',
+                headers=other,
+                json={
+                    'text': 'hello',
+                    'respond': True,
+                    'target': {'channel': 'http', 'chat': suffix},
+                },
+            )
+            assert response.status_code == 201
+            assert response.json()['event']['author'] == 'user'
+            from tests.integration.app.features.messages.test_event_http_pg import (
+                answer_next,
+            )
+
+            assert await answer_next(service, session)
+            principal = turns.requests[0].prompts[0]
+            assert (
+                principal.account,
+                principal.handle,
+                principal.memory_scope,
+            ) == (account, handle, memory)
+            wrong_target = await client.post(
+                '/v1/identity/invite',
+                headers=headers,
+                json={'target': 'absent-bot'},
+            )
+            assert wrong_target.status_code == 400
+            unlinked = await client.post(
+                '/v1/identity/invite',
+                headers={**headers, 'X-Huginn-User': 'anonymous-' + external},
+                json={'target': 'other-bot'},
+            )
+            assert unlinked.status_code == 400
 
 
 @pytest.mark.usefixtures('_migrated')

@@ -34,8 +34,8 @@ from tests.unit.app.features.interactions.test_tools import interaction
 
 
 @pytest.mark.parametrize(
-    ('agent', 'chat_turn', 'enters'),
-    [('scout', False, True), (None, True, True), (None, False, False)],
+    ('agent', 'chat_turn'),
+    [('scout', False), (None, True), (None, False)],
 )
 @pytest.mark.parametrize(
     'refusal',
@@ -52,7 +52,6 @@ async def test_presses_acknowledge_and_only_success_enters_pipeline(
     refusal: str | None,
     agent: str | None,
     chat_turn: bool,
-    enters: bool,
 ) -> None:
     configured = channel()
     gateway = AsyncMock(spec=ChannelGatewayContract)
@@ -115,7 +114,8 @@ async def test_presses_acknowledge_and_only_success_enters_pipeline(
     gateway.answer_callback.assert_awaited_once()
     identities.resolve.assert_awaited_once()
     if refusal is None:
-        assert actor.handle.await_count == int(enters)
+        actor.handle.assert_not_awaited()
+        assert service.resolve.call_args.kwargs['inbound'][0] == message
         assert gateway.answer_callback.call_args.kwargs['show_alert'] is False
     else:
         actor.handle.assert_not_awaited()
@@ -276,11 +276,13 @@ async def test_answer_without_agent_reaches_the_chat_only_for_pushed_messages(
     )
 
 
-async def test_a_press_the_chat_could_not_take_is_given_up_before_the_notice() -> None:
+async def test_a_queue_failure_returns_an_error_without_acknowledging_the_press() -> (
+    None
+):
     steps = Mock()
     steps.actor.handle = AsyncMock(side_effect=ConnectionError('the chat is lost'))
     steps.service = AsyncMock(spec=InteractionServiceContract)
-    steps.service.resolve.return_value = interaction()
+    steps.service.resolve.side_effect = ConnectionError('queue unavailable')
     steps.gateway = AsyncMock(spec=ChannelGatewayContract)
     identities = AsyncMock(spec=IdentityResolutionServiceContract)
     identities.resolve.return_value = None
@@ -297,21 +299,23 @@ async def test_a_press_the_chat_could_not_take_is_given_up_before_the_notice() -
         interactions=lambda: steps.service,
     )
     card = uuid4()
-    await handler.handle(
-        InboundMessage(
-            channel='primary',
-            chat='42',
-            event='1',
-            id='7',
-            kind='telegram',
-            text='x',
-            user='person',
-            callback_query_id='query',
-            interaction_id=card,
-            interaction_choice_index=0,
-        ),
-    )
-    await supervisor.drain()
-    told = [name for name, _, _ in steps.mock_calls]
-    assert told.index('service.give_up') < told.index('gateway.abandon')
-    steps.service.give_up.assert_awaited_once_with(card)
+    from app.core.exceptions import InternalServerError
+
+    with pytest.raises(InternalServerError):
+        await handler.handle(
+            InboundMessage(
+                channel='primary',
+                chat='42',
+                event='1',
+                id='7',
+                kind='telegram',
+                text='x',
+                user='person',
+                callback_query_id='query',
+                interaction_id=card,
+                interaction_choice_index=0,
+            ),
+        )
+    steps.gateway.answer_callback.assert_not_awaited()
+    steps.service.give_up.assert_not_awaited()
+    steps.gateway.abandon.assert_not_awaited()

@@ -60,21 +60,15 @@ class Left:
         return codes
 
 
-async def test_only_a_message_seen_twice_is_taken_up() -> None:
-    left = Left(inbound(1))
-
-    await left.recovery.recover()
-    await left.supervisor.drain()
-    left.actor.take_up.assert_not_awaited()
-
-    left.actor.inbox.unfinished.return_value = (inbound(1), inbound(2))
+async def test_startup_takes_up_legacy_messages_on_the_first_sweep() -> None:
+    left = Left(inbound(1), inbound(2))
     await left.recovery.recover()
     await left.supervisor.drain()
     left.actor.take_up.assert_awaited_once()
     assert left.actor.take_up.await_args.args[:3] == (
         'support_bot',
         '555',
-        frozenset({'1'}),
+        frozenset({'1', '2'}),
     )
 
 

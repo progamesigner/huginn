@@ -13,7 +13,7 @@ from collections.abc import (
 from contextlib import aclosing
 from itertools import groupby
 from typing import override
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from structlog.contextvars import bound_contextvars, get_contextvars
 
@@ -32,6 +32,7 @@ from app.contracts.runs import (
     ExecutorSelection,
     LocalOutcome,
     LocalRunsContract,
+    RunClaim,
     RunFile,
     RunnerUnavailableError,
     RunOrigin,
@@ -40,6 +41,7 @@ from app.contracts.runs import (
 )
 from app.contracts.workflows import WorkflowStart
 from app.core.config.types import ScalarValue
+from app.core.exceptions import RunCancelledError
 from app.core.history import (
     inject_turn_attrs,
     iso_timestamp,
@@ -109,6 +111,7 @@ from .contracts import (
     identify,
 )
 from .entities import (
+    CUT_OFF,
     RoutedAgent,
     RoutingContext,
     Step,
@@ -129,6 +132,7 @@ from .exceptions import (
     MissingModelError,
     ScopedCommandError,
     ToolRecordingError,
+    TurnLostError,
     UnservableModelError,
 )
 from .execution import current_execution, execution
@@ -580,7 +584,7 @@ async def _execute_calls(
                     (
                         ToolResultSegment(
                             tool_call_id=call.id,
-                            content='cancelled',
+                            content=CUT_OFF,
                             error=True,
                         ),
                         (),
@@ -969,13 +973,16 @@ class TurnHandler(TurnServiceContract):
             execution is None
             or self.runs is None
             or current_guidance() is not None
-            or execution.run_id is None
+            or execution.claim is None
         ):
             await self._execute(request, reply, agent, initial_client)
             return
         runs = self.runs
-        await reply.on_run(execution.run_id)
-        with guided(RunGuidance(runs, execution.run_id)):
+        claim = execution.claim
+        await reply.on_run(claim.run)
+        # An isolated job receives steers on the public run, not its private transcript.
+        guidance = request.parent if request.background and request.parent else claim
+        with guided(RunGuidance(runs, guidance)):
             turn = asyncio.create_task(
                 self._execute(request, reply, agent, initial_client),
             )
@@ -983,14 +990,14 @@ class TurnHandler(TurnServiceContract):
             outcome, error = await self._watched(
                 turn,
                 runs,
-                execution.run_id,
+                claim,
                 reply,
                 request,
             )
         except Exception as failure:
             await asyncio.shield(
                 runs.finish(
-                    execution.run_id,
+                    claim,
                     'failed',
                     str(failure) or type(failure).__name__,
                 ),
@@ -998,9 +1005,9 @@ class TurnHandler(TurnServiceContract):
             raise
         except asyncio.CancelledError:
             # NOTE: a person's cancel arrives through the run; this is Huginn stopping
-            await asyncio.shield(runs.finish(execution.run_id, 'failed', STOPPED))
+            await asyncio.shield(runs.finish(claim, 'failed', STOPPED))
             raise
-        await runs.finish(execution.run_id, outcome, error)
+        await runs.finish(claim, outcome, error)
 
     async def _execute(
         self,
@@ -1083,21 +1090,28 @@ class TurnHandler(TurnServiceContract):
         self,
         turn: asyncio.Task[None],
         runs: LocalRunsContract,
-        run: UUID,
+        claim: RunClaim,
         reply: ChannelReplyContract,
         request: TurnRequest,
     ) -> tuple[LocalOutcome, str | None]:
         """How the turn ended; one whose run was cancelled is stopped and says so."""
+
+        async def lost() -> bool:
+            return not await runs.hold(claim)
+
         stopped = await stop_when(
             turn,
-            lambda: runs.cancelled(run),
+            lost,
             self.watch,
             logger=self.logger,
+            woken=runs.stopping,
         )
         if not stopped:
             turn.result()
             return 'succeeded', None
-        self.logger.info('Stopped the turn of cancelled run %s', run)
+        if not await runs.cancelled(claim.run):
+            raise TurnLostError('The lease of the turn lapsed before it was renewed')
+        self.logger.info('Stopped the turn of cancelled run %s', claim.run)
         await self._ending(request, reply, 'cancelled')
         await reply.finish()
         return 'cancelled', None
@@ -1420,6 +1434,7 @@ class TurnHandler(TurnServiceContract):
                 request.execution.previous_at if request.execution else None,
                 time_zone,
             )
+        failure = None
         try:
             output = await self.delegate.run(
                 scope.run_origin().model_copy(
@@ -1463,7 +1478,8 @@ class TurnHandler(TurnServiceContract):
             )
         except DelegatedTurnError:
             self.logger.warning('Remote agent failed for chat %s', request.chat)
-            await self._notice(request, reply, Notice(code='remote_agent_failed'))
+            failure = 'remote_agent_failed'
+            await self._notice(request, reply, Notice(code=failure))
             output = DelegatedTurn(text='')
 
         text = output.text
@@ -1501,6 +1517,7 @@ class TurnHandler(TurnServiceContract):
             text,
             output.artifacts,
             ending=output.ending,
+            failure=failure,
         )
 
     async def _unavailable(
@@ -1519,7 +1536,13 @@ class TurnHandler(TurnServiceContract):
             else Notice(code='runner_unavailable')
         )
         await self._notice(request, reply, notice)
-        await self._complete(request, reply, agent.name, '')
+        await self._complete(
+            request,
+            reply,
+            agent.name,
+            '',
+            failure='runner_unavailable',
+        )
 
     async def _notice(
         self,
@@ -1586,10 +1609,24 @@ class TurnHandler(TurnServiceContract):
         artifacts: Sequence[ReplyArtifact] = (),
         *,
         ending: TurnEnding = 'complete',
+        failure: str | None = None,
     ) -> None:
+        execution = request.execution
+        if ending in ('timeout', 'exhausted'):
+            failure = ending
+        if (
+            execution is not None
+            and request.background
+            and request.parent is not None
+            and failure is not None
+        ):
+            # The private notice commits separately, so takeover needs the ending here.
+            execution = execution.model_copy(
+                update={'answering': {**execution.answering, 'job_ending': failure}},
+            )
         output = (
-            await self.store.output(request.execution, agent, answer, artifacts)
-            if request.execution is not None
+            await self.store.output(execution, agent, answer, artifacts)
+            if execution is not None
             else TranscriptOutput()
         )
         await self._bind_delivery(request, reply, output, agent)
@@ -1620,6 +1657,8 @@ class TurnHandler(TurnServiceContract):
                     complete=False,
                 )
                 await self._bind_delivery(request, reply, output, agent)
+        except RunCancelledError:
+            self.logger.info('Kept nothing more of the stopped turn')
         except Exception:
             self.logger.exception(
                 'Could not record the failed turn for %s',
@@ -1731,16 +1770,15 @@ def _turn_scope(
         memory_scope = None
         bindings = ()
         exclusive = ()
+    claim = request.claim if request.execution is None else request.execution.claim
     return TurnScope(
         vars=vars or {},
-        run_id=request.execution.run_id
-        if request.execution is not None
+        run_id=claim.run
+        if claim is not None
         else request.agent_run_id
-        or (
-            source.run
-            if isinstance((source := current_guidance()), RunGuidance)
-            else None
-        ),
+        if request.execution is None
+        else None,
+        run_claim=claim,
         run_depth=request.run_depth,
         message_id=prompt.message_id,
         actor=prompt.actor,

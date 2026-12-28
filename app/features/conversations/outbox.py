@@ -58,143 +58,166 @@ class OutboxService:
         thread_key: str = '',
     ) -> UUID:
         async with asyncio.timeout(10), self.database.transaction() as session:
-            repository = ConversationRepository(session, self.guid, self.clock)
-            conversation = (
-                await repository.for_segment(conversation_id)
-                if conversation_id is not None
-                else await repository.get_or_create(
-                    channel,
-                    chat,
-                    source.thread_key if source is not None else thread_key,
-                )
+            return await self.write(
+                session,
+                channel,
+                chat,
+                text,
+                options,
+                source=source,
+                artifact=artifact,
+                conversation_id=conversation_id,
+                run_id=run_id,
+                agent=agent,
+                first_seq=first_seq,
+                non_replay=non_replay,
+                recipient=recipient,
+                help_menu=help_menu,
+                thread_key=thread_key,
             )
-            if conversation is None:
-                raise LookupError('Conversation not found')
-            if conversation.event_conversation_id is None:
-                raise LookupError('Conversation not found')
-            reply_to = None
-            mappings = DeliveryRepository(session, self.guid)
-            if source is not None:
-                existing = await mappings.lookup(channel, chat, source.id)
-                if existing is None:
-                    privacy = self.privacy()
-                    sensitive = (
-                        (
-                            privacy.sensitive_input(source.text)
-                            or (
-                                source.command is not None
-                                and privacy.sensitive_input('/' + source.command.name)
-                            )
-                        )
-                        if privacy
-                        else source.command is not None
-                        or source.text.lstrip().startswith('/')
-                    )
-                    inbound = (
-                        await repository.events.append(
-                            conversation.event_conversation_id,
-                            [
-                                EventDraft(
-                                    author='user',
-                                    actor_external_id=source.user
-                                    or f'{channel}:{chat}',
-                                    body={
-                                        'text': '[redacted]'
-                                        if sensitive
-                                        else source.text,
-                                        'non_replay': True,
-                                        'sensitive': sensitive,
-                                    },
-                                ),
-                            ],
-                        )
-                    )[0]
-                    existing = await mappings.received(inbound.id, source.id)
-                parent = await session.get(EventRecord, existing.event_id)
-                if (
-                    parent
-                    and parent.conversation_id == conversation.event_conversation_id
-                ):
-                    reply_to = parent.id
-            target = (
-                await session.scalar(
-                    select(EventRecord.id).where(
-                        EventRecord.conversation_id
-                        == conversation.event_conversation_id,
-                        EventRecord.seq == first_seq,
-                    ),
-                )
-                if first_seq is not None
-                else None
+
+    async def write(
+        self,
+        session: AsyncSession,
+        channel: str,
+        chat: str,
+        text: str | Notice,
+        options: MessageOptions | None = None,
+        *,
+        source: InboundMessage | None = None,
+        artifact: ReplyArtifact | None = None,
+        conversation_id: UUID | None = None,
+        run_id: UUID | None = None,
+        agent: str | None = None,
+        first_seq: int | None = None,
+        non_replay: bool = True,
+        recipient: dict[str, JsonValue] | None = None,
+        help_menu: dict[str, JsonValue] | None = None,
+        thread_key: str = '',
+    ) -> UUID:
+        """Queue the message in the caller's transaction."""
+        repository = ConversationRepository(session, self.guid, self.clock)
+        conversation = (
+            await repository.for_segment(conversation_id)
+            if conversation_id is not None
+            else await repository.get_or_create(
+                channel,
+                chat,
+                source.thread_key if source is not None else thread_key,
             )
-            body = dict[str, JsonValue](
-                {
-                    **(
-                        notice_body(text)
-                        if isinstance(text, Notice)
-                        else {'text': text}
-                    ),
-                    'non_replay': non_replay,
-                    'delivery': {
-                        'enabled': True,
-                        **({'help': help_menu} if help_menu is not None else {}),
-                        'recipient': recipient
+        )
+        if conversation is None:
+            raise LookupError('Conversation not found')
+        if conversation.event_conversation_id is None:
+            raise LookupError('Conversation not found')
+        reply_to = None
+        mappings = DeliveryRepository(session, self.guid)
+        if source is not None:
+            existing = await mappings.lookup(channel, chat, source.id)
+            if existing is None:
+                privacy = self.privacy()
+                sensitive = (
+                    (
+                        privacy.sensitive_input(source.text)
                         or (
-                            {
-                                'external_user_id': source.user,
-                                'language_code': source.language_code,
-                            }
-                            if source
-                            else {}
-                        ),
-                        'options': (
-                            options
-                            or MessageOptions(
-                                urgency='silent'
-                                if isinstance(text, Notice)
-                                else 'normal',
-                            )
-                        ).model_dump(
-                            mode='json',
-                        ),
-                    },
+                            source.command is not None
+                            and privacy.sensitive_input('/' + source.command.name)
+                        )
+                    )
+                    if privacy
+                    else source.command is not None
+                    or source.text.lstrip().startswith('/')
+                )
+                inbound = (
+                    await repository.events.append(
+                        conversation.event_conversation_id,
+                        [
+                            EventDraft(
+                                author='user',
+                                actor_external_id=source.user or f'{channel}:{chat}',
+                                body={
+                                    'text': '[redacted]' if sensitive else source.text,
+                                    'non_replay': True,
+                                    'sensitive': sensitive,
+                                },
+                            ),
+                        ],
+                    )
+                )[0]
+                existing = await mappings.received(inbound.id, source.id)
+            parent = await session.get(EventRecord, existing.event_id)
+            if parent and parent.conversation_id == conversation.event_conversation_id:
+                reply_to = parent.id
+        target = (
+            await session.scalar(
+                select(EventRecord.id).where(
+                    EventRecord.conversation_id == conversation.event_conversation_id,
+                    EventRecord.seq == first_seq,
+                ),
+            )
+            if first_seq is not None
+            else None
+        )
+        body = dict[str, JsonValue](
+            {
+                **(notice_body(text) if isinstance(text, Notice) else {'text': text}),
+                'non_replay': non_replay,
+                'delivery': {
+                    'enabled': True,
+                    **({'help': help_menu} if help_menu is not None else {}),
+                    'recipient': recipient
+                    or (
+                        {
+                            'external_user_id': source.user,
+                            'language_code': source.language_code,
+                        }
+                        if source
+                        else {}
+                    ),
+                    'options': (
+                        options
+                        or MessageOptions(
+                            urgency='silent' if isinstance(text, Notice) else 'normal',
+                        )
+                    ).model_dump(
+                        mode='json',
+                    ),
+                },
+            },
+        )
+        blobs = ()
+        if artifact is not None:
+            body.pop('text', None)
+            body.update(notice_body(Notice(code='artifact')))
+            body.update(
+                {
+                    'media_kind': artifact.kind,
+                    'mime': artifact.mime,
+                    'size': artifact.size,
+                    'name': artifact.name,
                 },
             )
-            blobs = ()
-            if artifact is not None:
-                body.pop('text', None)
-                body.update(notice_body(Notice(code='artifact')))
-                body.update(
-                    {
-                        'media_kind': artifact.kind,
-                        'mime': artifact.mime,
-                        'size': artifact.size,
-                        'name': artifact.name,
-                    },
-                )
-                blobs = (UUID(artifact.blob),)
-            event = (
-                await repository.events.append(
-                    conversation.event_conversation_id,
-                    [
-                        EventDraft(
-                            kind='notice'
-                            if isinstance(text, Notice) and artifact is None
-                            else 'message',
-                            author='system' if isinstance(text, Notice) else 'agent',
-                            agent=None
-                            if isinstance(text, Notice)
-                            else agent or 'unknown',
-                            agent_run_id=run_id,
-                            target_id=target,
-                            reply_to_id=reply_to,
-                            body=body,
-                            blob_ids=blobs,
-                        ),
-                    ],
-                )
-            )[0]
-            return event.id
+            blobs = (UUID(artifact.blob),)
+        event = (
+            await repository.events.append(
+                conversation.event_conversation_id,
+                [
+                    EventDraft(
+                        kind='notice'
+                        if isinstance(text, Notice) and artifact is None
+                        else 'message',
+                        author='system' if isinstance(text, Notice) else 'agent',
+                        agent=None if isinstance(text, Notice) else agent or 'unknown',
+                        agent_run_id=run_id,
+                        target_id=target,
+                        reply_to_id=reply_to,
+                        body=body,
+                        blob_ids=blobs,
+                    ),
+                ],
+            )
+        )[0]
+        return event.id
 
     async def mutate(
         self,

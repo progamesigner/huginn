@@ -787,3 +787,162 @@ async def test_the_digest_choice_leaves_accounts_as_they_were(
         assert await _public_objects(engine) == shape
         async with engine.connect() as connection:
             assert (await connection.scalars(people.select())).all() == [account]
+
+
+@pytest.mark.integration
+async def test_claims_are_numbered_on_the_runs_v0_18_left(database_url: str) -> None:
+    now, chat = datetime(2026, 1, 1, tzinfo=UTC), UUID(int=180)
+    times = {'created_at': now, 'updated_at': now}
+    left = {
+        'queued': ('queued', 0, None),
+        'running': ('running', 1, None),
+        'stopping': ('cancelled', 1, None),
+        'finished': ('succeeded', 1, now),
+    }
+    ids = {name: UUID(int=181 + n) for n, name in enumerate(left)}
+    columns = (
+        'id',
+        'chat_id',
+        'agent',
+        'runtime_kind',
+        'kind',
+        'workspace_key',
+        'prompt',
+        'timeout_s',
+        'created_by',
+        'status',
+        'attempt_count',
+        'finished_at',
+        *times,
+    )
+    run = light_table('agent_run', *(column(key) for key in columns))
+    rest = chat, 'a', 'api', 'turn', 'w', 'p', 60, 'schedule:a'
+
+    async def rows(engine: AsyncEngine, *more: str) -> dict[str, tuple[object, ...]]:
+        names = 'id', 'status', 'attempt_count', 'finished_at', *more
+        source = light_table('agent_run', *(column(name) for name in names))
+        async with engine.connect() as connection:
+            found = {
+                row[0]: tuple(row[1:])
+                for row in await connection.execute(source.select())
+            }
+        return {name: found[id] for name, id in ids.items()}
+
+    async def claims(engine: AsyncEngine, name: str) -> None:
+        """Take the run as v0.18 does, which knows nothing of the number."""
+        async with engine.begin() as connection:
+            await connection.execute(
+                run.update()
+                .where(run.c.id == ids[name])
+                .values(status='running', attempt_count=run.c.attempt_count + 1),
+            )
+
+    async with _cloned_db(database_url, 'a3b4c5d6e713') as engine:
+        shape = await _public_objects(engine)
+        async with engine.begin() as connection:
+            target = light_table(
+                'chat',
+                *(column(key) for key in ('id', 'channel', 'external_id', *times)),
+            )
+            await connection.execute(
+                insert(target).values(id=chat, channel='c', external_id='d', **times),
+            )
+            for name, state in left.items():
+                values = ids[name], *rest, *state, now, now
+                await connection.execute(
+                    insert(run).values(dict(zip(columns, values, strict=True))),
+                )
+        await _drive(engine, 'up', 'b4c5d6e7f814')
+        assert await rows(engine) == left
+        numbers = await rows(engine, 'claim', 'parent_claim')
+        assert {row[3:] for row in numbers.values()} == {(1, None)}
+
+        await claims(engine, 'queued')
+        await claims(engine, 'running')
+        async with engine.begin() as connection:
+            # NOTE: a renewal, a cancellation and an ending leave the number alone
+            await connection.execute(run.update().values(updated_at=now))
+            for changed in ({'status': 'cancelled'}, {'finished_at': now}):
+                await connection.execute(
+                    run.update().where(run.c.id == ids['running']).values(changed),
+                )
+        numbers = await rows(engine, 'claim')
+        assert {name: row[3] for name, row in numbers.items()} == {
+            'queued': 2,
+            'running': 2,
+            'stopping': 1,
+            'finished': 1,
+        }
+
+        await _drive(engine, 'down', 'a3b4c5d6e713')
+        assert await _public_objects(engine) == shape
+        await claims(engine, 'queued')
+        assert (await rows(engine))['queued'] == ('running', 2, None)
+        await _drive(engine, 'up', 'b4c5d6e7f814')
+        assert (await rows(engine, 'claim'))['queued'][3] == 1
+
+
+@_integration
+async def test_turn_queue_downgrade_requires_a_drained_queue(database_url: str) -> None:
+    async with _cloned_db(database_url, 'b4c5d6e7f814') as engine:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("""
+                insert into agent_run
+                    (id, agent, runtime_kind, kind, workspace_key, prompt, timeout_s,
+                     created_by, status, created_at, updated_at)
+                values (gen_random_uuid(), 'a', 'api', 'turn', 'w', 'p', 60,
+                        'schedule:a', 'cancelled', now(), now())
+                """),
+            )
+        await _drive(engine, 'up', 'head')
+        async with engine.connect() as connection:
+            assert (
+                await connection.scalar(text('select topic_key from agent_run')) is None
+            )
+        with pytest.raises(RuntimeError, match='unfinished'):
+            await _drive(engine, 'down', 'b4c5d6e7f814')
+        async with engine.begin() as connection:
+            assert await connection.scalar(text('select count(*) from turn_input')) == 0
+            await connection.execute(text('update agent_run set finished_at = now()'))
+        await _drive(engine, 'down', 'b4c5d6e7f814')
+
+
+@_integration
+@pytest.mark.parametrize('state', ['queued', 'running', 'cancelled', 'pending'])
+async def test_downgrade_waits_for_jobs_and_http_outcomes(
+    database_url: str,
+    state: str,
+) -> None:
+    async with _cloned_db(database_url, 'head') as engine:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("""
+                insert into agent_run
+                    (id, agent, runtime_kind, kind, workspace_key, prompt, timeout_s,
+                     created_by, status, created_at, updated_at)
+                values (gen_random_uuid(), 'a', 'api', 'job', 'w', 'p', 60,
+                        'job:a', :status, now(), now())
+                """),
+                {'status': 'queued' if state == 'pending' else state},
+            )
+            if state == 'pending':
+                await connection.execute(
+                    text("""
+                    update agent_run set kind = 'turn', created_by = 'http:test',
+                        status = 'succeeded', topic_key = 'chat', finished_at = now(),
+                        output = jsonb_build_object('http_pending',
+                            jsonb_build_object('status', 'succeeded'))
+                    """),
+                )
+        with pytest.raises(RuntimeError, match='unfinished'):
+            await _drive(engine, 'down', 'b4c5d6e7f814')
+        async with engine.begin() as connection:
+            assert await connection.scalar(text('select count(*) from turn_input')) == 0
+            await connection.execute(
+                text(
+                    'update agent_run set finished_at = now(), '
+                    "status = 'succeeded', output = null",
+                ),
+            )
+        await _drive(engine, 'down', 'b4c5d6e7f814')

@@ -182,6 +182,20 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
             name='single_origin_source',
         ),
         Index(
+            'ix_agent_run_topic_holder',
+            'topic_key',
+            unique=True,
+            postgresql_where=text(
+                "finished_at IS NULL AND status IN ('running', 'cancelled')",
+            ),
+        ),
+        Index(
+            'ix_agent_run_claim',
+            'not_before_at',
+            'id',
+            postgresql_where=text("runtime_kind = 'api' AND finished_at IS NULL"),
+        ),
+        Index(
             'ix_agent_run_queued',
             'priority',
             'not_before_at',
@@ -245,6 +259,7 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
     status: Mapped[Annotated[str, mapped_column(server_default=text("'queued'"))]]
     priority: Mapped[Annotated[int, mapped_column(server_default=text('0'))]]
     depth: Mapped[Annotated[int, mapped_column(server_default=text('0'))]]
+    topic_key: Mapped[Annotated[str | None, mapped_column(default=None)]]
     workspace_key: Mapped[str]
     prompt: Mapped[str]
     payload: Mapped[
@@ -263,6 +278,8 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
     # NOTE: how long each executor in order waits unclaimed before the next may claim
     claim_timeout_s: Mapped[Annotated[int, mapped_column(server_default=text('45'))]]
     attempt_count: Mapped[Annotated[int, mapped_column(server_default=text('0'))]]
+    # NOTE: a trigger adds 1 per claim, TurnRepository.claim a random step; write nowhere else
+    claim: Mapped[Annotated[int, mapped_column(BigInteger, server_default=text('1'))]]
     max_attempts: Mapped[Annotated[int, mapped_column(server_default=text('1'))]]
     not_before_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
     expires_at: Mapped[
@@ -271,6 +288,8 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
     idempotency_key: Mapped[Annotated[str | None, mapped_column(default=None)]]
     created_by: Mapped[str]
     parent_run_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
+    # NOTE: the parent's claim, only when the run answers inside that turn
+    parent_claim: Mapped[Annotated[int | None, mapped_column(BigInteger, default=None)]]
     schedule_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     webhook_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     callback_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
@@ -371,3 +390,23 @@ class AgentRunSteerRecord(AppRecord):
         Annotated[datetime | None, mapped_column(Timestamp(), default=None)]
     ]
     created_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
+
+
+class TurnInputRecord(AppRecord):
+    __tablename__ = 'turn_input'
+    __table_args__ = (
+        ForeignKeyConstraint(['run_id'], ['agent_run.id'], ondelete='CASCADE'),
+        ForeignKeyConstraint(
+            ['event_id'],
+            ['conversation_event.id'],
+            ondelete='SET NULL',
+        ),
+        UniqueConstraint('channel', 'update_id'),
+        Index('ix_turn_input_run_id', 'run_id'),
+    )
+
+    run_id: Mapped[UUID]
+    channel: Mapped[str]
+    update_id: Mapped[Annotated[int, mapped_column(BigInteger)]]
+    message: Mapped[Annotated[JsonValue, mapped_column(nullable=True)]]
+    event_id: Mapped[UUID | None]

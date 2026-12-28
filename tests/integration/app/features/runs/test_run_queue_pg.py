@@ -1043,7 +1043,8 @@ async def test_an_agent_manages_runs_in_its_own_conversation(database_url: str) 
             RunsParams(action='create', kind='x', prompt='y'),
         )
         assert (
-            refused == 'This agent may not queue runs, only list, read and cancel them.'
+            refused
+            == 'This agent may not queue runs. It can list, read, steer and cancel them.'
         )
 
 
@@ -1415,7 +1416,6 @@ async def test_schedules_dispatch_runner_runs_native_turns_and_skip_missed(
         runner = ScheduledTurnRunner(
             _config,
             lambda: fake_turns,
-            lambda: notes,
             identities=lambda: identities,
             runs=lambda: application.resolve(LocalRunsContract),
         )
@@ -1497,8 +1497,8 @@ async def test_schedules_dispatch_runner_runs_native_turns_and_skip_missed(
         assert (req.channel, req.chat, req.policy.agent) == ('primary', '77', 'scout')
         assert req.prompts[0].text == 'Morning briefing'
         assert req.prompts[0].memory_scope == 'han-vault'
-        assert req.agent_run_id is not None
-        turn = (await runs.get(ADMIN, req.agent_run_id)).run
+        assert req.claim is not None
+        turn = (await runs.get(ADMIN, req.claim.run)).run
         assert turn.status == 'succeeded'
 
         queued = await runs.list(ADMIN, kind='scheduled-dream')
@@ -1915,7 +1915,7 @@ async def test_a_waiting_run_stops_when_cancelled_or_the_question_expires(
         assert await h.state(run.id) == ('waiting_for_input', None, False)
 
         if end == 'cancel_run':
-            assert await h.chats.cancel(origin.channel, origin.chat, run.id) == 1
+            await h.chats.cancel(origin.channel, origin.chat, run.id)
             assert (await h.interactions.get(interaction)).status == 'cancelled'
         elif end == 'cancel_interaction':
             await h.interactions.cancel_one(interaction)

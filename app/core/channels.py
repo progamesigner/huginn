@@ -19,6 +19,11 @@ def conversation_channel(client: ApiClient) -> str:
     return f'{user_channel_prefix(client.key)}{digest}'
 
 
+def topic_key(chat: UUID, thread_key: str) -> str:
+    """A topic keeps its place across conversation changes."""
+    return f'{chat}:{thread_key}'
+
+
 def conversation_lock_key(channel: str, chat: str, thread_key: str = '') -> str:
     # NOTE: a chat without topics keeps the key older versions lock during a rolling update
     thread = f':t:{thread_key}' if thread_key else ''

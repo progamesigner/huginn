@@ -334,6 +334,7 @@ async def test_denied_schedules_has_no_fallback() -> None:
         spec=Run,
         id=uuid4(),
         attempt=1,
+        claim=2,
         kind='turn',
         origin_scope=origin,
     )

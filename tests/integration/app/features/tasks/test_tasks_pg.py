@@ -2,7 +2,8 @@
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
@@ -24,7 +25,12 @@ from app.contracts.channels import (
     SentMessage,
 )
 from app.contracts.notices import Notice
-from app.contracts.runs import LocalRunsContract, RunOrigin, WorkerToolsContract
+from app.contracts.runs import (
+    LocalRunsContract,
+    RunClaim,
+    RunOrigin,
+    WorkerToolsContract,
+)
 from app.core.config.registry import HuginnConfig
 from app.core.exceptions import ForbiddenAgentError, InvalidRequestError
 from app.features.agents.contracts import TurnServiceContract
@@ -51,7 +57,7 @@ from app.features.runs.schedules import ScheduleService
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, TriggerScheduleRecord
 from app.features.tasks.config import TASKS, TasksConfig
 from app.features.tasks.contracts import TaskServiceContract
-from app.features.tasks.endpoints import listing
+from app.features.tasks.endpoints import cancel, listing
 from app.features.tasks.entities import Task, TaskChanges, TaskDraft
 from app.features.tasks.exceptions import (
     InvalidTaskError,
@@ -149,14 +155,15 @@ class Chat:
         self.interactions = interactions
         self.sent = list[str]()
 
-    def origin(self, run: UUID | None = None) -> RunOrigin:
+    def origin(self, run: RunClaim | None = None) -> RunOrigin:
         return RunOrigin(
             agent='scout',
             actor='person',
             channel='assistant',
             chat=self.name,
             account=self.name,
-            run_id=run,
+            run_id=None if run is None else run.run,
+            run_claim=run,
         )
 
     async def say(self, *plan: Callable[[], Step] | Step) -> str:
@@ -172,7 +179,9 @@ class Chat:
             ),
             reply,
         )
-        [self.person] = reply.runs
+        [run] = reply.runs
+        # NOTE: a turn starts with its own claim, and nobody took this one over
+        self.person = RunClaim(run=run, number=1)
         return self.told()
 
     def told(self) -> str:
@@ -264,7 +273,7 @@ class Chat:
         return row
 
     async def press(self, card: UUID, *, approve: bool = True) -> None:
-        pressed = await self.interactions.resolve(
+        await self.interactions.resolve(
             card,
             self.account,
             ResponseInput(index=0 if approve else 1),
@@ -273,8 +282,13 @@ class Chat:
             via='button',
         )
         self.model.requests.clear()
-        await self.interactions.continue_turn(pressed, self.origin())
-        await asyncio.gather(*self.interactions._tasks)
+        from app.features.runs.background import TurnWorker
+
+        worker = self.container.resolve(TurnWorker)
+        turn = await worker._claim(True, ('continuation:',))
+        assert turn is not None
+        assert await worker._answer(turn) is None
+        await worker._end(turn, None)
 
     async def notices(self, code: str) -> list[dict[str, JsonValue]]:
         async with self.database.session() as session:
@@ -345,12 +359,12 @@ class Chat:
         )
 
 
-@pytest.fixture
-async def chat(
+@asynccontextmanager
+async def open_chat(
     database_url: str,
     redis_url: str,
     tmp_path: Path,
-) -> AsyncIterator[Chat]:
+) -> AsyncGenerator[Chat]:
     path = tmp_path / 'huginn.yaml'
     path.write_text(json.dumps(CONFIG))
     clock = FakeClock()
@@ -407,6 +421,16 @@ async def chat(
                         delete(UserRecord).where(UserRecord.id == here.account),
                     )
                 await container.dispose()
+
+
+@pytest.fixture
+async def chat(
+    database_url: str,
+    redis_url: str,
+    tmp_path: Path,
+) -> AsyncIterator[Chat]:
+    async with open_chat(database_url, redis_url, tmp_path) as here:
+        yield here
 
 
 async def test_a_watch_runs_until_the_task_is_done(chat: Chat) -> None:
@@ -651,7 +675,7 @@ async def test_a_run_of_a_task_leaves_the_chat_free(chat: Chat) -> None:
     assert 'Your open tasks in this chat' in chat.shown()
     lent = chat.container.resolve(WorkerToolsContract)
     told = await lent.call(
-        chat.origin(claimed.run.id),
+        chat.origin(RunClaim(run=claimed.run.id, number=claimed.run.claim)),
         'tasks',
         {'action': 'update', 'id': str(task.id), 'summary': 'On the truck'},
     )
@@ -948,6 +972,23 @@ async def test_tasks_over_http_keep_to_the_target_of_the_key(chat: Chat) -> None
     with pytest.raises(InvalidRequestError):
         await get(key)
     assert (await get(stranger, chat=chat.name)).data == []
+
+    end = partial(cancel, tasks=chat.tasks, config=config)
+    task = (await chat.tasks.page('assistant', chat.name, statuses=('active',)))[0]
+    for refused, client in (
+        (ForbiddenRunsError, ApiClient(key='k', agents=key.agents)),
+        (TaskNotFoundError, stranger),
+    ):
+        with pytest.raises(refused):
+            await end(task.id, client)
+    with pytest.raises(TaskNotFoundError):
+        await end(uuid4(), key)
+    assert (await chat.tasks.get(task.id)).status == 'active'
+    # NOTE: a client that did not hear the answer may ask again
+    for _ in range(2):
+        assert (await end(task.id, key)).status == 'cancelled'
+    with pytest.raises(TaskConflictError):
+        await chat.tasks.complete(chat.origin(chat.person), task.id, 'Here')
 
 
 async def test_deleting_the_chat_removes_its_tasks(chat: Chat) -> None:

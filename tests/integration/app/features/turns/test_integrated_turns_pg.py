@@ -21,6 +21,7 @@ from app.contracts.channels import ChannelNotifierContract, SentMessage
 from app.contracts.runs import (
     NOTIFY_TOOL,
     SCHEDULES_TOOL,
+    LocalRunsContract,
     RunOrigin,
     ScheduledTurnContract,
     WorkerToolsContract,
@@ -377,7 +378,7 @@ class Stage:
             TurnRequest(
                 channel='assistant',
                 chat=str(self.account),
-                agent_run_id=run,
+                claim=run,
                 policy=RoutingPolicy(agent='scout'),
                 prompts=(self.prompt(text),),
                 participants=self.others,
@@ -682,8 +683,10 @@ async def test_a_moved_library_configures_only_its_new_owner(stage: Stage) -> No
         stage.refresh()
         runner = stage.container.resolve(ScheduledTurnContract)
         origin = stage.origin().model_copy(update={'bindings': LIBRARY})
-        chat = str(stage.account)
-        assert await runner.run('scout', 'assistant', chat, 'tick', origin)
+        runs = stage.container.resolve(LocalRunsContract)
+        claim = await runs.start(origin, 'tick', source='schedule', timeout_s=60)
+        await runner.answer(claim, 'tick', origin)
+        await runs.finish(claim, 'succeeded')
         return stage.model.offered()
 
     LIBRARY = (('muninn', 'user', stage.user),)

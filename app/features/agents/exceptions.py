@@ -66,6 +66,10 @@ class ApprovalRequiredError(ToolRefusedError):
     """The call needs a person's approval that it does not have."""
 
 
+class TurnLostError(AgentError):
+    pass
+
+
 class ToolRecordingError(AgentError):
     """A tool audit could not be stored; the execution must fail."""
 

@@ -44,11 +44,21 @@ A task belongs to its chat and stays open after `/new`. Its cards still work the
 
 A check is a [schedule](automation.md#schedules) that carries the task's id in `task`. Each check starts with the task's current state and is told to stay silent when nothing changed that the person needs to know. Huginn doesn't enforce the silence: the agent decides what is worth a message.
 
-Closing a task ends its schedules. Cancelling it also cancels its queued and running background runs. When a task is completed or runs out of time, a run that already started goes on to its end. If Huginn stops in the middle of cancelling, some runs can also be left going.
+Closing a task ends its schedules. Cancelling it also cancels its queued and running background runs. When a task is completed or runs out of time, a run that already started goes on to its end. When an agent cancels the task and Huginn stops in the middle, some runs can also be left going. A person who [stops the task](#stopping-a-task) ends all of it at once.
 
 The chat stays free while a check runs, with or without an `executor`, and it hears about a check that failed. A check without an `executor` posts its answer, if it has one. [Native turns](automation.md#native-turns) says when such a check is tried again. A check with an `executor` posts no answer; the agent can use `notify_user`.
 
 A run queued with the `runs` tool can carry a `task` too. Runs, schedules and questions that come out of a task's run belong to the same task.
+
+## Stopping a task
+
+A person can end a task without asking the agent:
+
+- `/cancel` closes the tasks that the topic's unfinished runs work for.
+- When nothing runs in the topic, `/cancel` lists the sender's active tasks there, each with a button that ends it.
+- `/cancel <task id>` closes that task, whichever topic of the chat it belongs to.
+
+Closing the task this way also ends its runs, schedules, open cards and callback URLs. [Stopping work](runs.md#stopping-work) says what can still happen after that. A linked account can close its own tasks and those that belong to nobody. The task of someone else stays open, and the reply says so when one of its runs was stopped.
 
 ## Continuing the work
 
@@ -87,7 +97,7 @@ If Huginn is down at that time, it sends the digest when it is back within an ho
 
 ## Tasks over HTTP
 
-`GET /v1/tasks` lists tasks, newest first, as `{data, next_cursor}`. The key needs a `runs` block, as for schedules, and sees only its own agents. Tasks can't be created or changed over HTTP.
+`GET /v1/tasks` lists tasks, newest first, as `{data, next_cursor}`. The key needs a `runs` block, as for schedules, and sees only its own agents. Tasks can't be created or edited over HTTP.
 
 | Parameter | Meaning |
 | --- | --- |
@@ -98,5 +108,7 @@ If Huginn is down at that time, it sends the digest when it is back within an ho
 | `limit`, `cursor` | Paging, as in [other collections](http-api.md#conversations-and-event-streams). |
 
 Each task has its `status` and a `state` that says what is going on: `suggested`, `working` (one of its runs is running), `needs_you` (a question is open), `review`, `waiting`, or how it ended. `next_check_at` is the next run of its schedules.
+
+`PUT /v1/tasks/{id}/cancellation` ends a task as `/cancel <task id>` does and returns it. The key may end every task it can read, whoever it belongs to. Repeating the request is safe; a task that is already done or expired answers `409`.
 
 `view=waiting` requires `chat`, is not paged and takes no `status`. Each item has a `reason` (`question`, `approval`, `suggestion`, `review` or `expiring`), a `text` that is empty for a sensitive card, and the `task_id` or `interaction_id` it is about.

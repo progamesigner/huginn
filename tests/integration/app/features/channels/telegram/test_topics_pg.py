@@ -5,19 +5,16 @@ import json
 from collections.abc import AsyncIterator, Iterator
 from typing import override
 from unittest.mock import patch
-from uuid import UUID
 
 import pytest
 from sqlalchemy import text
 
 from app.contracts.runs import RunOrigin
-from app.features.interactions.entities import ResponseInput
 from app.features.runs.entities import RunScope, ScheduleSpec
 from lib.llm import CompletionChunk, CompletionRequest, TextChunk, ToolCallChunk
 
-from .test_crash_cards_pg import Mail, age, linked, sends, statuses
+from .test_crash_cards_pg import Mail, age, linked, mailed, sends
 from .test_crash_recovery_pg import (
-    _AGAIN,
     _EXECUTOR,
     Bot,
     Model,
@@ -187,7 +184,7 @@ async def test_a_card_is_answered_only_in_its_own_topic(bot: Bot) -> None:
 
 
 @pytest.mark.usefixtures('soon')
-async def test_a_restart_asks_again_in_the_topic_it_interrupted(bot: Bot) -> None:
+async def test_a_restart_resumes_only_the_topic_it_interrupted(bot: Bot) -> None:
     async with bot.running(crashed := Echo()) as first:
         await first.receive(1, 'slow question', topic=_PLANTS)
         await asyncio.wait_for(crashed.stuck.wait(), 8)
@@ -195,16 +192,18 @@ async def test_a_restart_asks_again_in_the_topic_it_interrupted(bot: Bot) -> Non
         await bot.heard(1)
         await eventually(lambda: _left(first, 1))
         await first.die()
-        async with bot.running(Echo()) as second:
+        async with bot.running(Model(says('resumed'))) as second:
             await bot.heard(2)
             await eventually(second.settled)
-    assert bot.sent == [('at once', None), (_AGAIN, '1')]
+    assert bot.sent == [('at once', None), ('resumed', None)]
     assert bot.places == [_TRIPS, _PLANTS]
 
 
 async def _left(process: Process, count: int) -> bool:
-    unfinished = await process.recovery.actor().inbox.unfinished()
-    return sum(item.channel == process.bot.name for item in unfinished) == count
+    return (
+        sum(not ended for kind, _, ended in await process.runs() if kind == 'api')
+        == count
+    )
 
 
 async def test_a_schedule_wakes_in_the_topic_it_was_made_in(bot: Bot) -> None:
@@ -307,14 +306,10 @@ async def test_a_deleted_topic_gets_one_try_and_nothing_reaches_the_main_chat(
     assert bot.places == [_PLANTS, None]
 
 
-@pytest.mark.parametrize(
-    ('busy', 'status'),
-    [(_TRIPS, 'cancelled'), (_PLANTS, 'resolved')],
-)
-async def test_a_lost_approval_waits_only_for_a_turn_in_its_own_topic(
+@pytest.mark.parametrize('busy', [_TRIPS, _PLANTS])
+async def test_an_approved_turn_waits_only_for_its_own_topic(
     bot: Bot,
     busy: int,
-    status: str,
 ) -> None:
     bot.agent, bot.mcp = 'mails', Mail()
     await linked(bot)
@@ -325,30 +320,53 @@ async def test_a_lost_approval_waits_only_for_a_turn_in_its_own_topic(
             await process.receive(number, 'Mail Ann', topic=topic)
             await bot.heard(number * 2)
             await eventually(process.settled)
-        [(card, account), _] = await rows(
-            process,
-            'SELECT i.id, i.account_id FROM interaction i'
-            ' JOIN chat ON chat.id = i.chat_id WHERE chat.channel = :channel'
-            ' ORDER BY i.created_at',
-        )
-        assert isinstance(card, UUID)
-        assert isinstance(account, UUID)
-        # NOTE: resolved without a turn, as when the process stops right after the press
-        await process.interactions.resolve(
-            card,
-            account,
-            ResponseInput(index=0),
-            channel=bot.name,
-            chat=str(bot.chat),
-            via='button',
-        )
+        assert bot.places == [_PLANTS, _PLANTS, _TRIPS, _TRIPS]
         await process.receive(3, 'Anything else?', topic=busy)
         await asyncio.wait_for(model.stuck.wait(), 8)
+        model.rounds.extend((sends(), says('Sent.')))
+        await process.press(4, 9001)
+        await process.press(4, 9001)
+
+        async def answers() -> list[tuple[object, ...]]:
+            return await rows(
+                process,
+                'SELECT c.thread_key, i.status, r.status, r.conversation_id=i.conversation_id,'
+                " (SELECT count(*) FROM conversation_event e WHERE e.kind='answer'"
+                ' AND e.interaction_id=i.id) FROM interaction i'
+                ' JOIN chat ON chat.id=i.chat_id LEFT JOIN agent_run r ON r.interaction_id=i.id'
+                ' JOIN conversation c ON c.id=i.conversation_id'
+                ' WHERE chat.channel=:channel ORDER BY c.thread_key',
+            )
+
         for _ in range(3):
             await age(process)
         await process.interactions.sweep()
-        assert (await statuses(process))[0] == status
-        if status == 'cancelled':
+        untouched = (str(_TRIPS), 'pending', None, None, 0)
+        finished = [(str(_PLANTS), 'consumed', 'succeeded', True, 1), untouched]
+        if busy == _PLANTS:
+            assert await answers() == [
+                (str(_PLANTS), 'resolved', 'queued', True, 0),
+                untouched,
+            ]
+            assert mailed(bot) == 0
+            model.rounds.insert(0, says('Ready.'))
+        else:
             await bot.heard(5)
-            assert 'no longer valid' in bot.sent[-1][0]
+
+            async def delivered() -> bool:
+                return await answers() == finished
+
+            await eventually(delivered)
             assert bot.places[-1] == _PLANTS
+            assert mailed(bot) == 1
+            model.rounds.append(says('Ready.'))
+        model.free.set()
+        await bot.heard(6)
+        await eventually(process.settled)
+        assert await answers() == finished
+        assert mailed(bot) == 1
+        replies = [
+            (body, place)
+            for (body, _), place in zip(bot.sent[4:], bot.places[4:], strict=True)
+        ]
+        assert sorted(replies) == [('Ready.', busy), ('Sent.', _PLANTS)]

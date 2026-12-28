@@ -20,6 +20,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app.contracts.runs import (
     NOTIFY_TOOL,
     SCHEDULES_TOOL,
+    RunClaim,
     RunOrigin,
     WorkerToolsContract,
 )
@@ -151,11 +152,18 @@ class WorkerMCP:
 
     def _lent(self, run: Run | None) -> tuple[WorkerToolsContract, RunOrigin] | None:
         tools = self.tools()
-        if run is None or run.origin_scope is None or tools is None:
+        origin = self._origin(run)
+        return None if origin is None or tools is None else (tools, origin)
+
+    @staticmethod
+    def _origin(run: Run | None) -> RunOrigin | None:
+        """Who the run acts for, now that the token of its claim was checked."""
+        if run is None or run.origin_scope is None:
             return None
-        return tools, run.origin_scope.model_copy(
+        return run.origin_scope.model_copy(
             update={
                 'run_id': run.id,
+                'run_claim': RunClaim(run=run.id, number=run.claim),
                 'worker_attempt': run.attempt if run.kind != 'turn' else None,
             },
         )
@@ -264,7 +272,7 @@ class WorkerMCP:
         arguments: dict[str, Any],
     ) -> CallToolResult:
         scheduler = self.schedules()
-        origin = run.origin_scope
+        origin = self._origin(run)
         if scheduler is None or origin is None or SCHEDULES.name in origin.denied_tools:
             return _text('schedules tool is unavailable for this run', error=True)
         action = arguments.get('action')

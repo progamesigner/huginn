@@ -1,3 +1,4 @@
+from typing import cast
 from uuid import UUID
 
 from pydantic import JsonValue
@@ -22,13 +23,13 @@ from lib.guid import GUIDContract
 from lib.temporal import ClockContract
 
 from .contracts import ScheduleServiceContract
-from .entities import RunScope, ScheduleSpec
+from .entities import RunScope, ScheduleSpec, ScheduleStatus
 from .exceptions import ForbiddenExecutorError, ForbiddenRunsError, RunNotFoundError
 from .repositories.repository import upsert_conversation
 from .repositories.schedules import ScheduleRepository
 from .repositories.tasks import check_task
 from .schedule_schemas import CreateSchedule, PatchSchedule, ScheduleView
-from .schedules import next_run
+from .schedules import next_run, resume_schedule
 from .sources.sqlalchemy import TriggerScheduleRecord
 
 
@@ -105,6 +106,7 @@ class ScheduleHTTP:
             prompt=row.prompt,
             rrule=row.rrule,
             timezone=row.time_zone,
+            status=cast(ScheduleStatus, row.status),
             next_run_at=row.next_run_at,
             executor=row.executor
             if row.model is None or row.executor is None
@@ -348,7 +350,11 @@ class ScheduleHTTP:
                     'chat': chat.chat_id,
                 },
             }
-            supplied = body.model_dump(mode='json', exclude_unset=True)
+            supplied = body.model_dump(
+                mode='json',
+                exclude_unset=True,
+                exclude={'status'},
+            )
             if body.model_fields_set & {'at', 'cron'}:
                 values.pop('rrule')
             values.update(supplied)
@@ -455,6 +461,14 @@ class ScheduleHTTP:
             )
             if recurrence_changed and row.status == 'completed':
                 row.status, row.run_count = 'active', 0
+            if body.status is not None and row.status not in {'active', 'paused'}:
+                raise InvalidRequestError(
+                    f'This schedule is {row.status}; give it a new recurrence first',
+                )
+            if body.status == 'active' and row.status == 'paused':
+                resume_schedule(row, self.clock.now())
+            elif 'paused' in (body.status, row.status):
+                row.status, row.next_run_at = 'paused', None
             await session.flush()
             return self.view(row, target.channel, target.chat, client)
 

@@ -50,7 +50,8 @@ Built-in commands:
 | `/help` | Lists the available commands, including the sender's [personal commands](assets.md#personal-commands-and-telegram-menus). |
 | `/new` | Starts a new conversation in this [topic](#topics). Earlier messages leave the model's context. |
 | `/compact` | Summarises this topic's conversation to free up context. |
-| `/cancel` | Stops this topic's queued and running runs. `/cancel <run id>` stops one, whichever topic of the chat it belongs to. |
+| `/cancel` | Stops this topic's queued and running runs, with the tasks they work for and whatever would start them again. [Stopping work](runs.md#stopping-work) has the details. `/cancel <id>` stops one run or task, whichever topic of the chat it belongs to. |
+| `/resume` | Runs the sender's [paused schedules](automation.md#paused-schedules) of this topic again. `/resume <id>` resumes one, whichever topic it belongs to. An invalid ID or one that does not match a paused schedule you can resume leaves all schedules unchanged. |
 | `/waiting` | Lists the questions, approvals and [tasks](tasks.md#what-waits-for-the-person) in this chat that need the sender, then the other active tasks. |
 | `/digest` | Shows or changes when the sender gets the [daily list of what waits](tasks.md#the-digest), for example `/digest 08:00` or `/digest off`. |
 | `/register`, `/iam`, `/identity`, `/invite`, `/displayname` | Manage the sender's account. See [Registering from Telegram](identities.md#registering-from-telegram). |
@@ -62,7 +63,7 @@ While an agent works, Telegram shows the typing status. Replies arrive as comple
 
 When a chat with the bot has topics, each topic is a conversation of its own. It has its own history, its own runner session and its own [workspace](runs.md#managing-runs-over-http), and it doesn't wait for a turn in another topic. A chat without topics works as before, and so do messages outside any topic.
 
-- `/new`, `/compact` and `/cancel` act on the topic they are sent in. Settings such as `/language`, `/timezone` and `/digest` belong to the account and apply everywhere.
+- `/new`, `/compact`, `/cancel` and `/resume` act on the topic they are sent in. Settings such as `/language`, `/timezone` and `/digest` belong to the account and apply everywhere.
 - A reply, a notice or an approval card goes to the topic of the message it belongs to. A card's button continues the conversation the card came from, and a typed answer counts only in the same topic. An approval covers the call only in the topic that asked for it.
 - A schedule wakes in the topic it was made in, and a callback URL reports back to the topic whose agent handed it out. The `schedules`, `runs` and `tasks` tools still list and manage the whole chat, and `/waiting` shows all of it.
 - After `/new` in a topic, runners get a fresh workspace there. Outside topics, the workspace stays the same across `/new`.
@@ -79,10 +80,10 @@ Topics share the chat's delivery queue: messages go out in order across all of t
 
 When a [permission rule](permissions.md#tool-permissions) says `ask`, the bot posts a card that shows the tool and its arguments, and the turn ends. The tool runs only after the person whose turn it was presses Approve. If the turn failed, was cancelled or was interrupted, its card no longer works, and pressing it asks the person to send the request again. An approval that is already being carried out is not undone.
 
-If the turn that follows the press fails, the bot asks the person to try again and gives the approval up, so the tool does not run later by itself. If Huginn had to start that turn by itself, because the first one was lost, it tries for 15 minutes. After that it closes the card and, if the person had approved, asks them to send the request again. This can take longer while another turn runs in the same topic, or when Huginn stopped during the turn: then it waits until the turn's timeout has passed.
+Huginn saves a button press and queues its turn together. A typed answer stays with the turn that received it. If a worker stops, another can take over after the lease expires. The worker checks that the Telegram sender still belongs to the account that answered the card. Huginn withdraws any unused approval if the link changed, the turn failed or you stopped it.
 
 ## When something goes wrong
 
-If Huginn stops or restarts while it works on a message, the person is asked to send it again. A message whose turn had not started is answered as usual. [Inbound Telegram updates](conversations.md#inbound-telegram-updates) has the exceptions.
+If a worker stops, another worker can [pick up the message](conversations.md#inbound-telegram-updates). Wait for a reply or a failure notice before sending it again. If the notice says that some actions may have finished, check what happened before retrying.
 
 A failed turn posts a system notice in the chat, and a message that Telegram did not confirm is recorded as failed and never sent twice. [Conversations, delivery and failures](conversations.md#how-a-failure-reaches-you) lists each case.

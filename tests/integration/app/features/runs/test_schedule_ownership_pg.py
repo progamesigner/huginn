@@ -20,7 +20,7 @@ from app.features.assets.services import AssetsService
 from app.features.identities.entities import User
 from app.features.identities.repositories import IdentityRepository
 from app.features.identities.services import PrincipalResolver
-from app.features.runs.background import BackgroundWorker
+from app.features.runs.background import TurnWorker
 from app.features.runs.schedules import ScheduleService
 from app.features.runs.services import Signals
 from app.features.runs.sources.sqlalchemy import AgentRunRecord
@@ -81,7 +81,10 @@ def _assets(client: Vault) -> AssetsService:
 async def test_a_schedule_reads_documents_as_its_owner_stands_now(
     database_url: str,
     change: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # NOTE: without the random step, the number counts the claims
+    monkeypatch.setattr('app.features.runs.repositories.background._STEP', 1)
     database = DatabaseManager({None: database_url})
     guid, clock = GUIDManager(), ClockManager()
     first, second = f'lib-{uuid4().hex}', f'lib-{uuid4().hex}'
@@ -110,7 +113,6 @@ async def test_a_schedule_reads_documents_as_its_owner_stands_now(
     runner = ScheduledTurnRunner(
         _config,
         lambda: turns,
-        lambda: None,
         identities=lambda: resolver,
         runs=lambda: MagicMock(spec=LocalRunsContract),
     )
@@ -166,10 +168,13 @@ async def test_a_schedule_reads_documents_as_its_owner_stands_now(
 
     now.current += timedelta(minutes=2)
     await service.dispatch()
-    worker = BackgroundWorker(
-        lambda: True,
+    from app.providers.contributions import _schedules
+
+    container = MagicMock()
+    container.resolve.return_value = runner
+    worker = TurnWorker(
+        [_schedules(container)],
         lambda: database,
-        lambda: runner,
         MagicMock(),
         lambda: None,
         Signals(),
@@ -195,6 +200,9 @@ async def test_a_schedule_reads_documents_as_its_owner_stands_now(
         assert not mine
         return
     (request,) = mine
+    assert request.claim is not None
+    # NOTE: a new run has 1, so its first worker holds 2
+    assert request.claim.number == 2
     scope = _turn_scope(request, 'scout', logger=MagicMock())
     found = await _assets(vault).read_config('one', 'hooks', scope)
     assert scope.account == str(alice.id)

@@ -1,4 +1,3 @@
-import json
 from datetime import timedelta
 from typing import override
 from unittest.mock import AsyncMock, MagicMock
@@ -77,7 +76,8 @@ def make_config() -> HuginnConfig:
 
 def make_redis() -> MagicMock:
     client = MagicMock()
-    client.set = AsyncMock(return_value=True)
+    client.register_script.return_value = AsyncMock()
+    client.get = AsyncMock(return_value=None)
     connection = MagicMock()
     connection.__aenter__ = AsyncMock(return_value=client)
     connection.__aexit__ = AsyncMock(return_value=False)
@@ -151,37 +151,23 @@ async def test_a_completed_turn_does_not_add_a_reaction(
     assert not route.called
 
 
-async def test_a_crashed_turn_replies_once_without_reacting(http: MockHTTP) -> None:
-    reactions = http.post(f'{_BASE_URL}/setMessageReaction')
-    report = mock_report(http)
-    actor = FakeActor(error=RuntimeError('llm stream died'))
-    supervisor = TaskSupervisor(logger=make_logger())
-
-    await run_turn(make_handler(http, actor, supervisor), supervisor)
-
-    assert not reactions.called
-    assert report.call_count == 1
-    body = json.loads(report.calls.last.request.content)
-    assert body['reply_parameters'] == {
-        'message_id': '7',
-        'allow_sending_without_reply': True,
-    }
-    assert 'llm stream died' not in body['text']
-
-
-async def test_a_crashed_turn_is_reported_in_the_log(
+async def test_uncommitted_input_can_be_retried_without_a_failure_send(
     http: MockHTTP,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    mock_report(http)
-    actor = FakeActor(error=RuntimeError('llm stream died'))
+    from app.core.exceptions import InternalServerError
+
+    report = mock_report(http)
+    actor = FakeActor(error=RuntimeError('private input'))
     supervisor = TaskSupervisor(logger=make_logger())
     handler = make_handler(http, actor, supervisor)
-
-    with caplog.at_level('ERROR'):
+    with caplog.at_level('ERROR'), pytest.raises(InternalServerError):
         await run_turn(handler, supervisor)
-
-    assert any('Turn failed' in record.message for record in caplog.records)
+    assert 'private input' not in caplog.text
+    assert not report.called
+    actor.error = None
+    await run_turn(handler, supervisor)
+    assert actor.calls == ['7', '7']
 
 
 async def test_a_failed_acknowledgement_does_not_cost_the_user_their_turn(
@@ -198,26 +184,6 @@ async def test_a_failed_acknowledgement_does_not_cost_the_user_their_turn(
 
     assert route.called
     assert actor.calls == ['7']
-
-
-async def test_a_failed_report_leaves_nothing_for_the_supervisor_to_catch(
-    http: MockHTTP,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    route = mock_report(http, status=400)
-    actor = FakeActor(error=RuntimeError('llm stream died'))
-    supervisor = TaskSupervisor(logger=make_logger())
-    handler = make_handler(http, actor, supervisor)
-
-    with caplog.at_level('ERROR'):
-        await run_turn(handler, supervisor)
-
-    assert route.call_count == 1
-    assert not [
-        record
-        for record in caplog.records
-        if record.name == 'lib.concurrency.supervisor'
-    ]
 
 
 async def test_each_turn_runs_under_its_own_turn_id(http: MockHTTP) -> None:

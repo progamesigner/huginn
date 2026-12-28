@@ -5,12 +5,14 @@ from starlette.routing import Route
 from app.contracts.channels import ChannelNotifierContract
 from app.contracts.messages import PushRetentionContract
 from app.contracts.runs import (
+    ClaimGateContract,
     LocalRunsContract,
     RunControlContract,
     RunDeliveryContract,
     RunStreamContract,
     ScheduledTurnContract,
     TurnDelegateContract,
+    TurnSource,
     WorkerToolsContract,
 )
 from app.contracts.tasks import TaskLifecycleContract
@@ -45,7 +47,7 @@ from lib.redis import RedisContract
 from lib.router import Router, RouterContract
 from lib.temporal import ClockContract
 
-from .background import BackgroundWorker
+from .background import TurnWorker
 from .chats import ChatRuns
 from .contracts import RunServiceContract, ScheduleServiceContract
 from .cooldowns import ExecutorCooldowns
@@ -56,6 +58,7 @@ from .repositories import RunRepository
 from .schedule_http import ScheduleHTTP
 from .schedules import ScheduleService
 from .services import RunService, Signals
+from .sources.sqlalchemy import AgentRunRecord, TurnInputRecord
 from .supervisor import RunSupervisor
 from .turns import TurnDelegate
 from .worker import PATH, WorkerMCP
@@ -155,11 +158,10 @@ def _supervisor(container: ContainerContract) -> RunSupervisor:
     )
 
 
-def _background(container: ContainerContract) -> BackgroundWorker:
-    return BackgroundWorker(
-        lambda: _has_schedules(container),
+def _background(container: ContainerContract) -> TurnWorker:
+    return TurnWorker(
+        container.collect(TurnSource),
         lambda: container.resolve(DatabaseContract),
-        lambda: container.resolve(ScheduledTurnContract),
         lambda: container.resolve(RunServiceContract),
         lambda: container.resolve(InteractionServiceContract),
         container.resolve(Signals),
@@ -188,6 +190,7 @@ class RunProvider(ProviderContract):
     def __call__(self, container: ContainerContract) -> None:
         container.bind(RunDeliveryContract, constructor=RunDelivery, shared=True)
         container.bind(Signals, constructor=Signals, shared=True)
+        container.bind(ClaimGateContract, factory=lambda c: c.resolve(Signals))
         container.bind(RunServiceContract, factory=_service, shared=True)
         container.bind(ScheduleServiceContract, factory=_schedules, shared=True)
         container.bind(
@@ -203,7 +206,7 @@ class RunProvider(ProviderContract):
             shared=True,
         )
         container.bind(RunSupervisor, factory=_supervisor, shared=True, eager=True)
-        container.bind(BackgroundWorker, factory=_background, shared=True, eager=True)
+        container.bind(TurnWorker, factory=_background, shared=True, eager=True)
         container.bind(
             TurnDelegateContract,
             factory=lambda c: TurnDelegate(
@@ -233,6 +236,7 @@ class RunProvider(ProviderContract):
                     if c.bound(InteractionServiceContract)
                     else None
                 ),
+                c.resolve(Signals),
             ),
             shared=True,
         )
@@ -295,4 +299,10 @@ class RunCommandProvider(ProviderContract):
         container.resolve(CommandContract).mount('runs', cli)
 
 
-__all__ = ('RunEndpointProvider', 'RunProvider', 'RunRepository')
+__all__ = (
+    'AgentRunRecord',
+    'RunEndpointProvider',
+    'RunProvider',
+    'RunRepository',
+    'TurnInputRecord',
+)

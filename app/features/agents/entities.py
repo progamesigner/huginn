@@ -8,7 +8,7 @@ from pydantic import Field, JsonValue
 
 from app.contracts.auth import RouterEngine
 from app.contracts.channels import AttachmentKind, TurnEnding
-from app.contracts.runs import RunOrigin
+from app.contracts.runs import RunClaim, RunOrigin
 from app.contracts.workflows import WorkflowStart
 from app.core.config.types import ScalarValue, parse_service_binding
 from app.core.history import ExternalSource
@@ -27,6 +27,9 @@ _DEFAULT_MAX_ITERATIONS = 10
 _DEFAULT_TURN_TIMEOUT = 300.0
 _DEFAULT_TOOL_TIMEOUT = 60.0
 _DEFAULT_MIN_ITERATION_BUDGET = 15.0
+
+# NOTE: the stored result of a call that was stopped before it answered
+CUT_OFF = 'cancelled'
 
 
 class ShadowPolicy(AppValue):
@@ -102,6 +105,7 @@ class PromptAttachment(AppValue):
 
 
 class TurnPrompt(AppValue):
+    update_id: int | None = None
     event_id: UUID | None = None
     reply_to: str | None = None
     source: ExternalSource | None = None
@@ -144,9 +148,13 @@ class RoutingContext(AppValue):
 
 class TurnRequest(AppValue):
     input_events: tuple[UUID, ...] = ()
-    parent_run_id: UUID | None = None
+    # NOTE: the turn this one works inside, which it must not outlive
+    parent: RunClaim | None = None
     execution: TranscriptExecution | None = None
     conversation_id: UUID | None = None
+    # NOTE: the run to answer as; without it the turn starts one of its own
+    claim: RunClaim | None = None
+    # NOTE: a run that ended and whose result this turn takes up
     agent_run_id: UUID | None = None
     trigger_schedule_id: UUID | None = None
     # NOTE: runs beside the chat's own turn, so it must not share that turn's runner session
@@ -167,10 +175,15 @@ class TurnRequest(AppValue):
     effort: Effort | None = None
     max_completion_tokens: Annotated[int | None, Field()] = None
 
+    @property
+    def run_id(self) -> UUID | None:
+        return self.claim.run if self.claim is not None else self.agent_run_id
+
 
 class TurnScope(AppValue):
     vars: Annotated[dict[str, ScalarValue], Field()] = Field(default_factory=dict)
     run_id: Annotated[UUID | None, Field()] = None
+    run_claim: Annotated[RunClaim | None, Field()] = None
     worker: Annotated[bool, Field()] = False
     worker_attempt: Annotated[int | None, Field()] = None
     run_depth: Annotated[int, Field(ge=0, le=5)] = 0
@@ -195,6 +208,7 @@ class TurnScope(AppValue):
         """Who a run this turn queues acts for, so it borrows the same tools and scope."""
         return RunOrigin(
             run_id=self.run_id,
+            run_claim=self.run_claim,
             depth=self.run_depth,
             message_id=self.message_id,
             agent=self.agent,
@@ -376,9 +390,13 @@ class TranscriptExecution(AppValue):
     interaction_id: UUID | None = None
     conversation_id: UUID
     first_seq: int
-    run_id: UUID | None = None
+    claim: RunClaim | None = None
     history: tuple[Message, ...] = ()
     document_blobs: frozenset[str] = frozenset()
+
+    @property
+    def run_id(self) -> UUID | None:
+        return None if self.claim is None else self.claim.run
 
 
 class TranscriptOutput(AppValue):

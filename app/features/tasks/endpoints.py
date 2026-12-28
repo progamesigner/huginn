@@ -1,4 +1,5 @@
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import JsonValue
 
@@ -15,9 +16,18 @@ from lib.router import Depends, Query, Response, Router
 
 from .contracts import TaskServiceContract
 from .entities import Task, TaskStatus
+from .exceptions import TaskNotFoundError
 from .schemas import TaskView, WaitingView
 
 router = Router()
+
+
+def _scope(client: ApiClient, config: HuginnConfig) -> TargetScope:
+    # NOTE: the same key may read tasks as may read the schedules and runs behind them
+    if client.run_executors is None:
+        raise ForbiddenRunsError('API key has no access to tasks')
+    channels = config.section(CHANNELS).root if CHANNELS.key in config.sections else {}
+    return TargetScope(client, frozenset(channels))
 
 
 def _target(
@@ -26,11 +36,7 @@ def _target(
     channel: str | None,
     chat: str | None,
 ) -> Target:
-    # NOTE: the same key may read tasks as may read the schedules and runs behind them
-    if client.run_executors is None:
-        raise ForbiddenRunsError('API key has no access to tasks')
-    channels = config.section(CHANNELS).root if CHANNELS.key in config.sections else {}
-    target = TargetScope(client, frozenset(channels)).target(channel, chat)
+    target = _scope(client, config).target(channel, chat)
     if target.public_channel != 'http' and target.chat is None:
         raise InvalidRequestError('External target requires chat')
     return target
@@ -113,3 +119,21 @@ async def listing(
         if last is None
         else codec.encode([last.created_at.isoformat(), str(last.id)]),
     )
+
+
+@router.put('/v1/tasks/{task}/cancellation')
+async def cancel(
+    task: UUID,
+    client: Annotated[ApiClient, Depends(Authenticated())],
+    tasks: Annotated[TaskServiceContract, Depends(Provide(TaskServiceContract))],
+    config: Annotated[HuginnConfig, Depends(Provide(HuginnConfig))],
+) -> TaskView:
+    scope = _scope(client, config)
+    found = await tasks.get(task)
+    target = scope.resource(
+        found.channel,
+        found.chat,
+        found.agent,
+        not_found=TaskNotFoundError,
+    )
+    return _view(await tasks.close(task), target)

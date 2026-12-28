@@ -2,10 +2,12 @@ from collections.abc import Mapping
 from typing import override
 from uuid import UUID
 
+import pytest
 from pydantic import JsonValue
 
 from app.contracts.channels import InboundAttachment, InboundCommand, InboundMessage
 from app.contracts.runs import ANCHOR, RunControlContract
+from app.contracts.tasks import WorkControlContract
 from app.features.channels.telegram.turns import TelegramTurnProcessor
 from app.features.conversations.contracts import ConversationAnchorServiceContract
 from app.features.conversations.entities import ConversationAnchor
@@ -30,7 +32,6 @@ class Runs(RunControlContract):
         self.running = running
         self.task = task
         self.continued = list[tuple[str, str, UUID, str, UUID, str]]()
-        self.cancelled = list[tuple[str, str, str, UUID | None]]()
         self.steered = list[tuple[str, str, UUID, str]]()
         self.accounts = list[UUID | None]()
 
@@ -39,12 +40,9 @@ class Runs(RunControlContract):
         self,
         channel: str,
         chat: str,
-        run: UUID | None = None,
-        *,
-        thread_key: str = '',
-    ) -> int:
-        self.cancelled.append((channel, chat, thread_key, run))
-        return 1 if self.running else 0
+        run: UUID,
+    ) -> None:
+        raise NotImplementedError
 
     @override
     async def steer(
@@ -54,6 +52,8 @@ class Runs(RunControlContract):
         run: UUID,
         text: str,
         account: UUID | None = None,
+        *,
+        steer_id: UUID | None = None,
     ) -> bool:
         self.steered.append((channel, chat, run, text))
         self.accounts.append(account)
@@ -72,6 +72,20 @@ class Runs(RunControlContract):
     ) -> bool:
         self.continued.append((channel, chat, run, text, account, message_id))
         return self.task
+
+
+class Stops(WorkControlContract):
+    def __init__(self) -> None:
+        self.stopped = list[tuple[str, UUID | None, UUID | None]]()
+
+    @override
+    async def stop(
+        self,
+        message: InboundMessage,
+        account: UUID | None,
+        id: UUID | None = None,
+    ) -> None:
+        self.stopped.append((message.id, account, id))
 
 
 class Anchors(ConversationAnchorServiceContract):
@@ -116,6 +130,7 @@ def _processor(
     gateway: FakeGateway,
     runs: Runs | None,
     identities: FakeIdentities | None = None,
+    work: Stops | None = None,
 ) -> TelegramTurnProcessor:
     anchors = Anchors(
         {
@@ -132,6 +147,7 @@ def _processor(
         logger=make_logger(),
         anchors=lambda: anchors,
         runs=lambda: runs,
+        work=lambda: work,
     )
 
 
@@ -139,43 +155,29 @@ def _reply(to: str, text: str = 'use the v2 API') -> InboundMessage:
     return inbound(9, text=text).model_copy(update={'reply_to': to})
 
 
-async def test_cancel_stops_the_chats_runs_and_says_so() -> None:
-    gateway, runs = FakeGateway(), Runs()
+@pytest.mark.parametrize(('args', 'named'), [('', None), (str(_RUN), _RUN)])
+async def test_cancel_stops_the_work_for_whoever_sent_it(
+    args: str,
+    named: UUID | None,
+) -> None:
+    gateway, work = FakeGateway(), Stops()
+    linked = FakeIdentities(linked=frozenset({'77'}))
+    message = commanded(1, 'cancel', args)
 
-    assert await _processor(gateway, runs).control(channel(), commanded(1, 'cancel'))
-    assert runs.cancelled == [('support_bot', '4242', '', None)]
-    assert [item.code for item in gateway.replies[0].notices] == [
-        'command.run_cancelled',
-    ]
-
-    idle = Runs(running=False)
-    assert await _processor(gateway, idle).control(channel(), commanded(2, 'cancel'))
-    assert [item.code for item in gateway.replies[1].notices] == [
-        'command.nothing_running',
-    ]
-
-
-async def test_the_cancel_button_stops_only_the_run_it_was_posted_for() -> None:
-    gateway, runs = FakeGateway(), Runs()
-    pressed = commanded(1, 'cancel').model_copy(
-        update={'command': InboundCommand(name='cancel', args=str(_RUN))},
-    )
-
-    assert await _processor(gateway, runs).control(channel(), pressed)
-    assert runs.cancelled == [('support_bot', '4242', '', _RUN)]
-    assert [item.code for item in gateway.replies[0].notices] == [
-        'command.run_cancelled',
-    ]
+    assert await _processor(gateway, None, linked, work).control(channel(), message)
+    assert await _processor(gateway, None, None, work).control(channel(), message)
+    # NOTE: an account nobody verified ends no one's task
+    assert work.stopped == [(message.id, _LINKED, named), (message.id, None, named)]
+    # NOTE: the reply is stored with the stop, never sent beside it
+    assert gateway.replies == []
 
 
 async def test_a_cancel_naming_no_run_stops_nothing() -> None:
-    gateway, runs = FakeGateway(), Runs()
-    typo = commanded(1, 'cancel').model_copy(
-        update={'command': InboundCommand(name='cancel', args='the research')},
-    )
+    gateway, work = FakeGateway(), Stops()
+    typo = commanded(1, 'cancel', 'the research')
 
-    assert await _processor(gateway, runs).control(channel(), typo)
-    assert runs.cancelled == []
+    assert await _processor(gateway, None, work=work).control(channel(), typo)
+    assert work.stopped == []
     assert gateway.replies[0].notices[0].code == 'command.invalid_run_id'
 
 
@@ -242,7 +244,7 @@ async def test_other_messages_wait_their_turn() -> None:
         channel(),
         _reply('p1'),
     )
-    assert runs.cancelled == runs.steered == []
+    assert runs.steered == []
     assert gateway.replies == []
 
 

@@ -34,6 +34,7 @@ from app.features.messages.events import EventHTTP
 from app.features.messages.repositories import PushRepository
 from app.features.messages.sources.sqlalchemy import PushRecord
 from app.features.runs.locals import LocalRuns
+from app.features.runs.repositories.background import TurnRepository
 from app.features.runs.sources.sqlalchemy import AgentRunRecord
 from lib.guid import GUIDManager
 from lib.temporal import ClockManager
@@ -126,6 +127,16 @@ def http_service(session: AsyncSession, channel: str | None = None) -> EventHTTP
     )
 
 
+async def answer_next(service: EventHTTP, session: AsyncSession) -> bool:
+    queue = TurnRepository(session, service.guid)
+    turn = await queue.claim(service.clock.now(), topic=True, sources=('http:',))
+    if turn is None:
+        return False
+    await service.answer(turn)
+    await queue.end(turn, None, service.clock.now())
+    return True
+
+
 def principal(user: str | None = None) -> EventPrincipal:
     return EventPrincipal(
         ApiClient(
@@ -191,39 +202,36 @@ async def test_respond_reuses_the_committed_input_and_run_on_replay(
         respond=True,
         target=EventTarget(channel='http', chat=uuid4().hex),
     )
-    try:
-        first, _ = await service.create(body, caller, 'respond')
-        assert first.run is not None
-        await asyncio.gather(*tuple(service.tasks))
-        assert isinstance(service.turns, MagicMock)
-        handler = service.turns.handle
-        assert handler.await_args is not None
-        accepted = handler.await_args.args[0]
-        assert accepted.execution.run_id == first.run.id
-        assert accepted.input_events == (first.event.id,)
-        assert (
-            accepted.execution.first_seq
-            == accepted.execution.last_input_seq
-            == first.event.seq
+    first, _ = await service.create(body, caller, 'respond')
+    assert first.run is not None
+    assert await answer_next(service, session)
+    assert isinstance(service.turns, MagicMock)
+    handler = service.turns.handle
+    assert handler.await_args is not None
+    accepted = handler.await_args.args[0]
+    assert accepted.execution.run_id == first.run.id
+    assert accepted.input_events == (first.event.id,)
+    assert (
+        accepted.execution.first_seq
+        == accepted.execution.last_input_seq
+        == first.event.seq
+    )
+    again, repeated = await service.create(body, caller, 'respond')
+    assert repeated
+    assert again.run is not None
+    assert again.run.id == first.run.id
+    assert handler.await_count == 1
+    stored = await session.get(EventRecord, first.event.id)
+    assert stored is not None
+    assert stored.agent_run_id == first.run.id
+    assert (
+        await session.scalar(
+            select(func.count())
+            .select_from(EventRecord)
+            .where(EventRecord.agent_run_id == first.run.id),
         )
-        again, repeated = await service.create(body, caller, 'respond')
-        assert repeated
-        assert again.run is not None
-        assert again.run.id == first.run.id
-        assert handler.await_count == 1
-        stored = await session.get(EventRecord, first.event.id)
-        assert stored is not None
-        assert stored.agent_run_id == first.run.id
-        assert (
-            await session.scalar(
-                select(func.count())
-                .select_from(EventRecord)
-                .where(EventRecord.agent_run_id == first.run.id),
-            )
-            == 1
-        )
-    finally:
-        await service.dispose()
+        == 1
+    )
 
 
 async def test_acceptance_failure_rolls_back_input_run_and_receipt(
@@ -270,30 +278,25 @@ async def test_acceptance_failure_rolls_back_input_run_and_receipt(
         )
         is None
     )
-    assert not service.tasks
-    assert not service.locks
     monkeypatch.setattr(PushRepository, 'finish', original)
-    try:
-        accepted, replayed = await service.create(body, caller, 'crash')
-        await asyncio.gather(*tuple(service.tasks))
-        assert not replayed
-        assert accepted.run is not None
-        assert isinstance(service.turns, MagicMock)
-        service.turns.handle.assert_awaited_once()
-        assert (
-            await session.scalar(select(func.count()).select_from(EventRecord))
-            == before_events + 1
-        )
-        assert (
-            await session.scalar(select(func.count()).select_from(AgentRunRecord))
-            == before_runs + 1
-        )
-        retried, replayed = await service.create(body, caller, 'crash')
-        assert replayed
-        assert retried == accepted
-        service.turns.handle.assert_awaited_once()
-    finally:
-        await service.dispose()
+    accepted, replayed = await service.create(body, caller, 'crash')
+    assert await answer_next(service, session)
+    assert not replayed
+    assert accepted.run is not None
+    assert isinstance(service.turns, MagicMock)
+    service.turns.handle.assert_awaited_once()
+    assert (
+        await session.scalar(select(func.count()).select_from(EventRecord))
+        == before_events + 1
+    )
+    assert (
+        await session.scalar(select(func.count()).select_from(AgentRunRecord))
+        == before_runs + 1
+    )
+    retried, replayed = await service.create(body, caller, 'crash')
+    assert replayed
+    assert retried == accepted
+    service.turns.handle.assert_awaited_once()
 
 
 async def test_service_mutations_use_owner_snapshots_after_closure(
@@ -536,11 +539,9 @@ async def test_event_replay_refreshes_saved_delivery_without_appending(
     )
 
 
-async def test_routing_refuses_a_conversation_rotated_before_acceptance(
+async def test_routing_uses_the_conversation_bound_at_acceptance(
     session: AsyncSession,
 ) -> None:
-    from app.features.messages.exceptions import ConversationBusyError
-
     service = http_service(session)
     caller = principal('alice')
     target = EventTarget(channel='http', chat=uuid4().hex)
@@ -549,31 +550,19 @@ async def test_routing_refuses_a_conversation_rotated_before_acceptance(
         caller,
         None,
     )
-    assert isinstance(service.turns, MagicMock)
-    original = service.turns.plan.side_effect
-
-    async def rotated(request: TurnRequest) -> TurnPlan:
-        await EventRepository(session, service.guid, service.clock).end_conversation(
-            first.event.conversation_id,
-        )
-        result = await original(request)
-        assert isinstance(result, TurnPlan)
-        return result
-
-    service.turns.plan.side_effect = rotated
-    with pytest.raises(ConversationBusyError):
-        await service.create(
-            CreateEvent(text='raced', respond=True, target=target),
-            caller,
-            'race',
-        )
-    assert (
-        await session.scalar(
-            select(PushRecord.id).where(PushRecord.idempotency_key == 'race'),
-        )
-        is None
+    await EventRepository(session, service.guid, service.clock).end_conversation(
+        first.event.conversation_id,
     )
-    assert not service.tasks
+    receipt, _ = await service.create(
+        CreateEvent(text='raced', respond=True, target=target),
+        caller,
+        'race',
+    )
+    assert receipt.event.conversation_id != first.event.conversation_id
+    assert await answer_next(service, session)
+    assert isinstance(service.turns, MagicMock)
+    request = service.turns.plan.await_args.args[0]
+    assert request.conversation_id == receipt.event.conversation_id
 
 
 async def test_attempt_messages_are_bound_to_an_active_lease_and_keep_agent_authorship(
@@ -791,31 +780,28 @@ async def test_respond_keeps_linked_identity_in_the_execution_scope(
     )
     assert isinstance(service.identities, MagicMock)
     service.identities.resolve.return_value = linked
-    try:
-        receipt, _ = await service.create(
-            CreateEvent(
-                text='respond',
-                respond=True,
-                target=EventTarget(channel='http', chat=uuid4().hex),
-            ),
-            principal('alice'),
-            None,
-        )
-        await asyncio.gather(*tuple(service.tasks))
-        assert isinstance(service.turns, MagicMock)
-        accepted = service.turns.handle.await_args.args[0]
-        prompt = accepted.prompts[0]
-        assert prompt.actor == linked.stable_key
-        assert prompt.account == str(account)
-        assert prompt.handle == linked.handle
-        assert prompt.memory_scope == linked.memory_scope
-        assert prompt.bindings == linked.bindings
-        row = await session.get(EventRecord, receipt.event.id)
-        assert row is not None
-        assert row.account_id == account
-        assert row.api_key is None
-    finally:
-        await service.dispose()
+    receipt, _ = await service.create(
+        CreateEvent(
+            text='respond',
+            respond=True,
+            target=EventTarget(channel='http', chat=uuid4().hex),
+        ),
+        principal('alice'),
+        None,
+    )
+    assert await answer_next(service, session)
+    assert isinstance(service.turns, MagicMock)
+    accepted = service.turns.handle.await_args.args[0]
+    prompt = accepted.prompts[0]
+    assert prompt.actor == linked.stable_key
+    assert prompt.account == str(account)
+    assert prompt.handle == linked.handle
+    assert prompt.memory_scope == linked.memory_scope
+    assert prompt.bindings == linked.bindings
+    row = await session.get(EventRecord, receipt.event.id)
+    assert row is not None
+    assert row.account_id == account
+    assert row.api_key is None
 
 
 @pytest.mark.parametrize('operation', ['revision', 'retraction', 'cancellation'])
@@ -1037,38 +1023,35 @@ async def test_respond_idempotency_is_scoped_to_the_asserted_user(
         target=EventTarget(channel='http', chat=uuid4().hex),
     )
     receipts = []
-    try:
-        for user in ('alice', 'bob', None):
-            scoped = EventPrincipal(replace(caller.client, asserted_user=user))
-            receipt, replayed = await service.create(body, scoped, 'shared-key')
-            await asyncio.gather(*tuple(service.tasks))
-            assert not replayed
-            retry, replayed = await service.create(body, scoped, 'shared-key')
-            assert replayed
-            assert retry == receipt
-            assert receipt.run is not None
-            assert receipt.run.url == f'/v1/runs/{receipt.run.id}'
-            receipts.append(receipt)
-        assert len({receipt.event.conversation_id for receipt in receipts}) == 3
-        assert len({receipt.run.id for receipt in receipts if receipt.run}) == 3
-        assert isinstance(service.turns, MagicMock)
-        assert service.turns.handle.await_count == 3
-        requests = [call.args[0] for call in service.turns.handle.await_args_list]
-        assert len({request.channel for request in requests}) == 3
-        assert len({request.chat for request in requests}) == 1
-        for request in requests:
-            prompt = request.prompts[0]
-            assert prompt.account is None
-            assert prompt.handle is None
-            assert prompt.memory_scope is None
-            assert prompt.bindings == ()
-        assert requests[0].prompts[0].actor != requests[1].prompts[0].actor
-        assert requests[2].prompts[0].actor == f'service:{caller.client.key}'
-        service.identities.resolve.assert_any_await('http', caller.client.key, 'alice')
-        service.identities.resolve.assert_any_await('http', caller.client.key, 'bob')
-        assert service.identities.resolve.await_count == 2
-    finally:
-        await service.dispose()
+    for user in ('alice', 'bob', None):
+        scoped = EventPrincipal(replace(caller.client, asserted_user=user))
+        receipt, replayed = await service.create(body, scoped, 'shared-key')
+        assert await answer_next(service, session)
+        assert not replayed
+        retry, replayed = await service.create(body, scoped, 'shared-key')
+        assert replayed
+        assert retry == receipt
+        assert receipt.run is not None
+        assert receipt.run.url == f'/v1/runs/{receipt.run.id}'
+        receipts.append(receipt)
+    assert len({receipt.event.conversation_id for receipt in receipts}) == 3
+    assert len({receipt.run.id for receipt in receipts if receipt.run}) == 3
+    assert isinstance(service.turns, MagicMock)
+    assert service.turns.handle.await_count == 3
+    requests = [call.args[0] for call in service.turns.handle.await_args_list]
+    assert len({request.channel for request in requests}) == 3
+    assert len({request.chat for request in requests}) == 1
+    for request in requests:
+        prompt = request.prompts[0]
+        assert prompt.account is None
+        assert prompt.handle is None
+        assert prompt.memory_scope is None
+        assert prompt.bindings == ()
+    assert requests[0].prompts[0].actor != requests[1].prompts[0].actor
+    assert requests[2].prompts[0].actor == f'service:{caller.client.key}'
+    service.identities.resolve.assert_any_await('http', caller.client.key, 'alice')
+    service.identities.resolve.assert_any_await('http', caller.client.key, 'bob')
+    assert service.identities.resolve.await_count == 2
 
 
 async def test_respond_rejects_changed_request_without_starting_another_run(
@@ -1083,22 +1066,19 @@ async def test_respond_rejects_changed_request_without_starting_another_run(
         respond=True,
         target=EventTarget(channel='http', chat=uuid4().hex),
     )
-    try:
-        original, _ = await service.create(body, caller, 'once')
-        await asyncio.gather(*tuple(service.tasks))
-        with pytest.raises(IdempotencyMismatchError):
-            await service.create(
-                body.model_copy(update={'text': 'goodbye'}),
-                caller,
-                'once',
-            )
-        retried, replayed = await service.create(body, caller, 'once')
-        assert replayed
-        assert retried == original
-        assert isinstance(service.turns, MagicMock)
-        service.turns.handle.assert_awaited_once()
-    finally:
-        await service.dispose()
+    original, _ = await service.create(body, caller, 'once')
+    assert await answer_next(service, session)
+    with pytest.raises(IdempotencyMismatchError):
+        await service.create(
+            body.model_copy(update={'text': 'goodbye'}),
+            caller,
+            'once',
+        )
+    retried, replayed = await service.create(body, caller, 'once')
+    assert replayed
+    assert retried == original
+    assert isinstance(service.turns, MagicMock)
+    service.turns.handle.assert_awaited_once()
 
 
 async def test_events_without_idempotency_header_append_distinct_history(
@@ -1222,7 +1202,6 @@ async def test_event_acceptance_precedes_delivery_and_replay_never_sends_again(
         )
     finally:
         await worker.drain()
-        await service.dispose()
 
 
 async def test_concurrent_responders_recheck_the_key_inside_acceptance(
@@ -1274,8 +1253,7 @@ async def test_concurrent_responders_recheck_the_key_inside_acceptance(
     try:
         async with asyncio.timeout(10):
             answers = await asyncio.gather(*requests)
-            for service in services:
-                await asyncio.gather(*tuple(service.tasks))
+            assert await answer_next(services[0], session)
         assert sum(not repeated for _, repeated in answers) == 1
         assert len({receipt.event.id for receipt, _ in answers}) == 1
         assert len({receipt.run.id for receipt, _ in answers if receipt.run}) == 1
@@ -1309,8 +1287,6 @@ async def test_concurrent_responders_recheck_the_key_inside_acceptance(
         for request in requests:
             request.cancel()
         await asyncio.gather(*requests, return_exceptions=True)
-        for service in services:
-            await service.dispose()
 
 
 async def test_a_topic_is_a_conversation_of_its_own_and_a_conversation_id_wins(
@@ -1324,19 +1300,18 @@ async def test_a_topic_is_a_conversation_of_its_own_and_a_conversation_id_wins(
         )
         body = CreateEvent(text='hi', respond=respond, target=target)
         receipt, _ = await service.create(body, caller, None)
+        if respond:
+            assert await answer_next(service, session)
         return receipt.event.conversation_id
 
-    try:
-        outside, plants = await say(), await say(thread_key='plants')
-        assert outside != plants
-        assert await say(thread_key='plants', respond=True) == plants
-        assert await say(conversation_id=plants, respond=True) == plants
-        assert await say(conversation_id=outside, thread_key='plants') == outside
-        assert isinstance(service.turns, MagicMock)
-        planned = [call.args[0] for call in service.turns.plan.await_args_list]
-        assert [request.thread_key for request in planned] == ['plants', 'plants']
-    finally:
-        await service.dispose()
+    outside, plants = await say(), await say(thread_key='plants')
+    assert outside != plants
+    assert await say(thread_key='plants', respond=True) == plants
+    assert await say(conversation_id=plants, respond=True) == plants
+    assert await say(conversation_id=outside, thread_key='plants') == outside
+    assert isinstance(service.turns, MagicMock)
+    planned = [call.args[0] for call in service.turns.plan.await_args_list]
+    assert [request.thread_key for request in planned] == ['plants', 'plants']
 
 
 def test_a_request_outside_topics_keeps_its_idempotency_fingerprint() -> None:
@@ -1354,29 +1329,107 @@ async def test_run_detail_reports_the_model_that_completed_the_answer(
     from app.features.runs.repositories import RunRepository
 
     service = http_service(session)
-    try:
-        receipt, _ = await service.create(
-            CreateEvent(
-                text='hello',
-                respond=True,
-                target=EventTarget(channel='http', chat=uuid4().hex),
-            ),
-            principal(),
-            None,
-        )
-        await asyncio.gather(*tuple(service.tasks))
-        assert receipt.run is not None
-        assert isinstance(service.turns, MagicMock)
-        accepted = service.turns.handle.await_args.args[0]
+    assert isinstance(service.turns, MagicMock)
+
+    async def answer(request: TurnRequest, reply: object) -> None:
+        assert request.execution is not None
         answering = {'provider': 'p', 'model': 'fallback', 'effort': 'low'}
-        execution = accepted.execution.model_copy(update={'answering': answering})
+        execution = request.execution.model_copy(update={'answering': answering})
         await service.transcript.output(execution, 'scout', 'done')
-        await service.runs.finish(receipt.run.id, 'succeeded')
-        detail = await RunRepository(session, service.guid).detail(
-            ADMIN,
-            receipt.run.id,
-        )
-        assert detail is not None
-        assert detail.answering == AnsweringModel.model_validate(answering)
-    finally:
-        await service.dispose()
+
+    service.turns.handle.side_effect = answer
+    receipt, _ = await service.create(
+        CreateEvent(
+            text='hello',
+            respond=True,
+            target=EventTarget(channel='http', chat=uuid4().hex),
+        ),
+        principal(),
+        None,
+    )
+    assert receipt.run is not None
+    assert await answer_next(service, session)
+    detail = await RunRepository(session, service.guid).detail(ADMIN, receipt.run.id)
+    assert detail is not None
+    assert detail.answering == AnsweringModel(
+        provider='p', model='fallback', effort='low'
+    )
+
+
+async def test_http_takeover_preserves_only_public_model_options(
+    session: AsyncSession,
+) -> None:
+    from app.contracts.runs import TURN_LEASE
+    from app.features.runs.entities import ADMIN
+    from app.features.runs.repositories import RunRepository
+    from tests.helpers.http_api import model_config
+
+    service = http_service(session)
+    service.config = model_config()
+    caller = principal('alice')
+    model = 'gateway/vendor/model'
+    caller = replace(caller, client=replace(caller.client, models=(model,)))
+    receipt, _ = await service.create(
+        CreateEvent(
+            text='private',
+            respond=True,
+            model=model,
+            effort='none',
+            target=EventTarget(channel='http', chat=uuid4().hex),
+        ),
+        caller,
+        'takeover',
+    )
+    assert receipt.run is not None
+    runs = RunRepository(session, service.guid)
+    queue = TurnRepository(session, service.guid)
+    now = service.clock.now()
+    first = await queue.claim(now, topic=True, sources=('http:',))
+    assert first is not None
+    detail = await runs.detail(ADMIN, receipt.run.id)
+    assert detail is not None
+    assert detail.run.payload == {'model': model, 'effort': 'none'}
+    retry = await queue.claim(now + TURN_LEASE, topic=True, sources=('http:',))
+    assert retry is not None
+    assert retry.abandoned
+    await service.answer(retry)
+    await queue.end(retry, None, now + TURN_LEASE)
+    assert isinstance(service.turns, MagicMock)
+    accepted = service.turns.handle.await_args.args[0]
+    assert (accepted.model, accepted.effort) == (model, 'none')
+    final = await runs.detail(ADMIN, receipt.run.id)
+    assert final is not None
+    assert final.run.payload == detail.run.payload
+    assert final.run.status == 'succeeded'
+
+
+async def test_routed_effort_is_checked_before_the_worker_calls_the_agent(
+    session: AsyncSession,
+) -> None:
+    from app.contracts.auth import ApiRouting
+    from app.features.messages.exceptions import InvalidModelOptionsError
+    from tests.helpers.http_api import model_config
+
+    service = http_service(session)
+    service.config = model_config()
+    caller = principal()
+    caller = replace(
+        caller,
+        client=replace(caller.client, agent=None, routing=ApiRouting(fallback='scout')),
+    )
+    receipt, _ = await service.create(
+        CreateEvent(
+            text='hello',
+            respond=True,
+            effort='max',
+            target=EventTarget(channel='http', chat=uuid4().hex),
+        ),
+        caller,
+        None,
+    )
+    assert receipt.run is not None
+    assert isinstance(service.turns, MagicMock)
+    service.turns.plan.assert_not_awaited()
+    with pytest.raises(InvalidModelOptionsError):
+        await answer_next(service, session)
+    service.turns.handle.assert_not_awaited()

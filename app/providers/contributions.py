@@ -3,12 +3,20 @@ from typing import override
 
 from pydantic import BaseModel
 
-from app.contracts.channels import ChannelNotifierContract, ChatExclusiveContract
+from app.contracts.channels import (
+    ChannelNotifierContract,
+    TurnInputsContract,
+)
 from app.contracts.runs import (
+    CardQueueContract,
     LocalRunsContract,
+    QueuedTurn,
+    RunOrigin,
     ScheduledTurnContract,
+    TurnSource,
     WorkerToolsContract,
 )
+from app.core.claims import unscripted
 from app.core.config.limits import LIMITS
 from app.core.config.providers import PROVIDERS
 from app.core.config.registry import HuginnConfig, SectionSpec
@@ -40,6 +48,7 @@ from app.features.blobs.contracts import BlobReferenceSource, BlobServiceContrac
 from app.features.blobs.providers import BlobProvider
 from app.features.briefs.providers import BriefsProvider
 from app.features.briefs.tools import BriefToolSource
+from app.features.channels.config import CHANNELS
 from app.features.channels.config import build_sections as channel_sections
 from app.features.channels.handlers import CommandHandlers
 from app.features.channels.providers import ChannelProvider
@@ -50,6 +59,7 @@ from app.features.channels.registry import (
     CommandRegistry,
 )
 from app.features.channels.scoped_commands import ScopedCommands
+from app.features.channels.telegram.actor import TelegramChatActor
 from app.features.channels.telegram.config import TelegramChannelConfig
 from app.features.conversations.config import COMPACTION
 from app.features.conversations.contracts import ConversationServiceContract
@@ -73,6 +83,7 @@ from app.features.mcp.entities import MUTATING_TOOLS
 from app.features.mcp.providers import MCPProvider
 from app.features.mcp.sources import MCPToolSource
 from app.features.mcp.worker import WorkerTools
+from app.features.messages.providers import http_source
 from app.features.notices.providers import render_text
 from app.features.permissions.config import PERMISSIONS
 from app.features.permissions.contracts import DocumentServiceContract
@@ -82,6 +93,8 @@ from app.features.permissions.services import PermissionGate
 from app.features.permissions.tools import ConfigDocumentToolSource
 from app.features.runs.config import build_sections as run_sections
 from app.features.runs.contracts import RunServiceContract, ScheduleServiceContract
+from app.features.runs.handlers import resume_handler
+from app.features.runs.inputs import TurnInputs
 from app.features.runs.providers import RunProvider
 from app.features.skills.config import SKILLS, effective_skills
 from app.features.skills.providers import SkillsProvider
@@ -127,6 +140,7 @@ from app.features.tools.interactions.tool import (
 from app.features.tools.providers import ToolProvider
 from app.features.tools.registry import ToolKind, ToolRegistry
 from app.features.tools.runs.config import RunsToolConfig
+from app.features.tools.runs.jobs import answer_job
 from app.features.tools.runs.tool import RunsTool, build_runs
 from app.features.tools.schedules.runner import ScheduledTurnRunner
 from app.features.tools.schedules.tool import (
@@ -151,16 +165,16 @@ from app.features.triggers.callbacks import (
 )
 from app.features.triggers.config import TRIGGERS
 from app.features.triggers.contracts import CallbackServiceContract
-from app.features.triggers.providers import TriggerProvider
+from app.features.triggers.providers import TriggerProvider, trigger_source
 from app.features.workflows.config import WORKFLOWS
 from app.features.workflows.contracts import WorkflowCatalogServiceContract
 from app.features.workflows.providers import WorkflowsProvider
 from lib.container import ContainerContract, ProviderContract
+from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.http import HTTPClientContract
 from lib.mcp import MCPClientContract
 from lib.observability import Logger
-from lib.redis import RedisContract
 from lib.temporal import ClockContract
 
 # NOTE: every registry is filled here, at the composition root, so a feature never
@@ -201,13 +215,83 @@ class AuthContributions(ProviderContract):
             _section(container, spec)
 
 
+def _jobs(container: ContainerContract) -> TurnSource:
+    async def answer(turn: QueuedTurn) -> None:
+        await answer_job(
+            turn,
+            container.resolve(TurnServiceContract),
+            container.resolve(IdentityResolutionServiceContract),
+        )
+
+    return TurnSource(
+        'job:',
+        lambda: container.bound(TurnServiceContract),
+        answer,
+        unscripted,
+    )
+
+
+def _continuations(container: ContainerContract) -> TurnSource:
+    async def answer(turn: QueuedTurn) -> None:
+        await container.resolve(ScheduledTurnContract).answer(
+            turn.claim,
+            turn.prompt,
+            RunOrigin.model_validate(turn.origin, strict=False),
+        )
+
+    return TurnSource(
+        'continuation:',
+        lambda: container.bound(ScheduledTurnContract),
+        answer,
+        unscripted,
+    )
+
+
+def _schedules(container: ContainerContract) -> TurnSource:
+    return TurnSource(
+        'schedule:',
+        lambda: (
+            container.bound(ScheduledTurnContract)
+            and container.resolve(ScheduledTurnContract).enabled()
+        ),
+        _continuations(container).answer,
+        unscripted,
+    )
+
+
 class RunContributions(ProviderContract):
     dependencies = (RunProvider,)
 
     @override
     def __call__(self, container: ContainerContract) -> None:
+        container.bind(
+            TurnInputs,
+            factory=lambda c: TurnInputs(
+                c.resolve(DatabaseContract),
+                c.resolve(GUIDContract),
+                c.resolve(ClockContract),
+            ),
+        )
+        container.bind(TurnInputsContract, factory=lambda c: c.resolve(TurnInputs))
+        container.bind(CardQueueContract, factory=lambda c: c.resolve(TurnInputs))
+        container.contribute(TurnSource, _schedules)
+        container.contribute(TurnSource, _continuations)
+        container.contribute(TurnSource, _jobs)
+        container.contribute(TurnSource, http_source)
         for spec in run_sections():
             _section(container, spec)
+        container.contribute(
+            Command,
+            lambda c: Command(
+                'resume',
+                render_text('menu.resume', {}, 'en'),
+                resume_handler(
+                    lambda: c.resolve(ScheduleServiceContract),
+                    lambda: c.resolve(IdentityResolutionServiceContract),
+                ),
+                description_code='menu.resume',
+            ),
+        )
 
 
 class TaskContributions(ProviderContract):
@@ -272,6 +356,24 @@ class ChannelContributions(ProviderContract):
         container.contribute(
             ChannelKind,
             lambda _: ChannelKind('telegram', TelegramChannelConfig),
+        )
+        container.contribute(
+            TurnSource,
+            lambda c: TurnSource(
+                'telegram:',
+                lambda: (
+                    c.bound(TelegramChatActor)
+                    and any(
+                        isinstance(channel, TelegramChannelConfig)
+                        for channel in c.resolve(HuginnConfig)
+                        .section(CHANNELS)
+                        .root.values()
+                    )
+                ),
+                lambda turn: c.resolve(TelegramChatActor).answer(turn),
+                # NOTE: only its messages tell what it needs, so the actor holds it durably
+                lambda _: True,
+            ),
         )
         for spec in channel_sections(lambda: container.resolve(ChannelRegistry)):
             _section(container, spec)
@@ -556,21 +658,7 @@ class ToolContributions(ProviderContract):
                     if c.bound(TurnServiceContract)
                     else None
                 ),
-                lambda: (
-                    c.resolve(ChannelNotifierContract)
-                    if c.bound(ChannelNotifierContract)
-                    else None
-                ),
-                redis=lambda: (
-                    c.resolve(RedisContract) if c.bound(RedisContract) else None
-                ),
-                exclusive=lambda: (
-                    c.resolve(ChatExclusiveContract)
-                    if c.bound(ChatExclusiveContract)
-                    else None
-                ),
                 runs=lambda: c.resolve(LocalRunsContract),
-                logger=c.resolve(Logger).bind(component='schedules'),
                 identities=lambda: c.resolve(IdentityResolutionServiceContract),
             ),
             shared=True,
@@ -775,3 +863,4 @@ class TriggerContributions(ProviderContract):
     @override
     def __call__(self, container: ContainerContract) -> None:
         container.contribute(SectionSpec, lambda _: TRIGGERS)
+        container.contribute(TurnSource, trigger_source)

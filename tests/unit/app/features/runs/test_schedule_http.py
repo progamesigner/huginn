@@ -97,6 +97,7 @@ async def test_schedule_routes_validate_auth_and_dispatch(
         prompt='hello',
         rrule='FREQ=DAILY',
         timezone='UTC',
+        status='active',
         next_run_at=None,
         executor=None,
         kind='turn',
@@ -148,6 +149,7 @@ def test_bound_schedule_target_keeps_its_external_channel_name() -> None:
         prompt='hello',
         rrule='FREQ=DAILY',
         time_zone='UTC',
+        status='active',
         kind='turn',
         timeout_s=1800,
         max_attempts=2,
@@ -259,6 +261,10 @@ async def test_external_schedule_listing_requires_chat(
         ({'cron': '0 9 * * *'}, 'completed', 'active', 0),
         ({'prompt': 'updated'}, 'completed', 'completed', 1),
         ({'at': '2031-01-01T08:00:00Z'}, 'paused', 'paused', 1),
+        ({'prompt': 'updated'}, 'paused', 'paused', 1),
+        ({'status': 'paused'}, 'active', 'paused', 1),
+        ({'status': 'active'}, 'paused', 'active', 1),
+        ({'cron': '0 9 * * *', 'status': 'active'}, 'paused', 'active', 1),
     ],
 )
 async def test_schedule_patch_preserves_timing_and_reactivates_explicit_reschedules(
@@ -314,7 +320,10 @@ async def test_schedule_patch_preserves_timing_and_reactivates_explicit_reschedu
         saved = await http.patch(row.id, PatchSchedule.model_validate(changes), caller)
     assert row.status == expected_status
     assert row.run_count == expected_count
-    if set(changes) == {'timezone'} or set(changes) == {'prompt'}:
+    assert saved.status == expected_status
+    if expected_status == 'paused':
+        assert saved.next_run_at is None
+    elif set(changes) == {'timezone'} or set(changes) == {'prompt'}:
         assert row.dtstart_at == at
         assert saved.next_run_at == (at if status == 'active' else None)
     else:

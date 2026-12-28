@@ -4,7 +4,7 @@ from datetime import datetime
 from uuid import UUID
 
 from app.contracts.runs import RunOrigin
-from app.contracts.tasks import TaskLifecycleContract
+from app.contracts.tasks import TaskLifecycleContract, WorkControlContract
 
 from .entities import (
     Digest,
@@ -17,7 +17,7 @@ from .entities import (
 )
 
 
-class TaskServiceContract(TaskLifecycleContract):
+class TaskServiceContract(TaskLifecycleContract, WorkControlContract):
     """The tasks of a chat; `origin` is the verified identity of the acting turn."""
 
     @abstractmethod
@@ -48,6 +48,14 @@ class TaskServiceContract(TaskLifecycleContract):
     @abstractmethod
     async def cancel(self, origin: RunOrigin, id: UUID, reason: str) -> Task:
         """End the task, its schedules, its card and its background runs."""
+
+    @abstractmethod
+    async def get(self, id: UUID) -> Task:
+        """Any chat's task, for a caller that then checks who may see it."""
+
+    @abstractmethod
+    async def close(self, id: UUID, account: UUID | None = None) -> Task:
+        """End the task and all its work for a client that may; repeating it is safe."""
 
     @abstractmethod
     async def detail(self, channel: str, chat: str, id: UUID) -> TaskDetail: ...

@@ -7,12 +7,15 @@ from app.contracts.channels import (
     ChannelMessageHandlerContract,
     ChannelNotifierContract,
     ChatExclusiveContract,
+    TurnInputsContract,
 )
 from app.contracts.runs import (
+    ClaimGateContract,
     LocalRunsContract,
     RunControlContract,
     RunDeliveryContract,
 )
+from app.contracts.tasks import WorkControlContract
 from app.core.config.registry import HuginnConfig
 from app.core.providers.command import CommandProvider
 from app.core.providers.config import ConfigProvider
@@ -62,8 +65,9 @@ _TURN_GRACE = timedelta(seconds=60)
 def _actor(container: ContainerContract) -> TelegramChatActor:
     return TelegramChatActor(
         container.resolve(RedisContract),
-        container.resolve(TelegramTurnProcessor).process,
-        control=container.resolve(TelegramTurnProcessor).control,
+        container.resolve(TelegramTurnProcessor),
+        inputs=lambda: container.resolve(TurnInputsContract),
+        runs=lambda: container.resolve(LocalRunsContract),
         config=lambda: container.resolve(HuginnConfig),
         logger=container.resolve(Logger),
     )
@@ -95,6 +99,11 @@ def _turns(container: ContainerContract) -> TelegramTurnProcessor:
         runs=lambda: (
             container.resolve(RunControlContract)
             if container.bound(RunControlContract)
+            else None
+        ),
+        work=lambda: (
+            container.resolve(WorkControlContract)
+            if container.bound(WorkControlContract)
             else None
         ),
     )
@@ -133,6 +142,7 @@ def _handler(container: ContainerContract) -> TelegramMessageHandler:
         clock=container.resolve(ClockContract),
         actor=container.resolve(TelegramChatActor),
         menus=container.resolve(TelegramMenuService),
+        accepting=lambda: container.resolve(ClaimGateContract).accepting(),
         supervisor=container.resolve(TaskSupervisorContract),
         logger=container.resolve(Logger),
         identities=lambda: container.resolve(IdentityResolutionServiceContract),

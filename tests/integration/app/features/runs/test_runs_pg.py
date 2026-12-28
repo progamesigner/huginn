@@ -16,6 +16,7 @@ from sqlalchemy import func, select, update
 from app.contracts.runs import (
     ANCHOR,
     DelegatedTurn,
+    RunCheckpoint,
     RunFile,
     RunFrame,
     RunnerUnavailableError,
@@ -979,12 +980,13 @@ async def test_a_batch_cut_short_is_accepted_up_to_what_was_kept(
             token: str,
             frame: str,
             ending: str,
+            checkpoint: RunCheckpoint | None = None,
         ) -> int:
             nonlocal calls
             calls += 1
             if calls == 2:
                 raise ConnectionError
-            return await append(self, identifier, token, frame, ending)
+            return await append(self, identifier, token, frame, ending, checkpoint)
 
         with monkeypatch.context() as patch:
             patch.setattr(RedisReplayStore, 'append', flaky)
@@ -1352,13 +1354,15 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
         lease = await h.renew(claimed['attempt']['id'], claimed['token'])
         assert [item['text'] for item in lease.json()['steers']] == ['keep the API']
 
-        assert await h.chats.cancel('doraemon', 'other') == 0
-        assert await h.chats.cancel('doraemon', 'other', run) == 0
+        await h.chats.cancel('doraemon', 'other', run)
+        assert (await h.state(run))[0] == 'running'
         # NOTE: the button names its run, so another run of the chat keeps going
         bystander = await h.create(executor, origin=('doraemon', '88'))
-        assert await h.chats.cancel('doraemon', '88', run) == 1
-        assert await h.chats.cancel('doraemon', '88', run) == 0
-        assert await h.chats.cancel('doraemon', '88', bystander.id) == 1
+        await h.chats.cancel('doraemon', '88', run)
+        await h.chats.cancel('doraemon', '88', run)
+        assert (await h.state(run))[0] == 'cancelled'
+        assert (await h.state(bystander.id))[0] == 'queued'
+        await h.chats.cancel('doraemon', '88', bystander.id)
         assert (await h.renew(claimed['attempt']['id'], claimed['token'])).json()[
             'cancelled'
         ]
@@ -1371,14 +1375,14 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
         stopped = await asyncio.wait_for(turn, 10)
         assert stopped == DelegatedTurn(text='', ending='cancelled', executor=executor)
         assert not await h.chats.steer('doraemon', '88', run, 'too late')
-        assert await h.chats.cancel('doraemon', '88') == 0
 
         # NOTE: cancelled before any runner took it, the turn still stops, not falls back
-        create, created = h.service.create, asyncio.Event()
+        create = h.service.create
+        created = asyncio.get_running_loop().create_future()
 
         async def noted(scope: RunScope, spec: RunSpec) -> tuple[Run, bool]:
             made = await create(scope, spec)
-            created.set()
+            created.set_result(made[0].id)
             return made
 
         monkeypatch.setattr(h.service, 'create', noted)
@@ -1393,8 +1397,8 @@ async def test_a_chat_steers_and_cancels_its_delegated_turn(
                 claim_timeout_s=45,
             ),
         )
-        await asyncio.wait_for(created.wait(), 5)
-        assert await h.chats.cancel('doraemon', '88') == 1
+        queued = await asyncio.wait_for(created, 5)
+        await h.chats.cancel('doraemon', '88', queued)
         assert await asyncio.wait_for(waiting, 10) == DelegatedTurn(
             text='',
             ending='cancelled',
@@ -1444,26 +1448,10 @@ async def test_a_chat_follows_steers_and_cancels_a_run_its_agent_queued(
         again = (await h.claim(executor)).json()
         assert h.notes.sent == []
 
-        assert await h.chats.cancel('doraemon', 'b1', run) == 1
+        await h.chats.cancel('doraemon', 'b1', run)
         assert (await h.renew(again['attempt']['id'], again['token'])).json()[
             'cancelled'
         ]
-
-
-@pytest.mark.usefixtures('_migrated')
-async def test_cancel_reaches_every_run_of_the_chat_past_the_first_page(
-    database_url: str,
-) -> None:
-    executor = _EXECUTORS[40]
-    async with _harness(database_url) as h:
-        for _ in range(105):
-            await h.create(executor, origin=('doraemon', '90'))
-        other = await h.create(executor, origin=('doraemon', '91'))
-
-        assert await h.chats.cancel('doraemon', '90') == 105
-        assert await h.chats.cancel('doraemon', '90') == 0
-        assert (await h.state(other.id))[0] == 'queued'
-        assert await h.chats.cancel('doraemon', '91') == 1
 
 
 @pytest.mark.usefixtures('_migrated')
@@ -1475,7 +1463,8 @@ async def test_a_chat_turn_is_a_run_the_chat_lists_steers_and_cancels(
         h = live.h
         local = LocalRuns(h.database, GUIDManager(), live.clock)
         origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='l1')
-        run = await local.start(origin, 'hello', source='chat', timeout_s=60)
+        claim = await local.start(origin, 'hello', source='chat', timeout_s=60)
+        run = claim.run
 
         scope = RunScope(
             creator='chat:doraemon',
@@ -1487,13 +1476,13 @@ async def test_a_chat_turn_is_a_run_the_chat_lists_steers_and_cancels(
         assert (listed.id, listed.runtime, listed.kind) == (run, 'api', 'turn')
 
         assert await h.chats.steer('doraemon', 'l1', run, 'also lint')
-        assert await local.take_steers(run) == [RunSteer(text='also lint')]
-        assert await local.take_steers(run) == []
+        assert await local.take_steers(claim) == [RunSteer(text='also lint')]
+        assert await local.take_steers(claim) == []
 
-        assert await h.chats.cancel('doraemon', 'l1') == 1
+        await h.chats.cancel('doraemon', 'l1', run)
         assert await local.cancelled(run)
         # NOTE: a turn that ends on its own after the cancel still ends cancelled
-        await local.finish(run, 'succeeded')
+        await local.finish(claim, 'succeeded')
         assert await h.state(run) == ('cancelled', None, True)
 
 
@@ -1516,7 +1505,7 @@ async def test_the_runs_tool_leaves_the_chats_own_turns_alone(
         queued = await tool.run(RunsParams(action='create', kind='dev', prompt='go'))
         # NOTE: more turns than a page holds, so the tool must page past them
         turns = [
-            await local.start(origin, f'turn {n}', source='chat', timeout_s=60)
+            (await local.start(origin, f'turn {n}', source='chat', timeout_s=60)).run
             for n in range(25)
         ]
 
@@ -1544,23 +1533,29 @@ async def test_the_sweep_ends_a_chat_turn_its_process_left_open(
         h = live.h
         local = LocalRuns(h.database, GUIDManager(), live.clock)
         origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='l2')
-        lost = await local.start(origin, 'hello', source='chat', timeout_s=1)
-        stopped = await local.start(origin, 'again', source='chat', timeout_s=1)
-        assert await h.chats.cancel('doraemon', 'l2', stopped) == 1
+        lost = await local.start(origin, 'hello', source='chat', timeout_s=600)
+        stopped = await local.start(origin, 'again', source='chat', timeout_s=600)
+        alive = await local.start(origin, 'and now', source='chat', timeout_s=1)
+        await h.chats.cancel('doraemon', 'l2', stopped.run)
+        assert not await local.hold(stopped)
 
-        # NOTE: still within the grace a turn gets to record its answer
-        live.clock.instant += timedelta(seconds=30)
+        live.clock.instant += timedelta(seconds=20)
+        assert await local.hold(alive)
         await h.service.sweep()
-        assert await h.state(lost) == ('running', None, False)
+        assert await h.state(lost.run) == ('running', None, False)
 
-        live.clock.instant += timedelta(seconds=60)
+        live.clock.instant += timedelta(seconds=20)
         await h.service.sweep()
-        assert await h.state(lost) == (
+        assert await h.state(lost.run) == (
             'failed',
             'Huginn stopped before the turn ended',
             True,
         )
-        assert await h.state(stopped) == ('cancelled', None, True)
+        assert await h.state(stopped.run) == ('cancelled', None, True)
+        # NOTE: a turn that renews its lease goes on, whatever its timeout
+        assert await h.state(alive.run) == ('running', None, False)
+        assert not await local.hold(lost)
+        await local.finish(alive, 'succeeded')
 
         # NOTE: a week on, the finished turns are pruned; a runner's run would stay
         kept = await h.create(_EXECUTORS[2], origin=('doraemon', 'l2'))
@@ -1569,8 +1564,58 @@ async def test_the_sweep_ends_a_chat_turn_its_process_left_open(
         await h.service.sweep()
         for gone in (lost, stopped):
             with pytest.raises(RunNotFoundError):
-                await h.state(gone)
+                await h.state(gone.run)
         assert (await h.state(kept.id))[0] == 'cancelled'
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_the_sweep_leaves_a_turn_of_the_previous_release_its_whole_timeout(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        local = LocalRuns(h.database, GUIDManager(), live.clock)
+        origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='l3')
+        old = await local.start(origin, 'hello', source='chat', timeout_s=300)
+        async with h.database.transaction() as session:
+            await session.execute(
+                update(AgentRunRecord)
+                .where(AgentRunRecord.id == old.run)
+                .values(not_before_at=AgentRunRecord.created_at),
+            )
+        live.clock.instant += timedelta(seconds=350)
+        await h.service.sweep()
+        assert await h.state(old.run) == ('running', None, False)
+        live.clock.instant += timedelta(seconds=20)
+        await h.service.sweep()
+        assert (await h.state(old.run))[0] == 'failed'
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_cancelled_run_frees_its_workspace_while_its_runner_still_renews(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    executor = _EXECUTORS[74]
+    async with _live(database_url, redis_url) as live:
+        h, chat = live.h, uuid4().hex
+        first = await h.create(executor, origin=('doraemon', chat), timeout_s=3600)
+        live.sync(first)
+        claimed = (await h.claim(executor)).json()
+        following = await h.create(executor, origin=('doraemon', chat))
+        await h.service.cancel(ADMIN, first.id)
+        for _ in range(4):
+            live.clock.instant += timedelta(seconds=22)
+            lease = await h.renew(claimed['attempt']['id'], claimed['token'])
+            assert lease.json()['cancelled'] is True
+            await h.service.sweep()
+        assert await h.state(first.id) == ('cancelled', None, False)
+
+        live.clock.instant += timedelta(seconds=17)
+        await h.service.sweep()
+        assert (await h.state(first.id))[2] is True
+        assert (await h.claim(executor)).json()['run']['id'] == str(following.id)
 
 
 _ENDINGS = {
@@ -1826,6 +1871,7 @@ async def test_one_run_falls_back_between_models_on_the_same_executor(
             assert route[0] == sonnet
 
 
+@pytest.mark.usefixtures('_migrated')
 @pytest.mark.parametrize('existing', [False, True])
 async def test_claim_snapshot_excludes_a_new_cooled_model(
     database_url: str,
@@ -1837,7 +1883,7 @@ async def test_claim_snapshot_excludes_a_new_cooled_model(
     from app.contracts.runs import ExecutorSelection, ExecutorTarget
     from app.features.runs.repositories.repository import RunRepository
 
-    executor = _EXECUTORS[51 + existing]
+    executor = _EXECUTORS[18 + existing]
     cooled = ExecutorSelection(executor=executor, model='opus')
     checked = ExecutorSelection(executor=executor, model='sonnet')
     async with _live(database_url, redis_url) as live:
@@ -1917,3 +1963,100 @@ async def test_a_claim_that_meets_a_locked_chat_looks_again_soon(
         # NOTE: no NOTIFY tells a waiting runner that the lock is gone
         assert (await pending).json()['run']['id'] == str(run.id)
         assert loop.time() - freed < 2
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_lost_redis_reply_cannot_repeat_a_runner_delta(
+    database_url: str,
+    redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = _EXECUTORS[38]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        spec = {'kind': 'dev', 'executors': [executor], 'conversation': uuid4().hex}
+        run = (await h.client.post('/v1/runs', headers=_ALICE, json=spec)).json()
+        claimed = (await h.claim(executor)).json()
+        path = f'/v1/attempts/{claimed["attempt"]["id"]}/events'
+        bearer = {'Authorization': f'Bearer {claimed["token"]}'}
+        batch = {'events': [{'seq': 1, 'event': 'delta', 'data': {'text': 'one'}}]}
+        append = RedisReplayStore.append
+
+        async def lost(
+            self: RedisReplayStore,
+            identifier: str,
+            token: str,
+            frame: str,
+            ending: str,
+            checkpoint: RunCheckpoint | None = None,
+        ) -> int:
+            assert await append(self, identifier, token, frame, ending, checkpoint) == 1
+            raise ConnectionError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(RedisReplayStore, 'append', lost)
+            await h.client.post(path, headers=bearer, json=batch)
+        again = await h.client.post(path, headers=bearer, json=batch)
+        assert again.json() == {'accepted': 1}
+        await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
+        whole = await h.client.get(
+            f'/v1/runs/{run["id"]}/events',
+            headers={**_ALICE, 'Accept': 'text/event-stream'},
+        )
+        assert [name for _, name, _ in _frames(whole.text)] == [
+            'attempt',
+            'delta',
+            'done',
+        ]
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_two_publishers_racing_on_one_runner_sequence_agree(
+    database_url: str,
+    redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = _EXECUTORS[38]
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        spec = {'kind': 'dev', 'executors': [executor], 'conversation': uuid4().hex}
+        run = (await h.client.post('/v1/runs', headers=_ALICE, json=spec)).json()
+        claimed = (await h.claim(executor)).json()
+        path = f'/v1/attempts/{claimed["attempt"]["id"]}/events'
+        bearer = {'Authorization': f'Bearer {claimed["token"]}'}
+        seq = 2**53
+        batch = {'events': [{'seq': seq, 'event': 'delta', 'data': {'text': 'one'}}]}
+        append = RedisReplayStore.append
+        both = asyncio.Barrier(2)
+
+        async def racing(
+            self: RedisReplayStore,
+            identifier: str,
+            token: str,
+            frame: str,
+            ending: str,
+            checkpoint: RunCheckpoint | None = None,
+        ) -> int:
+            await asyncio.wait_for(both.wait(), 5)
+            return await append(self, identifier, token, frame, ending, checkpoint)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(RedisReplayStore, 'append', racing)
+            replies = await asyncio.gather(
+                *(h.client.post(path, headers=bearer, json=batch) for _ in range(2)),
+            )
+        assert [r.json() for r in replies] == [{'accepted': seq}] * 2
+        following = {
+            'events': [{'seq': seq + 1, 'event': 'delta', 'data': {'text': 'two'}}],
+        }
+        assert (await h.client.post(path, headers=bearer, json=following)).json() == {
+            'accepted': seq + 1,
+        }
+        await h.report(claimed['attempt']['id'], claimed['token'], status='succeeded')
+        whole = await h.client.get(
+            f'/v1/runs/{run["id"]}/events',
+            headers={**_ALICE, 'Accept': 'text/event-stream'},
+        )
+        assert [
+            data['text'] for _, name, data in _frames(whole.text) if name == 'delta'
+        ] == ['one', 'two']

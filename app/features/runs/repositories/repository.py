@@ -10,40 +10,54 @@ from uuid import UUID
 
 from pydantic import JsonValue
 from sqlalchemy import (
+    ARRAY,
     ColumnElement,
     Text,
+    Uuid,
     and_,
+    any_,
     column,
     delete,
     exists,
     extract,
     func,
     literal,
+    null,
     or_,
     select,
     table,
+    text,
     true,
     tuple_,
     update,
 )
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import InstrumentedAttribute, aliased
 
+from app.contracts.notices import Notice
 from app.contracts.runs import (
+    DELIVERY_LEASE,
     RUN_CHANNEL,
+    RUN_LEASE,
     STOPPED,
+    TURN_LEASE,
     ExecutorSelection,
     ExecutorTarget,
     Interruption,
     LocalOutcome,
+    RunClaim,
     RunOrigin,
     RunSteer,
 )
+from app.core.claims import acting_claim
+from app.core.exceptions import RunCancelledError
 from app.core.executors import executor_selection
 from app.core.history import inject_turn_attrs, resolve_time_zone
 from app.core.localization import localization_defaults
+from app.core.streaming import schedule_signal
 from app.features.conversations.providers import (
+    ConversationRecord,
     ConversationRepository,
     DeliveryRepository,
     EventConversationRecord,
@@ -54,13 +68,15 @@ from app.features.conversations.providers import (
     ResumedSession,
     ResumeIdentity,
     bind_conversation,
-    lock_chats,
+    check_claim,
+    enclosing_held,
     render_events,
     try_lock_conversation,
 )
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.interactions.entities import Interaction
 from app.features.interactions.providers import InteractionApprovalRecord
+from app.features.notices.providers import notice_body
 from app.features.runs.entities import (
     SCHEDULED,
     TURN,
@@ -83,10 +99,10 @@ from app.features.runs.entities import (
 from app.features.runs.exceptions import (
     AttemptConflictError,
     InvalidRunError,
-    RunCancelledError,
     RunConflictError,
     RunError,
 )
+from app.features.runs.repositories.jobs import settle_job
 from app.features.runs.repositories.tasks import (
     carries_task,
     check_task,
@@ -98,11 +114,13 @@ from app.features.runs.sources.sqlalchemy import (
     AgentRunExecutorRecord,
     AgentRunRecord,
     AgentRunSteerRecord,
+    TurnInputRecord,
 )
 from lib.database import GUID, Timestamp
 from lib.guid import GUIDContract, parse_guid
+from lib.temporal import ClockContract
 
-type Signal = Literal['queued', 'finished']
+type Signal = Literal['queued', 'finished', 'cancelled']
 # NOTE: past its timeout a turn still records and tidies its chat before it ends its run
 LOCAL_GRACE_S = 60
 _SESSION_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}')
@@ -121,6 +139,14 @@ _CHAT = table(
     schema='public',
 )
 
+
+_CALLBACK = table(
+    'trigger_callback',
+    column('parent_run_id', GUID()),
+    column('revoked_at', Timestamp()),
+    column('expires_at', Timestamp()),
+    schema='public',
+)
 
 _GRANT = table(
     'blob_grant',
@@ -162,6 +188,26 @@ def _requested(payload: JsonValue, prompt: str) -> JsonValue:
     }
 
 
+async def defer_flush(session: AsyncSession) -> None:
+    """Let this transaction commit before it is on disk; a crash may still undo it."""
+    await session.execute(text('SET LOCAL synchronous_commit = off'))
+
+
+def lease_lapsed(
+    until: InstrumentedAttribute[datetime],
+    lease: timedelta,
+    now: datetime | ColumnElement[datetime],
+) -> ColumnElement[bool]:
+    """Whether whoever holds a run until then has lost it; never ask it of a queued run."""
+    # NOTE: no healthy lease is that far ahead, so a wrong clock wrote it
+    return or_(until <= now, until > now + 2 * lease)
+
+
+def _orphaned(run: AgentRunRecord) -> bool:
+    # NOTE: deleting a parent clears the foreign key but leaves its claim behind
+    return run.parent_claim is not None and run.parent_run_id is None
+
+
 def _requeue(run: AgentRunRecord, due: datetime, executors: int) -> None:
     """Queue the run again from `due`, with a fresh window per executor to claim it."""
     run.status = 'queued'
@@ -179,7 +225,7 @@ async def upsert_conversation(
     chat: str,
     now: datetime,
 ) -> UUID:
-    await session.execute(
+    inserted = await session.scalar(
         insert(_CHAT)
         .values(
             id=guid.generate(),
@@ -188,8 +234,12 @@ async def upsert_conversation(
             created_at=now,
             updated_at=now,
         )
-        .on_conflict_do_nothing(index_elements=['channel', 'external_id']),
+        .on_conflict_do_nothing(index_elements=['channel', 'external_id'])
+        .returning(_CHAT.c.id),
     )
+    if isinstance(inserted, UUID):
+        return inserted
+    # A concurrent insert can win after the INSERT snapshot. Read it in a new statement.
     chat_id = await session.scalar(
         select(_CHAT.c.id).where(
             _CHAT.c.channel == channel,
@@ -199,6 +249,29 @@ async def upsert_conversation(
     if not isinstance(chat_id, UUID):
         raise RunError(f'conversation {channel}:{chat} vanished during upsert')
     return chat_id
+
+
+def _http_turn(run: AgentRunRecord) -> bool:
+    return (
+        run.runtime_kind == 'api'
+        and run.kind == TURN
+        and run.topic_key is not None
+        and run.created_by.startswith('http:')
+    )
+
+
+def _http_options(payload: JsonValue) -> dict[str, JsonValue]:
+    # While queued the request is private. Settlement keeps only the two public choices.
+    if not isinstance(payload, dict):
+        return {}
+    request = payload.get('request', payload)
+    if not isinstance(request, dict):
+        return {}
+    return {
+        key: value
+        for key in ('model', 'effort')
+        if isinstance(value := request.get(key), str)
+    }
 
 
 def _to_run(
@@ -215,12 +288,13 @@ def _to_run(
         kind=record.kind,
         runtime=cast(RunRuntime, record.runtime_kind),
         executors=tuple(executors),
-        payload=record.payload,
+        payload=_http_options(record.payload) if _http_turn(record) else record.payload,
         priority=record.priority,
         timeout_s=record.timeout_s,
         claim_timeout_s=record.claim_timeout_s,
         status=cast(RunStatus, record.status),
         attempt=record.attempt_count,
+        claim=record.claim,
         max_attempts=record.max_attempts,
         not_before=record.not_before_at,
         expires_at=record.expires_at,
@@ -234,7 +308,7 @@ def _to_run(
         notify=cast(RunNotify, record.notify_policy),
         session_mode=cast(SessionMode, record.session_mode),
         workspace_key=record.workspace_key,
-        output=record.output,
+        output=None if _http_turn(record) else record.output,
         error=record.error,
         created_at=record.created_at,
         finished_at=record.finished_at,
@@ -327,6 +401,16 @@ def _visible(scope: RunScope) -> ColumnElement[bool]:
             .scalar_subquery()
         )
         seen = and_(seen, func.coalesce(thread, '') == scope.thread_key)
+    if scope.job_turn is not None:
+        # A private turn can manage its own jobs without seeing the rest of the public chat.
+        seen = or_(
+            seen,
+            and_(
+                AgentRunRecord.parent_run_id == scope.job_turn,
+                AgentRunRecord.runtime_kind == 'api',
+                AgentRunRecord.kind == 'job',
+            ),
+        )
     return seen
 
 
@@ -334,6 +418,55 @@ def _workspace(conversation: EventConversationRecord) -> str:
     # NOTE: a chat outside topics keeps its workspace across /new, as it always has
     owner = conversation.id if conversation.thread_key else conversation.chat_id
     return f'conv:{owner}'
+
+
+def unfinished_notice(tools: Sequence[str]) -> tuple[Notice, ...]:
+    """The line about calls that had begun, for a turn that ended before they answered."""
+    if not tools:
+        return ()
+    return (Notice(code='actions_unknown', params={'tools': ', '.join(tools)}),)
+
+
+async def tell_chat(
+    events: EventRepository,
+    run: AgentRunRecord,
+    notice: Notice,
+) -> None:
+    if run.conversation_id is None:
+        return
+    reply_to = None
+    if run.created_by.startswith('telegram:'):
+        reply_to = await events.session.scalar(
+            select(TurnInputRecord.event_id)
+            .join(EventRecord, EventRecord.id == TurnInputRecord.event_id)
+            .where(
+                TurnInputRecord.run_id == run.id,
+                EventRecord.conversation_id == run.conversation_id,
+            )
+            .order_by(TurnInputRecord.update_id)
+            .limit(1),
+        )
+    await events.append(
+        run.conversation_id,
+        [
+            EventDraft(
+                kind='notice',
+                author='system',
+                reply_to_id=reply_to,
+                agent_run_id=run.id,
+                body={
+                    **notice_body(notice),
+                    'delivery': {
+                        'enabled': True,
+                        'recipient': {'account': str(run.account_id)}
+                        if run.account_id
+                        else {},
+                        'options': {'urgency': 'normal'},
+                    },
+                },
+            ),
+        ],
+    )
 
 
 class RunRepository:
@@ -439,6 +572,60 @@ class RunRepository:
             if existing is not None:
                 return await self._repeat(spec, existing)
         run_id = self.guid.generate()
+        origin = spec.origin_scope
+        binding = origin.run_id if origin else None
+        if (
+            spec.job
+            and origin
+            and origin.channel == 'job'
+            and origin.depth > 1
+            and binding is not None
+        ):
+            # Follow held turns to the public job without changing which turn invoked the tool.
+            run = AgentRunRecord
+            links = (
+                select(run.parent_run_id, run.parent_claim)
+                .where(
+                    run.id == binding,
+                    run.kind == TURN,
+                )
+                .cte(recursive=True)
+            )
+            links = links.union(
+                select(run.parent_run_id, run.parent_claim).where(
+                    run.id == links.c.parent_run_id,
+                    run.claim == links.c.parent_claim,
+                    run.kind == TURN,
+                ),
+            )
+            parent = await self.session.scalar(
+                select(run).where(
+                    run.id == links.c.parent_run_id,
+                    run.claim == links.c.parent_claim,
+                    run.id == parse_guid(origin.chat),
+                    run.runtime_kind == 'api',
+                    run.kind == 'job',
+                    run.account_id.is_not_distinct_from(
+                        parse_guid(origin.account),
+                    ),
+                ),
+            )
+            if parent is None:
+                raise InvalidRunError('The originating job is unavailable.')
+            topic = RunOrigin.model_validate(parent.origin_scope, strict=False)
+            binding = parent.id
+            spec = spec.model_copy(
+                update={
+                    'origin': (topic.channel, topic.chat),
+                    'origin_scope': origin.model_copy(
+                        update={
+                            'channel': topic.channel,
+                            'chat': topic.chat,
+                            'thread_key': topic.thread_key,
+                        },
+                    ),
+                },
+            )
         chat_id = None
         if spec.origin and spec.origin[0]:
             chat_id = await upsert_conversation(
@@ -466,7 +653,7 @@ class RunRepository:
                 conversation_id=spec.origin_scope.conversation_id
                 if spec.origin_scope
                 else None,
-                parent_run_id=spec.origin_scope.run_id if spec.origin_scope else None,
+                parent_run_id=binding,
                 thread_key=spec.origin_scope.thread_key
                 if spec.origin_scope
                 else spec.thread_key,
@@ -475,7 +662,14 @@ class RunRepository:
         if spec.task_id is not None:
             if chat_id is None:
                 raise InvalidRunError('A run for a task needs the chat of the task.')
-            await check_task(self.session, spec.task_id, chat_id)
+            await check_task(
+                self.session,
+                spec.task_id,
+                chat_id,
+                job=spec.origin_scope if spec.job else None,
+            )
+        if spec.origin_scope is not None:
+            await check_claim(self.session, acting_claim(spec.origin_scope), 'work')
         task_id = spec.task_id or await inherited_task(
             self.session,
             schedule=spec.schedule_id,
@@ -503,11 +697,18 @@ class RunRepository:
             'task_id': task_id,
             'input_through_seq': input_through_seq,
             'parent_run_id': spec.origin_scope.run_id if spec.origin_scope else None,
+            # NOTE: the runner answers inside the turn; other kinds of work outlive it
+            'parent_claim': spec.origin_scope.run_claim.number
+            if spec.kind == TURN and spec.origin_scope and spec.origin_scope.run_claim
+            else None,
             'conversation_id': None if conversation is None else conversation.id,
             'id': run_id,
             'chat_id': chat_id,
             'agent': agent,
-            'runtime_kind': 'runner',
+            'runtime_kind': 'api' if spec.job else 'runner',
+            'account_id': parse_guid(spec.origin_scope.account)
+            if spec.job and spec.origin_scope
+            else None,
             'kind': spec.kind,
             'session_mode': 'shared' if carries else spec.session_mode,
             'resumes': spec.resumes or carries,
@@ -770,6 +971,35 @@ class RunRepository:
             .values(input_through_seq=through),
         )
 
+    async def _terminal(self, run: AgentRunRecord, *, claimed: bool = True) -> None:
+        if run.runtime_kind != 'api' or run.kind != TURN or run.topic_key is None:
+            return
+        if (
+            run.status == 'failed'
+            and run.interaction_id is not None
+            and self.interactions is not None
+        ):
+            await self.interactions.give_up(run.interaction_id, session=self.session)
+        if run.created_by.startswith('telegram:'):
+            await self.session.execute(
+                update(TurnInputRecord)
+                .where(TurnInputRecord.run_id == run.id)
+                .values(message=null()),
+            )
+        elif _http_turn(run):
+            run.payload = _http_options(run.payload)
+            run.output = {
+                **(run.output if isinstance(run.output, dict) else {}),
+                'http_pending': {
+                    'run': str(run.id),
+                    'channel': run.created_by.removeprefix('http:'),
+                    'status': run.status,
+                    'claim': run.claim if claimed else None,
+                },
+            }
+            schedule_signal(self.session, 'http:finished')
+        await self.wake('queued')
+
     async def cancel(self, scope: RunScope, id: UUID, now: datetime) -> Run | None:
         record = await self._visible_for_update(scope, id)
         if record is None:
@@ -778,13 +1008,22 @@ class RunRepository:
             raise RunConflictError(f'run {id} already {record.status}')
         if record.status in {'running', 'waiting_for_input'}:
             await self._input(record, 'cancel')
+        if (
+            record.runtime_kind == 'api'
+            and record.interaction_id is not None
+            and record.status in {'queued', 'running'}
+            and self.interactions is not None
+        ):
+            await self.interactions.give_up(record.interaction_id, session=self.session)
         if record.status in {'queued', 'waiting_for_input'}:
             record.status = 'cancelled'
             record.finished_at = now
+            await self._terminal(record, claimed=False)
             await self.wake('finished')
         elif record.status == 'running':
             # NOTE: finished once the runner reports or its attempt ends
             record.status = 'cancelled'
+            await self.wake('cancelled')
         await self.session.flush()
         return await self._hydrate_one(record)
 
@@ -1060,6 +1299,7 @@ class RunRepository:
         )
         self.session.add(attempt)
         await self.session.flush()
+        await self.session.refresh(run, ['claim'])
         return ClaimedAttempt(
             attempt=_to_attempt(attempt, executor_selection(target).model),
             run=await self._hydrate_one(run),
@@ -1070,11 +1310,21 @@ class RunRepository:
         self,
         id: UUID,
         token: str,
-        now: datetime,
+        clock: ClockContract,
         lease: timedelta,
         consumed: Sequence[UUID] = (),
     ) -> tuple[Lease, UUID] | None:
         """The renewed lease, and the run it is for."""
+        # NOTE: lock enclosing turns before the attempt, in the same order as a report
+        owner = await self.session.scalar(
+            select(AgentRunAttemptRecord.agent_run_id).where(
+                AgentRunAttemptRecord.id == id,
+                AgentRunAttemptRecord.token_hash == hash_token(token),
+            ),
+        )
+        if owner is None:
+            return None
+        enclosed = await enclosing_held(self.session, owner)
         held = await self._held(id, token)
         if held is None:
             return None
@@ -1083,8 +1333,18 @@ class RunRepository:
             raise AttemptConflictError(
                 f'attempt {id} already ended as {attempt.status}',
             )
-        # NOTE: never past the deadline, so a stuck run times out even while it beats
-        attempt.lease_until = min(now + lease, attempt.deadline_at)
+        if not enclosed or _orphaned(run):
+            return Lease(lease_until=attempt.lease_until, cancelled=True), run.id
+        # NOTE: read once the rows are held, so that waiting takes nothing off the lease
+        now = clock.now()
+        # NOTE: a cancelled run gets one last lease to report in, then frees its workspace
+        if run.status != 'cancelled':
+            # NOTE: never past the deadline, so a stuck run times out even while it beats
+            attempt.deadline_at = min(
+                attempt.deadline_at,
+                now + timedelta(seconds=run.timeout_s),
+            )
+            attempt.lease_until = min(now + lease, attempt.deadline_at)
         if consumed:
             # NOTE: scoped to this run, so one run's token cannot ack another's steers
             await self.session.execute(
@@ -1104,6 +1364,12 @@ class RunRepository:
         )
         return renewed, run.id
 
+    async def prior_steer(self, run: UUID, steer_id: UUID) -> Steer | None:
+        record = await self.session.get(AgentRunSteerRecord, steer_id)
+        if record is None or record.agent_run_id != run:
+            return None
+        return _to_steer(record)
+
     async def steer(
         self,
         scope: RunScope,
@@ -1111,6 +1377,8 @@ class RunRepository:
         text: str,
         account: UUID | None,
         now: datetime,
+        *,
+        steer_id: UUID | None = None,
     ) -> Steer | None:
         record = await self._visible_for_update(scope, id)
         if record is None:
@@ -1118,7 +1386,7 @@ class RunRepository:
         if record.status not in {'queued', 'running'}:
             raise RunConflictError(f'run {id} already {record.status}')
         steer = AgentRunSteerRecord(
-            id=self.guid.generate(),
+            id=steer_id or self.guid.generate(),
             agent_run_id=id,
             account_id=account,
             text=text,
@@ -1154,7 +1422,11 @@ class RunRepository:
         """The outcome, the run if this report ended it, and the run if it changed."""
         parent = (
             await self.session.execute(
-                select(AgentRunRecord.chat_id, AgentRunRecord.conversation_id)
+                select(
+                    AgentRunRecord.id,
+                    AgentRunRecord.chat_id,
+                    AgentRunRecord.conversation_id,
+                )
                 .join(
                     AgentRunAttemptRecord,
                     AgentRunAttemptRecord.agent_run_id == AgentRunRecord.id,
@@ -1177,6 +1449,8 @@ class RunRepository:
                 now,
                 conversation_id=parent.conversation_id,
             )
+        # NOTE: before the run itself, as every writer locks a turn before what works in it
+        enclosed = parent is None or await enclosing_held(self.session, parent.id)
         held = await self._held(id, token)
         if held is None:
             return None
@@ -1198,6 +1472,9 @@ class RunRepository:
             raise AttemptConflictError(
                 f'attempt {id} already ended as {attempt.status}',
             )
+        if record.status == 'running' and (not enclosed or _orphaned(record)):
+            # NOTE: nobody can use the answer any more, so it counts as one that came too late
+            record.status = 'cancelled'
 
         item = await self._input(
             record,
@@ -1357,6 +1634,7 @@ class RunRepository:
         now: datetime,
         ended: list[AgentRunRecord],
         requeued: list[AgentRunRecord],
+        available: ColumnElement[bool],
     ) -> None:
         waiting = await self.session.execute(
             select(AgentRunRecord, AgentRunAttemptRecord.executor)
@@ -1367,7 +1645,7 @@ class RunRepository:
                     AgentRunAttemptRecord.number == AgentRunRecord.attempt_count,
                 ),
             )
-            .where(AgentRunRecord.status == 'waiting_for_input')
+            .where(available, AgentRunRecord.status == 'waiting_for_input')
             .with_for_update(key_share=True, of=AgentRunRecord, skip_locked=True),
         )
         for run, executor in waiting:
@@ -1411,38 +1689,49 @@ class RunRepository:
             requeued.append(run)
             await self.wake('queued')
 
-    async def lock_conversations(self, now: datetime) -> None:
-        rows = (
-            await self.session.execute(
-                select(AgentRunRecord.chat_id, AgentRunRecord.conversation_id)
-                .where(
-                    AgentRunRecord.finished_at.is_(None),
-                    AgentRunRecord.chat_id.is_not(None),
-                    AgentRunRecord.conversation_id.is_not(None),
-                )
-                .distinct()
-                .order_by(AgentRunRecord.chat_id, AgentRunRecord.conversation_id),
+    async def _sweepable(self) -> ColumnElement[bool]:
+        """Lock chats before conversations and leave busy ones for the next sweep."""
+        unfinished = AgentRunRecord.finished_at.is_(None)
+        chats = (
+            select(ConversationRecord.id)
+            .where(
+                ConversationRecord.id.in_(
+                    select(AgentRunRecord.chat_id).where(unfinished),
+                ),
             )
-        ).all()
-        await lock_chats(self.session, [row.chat_id for row in rows])
-        for row in rows:
-            await bind_conversation(
-                self.session,
-                self.guid,
-                row.chat_id,
-                now,
-                conversation_id=row.conversation_id,
+            .order_by(ConversationRecord.id)
+            .with_for_update(key_share=True, skip_locked=True)
+        )
+        conversations = await self.session.scalars(
+            select(EventConversationRecord.id)
+            .where(
+                EventConversationRecord.chat_id.in_(chats),
+                EventConversationRecord.id.in_(
+                    select(AgentRunRecord.conversation_id).where(unfinished),
+                ),
             )
+            .order_by(EventConversationRecord.chat_id, EventConversationRecord.id)
+            .with_for_update(key_share=True, skip_locked=True),
+        )
+        return or_(
+            AgentRunRecord.chat_id.is_(None),
+            AgentRunRecord.conversation_id.is_(None),
+            AgentRunRecord.conversation_id
+            == any_(literal(list(conversations), ARRAY(Uuid))),
+        )
 
     async def sweep(self, now: datetime) -> tuple[list[Run], list[Run]]:
         """The runs the sweep ended, and those it queued again for another attempt."""
         ended = list[AgentRunRecord]()
         requeued = list[AgentRunRecord]()
 
-        await self._resume_waiting(now, ended, requeued)
+        available = await self._sweepable()
+        runs = select(AgentRunRecord.id).where(available)
+        await self._resume_waiting(now, ended, requeued, available)
         overdue = await self.session.scalars(
             select(AgentRunAttemptRecord)
             .where(
+                AgentRunAttemptRecord.agent_run_id.in_(runs),
                 AgentRunAttemptRecord.status == 'running',
                 AgentRunAttemptRecord.deadline_at <= now,
             )
@@ -1462,8 +1751,9 @@ class RunRepository:
         lapsed = await self.session.scalars(
             select(AgentRunAttemptRecord)
             .where(
+                AgentRunAttemptRecord.agent_run_id.in_(runs),
                 AgentRunAttemptRecord.status == 'running',
-                AgentRunAttemptRecord.lease_until < now,
+                lease_lapsed(AgentRunAttemptRecord.lease_until, RUN_LEASE, now),
             )
             .with_for_update(key_share=True, skip_locked=True),
         )
@@ -1489,6 +1779,7 @@ class RunRepository:
         stale = await self.session.scalars(
             select(AgentRunRecord)
             .where(
+                available,
                 AgentRunRecord.runtime_kind == 'runner',
                 AgentRunRecord.status == 'queued',
                 AgentRunRecord.expires_at <= now,
@@ -1501,7 +1792,7 @@ class RunRepository:
             run.finished_at = now
             ended.append(run)
 
-        ended.extend(await self._sweep_local(now))
+        ended.extend(await self._sweep_local(now, available))
         await self._prune(now)
         if ended:
             await self.wake('finished')
@@ -1523,15 +1814,34 @@ class RunRepository:
         )
         return [(run, channel) for run, channel in rows]
 
-    async def _sweep_local(self, now: datetime) -> list[AgentRunRecord]:
+    async def _sweep_local(
+        self,
+        now: datetime,
+        available: ColumnElement[bool],
+    ) -> list[AgentRunRecord]:
         """End the API runs whose process stopped before it could end them."""
-        # NOTE: a worker holds these by a lease and takes them up again once it lapses
-        leased = or_(
-            AgentRunRecord.created_by.startswith('trigger:'),
-            AgentRunRecord.created_by.startswith(SCHEDULED),
+        # NOTE: a worker takes these up again once their lease lapses
+        deliveries = AgentRunRecord.created_by.startswith('trigger:')
+        scheduled = AgentRunRecord.created_by.startswith(SCHEDULED)
+        job = and_(
+            AgentRunRecord.kind == 'job',
+            AgentRunRecord.created_by.startswith('job:'),
+            AgentRunRecord.topic_key.is_(None),
         )
-        # NOTE: a chat turn outlives no turn timeout, so one still open past it was cut off
-        cut_off = (
+        chat = and_(
+            AgentRunRecord.kind == TURN,
+            AgentRunRecord.topic_key.is_not(None),
+            or_(
+                AgentRunRecord.created_by.startswith('http:'),
+                AgentRunRecord.created_by.startswith('telegram:'),
+                AgentRunRecord.created_by.startswith('continuation:'),
+            ),
+        )
+        resumed = or_(deliveries, scheduled, job, chat)
+        held = AgentRunRecord.not_before_at
+        # NOTE: v0.18 leaves the start time here, so only the timeout tells it was cut off
+        unleased = AgentRunRecord.not_before_at == AgentRunRecord.created_at
+        overdue = (
             AgentRunRecord.created_at
             + func.make_interval(
                 0,
@@ -1544,29 +1854,70 @@ class RunRepository:
             )
             <= now
         )
-        abandoned = and_(
-            AgentRunRecord.status == 'cancelled',
-            AgentRunRecord.not_before_at <= now,
-        )
         records = list(
             await self.session.scalars(
                 select(AgentRunRecord)
                 .where(
+                    available,
                     AgentRunRecord.runtime_kind == 'api',
-                    AgentRunRecord.status.in_(('running', 'cancelled')),
                     AgentRunRecord.finished_at.is_(None),
-                    or_(and_(~leased, cut_off), and_(leased, abandoned)),
+                    or_(
+                        and_(
+                            job,
+                            AgentRunRecord.status == 'queued',
+                            AgentRunRecord.expires_at <= now,
+                        ),
+                        and_(
+                            AgentRunRecord.status == 'cancelled',
+                            or_(
+                                and_(
+                                    deliveries,
+                                    lease_lapsed(held, DELIVERY_LEASE, now),
+                                ),
+                                and_(
+                                    or_(scheduled, job),
+                                    lease_lapsed(held, RUN_LEASE, now),
+                                ),
+                                and_(chat, lease_lapsed(held, TURN_LEASE, now)),
+                            ),
+                        ),
+                        and_(
+                            ~resumed,
+                            AgentRunRecord.status.in_(('running', 'cancelled')),
+                            lease_lapsed(held, TURN_LEASE, now),
+                            or_(~unleased, overdue),
+                        ),
+                    ),
                 )
+                .order_by(AgentRunRecord.not_before_at, AgentRunRecord.id)
+                .limit(PRUNE_BATCH)
                 .with_for_update(key_share=True, skip_locked=True),
             ),
         )
+        ended = []
         for record in records:
             if record.status == 'running':
                 record.status = 'failed'
                 record.error = STOPPED
+            elif record.status == 'queued':
+                record.status = 'failed'
+                record.error = 'job expired before it was claimed'
+                record.finished_at = now
+                await settle_job(
+                    self.session,
+                    self.guid,
+                    record,
+                    answer=None,
+                    acted=False,
+                    now=now,
+                )
+            elif not _http_turn(record):
+                await self._tell_unfinished(record, now)
             record.finished_at = now
             record.updated_at = now
-        return records
+            await self._terminal(record)
+            ended.append(record)
+        return ended
 
     async def _prune(self, now: datetime) -> None:
         """Delete a batch of chat turns Huginn answered and finished long ago."""
@@ -1577,9 +1928,17 @@ class RunRepository:
                 AgentRunRecord.kind == TURN,
                 or_(
                     AgentRunRecord.created_by.startswith('chat:'),
+                    AgentRunRecord.created_by.startswith('telegram:'),
+                    AgentRunRecord.created_by.startswith('continuation:'),
                     AgentRunRecord.created_by.startswith(SCHEDULED),
                 ),
                 AgentRunRecord.finished_at < now - TURN_RETENTION,
+                # Deleting a maker clears the link a task stop needs to revoke its URLs.
+                ~exists().where(
+                    _CALLBACK.c.parent_run_id == AgentRunRecord.id,
+                    _CALLBACK.c.revoked_at.is_(None),
+                    _CALLBACK.c.expires_at > now,
+                ),
             )
             .limit(PRUNE_BATCH)
             .with_for_update(skip_locked=True)
@@ -1982,10 +2341,11 @@ class RunRepository:
         *,
         creator: str,
         timeout_s: int,
-        now: datetime,
-        options: dict[str, str] | None = None,
-    ) -> UUID:
+        lease: timedelta,
+        clock: ClockContract,
+    ) -> RunClaim:
         """A running API run for a turn this process answers now."""
+        now = clock.now()
         chat_id = await upsert_conversation(
             self.session,
             self.guid,
@@ -2001,6 +2361,10 @@ class RunRepository:
             conversation_id=origin.conversation_id,
             thread_key=origin.thread_key,
         )
+        if origin.run_claim is not None:
+            await check_claim(self.session, acting_claim(origin), 'write')
+        # NOTE: the chat may have kept it waiting, and a lease counts from when it is granted
+        now = clock.now()
         run_id = self.guid.generate()
         schedule_id = (
             origin.trigger_schedule_id if origin.interaction_id is None else None
@@ -2019,6 +2383,7 @@ class RunRepository:
                 ),
                 interaction_id=origin.interaction_id,
                 parent_run_id=origin.run_id,
+                parent_claim=origin.run_claim.number if origin.run_claim else None,
                 account_id=parse_guid(origin.account),
                 agent=origin.agent,
                 runtime_kind='api',
@@ -2027,32 +2392,38 @@ class RunRepository:
                 status='running',
                 workspace_key=_workspace(conversation),
                 prompt=prompt,
-                payload=options or {},
+                payload={},
                 origin_scope=origin.model_dump(mode='json'),
                 depth=origin.depth,
                 notify_policy='none',
                 timeout_s=timeout_s,
                 attempt_count=1,
                 max_attempts=1,
-                not_before_at=now,
+                not_before_at=now + lease,
                 created_by=creator,
                 created_at=now,
                 updated_at=now,
             ),
         )
         await self.session.flush()
-        return run_id
+        return RunClaim(run=run_id, number=1)
 
-    async def take_steers(self, run: UUID, now: datetime) -> list[RunSteer]:
+    async def take_steers(self, claim: RunClaim, now: datetime) -> list[RunSteer]:
+        pending = select(AgentRunSteerRecord).where(
+            AgentRunSteerRecord.agent_run_id == claim.run,
+            AgentRunSteerRecord.consumed_at.is_(None),
+        )
+        # Even a row lock writes WAL. Only a poll that might consume a steer needs it.
+        if not await self.session.scalar(select(pending.exists())):
+            await check_claim(self.session, claim, 'read')
+            return []
+        await check_claim(self.session, claim, 'write')
         records = list(
             await self.session.scalars(
-                select(AgentRunSteerRecord)
-                .where(
-                    AgentRunSteerRecord.agent_run_id == run,
-                    AgentRunSteerRecord.consumed_at.is_(None),
-                )
-                .order_by(AgentRunSteerRecord.created_at, AgentRunSteerRecord.id)
-                .with_for_update(key_share=True, skip_locked=True),
+                pending.order_by(
+                    AgentRunSteerRecord.created_at,
+                    AgentRunSteerRecord.id,
+                ).with_for_update(key_share=True, skip_locked=True),
             ),
         )
         for record in records:
@@ -2061,6 +2432,25 @@ class RunRepository:
             RunSteer(text=record.text, account=record.account_id) for record in records
         ]
 
+    async def hold_local(
+        self,
+        claim: RunClaim,
+        lease: timedelta,
+        clock: ClockContract,
+    ) -> bool:
+        """Renew the lease of a running API run; False once its worker has lost it."""
+        record = await self._lock_local(claim.run)
+        if record is None or record.status != 'running' or record.claim != claim.number:
+            return False
+        # NOTE: read once the row is held, so that waiting for it takes nothing off the lease
+        now = clock.now()
+        record.not_before_at = now + lease
+        # NOTE: after a clock rollback, avoid the start time reserved for unleased v0.18 turns
+        if record.not_before_at == record.created_at:
+            record.not_before_at -= timedelta.resolution
+        record.updated_at = now
+        return True
+
     async def status(self, run: UUID) -> str | None:
         return await self.session.scalar(
             select(AgentRunRecord.status).where(AgentRunRecord.id == run),
@@ -2068,24 +2458,34 @@ class RunRepository:
 
     async def finish_local(
         self,
-        run: UUID,
+        claim: RunClaim,
         outcome: LocalOutcome,
         error: str | None,
         now: datetime,
     ) -> None:
-        record = await self._ending(run, now)
-        if record is None:
+        record = await self._ending(claim.run, now)
+        if record is None or record.claim != claim.number:
             return
         if outcome != 'succeeded' and record.status != 'succeeded':
-            await self._release(run)
+            await self._release(claim.run)
         if record.finished_at is not None:
             return
-        if record.status != 'cancelled':
+        if record.status == 'cancelled':
+            if not _http_turn(record):
+                await self._tell_unfinished(record, now)
+        else:
             record.status = outcome
             record.error = error
         record.finished_at = now
         record.updated_at = now
+        await self._terminal(record)
         await self.wake('finished')
+
+    async def _tell_unfinished(self, run: AgentRunRecord, now: datetime) -> None:
+        """Name what a stopped turn had begun; whoever stopped it cannot see the outcome."""
+        events = EventRepository(self.session, self.guid, now)
+        for notice in unfinished_notice(await events.unfinished(run.id)):
+            await tell_chat(events, run, notice)
 
     async def _ending(self, run: UUID, now: datetime) -> AgentRunRecord | None:
         """The run's row, locked after its conversation like a press locks its card."""
@@ -2106,12 +2506,21 @@ class RunRepository:
                 now,
                 conversation_id=place.conversation_id,
             )
-        return await self.session.get(
+        return await self._lock_local(run)
+
+    async def _lock_local(self, run: UUID) -> AgentRunRecord | None:
+        # NOTE: lock enclosing turns first, even when the child is finishing a cancellation
+        if not await enclosing_held(self.session, run):
+            return None
+        record = await self.session.get(
             AgentRunRecord,
             run,
             populate_existing=True,
             with_for_update={'key_share': True},
         )
+        if record and _orphaned(record):
+            return None
+        return record
 
     async def _spent(self, run: AgentRunRecord) -> bool:
         return run.interaction_id is not None and bool(
@@ -2183,8 +2592,11 @@ class RunRepository:
             if run.status == 'running':
                 run.status = 'succeeded' if done else 'failed'
                 run.error = None if done else STOPPED
+            else:
+                await self._tell_unfinished(run, now)
             run.finished_at = now
             run.updated_at = now
+            await self._terminal(run)
             await self.wake('finished')
         # NOTE: an approval already being carried out is answered by the turn that does it
         carried = run.status != 'succeeded' and await self._release(run.id)
@@ -2211,6 +2623,7 @@ class RunRepository:
             if claimed or await events.acted(run.id) or await self._spent(run)
             else 'untouched',
             interaction=run.interaction_id,
+            unfinished=await events.unfinished(run.id),
             delegated=tuple(row.id for row in delegated if row.finished_at is None),
         )
 

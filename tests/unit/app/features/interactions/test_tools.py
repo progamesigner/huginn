@@ -11,7 +11,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import MessageDeliveryUncertainError, MessageOptions
-from app.contracts.runs import RunOrigin
+from app.contracts.runs import RunClaim, RunOrigin
 from app.core.config.registry import HuginnConfig
 from app.exts.telegram.rendering import render_message
 from app.features.agents.config import AgentConfig, AgentConfigList, ToolRef
@@ -86,13 +86,14 @@ async def test_tools_record_the_asking_scope_and_do_not_repeat() -> None:
         chat='42',
         account=str(account),
         run_id=run,
+        run_claim=RunClaim(run=run, number=1),
     )
     result = await AskUserTool(service, turn).invoke('{"question":"Continue?"}')
     assert isinstance(result, str)
     assert 'Do not repeat' in json.loads(result)['instruction']
     spec = service.create.call_args.args[2]
     assert spec.account == account
-    assert spec.agent_run_id == run
+    assert spec.run_claim == RunClaim(run=run, number=1)
     assert spec.agent == 'scout'
     assert spec.worker_attempt is None
     assert {'present_options', 'ask_user'} <= LENT
@@ -102,6 +103,7 @@ async def test_tools_record_the_asking_scope_and_do_not_repeat() -> None:
 async def test_background_ask_only_pauses_a_linked_run(linked: bool) -> None:
     service = AsyncMock(spec=InteractionServiceContract)
     service.create.return_value = (interaction(), True)
+    run = uuid4()
     turn = TurnScope(
         actor='person',
         agent='scout',
@@ -110,7 +112,8 @@ async def test_background_ask_only_pauses_a_linked_run(linked: bool) -> None:
         worker=True,
         worker_attempt=2,
         account=str(uuid4()) if linked else None,
-        run_id=uuid4(),
+        run_id=run,
+        run_claim=RunClaim(run=run, number=2),
     )
     output = await AskUserTool(service, turn).invoke('{"question":"Continue?"}')
     assert isinstance(output, str)
@@ -136,6 +139,10 @@ async def test_repository_records_attempt_only_for_linked_runs(
         'app.features.interactions.repositories.bind_conversation',
         AsyncMock(return_value=SimpleNamespace(id=uuid4())),
     )
+    monkeypatch.setattr(
+        'app.features.interactions.repositories.check_claim',
+        AsyncMock(),
+    )
     anchors = AsyncMock(spec=InteractionAnchorServiceContract)
     anchors.prepare.return_value = uuid4()
     session = AsyncMock(spec=AsyncSession)
@@ -156,7 +163,7 @@ async def test_repository_records_attempt_only_for_linked_runs(
             kind='ask_user',
             prompt='Continue?',
             account=uuid4() if linked else None,
-            agent_run_id=run,
+            run_claim=RunClaim(run=run, number=2),
             worker_attempt=2,
         ),
         now,
@@ -186,6 +193,10 @@ async def test_attempt_already_has_a_blocking_interaction(
         'app.features.interactions.repositories.bind_conversation',
         AsyncMock(return_value=SimpleNamespace(id=uuid4())),
     )
+    monkeypatch.setattr(
+        'app.features.interactions.repositories.check_claim',
+        AsyncMock(),
+    )
     anchors = AsyncMock(spec=InteractionAnchorServiceContract)
     session = AsyncMock(spec=AsyncSession)
     existing = interaction().model_copy(update={'status': 'resolved'})
@@ -204,7 +215,7 @@ async def test_attempt_already_has_a_blocking_interaction(
                 account=uuid4(),
                 prompt='Publish?',
                 payload={'kind': 'publish'},
-                agent_run_id=uuid4(),
+                run_claim=RunClaim(run=uuid4(), number=2),
                 worker_attempt=2,
             ),
             now,
@@ -306,13 +317,15 @@ async def test_action_proposal_is_opt_in_for_linked_worker_runs() -> None:
             id=run,
             kind='task',
             attempt=2,
+            claim=3,
             origin_scope=origin_scope,
         )
         lent = mcp._lent(claimed)
         assert lent is not None
         _, origin = lent
         assert origin.worker_attempt == 2
-        assert 'worker_attempt' not in origin.model_dump()
+        assert origin.run_claim == RunClaim(run=run, number=3)
+        assert not {'worker_attempt', 'run_claim'} & origin.model_dump().keys()
         turn_lent = mcp._lent(claimed.model_copy(update={'kind': 'turn'}))
         assert turn_lent is not None
         assert await worker.list(turn_lent[1]) == ()
@@ -353,7 +366,7 @@ async def test_action_proposal_is_opt_in_for_linked_worker_runs() -> None:
     assert spec == ActionProposal(
         author_agent=origin.agent,
         account=account,
-        agent_run_id=run,
+        run_claim=RunClaim(run=run, number=3),
         worker_attempt=2,
         payload=payload,
         prompt='Action approval requested',
@@ -370,11 +383,12 @@ async def test_action_proposal_is_opt_in_for_linked_worker_runs() -> None:
 
 
 async def test_action_proposal_rejects_overrides_and_unreviewable_payloads() -> None:
-    service = AsyncMock(spec=InteractionServiceContract)
+    service, run = AsyncMock(spec=InteractionServiceContract), uuid4()
     scope = TurnScope(
         worker=True,
         worker_attempt=2,
-        run_id=uuid4(),
+        run_id=run,
+        run_claim=RunClaim(run=run, number=2),
         actor='person',
         agent='scout',
         channel='primary',

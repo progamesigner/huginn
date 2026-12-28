@@ -1,5 +1,4 @@
 import ast
-import asyncio
 import inspect
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -16,11 +15,12 @@ from app.contracts.auth import ApiClient, ApiMessageTarget
 from app.contracts.channels import (
     ChannelError,
     ChannelNotifierContract,
+    InboundMessage,
     MessageDeliveryUncertainError,
     MessageNotSentError,
     MessageOptions,
 )
-from app.contracts.runs import RunOrigin, ScheduledTurnContract
+from app.contracts.runs import RunClaim, RunOrigin, ScheduledTurnContract
 from app.features.agents.entities import TurnScope
 from app.features.conversations.contracts import (
     InteractionAnchorServiceContract,
@@ -57,63 +57,6 @@ def service(
     )
 
 
-async def test_continuation_returns_before_agent_finishes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    turns = AsyncMock(spec=ScheduledTurnContract)
-    turns.accepts = lambda _: True
-    started, release = asyncio.Event(), asyncio.Event()
-
-    async def run(*_args: object) -> bool:
-        started.set()
-        await release.wait()
-        return True
-
-    turns.run.side_effect = run
-    instance = service(turns=turns)
-    consumed = interaction().model_copy(update={'status': 'resolved'})
-    request = asyncio.create_task(instance.continue_turn(consumed, None))
-    try:
-        async with asyncio.timeout(1):
-            await started.wait()
-        assert request.done(), 'respond must return while the agent is still running'
-        assert request.result() == consumed
-    finally:
-        release.set()
-        await request
-        await instance.dispose()
-
-
-async def test_dispose_cancels_detached_continuation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    turns = AsyncMock(spec=ScheduledTurnContract)
-    turns.accepts = lambda _: True
-    started, stopped, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-    async def run(*_args: object) -> bool:
-        started.set()
-        try:
-            await release.wait()
-        finally:
-            stopped.set()
-        return True
-
-    turns.run.side_effect = run
-    instance = service(turns=turns)
-    consumed = interaction().model_copy(update={'status': 'resolved'})
-    request = asyncio.create_task(instance.continue_turn(consumed, None))
-    try:
-        async with asyncio.timeout(1):
-            await started.wait()
-        await instance.dispose()
-        assert stopped.is_set()
-    finally:
-        release.set()
-        await request
-        await instance.dispose()
-
-
 @pytest.mark.parametrize(
     'error_type',
     [ChannelError, MessageNotSentError, MessageDeliveryUncertainError],
@@ -145,7 +88,7 @@ async def test_send_failure_propagates_and_only_definite_failure_cancels(
                 kind='ask_user',
                 prompt='Why?',
                 account=uuid4() if worker else None,
-                agent_run_id=uuid4() if worker else None,
+                run_claim=RunClaim(run=uuid4(), number=2) if worker else None,
                 worker_attempt=1 if worker else None,
             ),
         )
@@ -346,7 +289,11 @@ async def test_an_agentless_card_answer_joins_the_conversation_history(
     turns = AsyncMock(spec=ScheduledTurnContract)
     turns.accepts = lambda _: True
     instance = service(turns=turns)
-    card = interaction().model_copy(update={'prompt': '今晚的日記', **update})
+    queue = AsyncMock()
+    instance.queue = lambda: queue
+    card = interaction().model_copy(
+        update={'prompt': '今晚的日記', 'chat_id': uuid4(), **update},
+    )
     account = uuid4()
     monkeypatch.setattr(instance, '_get', AsyncMock(return_value=card))
     answered = card.model_copy(
@@ -371,8 +318,23 @@ async def test_an_agentless_card_answer_joins_the_conversation_history(
         channel='primary',
         chat='42',
         via='text',
+        inbound=(
+            InboundMessage(
+                channel='primary',
+                chat='42',
+                event='7',
+                id='7',
+                kind='telegram',
+                text='Draft',
+            ),
+            'scout',
+        )
+        if card.chat_turn
+        else None,
     )
 
+    assert queue.answer.await_count == int(card.chat_turn)
+    assert queue.enqueue_card.await_count == int(card.agent is not None)
     if recorded:
         answer_event.assert_awaited_once()
         assert answer_event.call_args.args[1:] == (answered, account)

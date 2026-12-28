@@ -31,7 +31,13 @@ async def test_stream_epoch_survives_lease_loss_and_changes_after_eviction(
         created_by='test',
         origin_channel='web',
     )
-    store = RedisReplayStore(redis, lease=timedelta(seconds=60))
+    index = 'test:run-stream:' + uuid4().hex
+    store = RedisReplayStore(
+        redis,
+        lease=timedelta(seconds=60),
+        index=index,
+        capacity=1,
+    )
     stream = RunStream(store, make_logger())
     reader = RunEvents(stream)
     identifier = stream_id(str(run.id))
@@ -83,6 +89,7 @@ async def test_stream_epoch_survives_lease_loss_and_changes_after_eviction(
     finally:
         async with redis.connect() as client:
             await client.delete(
+                index,
                 f'huginn:turn:{identifier}:meta',
                 f'huginn:turn:{identifier}:events',
                 f'huginn:turn:{identifier}:lease',
@@ -144,7 +151,7 @@ async def test_another_http_instance_follows_an_accepted_event_run(
     requests = []
     try:
         async with (
-            execution(turns, stream_override=producer_stream) as (_, task, lock, run),
+            execution(turns, stream_override=producer_stream) as (_, task, run),
             asyncio.timeout(5),
         ):
             identifier = stream_id(str(run.id))
@@ -167,7 +174,6 @@ async def test_another_http_instance_follows_an_accepted_event_run(
                 await observed.wait()
                 assert not task.done()
                 assert not following.done()
-                lock.release.assert_not_awaited()
                 proceed.set()
                 await task
                 response = await following
@@ -183,7 +189,6 @@ async def test_another_http_instance_follows_an_accepted_event_run(
                 ]
                 assert resumed.json()['data'][0]['data'] == {'text': 'second'}
                 turns.handle.assert_awaited_once()
-                lock.release.assert_awaited_once()
     finally:
         for request in requests:
             request.cancel()

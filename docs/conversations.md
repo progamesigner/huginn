@@ -34,13 +34,13 @@ Deliveries to one chat go out in the order of their events. A later delivery wai
 
 ### Inbound Telegram updates
 
-Huginn remembers each Telegram update ID in Redis for six hours and skips an update it has already seen. This check is best effort: when Redis cannot be reached, Huginn processes the update anyway, so an update that Telegram redelivers during a Redis outage can be answered twice.
+Huginn saves a queued Telegram message and its turn together in PostgreSQL. A retry with the same channel and update ID cannot queue the message twice while that input record exists. Huginn also keeps a Redis marker for six hours after handling an update. If the initial Redis check fails, Huginn returns an error so Telegram can retry.
 
-One turn runs at a time in a chat, or in each topic of a chat that has [topics](telegram.md#topics). Turns that a [schedule](automation.md#native-turns) starts run beside it. Messages that arrive while a turn is running wait in a Redis mailbox and are answered together in that topic's next turn.
+One chat turn runs at a time in a chat or in each [topic](telegram.md#topics). Huginn can group consecutive waiting messages into one turn. Commands such as `/new` and `/compact` get separate turns. `/cancel` can stop the current turn and drop waiting messages in the topic. Its notice counts each dropped message, even when several shared a turn. A message accepted after the stop can still run.
 
-Huginn keeps each Telegram message in Redis until its turn is done. If Huginn stops before that, the restarted process or another replica takes care of the message once the lock on its chat or topic has lapsed, about half a minute later. It answers a message whose turn had not started. For one whose turn had started, it ends the run as failed, cancels the runner run that turn was waiting for, and asks the person to send the message again. If a tool had already run or a runner had started, the notice also says that some actions may already be done. Nobody is told about a message that was already answered, or about an answered question whose turn Huginn will run again by itself.
+If a worker stops, another worker can take over after the lease expires. It can use a saved answer or try the turn again if it is safe to do so. If an action may have started, check its outcome before trying again. Messages left in Redis by v0.19.0 or earlier still depend on Redis for recovery. Huginn imports waiting messages and can ask the sender to resend an interrupted one.
 
-This works only while Redis keeps its data. If Redis loses it, a message whose turn was interrupted gets neither an answer nor a notice.
+If PostgreSQL itself crashes, it keeps every message Huginn accepted, provided the server runs with `fsync` and `synchronous_commit` on, as it does by default. A turn that a worker took just before the crash and had not started yet can go back to the queue. Another worker then takes it, and the first one can no longer write anything for it.
 
 ### HTTP writes
 
@@ -50,9 +50,9 @@ Event acceptance, the idempotency reservation and the delivery plan share one tr
 
 | What failed | What the chat or caller sees |
 | --- | --- |
-| A Telegram turn raised an error | A system notice in the chat: "I could not finish processing this message. Please try again." |
-| Huginn stopped while it worked on a Telegram message | A system notice, after about 30 to 60 seconds, that asks the person to send the message again. It says so when some actions may already be done. |
-| No turn could carry out an approval within 15 minutes of the press | The card closes, and a system notice asks the person to send the request again. If a tool had already used the approval, there is no notice. |
+| A Telegram turn failed | A system notice explains the failure and warns when some actions may already have finished. |
+| A worker stopped during a Telegram turn | Another worker can recover the turn. If it cannot finish, the chat gets a failure notice. |
+| A worker stops after Huginn accepts a card answer | A worker can take over the saved turn. If a tool may already have acted, Huginn avoids repeating the call. |
 | A turn ran out of time or steps | A system notice asking the person to continue. |
 | A reply requested over HTTP failed | The run ends as `failed` with an `error`, and its stream ends with an `error` frame. No agent message is appended. |
 | No runner or model in the agent's `use` chain could answer | A reply that says no runner can take the turn and, when known, when the first executor is back. |

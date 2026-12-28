@@ -1,6 +1,7 @@
 from uuid import UUID
 
 from app.contracts.channels import ReplyArtifact
+from app.contracts.runs import RunClaim
 from app.features.agents.entities import TranscriptExecution
 from app.features.conversations.tool_events import tool_drafts
 from lib.llm import ToolCallSegment, ToolResultSegment
@@ -10,7 +11,7 @@ def test_tool_events_bound_utf8_and_keep_artifacts_as_blob_references() -> None:
     execution = TranscriptExecution(
         conversation_id=UUID(int=1),
         first_seq=1,
-        run_id=UUID(int=2),
+        claim=RunClaim(run=UUID(int=2), number=1),
     )
     calls = (ToolCallSegment(id='call', name='fetch', arguments='中' * 30000),)
     draft = tool_drafts(execution, 'scout', calls, None, ())[0]
