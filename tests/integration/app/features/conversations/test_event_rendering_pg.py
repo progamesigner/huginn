@@ -70,7 +70,8 @@ async def test_rendered_history_tool_audit_and_answer_provenance(
         timeout_s=60,
         runs=LocalRuns(database, guid, clock),
     )
-    assert first.input_headers[0].endswith('Z] Han:')
+    assert first.input_headers[0].startswith('<message at="')
+    assert '+08:00"/>' in first.input_headers[0]
     assert first.time_zone == 'Asia/Taipei'
     calls = (ToolCallSegment(id='call', name='fetch', arguments='中' * 30000),)
     await store.tool_events(first, 'scout', calls, None, ())
@@ -121,8 +122,9 @@ async def test_rendered_history_tool_audit_and_answer_provenance(
         if isinstance(segment, TextSegment)
     ]
     assert len(texts) == 2
-    assert texts[0].endswith('Z] Han:\nhello')
-    assert texts[1].endswith('Z] agent:scout:\nanswer')
+    assert texts[0].startswith('<message at="')
+    assert texts[0].endswith('/>\nhello')
+    assert texts[1] == 'answer'
     assert second.first_seq == 5
     events = list(
         await session.scalars(
@@ -213,6 +215,7 @@ async def test_identical_inputs_keep_each_accounts_display_name(
         channel='render-batch-pg',
         chat=uuid4().hex,
         policy=RoutingPolicy(agent='scout'),
+        group=True,
         prompts=tuple(
             TurnPrompt(text='same', actor='actor', account=str(account.id))
             for account in accounts
@@ -229,8 +232,8 @@ async def test_identical_inputs_keep_each_accounts_display_name(
         ),
         timeout_s=60,
     )
-    assert started.input_headers[0].endswith('Z] First:')
-    assert started.input_headers[1].endswith('Z] Second:')
+    assert 'from="First"/>' in started.input_headers[0]
+    assert 'from="Second"/>' in started.input_headers[1]
     assert started.time_zone == 'Asia/Taipei'
 
 

@@ -132,6 +132,8 @@ async def _history(database: DatabaseContract, chat: str, agent: str) -> list[st
 
         return [
             segment.text.split('\n', 1)[1]
+            if segment.text.startswith('<message ') and '\n' in segment.text
+            else segment.text
             for message in await transcript.history()
             for segment in message.segments
             if isinstance(segment, TextSegment)
@@ -173,7 +175,7 @@ async def test_a_reset_chat_does_not_replay_the_summary_it_had_before(
             await _control(database, Models(llm)).compact('support_bot', '902') is True
         )
         assert await _history(database, '902', 'scout') == [
-            'Summary of the conversation so far:\nCovered: 2026-12-15T06:00:00Z to 2026-12-15T06:00:00Z\nthey said things\nKey facts: []\nOpen items: []',
+            '<summary from="2026-12-15T06:00:00Z" to="2026-12-15T06:00:00Z">\nthey said things\n</summary>',
         ]
 
         assert await _control(database, Models(llm)).reset('support_bot', '902') is True
@@ -200,7 +202,7 @@ async def test_compact_folds_the_shared_chat_once(
         assert folded is True
         assert llm.calls == 1
         assert await _history(database, '903', 'scout') == [
-            'Summary of the conversation so far:\nCovered: 2026-12-15T06:00:00Z to 2026-12-15T06:00:00Z\nthey said things\nKey facts: []\nOpen items: []',
+            '<summary from="2026-12-15T06:00:00Z" to="2026-12-15T06:00:00Z">\nthey said things\n</summary>',
         ]
     finally:
         await database.dispose()

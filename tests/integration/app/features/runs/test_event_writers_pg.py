@@ -215,8 +215,8 @@ async def test_runner_schedule_trigger_is_atomic_and_never_repeated_by_retry(
     assert events[0].trigger_schedule_id == schedule.id
     assert events[0].body == {'text': 'scheduled input', 'source': 'trigger'}
     assert isinstance(first.run.payload, dict)
-    assert 'Z] system:\n[external content: trigger;' in str(first.run.payload['prompt'])
-    assert str(first.run.payload['prompt']).count('[/external content]') == 1
+    assert '<external source="trigger" at="' in str(first.run.payload['prompt'])
+    assert str(first.run.payload['prompt']).count('</external>') == 1
     await repository.report(
         first.attempt.id,
         first.token,
@@ -232,7 +232,7 @@ async def test_runner_schedule_trigger_is_atomic_and_never_repeated_by_retry(
     )
     assert second is not None
     assert isinstance(second.run.payload, dict)
-    assert str(second.run.payload['prompt']).count('[/external content]') == 1
+    assert str(second.run.payload['prompt']).count('</external>') == 1
     clock.advance(timedelta(seconds=31))
     await repository.sweep(clock.now())
     reclaimed = await repository.claim(

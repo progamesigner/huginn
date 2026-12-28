@@ -1,4 +1,3 @@
-import json
 from collections.abc import AsyncIterator, Sequence
 from typing import override
 from unittest.mock import AsyncMock
@@ -147,12 +146,12 @@ def _photo(
 
 
 def _history_body(text: str) -> str:
-    body = text.split('\n', 1)[1]
-    if body.startswith('[external content:'):
-        value = json.loads(body.splitlines()[1])
-        assert isinstance(value, str)
-        return value
-    return body
+    if text.startswith('<external '):
+        lines = text.splitlines()
+        return '\n'.join(lines[1:-1]) if len(lines) >= 2 else ''
+    if text.startswith('<message '):
+        return text.split('\n', 1)[1] if '\n' in text else ''
+    return text
 
 
 def _texts(messages: Sequence[Message]) -> list[tuple[str, str]]:
@@ -363,7 +362,7 @@ async def test_start_commits_input_and_run_before_output_and_cuts_off_history(
         )
         assert _texts(second.history) == [
             ('user', 'input'),
-            ('assistant', '[Pushed by key]\npush'),
+            ('assistant', 'push'),
             ('assistant', 'answer'),
         ]
         assert second.first_seq == 4
@@ -1013,9 +1012,8 @@ async def test_router_retries_when_output_commits_while_it_is_waiting(
             route=route,
         )
         assert len(contexts) == 2
-        assert contexts[0].turns[-1].answer.endswith('agent:scout:\nbefore')
-        assert 'agent:scout:\nbefore\n' in contexts[1].turns[-1].answer
-        assert contexts[1].turns[-1].answer.endswith('agent:scout:\nlate output')
+        assert contexts[0].turns[-1].answer == 'before'
+        assert contexts[1].turns[-1].answer == 'before\nlate output'
         assert _texts(execution.history)[-1] == ('assistant', 'late output')
         assert execution.first_seq == 4
         async with database.session() as session:
