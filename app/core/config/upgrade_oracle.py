@@ -281,6 +281,13 @@ _COVERAGE_GROUPS = (
         ),
     ),
     (
+        'excluded: Converted files keep each Telegram group separate by default.',
+        _expand_fields(
+            'channels',
+            {'TelegramChannelConfig': 'bot_username shared_groups'},
+        ),
+    ),
+    (
         'excluded: Added after v0.13; a converted file sends no digest.',
         _expand_fields('tasks', {'TasksConfig': 'digest'}),
     ),

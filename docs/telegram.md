@@ -76,6 +76,34 @@ Huginn relies on Telegram to say which topic a message is in. If an app or Teleg
 
 Topics share the chat's delivery queue: messages go out in order across all of them, so a send that Telegram slows down in one topic can delay another topic's reply.
 
+### Share a group across bots
+
+By default, two bots in the same group have separate histories. To share a public conversation, list the group's negative numeric chat ID under `shared_groups` on each participating channel. Give each bot its own token, webhook secret, `bot_username` without the @ sign and fixed `agent`. At least two bots must opt in. For example, these two bots share one group.
+
+```yaml
+channels:
+  garden:
+    kind: telegram
+    token: ${GARDEN_TOKEN}
+    secret_token: ${GARDEN_SECRET}
+    bot_username: GardenBot
+    shared_groups: [-1001234567890]
+    agent: scout
+  library:
+    kind: telegram
+    token: ${LIBRARY_TOKEN}
+    secret_token: ${LIBRARY_SECRET}
+    bot_username: LibraryBot
+    shared_groups: [-1001234567890]
+    agent: librarian
+```
+
+The first participating channel in the file owns the group's history and handles ordinary messages. Keep that order stable. Huginn does not merge earlier histories from the other channels. Each topic keeps its own timeline. A command such as `/help@LibraryBot` goes to that bot. Otherwise, the first participating username mentioned in the text or caption selects the bot. Names are case-insensitive. A command addressed to an unrelated bot is ignored.
+
+Register both webhooks and make sure the bots can receive group messages. Only the selected bot accepts its copy, even if both receive the message. If Telegram sends a message only to another bot, Huginn misses it. Huginn ignores messages from bots. A reply uses the responding agent's bot. Wait for pending deliveries to finish before changing the bot assignments.
+
+Everyone in the group can see the replies. Huginn treats senders as anonymous in these shared turns, even if they linked an account in private. Personal memory, account bindings and personal commands stay out of the conversation. Use a private chat for account settings. Private chats and groups outside the list keep separate histories. A shared topic has one queue, so `/cancel` through either bot stops work for both in that topic.
+
 ### Approval cards
 
 When a [permission rule](permissions.md#tool-permissions) says `ask`, the bot posts a card that shows the tool and its arguments, and the turn ends. The tool runs only after the person whose turn it was presses Approve. If the turn failed, was cancelled or was interrupted, its card no longer works, and pressing it asks the person to send the request again. An approval that is already being carried out is not undone.

@@ -164,6 +164,11 @@ class OutboxService:
                 'non_replay': non_replay,
                 'delivery': {
                     'enabled': True,
+                    **(
+                        {'bot_channel': source.bot_channel}
+                        if source and source.bot_channel
+                        else {}
+                    ),
                     **({'help': help_menu} if help_menu is not None else {}),
                     'recipient': recipient
                     or (

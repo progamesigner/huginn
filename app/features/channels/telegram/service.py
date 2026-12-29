@@ -1,4 +1,5 @@
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from typing import override
 from uuid import uuid4
@@ -16,7 +17,7 @@ from app.core.config.registry import HuginnConfig
 from app.core.exceptions import AppError, InternalServerError
 from app.core.history import resolve_time_zone
 from app.core.localization import config_localization_defaults, resolve_locale
-from app.features.channels.config import CHANNELS
+from app.features.channels.config import CHANNELS, ChannelConfig
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import LinkedPrincipal, Principal
 from app.features.interactions.contracts import InteractionServiceContract
@@ -29,9 +30,43 @@ from lib.redis import RedisContract
 from lib.temporal import ClockContract, Timer
 
 from .actor import TelegramChatActor
-from .config import TelegramChannelConfig
+from .config import TelegramChannelConfig, shared_channels
 from .inbox import TelegramInbox
 from .menus import TelegramMenuService
+
+
+def route_group(
+    channels: Mapping[str, ChannelConfig],
+    message: InboundMessage,
+) -> InboundMessage | None:
+    if message.private:
+        return message
+    peers = shared_channels(channels, message.chat)
+    if message.channel not in peers:
+        return message
+    primary = next(iter(peers))
+    names = {(bot.bot_username or '').lower(): key for key, bot in peers.items()}
+    target = None
+    if message.callback_query_id is not None:
+        target = message.channel
+    elif command := re.match(r'^/\w+@(\w+)', message.text):
+        target = names.get(command[1].lower())
+        if target is None:
+            return None
+    else:
+        for mention in re.finditer(r'(?<![A-Za-z0-9_])@([A-Za-z0-9_]+)', message.text):
+            if (target := names.get(mention[1].lower())) is not None:
+                break
+    # Only the addressed bot can download files referenced by its webhook.
+    if (target or primary) != message.channel:
+        return None
+    return message.model_copy(
+        update={
+            'channel': primary,
+            'bot_channel': message.channel,
+            'addressed': target is not None,
+        },
+    )
 
 
 class TelegramMessageHandler(ChannelMessageHandlerContract):
@@ -109,6 +144,12 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             self.logger.error('No telegram channel named %s', message.channel)
             return
 
+        if channel.shared_groups:
+            routed = route_group(self.config.section(CHANNELS).root, message)
+            if routed is None:
+                return
+            message = routed
+
         if self.menus is not None:
             self.menus.schedule(channel, message)
 
@@ -152,7 +193,12 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             return
         try:
             identities = self.identities()
-            if principal is None and identities and message.user:
+            if (
+                principal is None
+                and identities
+                and message.user
+                and message.bot_channel is None
+            ):
                 principal = await identities.resolve(
                     message.kind,
                     message.channel,
@@ -194,13 +240,18 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
                 raise InteractionRefusedError('invalid choice')
             principal = (
                 await identities.resolve(message.kind, message.channel, message.user)
-                if message.user is not None
+                if message.user is not None and message.bot_channel is None
                 else None
             )
             account = (
                 principal.user_id if isinstance(principal, LinkedPrincipal) else None
             )
-            if identities and message.user and message.language_code:
+            if (
+                identities
+                and message.user
+                and message.language_code
+                and message.bot_channel is None
+            ):
                 await identities.observe_language(
                     message.kind,
                     message.channel,

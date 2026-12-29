@@ -345,6 +345,9 @@ channels:
     token: ${TELEGRAM_BOT_TOKEN}
     secret_token: ${TELEGRAM_WEBHOOK_SECRET}
     webhook_base_url: https://huginn.example.com
+    # To share a group, use a fixed agent on each bot. See docs/telegram.md.
+    # Default: bot_username: null
+    # Default: shared_groups: []
     agents:
     - scout
     - concierge

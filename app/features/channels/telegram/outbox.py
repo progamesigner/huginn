@@ -37,7 +37,7 @@ from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.temporal import ClockContract
 
-from .config import TelegramChannelConfig
+from .config import TelegramChannelConfig, shared_channels
 from .repositories import TelegramDeliveryRepository
 
 _RECEIPT_WAIT_LIMIT = 900
@@ -170,7 +170,7 @@ class TelegramOutbox:
                 {
                     'event': str(event),
                     'run': claim.run,
-                    'channel': message.channel,
+                    'channel': message.bot_channel or message.channel,
                     'update': int(message.event),
                 },
             )
@@ -214,11 +214,31 @@ class TelegramOutbox:
         await asyncio.gather(*(worker.drain() for worker in self.workers.values()))
 
     async def send(self, delivery: Delivery) -> str | None:
-        configured = self.config().section(CHANNELS).root.get(delivery.channel)
+        channels = self.config().section(CHANNELS).root
+        configured = channels.get(delivery.channel)
         if not isinstance(configured, TelegramChannelConfig):
             raise DeliveryError('ChannelUnavailable')
         async with self.database().session() as session:
-            payload = await DeliveryRepository(session, self.guid).prepare(
+            repository = DeliveryRepository(session, self.guid)
+            peers = shared_channels(channels, delivery.external_chat_id)
+            if delivery.channel in peers:
+                event = await repository.root(delivery.event_id)
+                metadata = (
+                    event.body.get('delivery') if isinstance(event.body, dict) else None
+                )
+                sender = (
+                    metadata.get('bot_channel') if isinstance(metadata, dict) else None
+                )
+                if isinstance(sender, str):
+                    if sender not in peers:
+                        raise DeliveryError('ChannelUnavailable')
+                    configured = peers[sender]
+                elif event.agent:
+                    configured = next(
+                        (bot for bot in peers.values() if bot.agent == event.agent),
+                        configured,
+                    )
+            payload = await repository.prepare(
                 delivery,
                 run_status=self.run_status,
             )

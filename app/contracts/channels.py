@@ -174,6 +174,9 @@ class InboundMessage(BaseModel):
     reply_text: str | None = None
     callback_query_id: str | None = None
     decision_label: str | None = None
+    # Shared groups keep the conversation on channel and receive updates on bot_channel.
+    bot_channel: str | None = Field(default=None, exclude_if=not_)
+    addressed: bool = Field(default=False, exclude_if=not_)
     interaction_id: UUID | None = None
     interaction_choice_index: int | None = None
     # NOTE: v0.16 refuses unknown fields, so only a message in a topic stores this one

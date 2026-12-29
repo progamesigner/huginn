@@ -1,0 +1,98 @@
+from unittest.mock import MagicMock
+
+import pytest
+from pydantic import SecretStr
+
+from app.contracts.channels import InboundMessage
+from app.core.config.exceptions import InvalidConfigError
+from app.features.channels.telegram.config import TelegramChannelConfig
+from app.features.channels.telegram.service import route_group
+from app.features.channels.telegram.turns import TelegramTurnProcessor
+from app.features.identities.entities import AnonymousPrincipal
+
+
+def bot(name: str) -> TelegramChannelConfig:
+    return TelegramChannelConfig(
+        kind='telegram',
+        token=SecretStr(name),
+        secret_token=SecretStr(name),
+        agent=name,
+        bot_username=name,
+        shared_groups=(-44,),
+    )
+
+
+@pytest.mark.parametrize(
+    ('body', 'target'),
+    [
+        ('hi', 'a'),
+        ('hello @b_bot!', 'b'),
+        ('請@b_bot幫忙', 'b'),
+        ('/new@B_BOT', 'b'),
+        ('/help@outside', None),
+        ('user@b_bot.com', 'a'),
+        ('@a_bot and @b_bot', 'a'),
+    ],
+)
+def test_only_target_accepts(body: str, target: str | None) -> None:
+    channels = {'a': bot('a_bot'), 'b': bot('b_bot')}
+    for name in channels:
+        message = InboundMessage(
+            channel=name,
+            kind='telegram',
+            chat='-44',
+            event='1',
+            id='2',
+            text=body,
+        )
+        routed = route_group(channels, message)
+        if name == target:
+            assert routed is not None
+            assert routed.channel == 'a'
+            assert routed.bot_channel == target
+        else:
+            assert routed is None
+        for other in (
+            message.model_copy(update={'private': True}),
+            message.model_copy(update={'chat': '-45'}),
+        ):
+            assert route_group(channels, other) == other
+
+
+async def test_shared_actor_has_no_personal_bindings() -> None:
+    identities = MagicMock()
+    processor = TelegramTurnProcessor(
+        MagicMock(),
+        identities,
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        logger=MagicMock(),
+    )
+    message = InboundMessage(
+        channel='a',
+        bot_channel='b',
+        kind='telegram',
+        chat='-44',
+        event='1',
+        id='2',
+        text='hello',
+        user='37',
+    )
+    principal = await processor._actor(bot('b_bot'), message)
+    assert isinstance(principal, AnonymousPrincipal)
+    identities.resolve.assert_not_called()
+
+
+@pytest.mark.parametrize('field', ['token', 'agent', 'bot_username'])
+def test_shared_bots_are_distinct(field: str) -> None:
+    first = bot('a_bot')
+    duplicate = bot('b_bot').model_copy(update={field: getattr(first, field)})
+    with pytest.raises(InvalidConfigError, match='distinct'):
+        first.validate_peers({'a': first, 'b': duplicate})
+
+
+def test_unilateral_opt_in_is_invalid() -> None:
+    first = bot('a_bot')
+    with pytest.raises(InvalidConfigError, match='at least two'):
+        first.validate_peers({'a': first})
