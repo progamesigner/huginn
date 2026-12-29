@@ -1353,8 +1353,11 @@ class TurnHandler(TurnServiceContract):
             )
             with execution(context):
                 async with asyncio.timeout_at(context.deadline) as deadline:
+                    group_chat = request.group and request.channel.startswith(
+                        'http:group:'
+                    )
                     tools, unreachable = await build_tool_set(
-                        self.sources.sources(),
+                        () if group_chat else self.sources.sources(),
                         agent.config,
                         scope,
                         request.denied_tools,
@@ -1371,7 +1374,7 @@ class TurnHandler(TurnServiceContract):
                         extra.append(_SENT_CONTENT_NOTE)
                     missing_hooks = []
                     external = []
-                    hook_sources = self.hooks.sources()
+                    hook_sources = () if group_chat else self.hooks.sources()
                     if hook_sources:
                         harvests = await asyncio.gather(
                             *(
@@ -1495,7 +1498,7 @@ class TurnHandler(TurnServiceContract):
             witness.artifacts,
             ending=output.ending,
         )
-        if self.events is not None:
+        if self.events is not None and not group_chat:
             self.events.after_reply(
                 output.text,
                 _turn_scope(
