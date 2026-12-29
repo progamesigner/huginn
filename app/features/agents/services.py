@@ -118,6 +118,7 @@ from .entities import (
     RoutingContext,
     Step,
     ToolExecution,
+    TranscriptExecution,
     TranscriptOutput,
     TurnInput,
     TurnOutput,
@@ -1048,6 +1049,8 @@ class TurnHandler(TurnServiceContract):
             )
 
         staged = list[DiscussionAnswer]()
+        snapshots = dict[str, TranscriptExecution]()
+        corrections = dict[int, tuple[Message, ...]]()
 
         async def speak(name: str, history: tuple[DiscussionTurn, ...]) -> str:
             config = self.router.agents[name]
@@ -1055,7 +1058,14 @@ class TurnHandler(TurnServiceContract):
             client = self.llm.client_for(ref)
             if client is None:
                 raise UnservableModelError('Discussion model unavailable')
-            prepared = await self.store.prepare(execution, name, ref, compact=False)
+            if name not in snapshots:
+                snapshots[name] = await self.store.prepare(
+                    execution,
+                    name,
+                    ref,
+                    compact=False,
+                )
+            prepared = snapshots[name]
             turn = TurnInput(
                 instructions=_instructions(
                     config,
@@ -1076,7 +1086,12 @@ class TurnHandler(TurnServiceContract):
                 previous_at=prepared.previous_at,
             )
             messages = list(_build_messages(turn, logger=self.logger))
-            for part in history:
+            if (source := current_guidance()) is not None:
+                corrections[len(history)] = tuple(
+                    _guidance_messages(await source.take()),
+                )
+            for index, part in enumerate(history):
+                messages.extend(corrections.get(index, ()))
                 messages.append(
                     Message(
                         role='assistant' if part.speaker == name else 'user',
@@ -1095,8 +1110,7 @@ class TurnHandler(TurnServiceContract):
                         ),
                     ),
                 )
-            if (source := current_guidance()) is not None:
-                messages.extend(_guidance_messages(await source.take()))
+            messages.extend(corrections.get(len(history), ()))
             completion = CompletionRequest(
                 model=ref.model,
                 messages=tuple(messages),

@@ -105,12 +105,12 @@ async def test_each_speaker_gets_every_round(rounds: int, summary: bool) -> None
             'discussion_rounds': rounds,
             'discussion_summary': summary,
             'policy': RoutingPolicy(agent='scout', allowed=frozenset(order)),
-        }
+        },
     )
     await handler.handle(request, RecordingReply())
     assert isinstance(handler.store, FakeStore)
     assert [part.agent for part in handler.store.outputs[0].discussion_answers] == list(
-        expected[:-1]
+        expected[:-1],
     )
     assert len(model.requests) == len(expected)
     assert model.requests[-1].model == ('scout-model' if summary else 'observer')
@@ -118,3 +118,57 @@ async def test_each_speaker_gets_every_round(rounds: int, summary: bool) -> None
         for j in range(i):
             assert f'public-{j}' in str(call.messages)
         assert not call.tools
+
+
+async def test_a_correction_reaches_every_later_speaker_in_order() -> None:
+    from app.contracts.runs import RunSteer
+    from app.features.agents.contracts import guided
+
+    class Corrections:
+        def __init__(self) -> None:
+            self.next = iter([(), (RunSteer(text='move to Friday'),)])
+
+        async def take(self) -> tuple[RunSteer, ...]:
+            return next(self.next, ())
+
+    handler, model = discussion(['Monday', 'Friday', 'confirmed', 'review', 'summary'])
+    with guided(Corrections()):
+        await handler.handle(
+            question().model_copy(update={'discussion_rounds': 2}),
+            RecordingReply(),
+        )
+    assert 'move to Friday' not in str(model.requests[0].messages)
+    for request in model.requests[1:]:
+        content = str(request.messages)
+        assert content.count('move to Friday') == 1
+        assert content.index('Monday') < content.index('move to Friday')
+
+
+async def test_eight_speakers_share_one_history_snapshot_per_agent() -> None:
+    names = tuple(f'bot-{index}' for index in range(8))
+    handler, model = discussion([f'text-{index}' for index in range(33)])
+    handler.router.agents = dict.fromkeys(names, agents()['scout'])
+    request = question().model_copy(
+        update={
+            'policy': RoutingPolicy(agent=names[0], allowed=frozenset(names)),
+            'discussion': names,
+            'discussion_rounds': 4,
+        },
+    )
+    await handler.handle(request, RecordingReply())
+    assert len(model.requests) == 33
+    assert isinstance(handler.store, FakeStore)
+    assert len(handler.store.prepared) == len(names)
+    assert len(handler.store.outputs) == 1
+    assert len(handler.store.outputs[0].discussion_answers) == 32
+
+
+@pytest.mark.parametrize('rounds', [0, 5])
+async def test_invalid_round_count_rejected_before_spending_calls(rounds: int) -> None:
+    handler, model = discussion([])
+    with pytest.raises(ValueError, match='Invalid discussion'):
+        await handler.handle(
+            question().model_copy(update={'discussion_rounds': rounds}),
+            RecordingReply(),
+        )
+    assert not model.requests
