@@ -58,6 +58,9 @@ class ChannelConfig(ConfigValue):
     agents: Annotated[tuple[str, ...], Field()] = ()
     router: Annotated[RouterConfig | None, Field()] = None
 
+    def validate_peers(self, channels: Mapping[str, ChannelConfig]) -> None:
+        pass
+
 
 class ChannelConfigList(RootModel[dict[str, ChannelConfig]]):
     pass
@@ -195,6 +198,7 @@ def _validate_channels(config: HuginnConfig, registry: ChannelRegistry) -> None:
     secrets = {}
 
     for name, channel in config.section(CHANNELS).root.items():
+        channel.validate_peers(config.section(CHANNELS).root)
         base = f'channels.{name}'
         try:
             registry.get(channel.kind)

@@ -1,7 +1,9 @@
-from typing import Annotated, Literal
+from collections.abc import Mapping
+from typing import Annotated, Literal, override
 
 from pydantic import Field, HttpUrl, SecretStr
 
+from app.core.config.exceptions import InvalidConfigError
 from app.features.channels.config import ChannelConfig
 
 
@@ -10,3 +12,37 @@ class TelegramChannelConfig(ChannelConfig):
     token: Annotated[SecretStr, Field()]
     secret_token: Annotated[SecretStr, Field()]
     webhook_base_url: Annotated[HttpUrl | None, Field()] = None
+    bot_username: Annotated[str | None, Field(pattern=r'^[A-Za-z0-9_]{1,32}$')] = None
+    shared_groups: tuple[Annotated[int, Field(lt=0)], ...] = ()
+
+    @override
+    def validate_peers(self, channels: Mapping[str, ChannelConfig]) -> None:
+        if self.shared_groups and (not self.bot_username or not self.agent):
+            raise InvalidConfigError(
+                'Telegram shared_groups requires bot_username and a fixed agent',
+            )
+        for group in self.shared_groups:
+            peers = shared_channels(channels, str(group))
+            if len(peers) < 2 or any(
+                len(values) != len(peers)
+                for values in (
+                    {c.agent for c in peers.values()},
+                    {(c.bot_username or '').lower() for c in peers.values()},
+                    {c.token for c in peers.values()},
+                )
+            ):
+                raise InvalidConfigError(
+                    'Each Telegram shared group needs at least two distinct bots, usernames and agents',
+                )
+
+
+def shared_channels(
+    channels: Mapping[str, ChannelConfig],
+    chat: str,
+) -> dict[str, TelegramChannelConfig]:
+    return {
+        name: c
+        for name, c in channels.items()
+        if isinstance(c, TelegramChannelConfig)
+        and any(str(group) == chat for group in c.shared_groups)
+    }

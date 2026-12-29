@@ -113,8 +113,8 @@ class TelegramInbox:
 
 
 def _key(message: InboundMessage) -> str:
-    return f'telegram:{message.channel}:{message.event}'
+    return f'telegram:{message.bot_channel or message.channel}:{message.event}'
 
 
 def _field(message: InboundMessage) -> str:
-    return f'{message.channel}:{message.event}'
+    return f'{message.bot_channel or message.channel}:{message.event}'

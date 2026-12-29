@@ -34,7 +34,11 @@ from app.features.channels.registry import CommandHelp, CommandRegistry
 from app.features.conversations.contracts import ConversationAnchorServiceContract
 from app.features.conversations.entities import ConversationAnchor
 from app.features.identities.contracts import IdentityResolutionServiceContract
-from app.features.identities.entities import LinkedPrincipal, Principal
+from app.features.identities.entities import (
+    AnonymousPrincipal,
+    LinkedPrincipal,
+    Principal,
+)
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.notices.providers import render_help
 from lib.documents import SUPPORTED_MIMES
@@ -266,6 +270,7 @@ class TelegramTurnProcessor:
         if (
             runs is None
             or message.command is not None
+            or message.addressed
             or message.attachments
             or message.reply_to is None
             or not message.text
@@ -332,7 +337,8 @@ class TelegramTurnProcessor:
         # Only a personal command the sender can use enters the turn pipeline;
         # anything else keeps the built-in unknown-command answer.
         if (
-            self.scoped_commands is None
+            message.bot_channel is not None
+            or self.scoped_commands is None
             or command.name in self.commands.names()
             or not self.scoped_commands.enabled(routing_policy(channel))
         ):
@@ -391,6 +397,12 @@ class TelegramTurnProcessor:
         if message.user is None:
             return None
 
+        if message.bot_channel is not None:
+            return AnonymousPrincipal(
+                provider=message.kind,
+                realm=message.channel,
+                external_user_id=message.user,
+            )
         principal = await self.identities.resolve(
             message.kind,
             message.channel,
@@ -511,6 +523,7 @@ class TelegramTurnProcessor:
         try:
             if (
                 command.name == 'help'
+                and message.bot_channel is None
                 and self.scoped_commands is not None
                 and channel is not None
             ):
@@ -538,7 +551,12 @@ class TelegramTurnProcessor:
                     hint=True,
                 )
             else:
-                answer = await self.commands.dispatch(command, message)
+                source = (
+                    message.model_copy(update={'user': None})
+                    if message.bot_channel
+                    else message
+                )
+                answer = await self.commands.dispatch(command, source)
         except Exception:
             if claim is not None:
                 raise
@@ -750,7 +768,11 @@ class TelegramTurnProcessor:
                     message.reply_to,
                 )
                 if anchor is not None:
-                    if anchor.agent is not None and not answered_interaction:
+                    if (
+                        anchor.agent is not None
+                        and not answered_interaction
+                        and not message.addressed
+                    ):
                         routed_agent = anchor.agent
                     if message.reply_text:
                         body = f'[Replied message: {message.reply_text}]\n{body}'

@@ -130,6 +130,8 @@ def _message(channel: str, update: Update, *, logger: Logger) -> InboundMessage 
         # NOTE: an update with no message carries nothing the app can act on
         logger.info('Discarding telegram update %s without a message', update.update_id)
         return None
+    if message.from_ is not None and message.from_.is_bot:
+        return None
     if message.manages_topic:
         logger.info('Discarding telegram topic event %s', update.update_id)
         return None
@@ -165,7 +167,7 @@ def _pressed(
     """A press is a text reply unless it names a pressable command."""
     message, data = query.message, query.data or ''
     name, _, args = data.removeprefix(_COMMAND_PREFIX).partition(' ')
-    if message is None or not data:
+    if message is None or not data or query.from_.is_bot:
         logger.info('Discarding telegram button press %s', update.update_id)
         return None
     if data == DECISION_DONE:

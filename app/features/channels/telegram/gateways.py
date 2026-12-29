@@ -139,7 +139,7 @@ class BufferedReply(ChannelReplyContract):
                     return
                 if state == 'running':
                     await self.outbox.typing(
-                        self.message.channel,
+                        self.message.bot_channel or self.message.channel,
                         self.message.chat,
                         self.message.thread_key,
                     )

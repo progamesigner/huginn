@@ -107,7 +107,7 @@ class TurnInputs(TurnInputsContract, CardQueueContract):
     @override
     async def enqueue(self, message: InboundMessage, agent: str) -> None:
         async with self.database.transaction() as session:
-            if message.interaction_id is not None:
+            if message.interaction_id is not None or message.bot_channel is not None:
                 await self._insert(session, message, agent)
                 return
             chat = self.guid.generate()
@@ -164,7 +164,7 @@ class TurnInputs(TurnInputsContract, CardQueueContract):
             await session.scalars(
                 select(TurnInputRecord).where(
                     TurnInputRecord.run_id == claim.run,
-                    TurnInputRecord.channel == message.channel,
+                    TurnInputRecord.channel == (message.bot_channel or message.channel),
                     TurnInputRecord.update_id == int(message.event),
                 ),
             )
@@ -209,7 +209,7 @@ class TurnInputs(TurnInputsContract, CardQueueContract):
         if (
             await session.scalar(
                 select(TurnInputRecord.id).where(
-                    TurnInputRecord.channel == message.channel,
+                    TurnInputRecord.channel == (message.bot_channel or message.channel),
                     TurnInputRecord.update_id == update,
                 ),
             )
@@ -221,7 +221,8 @@ class TurnInputs(TurnInputsContract, CardQueueContract):
         key = topic_key(chat, message.thread_key)
         creator = f'telegram:{message.channel}'
         separate = (
-            message.command is not None
+            message.bot_channel is not None
+            or message.command is not None
             or message.interaction_id is not None
             or bool(
                 await session.scalar(
@@ -304,7 +305,7 @@ class TurnInputs(TurnInputsContract, CardQueueContract):
             insert(TurnInputRecord)
             .values(
                 id=identifier,
-                channel=message.channel,
+                channel=message.bot_channel or message.channel,
                 update_id=update,
                 run_id=run,
                 message=message.model_dump(mode='json'),
