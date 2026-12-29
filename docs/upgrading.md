@@ -5,7 +5,7 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
-## Speech encoding dependency
+## From v0.20.0 to v0.20.1
 
 Speech conversion now uses `opusenc` from `opus-tools` instead of ffmpeg with libopus. Local installs that use Gemini speech or OpenAI Realtime speech must install `opus-tools` and put `opusenc` on `PATH` before restarting Huginn. On Debian or Ubuntu, run `apt-get install opus-tools`; on macOS, run `brew install opus-tools`. Having ffmpeg alone no longer satisfies the startup check. The Docker image includes the new dependency. No config change or database migration is needed for this replacement.
 
