@@ -44,3 +44,21 @@ exposing callback errors or private text.
 The driver keeps no durable state and never retries a failed callback. If a
 publication times out, it may already have taken effect. Do not replay it based
 on its absence from the returned turns.
+
+## How Huginn runs a group discussion
+
+The first agent proposes an answer, a second agent reviews it and the first
+agent responds to the review with a conclusion. Each sees the group's history
+and the public text of previous contributions. Each uses its own instructions
+and model. Discussion calls have no tools or runner sessions.
+
+The three calls share the shorter of the two agents' turn timeouts. Each call
+requests at most 4,096 output tokens and disables provider retries. These
+limits apply per attempt. A worker that takes over before the answers commit
+may repeat model calls. The limits do not guarantee a maximum price.
+
+Huginn stages the three contributions in memory and commits them in order in
+one database transaction. Readers see the batch after the conclusion. Only
+the last message marks the run complete. A cancelled or failed attempt cannot
+publish a partial discussion. Telegram still delivers each message separately,
+so one send can fail after another succeeds.

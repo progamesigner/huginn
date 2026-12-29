@@ -1095,6 +1095,20 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             'interaction_id': execution.interaction_id,
             'trigger_schedule_id': execution.trigger_schedule_id,
         }
+        # Only the conclusion marks the run complete for takeover.
+        for contribution in execution.discussion_answers:
+            drafts.append(
+                EventDraft(
+                    author='agent',
+                    agent=contribution.agent,
+                    agent_run_id=execution.run_id,
+                    body={
+                        'text': contribution.text,
+                        'answering': contribution.answering,
+                        'discussion': True,
+                    },
+                ),
+            )
         if answer or complete:
             drafts.append(
                 EventDraft.model_validate(
@@ -1130,6 +1144,7 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                 drafts,
             )
             await check_claim(session, execution.claim, 'write')
+            events = events[len(execution.discussion_answers) :]
             has_text = bool(answer or complete)
             return TranscriptOutput(
                 text=events[0].id if has_text else None,

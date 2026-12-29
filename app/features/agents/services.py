@@ -110,8 +110,10 @@ from .contracts import (
     guided,
     identify,
 )
+from .discussion import DiscussionTurn, run_discussion
 from .entities import (
     CUT_OFF,
+    DiscussionAnswer,
     RoutedAgent,
     RoutingContext,
     Step,
@@ -1009,6 +1011,149 @@ class TurnHandler(TurnServiceContract):
             raise
         await runs.finish(claim, outcome, error)
 
+    async def _discuss(
+        self,
+        request: TurnRequest,
+        reply: ChannelReplyContract,
+        leader: RoutedAgent,
+    ) -> None:
+        execution = request.execution
+        names = request.discussion
+        if (
+            execution is None
+            or not request.group
+            or request.workflow is not None
+            or request.model is not None
+            or len(names) != 2
+            or len(set(names)) != 2
+            or names[0] != leader.name
+            or not set(names) <= request.policy.allowed
+            or not set(names) <= self.router.agents.keys()
+        ):
+            raise ValueError('Invalid discussion participants')
+        roles = (
+            'Propose an answer for the group to review.',
+            'Review the proposal. Explain what you agree with and what should change.',
+            'Respond to the review and give the group a final answer.',
+        )
+        staged: list[DiscussionAnswer] = []
+
+        async def speak(name: str, history: tuple[DiscussionTurn, ...]) -> str:
+            config = self.router.agents[name]
+            ref = resolve_agent_selection(config, self.defaults)
+            client = self.llm.client_for(ref)
+            if client is None:
+                raise UnservableModelError('Discussion model unavailable')
+            prepared = await self.store.prepare(execution, name, ref, compact=False)
+            turn = TurnInput(
+                instructions=_instructions(
+                    config,
+                    (),
+                    logger=self.logger,
+                    extra=(roles[len(history)],),
+                ),
+                prompts=request.prompts,
+                model=ref.model,
+                capabilities=self.llm.capabilities(ref),
+                now=self.clock.now(),
+                channel=request.channel,
+                prior_turns=prepared.history,
+                input_order=prepared.input_order,
+                input_headers=prepared.input_headers,
+                group=True,
+                time_zone=prepared.time_zone,
+                previous_at=prepared.previous_at,
+            )
+            messages = list(_build_messages(turn, logger=self.logger))
+            for part in history:
+                messages.append(
+                    Message(
+                        role='assistant' if part.speaker == name else 'user',
+                        segments=(
+                            TextSegment(
+                                text=part.text
+                                if part.speaker == name
+                                else json.dumps(
+                                    {'speaker': 'peer', 'message': part.text},
+                                    ensure_ascii=False,
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+            if (source := current_guidance()) is not None:
+                messages.extend(_guidance_messages(await source.take()))
+            completion = CompletionRequest(
+                model=ref.model,
+                messages=tuple(messages),
+                retry=False,
+                effort=config.effort,
+                max_completion_tokens=min(
+                    4096,
+                    config.max_completion_tokens
+                    or self.default_max_completion_tokens
+                    or 4096,
+                ),
+            )
+            draft = TurnDraft()
+            await _consume(client.stream(completion), SubagentStream(), draft)
+            if draft.reason != 'stop' or draft.calls or not draft.text.strip():
+                raise RuntimeError('Incomplete discussion answer')
+            return draft.text
+
+        async def stage(turn: DiscussionTurn) -> None:
+            config = self.router.agents[turn.speaker]
+            ref = resolve_agent_selection(config, self.defaults)
+            staged.append(
+                DiscussionAnswer(
+                    agent=turn.speaker,
+                    text=turn.text,
+                    answering={
+                        'model': ref.model,
+                        'provider': ref.provider,
+                        'executor': None,
+                        **(
+                            {'effort': config.effort}
+                            if config.effort is not None
+                            else {}
+                        ),
+                    },
+                )
+            )
+
+        async def stopped() -> bool:
+            return (
+                self.runs is not None
+                and execution.claim is not None
+                and await self.runs.cancelled(execution.claim.run)
+            )
+
+        result = await run_discussion(
+            speakers=names,
+            max_rounds=len(roles),
+            max_calls=len(roles),
+            timeout_seconds=min(
+                resolve_budget(self.router.agents[name], self.defaults).turn_timeout
+                for name in names
+            ),
+            speak=speak,
+            publish=stage,
+            should_stop=stopped,
+        )
+        if result.reason != 'completed':
+            raise RuntimeError(f'Discussion interrupted ({result.reason})')
+        final = staged[-1]
+        batch = execution.model_copy(
+            update={
+                'discussion_answers': tuple(staged[:-1]),
+                'answering': final.answering,
+            },
+        )
+        output = await self.store.output(batch, leader.name, final.text)
+        await self._bind_delivery(request, reply, output, leader.name)
+        await reply.on_text(final.text)
+        await reply.finish()
+
     async def _execute(
         self,
         request: TurnRequest,
@@ -1016,6 +1161,9 @@ class TurnHandler(TurnServiceContract):
         agent: RoutedAgent,
         initial_client: LLMClient | None = None,
     ) -> None:
+        if request.discussion:
+            await self._discuss(request, reply, agent)
+            return
         selection = (
             parse_model_ref(request.model) if request.model is not None else None
         )
