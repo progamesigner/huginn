@@ -851,7 +851,6 @@
               "pattern": "\\S",
               "type": "string"
             },
-            "maxItems": 8,
             "minItems": 2,
             "title": "Participants",
             "type": "array"
@@ -867,7 +866,6 @@
             "type": "boolean"
           },
           "rounds": {
-            "maximum": 4.0,
             "minimum": 1.0,
             "title": "Rounds",
             "type": "integer"

@@ -102,7 +102,7 @@ When you are done, stop the server with Ctrl+C and remove the databases with `do
 | Write or check `huginn.yaml`, keep secrets out of it, and share settings between agents | [Configuration](docs/configuration.md) |
 | Choose providers and models, or add image, speech and transcription models | [Models and media tools](docs/models.md) |
 | Connect a Telegram bot and see what people can send it | [Telegram](docs/telegram.md) |
-| Ask one agent, hear from everyone or run several rounds | [Group discussions](docs/discussions.md) |
+| Ask one agent, hear from everyone or run several rounds | [Group discussions](docs/discussions.md) and [participant and round limits](docs/discussions.md#configuring-limits) |
 | Know what is stored, whether a message can be lost or sent twice, and how failures are reported | [Conversations, delivery and failures](docs/conversations.md) |
 | Send messages, read conversations and follow replies from my own program | [HTTP API](docs/http-api.md) |
 | Give an agent skills, personal commands, subagents, workflows or a shared brief | [Skills, commands, subagents, workflows and the brief](docs/assets.md) |

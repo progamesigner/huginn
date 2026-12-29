@@ -5,6 +5,7 @@ from pydantic import SecretStr, ValidationError
 
 from app.contracts.channels import InboundMessage
 from app.core.config.exceptions import InvalidConfigError
+from app.features.agents.config import DiscussionLimits
 from app.features.channels.telegram.config import TelegramChannelConfig
 from app.features.channels.telegram.service import route_group
 from app.features.channels.telegram.turns import TelegramTurnProcessor
@@ -92,21 +93,21 @@ def test_shared_bots_are_distinct(field: str) -> None:
     first = bot('a_bot')
     duplicate = bot('b_bot').model_copy(update={field: getattr(first, field)})
     with pytest.raises(InvalidConfigError, match='distinct'):
-        first.validate_peers({'a': first, 'b': duplicate})
+        first.validate_peers({'a': first, 'b': duplicate}, DiscussionLimits())
 
 
 def test_unilateral_opt_in_is_invalid() -> None:
     first = bot('a_bot')
-    with pytest.raises(InvalidConfigError, match='at least two'):
-        first.validate_peers({'a': first})
+    with pytest.raises(InvalidConfigError, match='2 to 8'):
+        first.validate_peers({'a': first}, DiscussionLimits())
 
 
 def test_only_primary_bot_can_enable_discussion() -> None:
     first = bot('a_bot').model_copy(update={'discussion_groups': (-44,)})
     second = bot('b_bot')
-    first.validate_peers({'a': first, 'b': second})
+    first.validate_peers({'a': first, 'b': second}, DiscussionLimits())
     with pytest.raises(InvalidConfigError, match='discussion_groups'):
-        first.validate_peers({'b': second, 'a': first})
+        first.validate_peers({'b': second, 'a': first}, DiscussionLimits())
 
 
 @pytest.mark.parametrize('count', [2, 3, 8, 9])
@@ -114,15 +115,15 @@ def test_shared_group_size(count: int) -> None:
     channels = {str(i): bot(f'bot_{i}') for i in range(count)}
     first = channels['0']
     if count == 9:
-        with pytest.raises(InvalidConfigError, match='eight'):
-            first.validate_peers(channels)
+        with pytest.raises(InvalidConfigError, match='2 to 8'):
+            first.validate_peers(channels, DiscussionLimits())
         return
     channels['0'] = first.model_copy(update={'discussion_groups': (-44,)})
     for channel in channels.values():
-        channel.validate_peers(channels)
+        channel.validate_peers(channels, DiscussionLimits())
 
 
-@pytest.mark.parametrize('rounds', [0, 5, True, '2', 1.5])
+@pytest.mark.parametrize('rounds', [0, True, '2', 1.5])
 def test_invalid_discussion_rounds(rounds: object) -> None:
     with pytest.raises(ValidationError, match='discussion_rounds'):
         TelegramChannelConfig.model_validate(
@@ -132,10 +133,37 @@ def test_invalid_discussion_rounds(rounds: object) -> None:
 
 def test_discussion_rounds() -> None:
     first = bot('a_bot')
-    assert first.discussion_rounds == 1
+    assert first.discussion_rounds is None
     assert (
         TelegramChannelConfig.model_validate(
             {**first.model_dump(), 'discussion_rounds': 4},
         ).discussion_rounds
         == 4
     )
+
+
+def test_configured_telegram_group_limits() -> None:
+    from app.features.agents.config import DefaultsConfig
+
+    limits = DefaultsConfig.model_validate(
+        {
+            'discussion': {
+                'min_agents': 3,
+                'max_agents': 9,
+                'min_rounds': 2,
+                'max_rounds': 5,
+            },
+        },
+    ).discussion
+    channels = {str(i): bot(f'bot_{i}') for i in range(9)}
+    first = channels['0'].model_copy(
+        update={'discussion_groups': (-44,), 'discussion_rounds': 5},
+    )
+    channels['0'] = first
+    first.validate_peers(channels, limits)
+    with pytest.raises(InvalidConfigError, match='shared_groups'):
+        first.validate_peers({'0': first, '1': channels['1']}, limits)
+    for rounds in (1, 6):
+        channels['0'] = first.model_copy(update={'discussion_rounds': rounds})
+        with pytest.raises(InvalidConfigError, match='discussion_rounds'):
+            channels['0'].validate_peers(channels, limits)

@@ -4,6 +4,7 @@ from typing import Annotated, Literal, override
 from pydantic import Field, HttpUrl, SecretStr
 
 from app.core.config.exceptions import InvalidConfigError
+from app.features.agents.config import DiscussionLimits
 from app.features.channels.config import ChannelConfig
 
 
@@ -15,10 +16,20 @@ class TelegramChannelConfig(ChannelConfig):
     bot_username: Annotated[str | None, Field(pattern=r'^[A-Za-z0-9_]{1,32}$')] = None
     shared_groups: tuple[Annotated[int, Field(lt=0)], ...] = ()
     discussion_groups: tuple[Annotated[int, Field(lt=0)], ...] = ()
-    discussion_rounds: Annotated[int, Field(ge=1, le=4, strict=True)] = 1
+    discussion_rounds: Annotated[int | None, Field(ge=1, strict=True)] = None
 
     @override
-    def validate_peers(self, channels: Mapping[str, ChannelConfig]) -> None:
+    def validate_peers(
+        self,
+        channels: Mapping[str, ChannelConfig],
+        limits: DiscussionLimits,
+    ) -> None:
+        if self.discussion_rounds is not None and not limits.allows_rounds(
+            self.discussion_rounds,
+        ):
+            raise InvalidConfigError(
+                f'discussion_rounds must be between {limits.min_rounds} and {limits.max_rounds}',
+            )
         for group in self.discussion_groups:
             peers = shared_channels(channels, str(group))
             if not peers or next(iter(peers.values())) is not self:
@@ -31,7 +42,7 @@ class TelegramChannelConfig(ChannelConfig):
             )
         for group in self.shared_groups:
             peers = shared_channels(channels, str(group))
-            if not 2 <= len(peers) <= 8 or any(
+            if not limits.allows_agents(len(peers)) or any(
                 len(values) != len(peers)
                 for values in (
                     {c.agent for c in peers.values()},
@@ -40,7 +51,7 @@ class TelegramChannelConfig(ChannelConfig):
                 )
             ):
                 raise InvalidConfigError(
-                    'Each Telegram shared group needs at least two and at most eight '
+                    f'Telegram shared_groups needs {limits.min_agents} to {limits.max_agents} '
                     'distinct bots, usernames and agents',
                 )
 

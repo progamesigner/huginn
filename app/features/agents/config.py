@@ -47,7 +47,29 @@ NO_AGENT = '__none__'
 MAX_ROUTED_AGENTS = MAX_CHOICES - 1
 
 
+class DiscussionLimits(ConfigValue):
+    min_agents: int = Field(default=2, ge=2)
+    max_agents: int = Field(default=8, ge=2)
+    min_rounds: int = Field(default=1, ge=1)
+    max_rounds: int = Field(default=4, ge=1)
+
+    @model_validator(mode='after')
+    def ordered(self) -> Self:
+        if self.min_agents > self.max_agents:
+            raise ValueError('min_agents cannot exceed max_agents')
+        if self.min_rounds > self.max_rounds:
+            raise ValueError('min_rounds cannot exceed max_rounds')
+        return self
+
+    def allows_agents(self, count: int) -> bool:
+        return self.min_agents <= count <= self.max_agents
+
+    def allows_rounds(self, count: int) -> bool:
+        return self.min_rounds <= count <= self.max_rounds
+
+
 class DefaultsConfig(ConfigValue):
+    discussion: DiscussionLimits = Field(default_factory=DiscussionLimits)
     locale: LocaleSetting | None = None
     time_zone: TimeZoneSetting | None = None
     model: Annotated[str | None, Field()] = None

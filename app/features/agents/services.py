@@ -1019,15 +1019,19 @@ class TurnHandler(TurnServiceContract):
         leader: RoutedAgent,
     ) -> None:
         execution = request.execution
+        limits = self.defaults.discussion
         names = request.discussion
         if (
             execution is None
             or not request.group
             or request.workflow is not None
             or request.model is not None
-            or not 2 <= len(names) <= 8
+            or not limits.allows_agents(len(names))
             or len(set(names)) != len(names)
-            or not 1 <= request.discussion_rounds <= 4
+            or (
+                (request.discussion_summary or request.discussion_rounds != 1)
+                and not limits.allows_rounds(request.discussion_rounds)
+            )
             or names[0] != leader.name
             or not set(names) <= request.policy.allowed
             or not set(names) <= self.router.agents.keys()

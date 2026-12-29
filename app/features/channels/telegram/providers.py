@@ -22,6 +22,7 @@ from app.core.providers.config import ConfigProvider
 from app.core.providers.http import HTTPClientProvider
 from app.core.providers.redis import RedisProvider
 from app.core.providers.temporal import ClockProvider
+from app.features.agents.config import DEFAULTS
 from app.features.agents.contracts import (
     ScopedCommandsServiceContract,
     TurnServiceContract,
@@ -77,6 +78,9 @@ def _actor(container: ContainerContract) -> TelegramChatActor:
 def _turns(container: ContainerContract) -> TelegramTurnProcessor:
     gateways = container.resolve(ChannelGatewayFactoryContract)
     return TelegramTurnProcessor(
+        min_rounds=container.resolve(HuginnConfig)
+        .section(DEFAULTS)
+        .discussion.min_rounds,
         channels=lambda: container.resolve(HuginnConfig).section(CHANNELS).root,
         turns=container.resolve(TurnServiceContract),
         commands=container.resolve(CommandRegistry),

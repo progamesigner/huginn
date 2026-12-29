@@ -22,7 +22,7 @@ from app.core.channels import conversation_channel, conversation_lock_key
 from app.core.config.registry import HuginnConfig
 from app.core.exceptions import InvalidRequestError, UnauthorizedError
 from app.core.targets import Target, TargetScope
-from app.features.agents.config import AGENTS
+from app.features.agents.config import AGENTS, DEFAULTS
 from app.features.agents.contracts import (
     RunGuidance,
     TranscriptServiceContract,
@@ -406,6 +406,12 @@ class EventHTTP:
                 raise InvalidRequestError('Groups accept public text only')
             async with self.database.session() as session:
                 member = await self.history(session, client).member(identifier)
+            if body.discuss and 'rounds' in body.model_fields_set:
+                limits = self.config.section(DEFAULTS).discussion
+                if not limits.allows_rounds(body.rounds):
+                    raise InvalidRequestError(
+                        f'rounds must be between {limits.min_rounds} and {limits.max_rounds}',
+                    )
             target = Target(group_channel(identifier), str(identifier), 'http-group')
         else:
             target = TargetScope(client, channels).target(
@@ -509,6 +515,7 @@ class EventHTTP:
             attachments=carried,
         )
         discussion = tuple[str, ...]()
+        rounds = body.rounds
         agent = body.agent or principal.client.agent
         if group and body.respond:
             allowed = principal.client.agents
@@ -516,8 +523,17 @@ class EventHTTP:
                 discussion = body.participants or tuple(
                     sorted(allowed, key=lambda name: (name != body.agent, name)),
                 )
-                if not 2 <= len(discussion) <= 8 or not set(discussion) <= allowed:
-                    raise ForbiddenAgentError('Choose two to eight allowed agents')
+                limits = self.config.section(DEFAULTS).discussion
+                # Resolve omitted rounds after fingerprinting so config changes preserve replays.
+                if body.discuss and 'rounds' not in body.model_fields_set:
+                    rounds = limits.min_rounds
+                if (
+                    not limits.allows_agents(len(discussion))
+                    or not set(discussion) <= allowed
+                ):
+                    raise ForbiddenAgentError(
+                        f'Choose {limits.min_agents} to {limits.max_agents} allowed agents',
+                    )
                 agent = discussion[0]
             elif agent is None or agent not in allowed:
                 raise ForbiddenAgentError('Choose an allowed group agent')
@@ -525,7 +541,7 @@ class EventHTTP:
         request = TurnRequest(
             group=group,
             discussion=discussion,
-            discussion_rounds=body.rounds,
+            discussion_rounds=rounds,
             discussion_summary=not body.reply_all,
             channel=channel,
             chat=chat,

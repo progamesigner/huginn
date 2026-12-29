@@ -129,6 +129,7 @@ class TelegramTurnProcessor:
         *,
         logger: Logger,
         channels: Callable[[], Mapping[str, ChannelConfig]] = dict,
+        min_rounds: int = 1,
         scoped_commands: ScopedCommandsServiceContract | None = None,
         menus: TelegramMenuService | None = None,
         anchors: Callable[[], ConversationAnchorServiceContract | None] = lambda: None,
@@ -137,6 +138,7 @@ class TelegramTurnProcessor:
         interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
     ) -> None:
         self.channels = channels
+        self.min_rounds = min_rounds
         self.interactions = interactions
         self.runs = runs
         self.work = work
@@ -846,7 +848,7 @@ class TelegramTurnProcessor:
             policy = RoutingPolicy(agent=discussion[0], allowed=frozenset(discussion))
         return TurnRequest(
             discussion=discussion,
-            discussion_rounds=channel.discussion_rounds
+            discussion_rounds=(channel.discussion_rounds or self.min_rounds)
             if discussion and not broadcast
             else 1,
             discussion_summary=not (discussion and broadcast),

@@ -172,3 +172,44 @@ async def test_invalid_round_count_rejected_before_spending_calls(rounds: int) -
             RecordingReply(),
         )
     assert not model.requests
+
+
+@pytest.mark.parametrize(
+    'overrides',
+    [
+        {'min_agents': 1},
+        {'min_agents': 4, 'max_agents': 3},
+        {'min_rounds': 0},
+        {'min_rounds': 3, 'max_rounds': 2},
+        {'max_rounds': True},
+        {'max_agents': '10'},
+    ],
+)
+def test_invalid_group_limits(overrides: dict[str, object]) -> None:
+    from pydantic import ValidationError
+
+    from app.features.agents.config import DefaultsConfig
+
+    with pytest.raises(ValidationError):
+        DefaultsConfig.model_validate({'discussion': overrides})
+
+
+async def test_configured_limits_allow_nine_agents_and_five_rounds() -> None:
+    from app.features.agents.config import DefaultsConfig
+
+    handler, model = discussion(['answer'] * 46)
+    handler.defaults = DefaultsConfig.model_validate(
+        {'discussion': {'max_agents': 9, 'max_rounds': 5}},
+    )
+    names = tuple(f'bot-{index}' for index in range(9))
+    handler.router.agents = dict.fromkeys(names, agents()['scout'])
+    request = question().model_copy(
+        update={
+            'policy': RoutingPolicy(agent=names[0], allowed=frozenset(names)),
+            'discussion': names,
+            'discussion_rounds': 5,
+        },
+    )
+    restored = TurnRequest.model_validate_json(request.model_dump_json())
+    await handler.handle(restored, RecordingReply())
+    assert len(model.requests) == 46

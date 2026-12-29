@@ -91,3 +91,78 @@ async def test_http_members_read_one_ordered_discussion_after_replay(
         *answers,
     ]
     assert [event.author_name for event in first.data[1:]] == authors
+
+
+async def test_http_enforces_configured_limits_before_queueing(
+    session: AsyncSession,
+) -> None:
+    from app.core.exceptions import InvalidRequestError
+    from app.features.agents.config import DefaultsConfig
+    from app.features.messages.exceptions import ForbiddenAgentError
+
+    service = http_service(session)
+    handler, model = discussion(['response'] * 16)
+    handler.router.agents = {
+        **handler.router.agents,
+        'observer': handler.router.agents['scout'],
+    }
+    handler.defaults = DefaultsConfig.model_validate(
+        {
+            'discussion': {
+                'min_agents': 3,
+                'max_agents': 3,
+                'min_rounds': 5,
+                'max_rounds': 6,
+            },
+        },
+    )
+    handler.store = service.transcript
+    service.turns = handler
+    service.config.sections['agents'] = AgentConfigList(dict(handler.router.agents))
+    service.config.sections['defaults'] = handler.defaults
+    service.config.sections['compaction'] = CompactionConfig()
+    owner = replace(principal('alice').client, agents=frozenset(handler.router.agents))
+    group = service.history(session, owner)
+    created = await group.create_group()
+    caller = EventPrincipal(owner)
+    data = {
+        'target': {'channel': 'http-group', 'chat': str(created.id)},
+        'text': 'Plan',
+        'respond': True,
+        'discuss': True,
+        'agent': 'scout',
+    }
+    for rounds in (1, 4, 7):
+        with pytest.raises(InvalidRequestError, match='rounds'):
+            await service.create(
+                CreateEvent.model_validate({**data, 'rounds': rounds}),
+                caller,
+                None,
+            )
+    with pytest.raises(ForbiddenAgentError):
+        await service.create(
+            CreateEvent.model_validate({**data, 'participants': ['scout', 'editor']}),
+            caller,
+            None,
+        )
+    assert (await group.events(created.id, 20)).data == []
+    receipt, _ = await service.create(
+        CreateEvent.model_validate(data),
+        caller,
+        'inherit',
+    )
+    assert receipt.run is not None
+    queue = TurnRepository(session, service.guid)
+    turn = await queue.claim(service.clock.now(), topic=True, sources=('http:',))
+    assert turn is not None
+    await service.answer(turn)
+    await queue.end(turn, None, service.clock.now())
+    assert len(model.requests) == 16
+    service.config.sections['defaults'] = DefaultsConfig()
+    replay, duplicate = await service.create(
+        CreateEvent.model_validate(data),
+        caller,
+        'inherit',
+    )
+    assert duplicate
+    assert replay.event.id == receipt.event.id

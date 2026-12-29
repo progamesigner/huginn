@@ -1,4 +1,9 @@
 defaults:
+  # Default: discussion:
+    # Default: min_agents: 2
+    # Default: max_agents: 8
+    # Default: min_rounds: 1
+    # Default: max_rounds: 4
   model: openai/gpt-5-mini
   max_completion_tokens: 16384
   max_iterations: 10 # per agent overrides; built-in default: 10
@@ -349,7 +354,7 @@ channels:
     # Default: bot_username: null
     # Default: shared_groups: []
     # Default: discussion_groups: []
-    # Default: discussion_rounds: 1
+    # Default: discussion_rounds: null
     agents:
     - scout
     - concierge

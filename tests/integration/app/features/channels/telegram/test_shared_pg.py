@@ -17,6 +17,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.usefixtures('_migrated')]
 
 class Trio(Bot):
     rounds = 0
+    inherit_rounds = False
 
     @override
     def config(self, sections: SectionRegistry) -> HuginnConfig:
@@ -51,6 +52,14 @@ class Trio(Bot):
                 '    agent: scout\n    bot_username:',
                 '    agent: scout\n    discussion_groups: [-4321]\n'
                 f'    discussion_rounds: {self.rounds}\n    bot_username:',
+            )
+        if self.inherit_rounds:
+            config = config.replace(
+                f'    discussion_rounds: {self.rounds}\n',
+                '',
+            ).replace(
+                'defaults: {{model: openai/gpt-5-mini}}',
+                'defaults: {{model: openai/gpt-5-mini, discussion: {{min_rounds: 2, max_rounds: 3}}}}',
             )
         with patch.object(recovery, '_CONFIG', config):
             return super().config(sections)
@@ -125,14 +134,16 @@ async def test_cancel_from_second_bot_stops_the_topic(
         assert len(await process.runs()) == 2
 
 
-@pytest.mark.parametrize('rounds', [0, 2])
+@pytest.mark.parametrize(('rounds', 'inherit'), [(0, False), (2, False), (2, True)])
 async def test_shared_discussion(
     database_url: str,
     redis_url: str,
     rounds: int,
+    inherit: bool,
 ) -> None:
     bot = Trio(database_url, redis_url, chat=-4321)
     bot.rounds = rounds
+    bot.inherit_rounds = inherit
     primary, second, third = (
         '/botbot-token/sendMessage',
         '/botsecond-token/sendMessage',

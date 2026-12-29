@@ -281,6 +281,16 @@ _COVERAGE_GROUPS = (
         ),
     ),
     (
+        'excluded: Versions before group discussions have no discussion limits.',
+        _expand_fields(
+            'defaults',
+            {
+                'DefaultsConfig': 'discussion',
+                'DiscussionLimits': 'min_agents max_agents min_rounds max_rounds',
+            },
+        )[1:],
+    ),
+    (
         'excluded: Converted files keep each Telegram group separate by default.',
         _expand_fields(
             'channels',

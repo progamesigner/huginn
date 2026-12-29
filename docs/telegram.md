@@ -78,7 +78,7 @@ Topics share the chat's delivery queue: messages go out in order across all of t
 
 ### Share a group across bots
 
-By default, two bots in the same group have separate histories. To share a public conversation, list the group's negative numeric chat ID under `shared_groups` on each participating channel. Give each bot its own token, webhook secret, `bot_username` without the @ sign and fixed `agent`. Each shared group needs two to eight bots, each with a different agent. For example, these two bots share one group.
+By default, two bots in the same group have separate histories. To share a public conversation, list the group's negative numeric chat ID under `shared_groups` on each participating channel. Give each bot its own token, webhook secret, `bot_username` without the @ sign and fixed `agent`. Each bot needs a different agent. The [configured limits](discussions.md#configuring-limits) allow two to eight bots by default. For example, these two bots share one group.
 
 ```yaml
 channels:
@@ -110,7 +110,7 @@ To hear from everyone once, start a plain text message with `@all`, for example 
 
 Add `discussion_groups: [-1001234567890]` to the first bot in the example. Keep that group ID in each bot's `shared_groups`. Ordinary text now starts a [discussion](discussions.md#how-huginn-runs-a-group-discussion). Leave `discussion_groups` empty for the first bot to answer ordinary messages alone.
 
-Each round gives every bot one turn in configuration order. The first bot then summarizes the discussion after the last round. Set `discussion_rounds` on the first bot to an integer from 1 to 4 (default 1). This applies to all groups where that bot starts automatic discussions. With three bots and two rounds, the group gets six contributions and one summary. Huginn waits for the last answer before sending the messages.
+Each round gives every bot one turn in configuration order. The first bot then summarizes the discussion after the last round. Set `discussion_rounds` on the first bot within the configured range (1 to 4 by default). Omit it to use `defaults.discussion.min_rounds`. This applies to all groups where that bot starts automatic discussions. With three bots and two rounds, the group gets six contributions and one summary. Huginn waits for the last answer before sending the messages.
 
 Mention a bot to get a single response or use `@all` for one round without a summary. Replies, attachments and commands never start discussions. Use `/cancel` to stop an active discussion.
 

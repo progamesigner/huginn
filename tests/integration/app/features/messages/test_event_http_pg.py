@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.contracts.auth import ApiClient
 from app.contracts.runs import RunOrigin
 from app.core.config.registry import HuginnConfig
+from app.features.agents.config import DefaultsConfig
 from app.features.agents.entities import TurnPlan, TurnRequest
 from app.features.blobs.config import BlobsConfig
 from app.features.channels.config import ChannelConfig, ChannelConfigList
@@ -63,7 +64,9 @@ def http_service(session: AsyncSession, channel: str | None = None) -> EventHTTP
     database.session = reading
     clock, guid = ClockManager(), GUIDManager()
     blobs = MemoryBlobs()
-    config = HuginnConfig(sections={'blobs': BlobsConfig()})
+    config = HuginnConfig(
+        sections={'blobs': BlobsConfig(), 'defaults': DefaultsConfig()},
+    )
     if channel is not None:
         config.sections['channels'] = ChannelConfigList(
             {channel: ChannelConfig(kind='telegram')},

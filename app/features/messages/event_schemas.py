@@ -30,14 +30,12 @@ class CreateEvent(BaseModel):
     participants: tuple[Annotated[str, Field(pattern=r'\S')], ...] = Field(
         default_factory=tuple,
         min_length=2,
-        max_length=8,
         exclude_if=not_,
     )
     rounds: int = Field(
         default_factory=lambda: 1,
         strict=True,
         ge=1,
-        le=4,
         exclude_if=lambda n: n == 1,
     )
     model: str | None = Field(default=None, pattern=r'^[^/\s]+/\S+$', exclude_if=not_)
