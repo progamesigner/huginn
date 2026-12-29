@@ -846,10 +846,31 @@
             ],
             "title": "Model"
           },
+          "participants": {
+            "items": {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "maxItems": 8,
+            "minItems": 2,
+            "title": "Participants",
+            "type": "array"
+          },
+          "reply_all": {
+            "default": false,
+            "title": "Reply All",
+            "type": "boolean"
+          },
           "respond": {
             "default": false,
             "title": "Respond",
             "type": "boolean"
+          },
+          "rounds": {
+            "maximum": 4.0,
+            "minimum": 1.0,
+            "title": "Rounds",
+            "type": "integer"
           },
           "sensitive": {
             "default": false,

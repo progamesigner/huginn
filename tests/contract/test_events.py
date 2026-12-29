@@ -45,6 +45,25 @@ def test_lifecycle_contract(example: dict[str, object]) -> None:
         {'workflow': 'custom'},
         {'tools': ['private']},
         {'discussion': ['extra']},
+        {'participants': []},
+        {'participants': ['guide']},
+        {'participants': ['guide', 'guide']},
+        {'participants': ['guide', ' ']},
+        {'participants': ['other', 'guide']},
+        {'participants': ['guide', *map(str, range(8))]},
+        {'participants': None},
+        {'rounds': True},
+        {'rounds': '2'},
+        {'rounds': 0},
+        {'rounds': 5},
+        {'reply_all': True},
+        {'discuss': False, 'reply_all': 1},
+        {'discuss': False, 'rounds': 1},
+        {'discuss': False, 'participants': ['guide', 'other']},
+        {'discuss': False, 'reply_all': True, 'rounds': 1},
+        {'discuss': False, 'reply_all': True, 'max_completion_tokens': 10},
+        {'discuss': False, 'reply_all': True, 'target': None},
+        {'discuss': False, 'reply_all': True, 'respond': False},
     ],
 )
 def test_discussion_rejects_private_targets_and_client_overrides(
@@ -63,3 +82,10 @@ def test_discussion_rejects_private_targets_and_client_overrides(
     assert CreateEvent.model_validate(valid).discuss
     with pytest.raises(ValidationError):
         CreateEvent.model_validate({**valid, **override})
+
+
+def test_group_defaults_preserve_existing_idempotency_keys() -> None:
+    request = CreateEvent(text='Hello')
+    assert {'reply_all', 'participants', 'rounds'}.isdisjoint(
+        request.model_dump(mode='json'),
+    )

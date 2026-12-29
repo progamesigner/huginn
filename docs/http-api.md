@@ -58,7 +58,17 @@ A trusted web or app server can share one conversation among users of the same u
 }
 ```
 
-For a discussion, also set `"discuss": true`. Name the first agent explicitly. Huginn picks the first other name in alphabetical order from the key's allowlist. Both agents must be available. Discussions reject model, effort and token limit overrides. Group replies require the key's usual run permission and model agents without runners, tools, MCP servers, hooks or assets. Groups reject sensitive messages, cards, attachments, actions, blocks and extra context.
+With `"respond": true`, choose how the group answers.
+
+- **One reply.** Use `agent` as above, or omit it to use the key's default agent.
+- **Everyone replies once.** Set `"reply_all": true`. All agents on the key's allowlist reply in alphabetical order, with no summary. You can name an `agent` to go first. Otherwise you need neither a default agent nor a router.
+- **Discussion.** Set `"discuss": true` and name the first `agent` explicitly. The remaining agents on the key's allowlist follow in alphabetical order. To choose a subset or change the order, supply `participants` with the first agent listed first. Each participant speaks once per round. After the last round, the first agent adds a summary. Set `rounds` to an integer from 1 to 4 (default 1).
+
+For example, adding `"discuss": true, "participants": ["scout", "editor"], "rounds": 2` to the request above gives five replies. Scout and editor take turns twice, then scout summarizes.
+
+Choose either `discuss` or `reply_all`. Both require 2 to 8 distinct allowed agents and reject model, effort and token limit overrides. Only discussions accept `participants` and `rounds`. Huginn rejects the whole request if any selected agent is unavailable or ineligible. It saves the selected order, round count and summary choice with the run so another worker can take over.
+
+Group replies require the key's usual run permission and model agents without runners, tools, MCP servers, hooks or assets. Groups reject sensitive messages, cards, attachments, actions, blocks and extra context.
 
 Read `GET /v1/conversations/{id}/events` as JSON or SSE. Messages appear in sequence order. Gaps can occur because the feed omits internal events such as summaries and tool results. `author_name` identifies each member by a group-specific alias and each responding agent by name. Only the requesting member can follow or cancel their run through the [run endpoints](runs.md#managing-runs-over-http). Removing a member blocks subsequent reads and posts. It does not recall delivered messages or cancel accepted work.
 

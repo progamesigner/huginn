@@ -1586,4 +1586,23 @@ async def test_group_discussion_requires_two_allowed_model_agents(
     both = EventPrincipal(replace(caller.client, agents=frozenset({'scout', 'guide'})))
     with pytest.raises(ForbiddenAgentError):
         await service.create(ask, both, None)
+    with pytest.raises(ForbiddenAgentError):
+        await service.create(
+            ask.model_copy(update={'discuss': False, 'reply_all': True}),
+            both,
+            None,
+        )
+    names = ('scout', 'guide', *(f'helper{i}' for i in range(7)))
+    service.config.sections['agents'] = AgentConfigList(
+        dict.fromkeys(names, AgentConfig(description='public')),
+    )
+    too_many = EventPrincipal(replace(caller.client, agents=frozenset(names)))
+    with pytest.raises(ForbiddenAgentError):
+        await service.create(ask, too_many, None)
+    with pytest.raises(ForbiddenAgentError):
+        await service.create(
+            ask.model_copy(update={'participants': ('scout', 'guide')}),
+            caller,
+            None,
+        )
     assert (await service.history(session, caller.client).get(group.id)).last_seq == 0
