@@ -25,6 +25,7 @@ class CreateEvent(BaseModel):
     target: EventTarget | None = None
     text: Annotated[str, Field(max_length=8000)] = ''
     respond: bool = False
+    discuss: bool = Field(default=False, strict=True, exclude_if=not_)
     model: str | None = Field(default=None, pattern=r'^[^/\s]+/\S+$', exclude_if=not_)
     effort: Effort | None = Field(default=None, exclude_if=not_)
     agent: Annotated[str | None, Field(min_length=1)] = None
@@ -38,6 +39,18 @@ class CreateEvent(BaseModel):
 
     @model_validator(mode='after')
     def valid(self) -> Self:
+        if self.discuss and (
+            not self.respond
+            or not self.agent
+            or not self.target
+            or self.target.channel != 'http-group'
+            or self.model is not None
+            or self.effort is not None
+            or self.max_completion_tokens is not None
+        ):
+            raise ValueError(
+                'Discussion requires a group, respond and an explicit agent without overrides',
+            )
         if not self.respond and (self.model is not None or self.effort is not None):
             raise ValueError('model and effort require respond: true')
         if not self.text and not self.attachments:

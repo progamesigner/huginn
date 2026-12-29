@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from app.features.messages.event_schemas import CreateEvent, Revision
 
@@ -31,3 +32,34 @@ def test_lifecycle_contract(example: dict[str, object]) -> None:
         CancelInteractionRequest.model_validate_json(json.dumps(example['body']))
     elif example['operation'] == 'revision':
         Revision.model_validate_json(json.dumps(example['body']))
+
+
+@pytest.mark.parametrize(
+    'override',
+    [
+        {'target': {'channel': 'http', 'chat': 'private'}},
+        {'respond': False},
+        {'agent': None},
+        {'model': 'demo/model'},
+        {'effort': 'low'},
+        {'workflow': 'custom'},
+        {'tools': ['private']},
+        {'discussion': ['extra']},
+    ],
+)
+def test_discussion_rejects_private_targets_and_client_overrides(
+    override: dict[str, object],
+) -> None:
+    valid = {
+        'text': 'Discuss the options',
+        'target': {
+            'channel': 'http-group',
+            'chat': '10000000-0000-4000-8000-000000000001',
+        },
+        'agent': 'guide',
+        'respond': True,
+        'discuss': True,
+    }
+    assert CreateEvent.model_validate(valid).discuss
+    with pytest.raises(ValidationError):
+        CreateEvent.model_validate({**valid, **override})

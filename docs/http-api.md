@@ -41,6 +41,27 @@ On a Telegram channel the `thread_key` is the number of a [topic](telegram.md#to
 
 A foreign resource UUID and a missing UUID both return 404. Conversation and event reads enforce target binding and agent access. Run reads also enforce run permissions and executor access. Attempt credentials can access only their run's conversation; they cannot create schedules, manage conversation lifecycle, or change service-owned cards.
 
+## HTTP groups
+
+A trusted web or app server can share one conversation among users of the same unbound API key. Authenticate each person before setting `X-Huginn-User`. Anyone who holds the key can assert any user, so keep the key on the server.
+
+1. As the creator, send `POST /v1/conversations` with `{"group":true}`. Omit the target and thread key. Save the returned `id` and `target` in your app. The ordinary HTTP list stays private to each user.
+2. As the creator, send `PUT /v1/conversations/{id}/membership` with `{"user":"reader-42","present":true}`. Use the exact value your server asserts for the new member. This grants immediate access to earlier public messages. Repeat with `false` to remove access. Only the creator can change membership or close the group and the creator cannot be removed.
+3. As any member, send `POST /v1/events` with the returned target and public text. To request a reply, include `respond` and an allowed agent as shown below. A key with a default agent can omit `agent` for a single reply.
+
+```json
+{
+  "target": {"channel": "http-group", "chat": "10000000-0000-4000-8000-000000000001"},
+  "text": "Which assumptions should we check?",
+  "respond": true,
+  "agent": "scout"
+}
+```
+
+For a discussion, also set `"discuss": true`. Name the first agent explicitly. Huginn picks the first other name in alphabetical order from the key's allowlist. Both agents must be available. Discussions reject model, effort and token limit overrides. Group replies require the key's usual run permission and model agents without runners, tools, MCP servers, hooks or assets. Groups reject sensitive messages, cards, attachments, actions, blocks and extra context.
+
+Read `GET /v1/conversations/{id}/events` as JSON or SSE. Messages appear in sequence order. Gaps can occur because the feed omits internal events such as summaries and tool results. `author_name` identifies each member by a group-specific alias and each responding agent by name. Only the requesting member can follow or cancel their run through the [run endpoints](runs.md#managing-runs-over-http). Removing a member blocks subsequent reads and posts. It does not recall delivered messages or cancel accepted work.
+
 ## Choosing a model and effort
 
 A client can choose how the agent answers one message. Switching models keeps the conversation, identity, instructions and tools. The next message uses the agent's normal settings unless the client sends its choices again.
@@ -150,6 +171,7 @@ curl -X PUT "$HUGINN_URL/v1/events/$EVENT_ID/retraction" \
 | Request | Result |
 | --- | --- |
 | `POST /v1/conversations` | Open a conversation segment for the target and `thread_key`, closing that thread's prior open segment; return 201. |
+| `PUT /v1/conversations/{id}/membership` | Add or remove a user in an [HTTP group](#http-groups). |
 | `GET /v1/conversations` | List visible segments, including empty and closed segments. |
 | `GET /v1/conversations/{id}` | Read its target, thread key, agent, timestamps, last sequence, and preview. |
 | `PUT /v1/conversations/{id}/closure` | Close the segment and cancel its pending interactions; repeated closure keeps the first end time. |

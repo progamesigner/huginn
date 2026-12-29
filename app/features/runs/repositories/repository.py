@@ -65,6 +65,7 @@ from app.features.conversations.providers import (
     EventRecord,
     EventRepository,
     EventSessionRepository,
+    HTTPGroupMemberRecord,
     ResumedSession,
     ResumeIdentity,
     bind_conversation,
@@ -261,7 +262,7 @@ def _http_turn(run: AgentRunRecord) -> bool:
 
 
 def _http_options(payload: JsonValue) -> dict[str, JsonValue]:
-    # While queued the request is private. Settlement keeps only the two public choices.
+    # Only model and effort are public, including after the queued request is discarded.
     if not isinstance(payload, dict):
         return {}
     request = payload.get('request', payload)
@@ -377,6 +378,26 @@ def _visible(scope: RunScope) -> ColumnElement[bool]:
     channels = list[ColumnElement[bool]]()
     if scope.channel is not None:
         channels.append(_CHAT.c.channel == scope.channel)
+    if (
+        scope.channel is not None
+        and scope.bound_channel is None
+        and scope.agents is not None
+    ):
+        channels.append(
+            and_(
+                _CHAT.c.channel.startswith('http:group:'),
+                AgentRunRecord.created_by == 'http:' + _CHAT.c.channel,
+                AgentRunRecord.agent.in_(scope.agents),
+                AgentRunRecord.payload['owner'].as_string() == scope.channel,
+                exists(
+                    select(HTTPGroupMemberRecord.id).where(
+                        HTTPGroupMemberRecord.conversation_id
+                        == AgentRunRecord.conversation_id,
+                        HTTPGroupMemberRecord.member == scope.channel,
+                    ),
+                ),
+            ),
+        )
     if scope.channel_prefix is not None:
         channels.append(
             _CHAT.c.channel.startswith(scope.channel_prefix, autoescape=True),
@@ -987,7 +1008,13 @@ class RunRepository:
                 .values(message=null()),
             )
         elif _http_turn(run):
-            run.payload = _http_options(run.payload)
+            options = _http_options(run.payload)
+            if run.created_by.startswith('http:http:group:') and isinstance(
+                run.payload,
+                dict,
+            ):
+                options['owner'] = run.payload.get('owner')
+            run.payload = options
             run.output = {
                 **(run.output if isinstance(run.output, dict) else {}),
                 'http_pending': {

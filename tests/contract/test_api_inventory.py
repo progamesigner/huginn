@@ -25,6 +25,7 @@ RESHAPED = {
     ('POST', '/v1/conversations'),
     ('GET', '/v1/conversations/{identifier}'),
     ('PUT', '/v1/conversations/{identifier}/closure'),
+    ('PUT', '/v1/conversations/{identifier}/membership'),
     ('GET', '/v1/conversations/{identifier}/events'),
     ('PUT', '/v1/interactions/{identifier}/answer'),
     ('PUT', '/v1/interactions/{identifier}/cancellation'),

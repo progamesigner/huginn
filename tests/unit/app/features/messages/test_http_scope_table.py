@@ -55,6 +55,11 @@ CASES = [
     ('GET', '/v1/conversations/{conversation}', None),
     ('GET', '/v1/conversations/{conversation}/events', None),
     ('PUT', '/v1/conversations/{conversation}/closure', None),
+    (
+        'PUT',
+        '/v1/conversations/{conversation}/membership',
+        {'user': 'new', 'present': True},
+    ),
     ('GET', '/v1/runs/{run}/events', None),
     ('PATCH', '/v1/schedules/{schedule}', {'prompt': 'foreign'}),
     ('DELETE', '/v1/schedules/{schedule}', None),
