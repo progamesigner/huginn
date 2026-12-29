@@ -78,9 +78,9 @@ def _actor(container: ContainerContract) -> TelegramChatActor:
 def _turns(container: ContainerContract) -> TelegramTurnProcessor:
     gateways = container.resolve(ChannelGatewayFactoryContract)
     return TelegramTurnProcessor(
-        min_rounds=container.resolve(HuginnConfig)
-        .section(DEFAULTS)
-        .discussion.min_rounds,
+        min_rounds=lambda: (
+            container.resolve(HuginnConfig).section(DEFAULTS).discussion.min_rounds
+        ),
         channels=lambda: container.resolve(HuginnConfig).section(CHANNELS).root,
         turns=container.resolve(TurnServiceContract),
         commands=container.resolve(CommandRegistry),
