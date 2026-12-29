@@ -88,3 +88,33 @@ async def test_http_group_single_answer_excludes_dynamic_tools_and_hooks() -> No
     )
     await handler.handle(request, RecordingReply())
     assert not model.requests[0].tools
+
+
+@pytest.mark.parametrize(('rounds', 'summary'), [(1, False), (2, True), (3, False)])
+async def test_each_speaker_gets_every_round(rounds: int, summary: bool) -> None:
+    order = ('scout', 'editor', 'observer')
+    expected = order * rounds + (('scout',) if summary else ())
+    handler, model = discussion([f'public-{i}' for i in range(len(expected))])
+    handler.router.agents = {
+        **handler.router.agents,
+        'observer': agents()['scout'].model_copy(update={'use': ('openai/observer',)}),
+    }
+    request = question().model_copy(
+        update={
+            'discussion': order,
+            'discussion_rounds': rounds,
+            'discussion_summary': summary,
+            'policy': RoutingPolicy(agent='scout', allowed=frozenset(order)),
+        }
+    )
+    await handler.handle(request, RecordingReply())
+    assert isinstance(handler.store, FakeStore)
+    assert [part.agent for part in handler.store.outputs[0].discussion_answers] == list(
+        expected[:-1]
+    )
+    assert len(model.requests) == len(expected)
+    assert model.requests[-1].model == ('scout-model' if summary else 'observer')
+    for i, call in enumerate(model.requests):
+        for j in range(i):
+            assert f'public-{j}' in str(call.messages)
+        assert not call.tools

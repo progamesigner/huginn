@@ -1024,18 +1024,29 @@ class TurnHandler(TurnServiceContract):
             or not request.group
             or request.workflow is not None
             or request.model is not None
-            or len(names) != 2
-            or len(set(names)) != 2
+            or not 2 <= len(names) <= 8
+            or len(set(names)) != len(names)
+            or not 1 <= request.discussion_rounds <= 4
             or names[0] != leader.name
             or not set(names) <= request.policy.allowed
             or not set(names) <= self.router.agents.keys()
         ):
             raise ValueError('Invalid discussion participants')
-        roles = (
-            'Propose an answer for the group to review.',
-            'Review the proposal. Explain what you agree with and what should change.',
-            'Respond to the review and give the group a final answer.',
-        )
+        contributions = len(names) * request.discussion_rounds
+        limit = contributions + int(request.discussion_summary)
+
+        def instructions(index: int) -> str:
+            if index == contributions:
+                return 'Respond to the discussion and give the group a final answer.'
+            if not request.discussion_summary and request.discussion_rounds == 1:
+                return 'Answer the user directly in your own voice for the whole group.'
+            if not index:
+                return 'Propose an answer for the group to review.'
+            return (
+                f'Round {index // len(names) + 1} of {request.discussion_rounds}. '
+                'Respond to the group. Review earlier contributions and add new information.'
+            )
+
         staged = list[DiscussionAnswer]()
 
         async def speak(name: str, history: tuple[DiscussionTurn, ...]) -> str:
@@ -1050,7 +1061,7 @@ class TurnHandler(TurnServiceContract):
                     config,
                     (),
                     logger=self.logger,
-                    extra=(roles[len(history)],),
+                    extra=(instructions(len(history)),),
                 ),
                 prompts=request.prompts,
                 model=ref.model,
@@ -1074,7 +1085,10 @@ class TurnHandler(TurnServiceContract):
                                 text=part.text
                                 if part.speaker == name
                                 else json.dumps(
-                                    {'speaker': 'peer', 'message': part.text},
+                                    {
+                                        'speaker': names.index(part.speaker) + 1,
+                                        'message': part.text,
+                                    },
                                     ensure_ascii=False,
                                 ),
                             ),
@@ -1130,8 +1144,8 @@ class TurnHandler(TurnServiceContract):
 
         result = await run_discussion(
             speakers=names,
-            max_rounds=len(roles),
-            max_calls=len(roles),
+            max_rounds=limit,
+            max_calls=limit,
             timeout_seconds=min(
                 resolve_budget(self.router.agents[name], self.defaults).turn_timeout
                 for name in names
@@ -1149,8 +1163,8 @@ class TurnHandler(TurnServiceContract):
                 'answering': final.answering,
             },
         )
-        output = await self.store.output(batch, leader.name, final.text)
-        await self._bind_delivery(request, reply, output, leader.name)
+        output = await self.store.output(batch, final.agent, final.text)
+        await self._bind_delivery(request, reply, output, final.agent)
         await reply.on_text(final.text)
         await reply.finish()
 
