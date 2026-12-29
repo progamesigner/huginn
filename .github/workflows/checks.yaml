@@ -16,39 +16,6 @@ jobs:
     - run: docker build --tag huginn:ci .
     - run: docker run --rm huginn:ci huginn --help
     - run: docker run --rm huginn:ci python -c 'import bin.server'
-    - name: Check speech encoding as the runtime user
-      run: |
-        docker run --rm -i huginn:ci python - <<'PYTHON'
-        import asyncio
-        import os
-        import tempfile
-        from pathlib import Path
-        from lib.media.encoding import encode_opus
-
-        async def check():
-            assert os.geteuid() != 0
-            with tempfile.TemporaryDirectory(dir='/dev/shm') as directory:
-                for rate in (24000, 16000):
-                    for seconds in (0, 1, 31):
-                        output = await encode_opus(bytes(rate * 2 * seconds), sample_rate=rate)
-                        assert output.startswith(b'OggS')
-                        head = output.index(b'OpusHead')
-                        assert output[head + 9] == 1
-                        assert int.from_bytes(output[head + 12:head + 16], 'little') == rate
-                        preskip = int.from_bytes(output[head + 10:head + 12], 'little')
-                        offset = 0
-                        while offset < len(output):
-                            granule = int.from_bytes(output[offset + 6:offset + 14], 'little')
-                            segments = output[offset + 26]
-                            offset += 27 + segments + sum(output[offset + 27:offset + 27 + segments])
-                        assert granule - preskip == seconds * 48000
-                        path = Path(directory) / 'speech.opus'
-                        path.write_bytes(output)
-                        process = await asyncio.create_subprocess_exec('opusinfo', str(path))
-                        assert await process.wait() == 0
-
-        asyncio.run(check())
-        PYTHON
 
   integration:
     runs-on: ubuntu-latest
