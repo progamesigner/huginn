@@ -14,16 +14,16 @@ class TelegramChannelConfig(ChannelConfig):
     webhook_base_url: Annotated[HttpUrl | None, Field()] = None
     bot_username: Annotated[str | None, Field(pattern=r'^[A-Za-z0-9_]{1,32}$')] = None
     shared_groups: tuple[Annotated[int, Field(lt=0)], ...] = ()
-
     discussion_groups: tuple[Annotated[int, Field(lt=0)], ...] = ()
+    discussion_rounds: Annotated[int, Field(ge=1, le=4, strict=True)] = 1
 
     @override
     def validate_peers(self, channels: Mapping[str, ChannelConfig]) -> None:
         for group in self.discussion_groups:
             peers = shared_channels(channels, str(group))
-            if len(peers) != 2 or next(iter(peers.values())) is not self:
+            if not peers or next(iter(peers.values())) is not self:
                 raise InvalidConfigError(
-                    'discussion_groups requires the first bot in a shared group of two',
+                    'discussion_groups requires the first bot in a shared group',
                 )
         if self.shared_groups and (not self.bot_username or not self.agent):
             raise InvalidConfigError(
@@ -31,7 +31,7 @@ class TelegramChannelConfig(ChannelConfig):
             )
         for group in self.shared_groups:
             peers = shared_channels(channels, str(group))
-            if len(peers) < 2 or any(
+            if not 2 <= len(peers) <= 8 or any(
                 len(values) != len(peers)
                 for values in (
                     {c.agent for c in peers.values()},
@@ -40,7 +40,8 @@ class TelegramChannelConfig(ChannelConfig):
                 )
             ):
                 raise InvalidConfigError(
-                    'Each Telegram shared group needs at least two distinct bots, usernames and agents',
+                    'Each Telegram shared group needs at least two and at most eight '
+                    'distinct bots, usernames and agents',
                 )
 
 
