@@ -8,9 +8,6 @@ FROM python:3.15.3-slim-bookworm AS base
 # uv
 FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
 
-# ffmpeg
-FROM mwader/static-ffmpeg:9.1@sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9 AS ffmpeg
-
 # builder
 FROM base AS builder
 
@@ -40,13 +37,9 @@ FROM base AS runtime
 ENV HUGINN_SERVER_HOST=0.0.0.0 \
     PATH=/app/.venv/bin:$PATH
 
-COPY --from=ffmpeg /ffmpeg /usr/local/bin/ffmpeg
-COPY --from=ffmpeg /doc /usr/local/share/doc/ffmpeg
-COPY --from=ffmpeg /versions.json /usr/local/share/doc/ffmpeg/versions.json
-
 # Playwright's bundled node driver links against libatomic
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libatomic1 \
+    && apt-get install -y --no-install-recommends libatomic1 opus-tools \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

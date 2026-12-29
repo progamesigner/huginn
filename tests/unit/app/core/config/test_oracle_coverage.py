@@ -682,7 +682,7 @@ def test_each_projected_field_rejects_a_mutated_converted_config(
     # Codec installation does not affect whether changing the speech vendor preserves behavior.
     monkeypatch.setattr(
         'app.features.tools.speech.config.opus_encoder',
-        lambda: 'ffmpeg',
+        lambda: 'opusenc',
     )
     candidates = [
         (new, path, schema)

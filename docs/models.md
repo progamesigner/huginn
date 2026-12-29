@@ -68,9 +68,9 @@ The explicit form with a bare model name and its own API key still works, includ
 Set `model: google/MODEL` on an `images` or `speech` tool, where `google` names a provider with `adapter: gemini`, to use native media generation through `generateContent`. The tools inherit the provider's endpoint and use Google's API host when it has no `base_url`.
 
 - The image sizes select aspect ratios (1:1, 3:2 or 2:3), not exact pixel dimensions. Gemini ignores image `quality` with a configuration warning.
-- Speech accepts a Google voice name, supports `format: opus`, and converts mono 16-bit PCM or WAV to ogg/opus using ffmpeg. Gemini speech configuration fails at startup if ffmpeg or its libopus encoder is missing.
+- Speech accepts a Google voice name, supports `format: opus`, and converts mono 16-bit PCM or WAV to ogg/opus using `opusenc` from opus-tools. Gemini speech configuration fails at startup if `opusenc` is missing.
 
-The Docker image copies a pinned [static ffmpeg build](https://github.com/wader/static-ffmpeg) with libopus; its documentation and component versions live under `/usr/local/share/doc/ffmpeg`. Local installs need an ffmpeg build with libopus. See the commented examples in `huginn.example.yaml`.
+The Docker image installs Debian's `opus-tools` package and its dependencies; their license files live under `/usr/share/doc/<package>/copyright`. Local installs need `opus-tools` (`apt-get install opus-tools` on Debian or Ubuntu, or `brew install opus-tools` on macOS), with `opusenc` on `PATH`. See the commented examples in `huginn.example.yaml`.
 
 ### OpenAI speech
 
@@ -84,6 +84,6 @@ narrator:
   voice: alloy
 ```
 
-Huginn then opens a WebSocket to the Realtime endpoint under the same base URL, so a gateway in front of OpenAI must allow WebSocket upgrades. This transport supports only `format: opus` and needs ffmpeg with libopus, which Huginn checks at startup. The voices are `alloy`, `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer`, `verse`, `marin` and `cedar`.
+Huginn then opens a WebSocket to the Realtime endpoint under the same base URL, so a gateway in front of OpenAI must allow WebSocket upgrades. This transport supports only `format: opus` and needs `opusenc` from opus-tools, which Huginn checks for on `PATH` at startup. The voices are `alloy`, `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer`, `verse`, `marin` and `cedar`.
 
 A Realtime model can change the words it reads, so Huginn compares the returned transcript with the text. Punctuation, case and number formatting do not count as differences, in Traditional Chinese or English. A decimal point, minus sign, percent sign or boundary between two numbers does count. A reading passes when its numbers match, at most 10% of its words or Chinese characters differ, and no more than four in a row differ. Huginn logs the number of differences without the text. If a reading fails, Huginn tries once more on a new connection, and a second failure is a tool error, so the agent can answer in writing. The agent's `tool_timeout` (60 seconds by default) covers both attempts.

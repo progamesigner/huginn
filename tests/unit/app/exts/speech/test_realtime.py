@@ -35,7 +35,7 @@ def encoded(monkeypatch: pytest.MonkeyPatch) -> list[tuple[bytes, int]]:
         calls.append((data, sample_rate))
         return _OGG
 
-    # NOTE: the image build encodes with the ffmpeg it ships, so these tests need none
+    # NOTE: the image build encodes with the opusenc it ships, so these tests need none
     monkeypatch.setattr(realtime, 'encode_opus', encode_opus)
     return calls
 

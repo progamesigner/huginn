@@ -14,7 +14,7 @@ There is no live reload. A config change takes effect when the process restarts.
 
 ## The image
 
-The runtime stage runs as a non-root user and defaults `HUGINN_SERVER_HOST` to `0.0.0.0` so the process binds inside the container. Override the `HUGINN_SERVER_` variables (see [Server settings](configuration.md#server-settings)) through the environment at deploy time. The `huginn` CLI is on `PATH` inside the image. The image includes every provider SDK, the document readers and a static ffmpeg with libopus.
+The runtime stage runs as a non-root user and defaults `HUGINN_SERVER_HOST` to `0.0.0.0` so the process binds inside the container. Override the `HUGINN_SERVER_` variables (see [Server settings](configuration.md#server-settings)) through the environment at deploy time. The `huginn` CLI is on `PATH` inside the image. The image includes every provider SDK, the document readers and opus-tools for speech encoding.
 
 Build and run it locally with:
 

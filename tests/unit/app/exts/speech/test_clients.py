@@ -74,7 +74,7 @@ async def test_gemini_speech_converts_raw_pcm_into_opus(
         encoded_pcm.append((data, sample_rate))
         return _OGG
 
-    # NOTE: the image build encodes with the ffmpeg it ships, so this test needs none
+    # NOTE: the image build encodes with the opusenc it ships, so this test needs none
     monkeypatch.setattr(gemini, 'encode_opus', encode_opus)
     route = http.post('https://speech.example/v1beta/models/test:generateContent').mock(
         return_value=httpx2.Response(
