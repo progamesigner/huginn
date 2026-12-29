@@ -185,6 +185,10 @@
   ],
   [
     "PUT",
+    "/v1/conversations/{identifier}/membership"
+  ],
+  [
+    "PUT",
     "/v1/events/{identifier}/reaction"
   ],
   [

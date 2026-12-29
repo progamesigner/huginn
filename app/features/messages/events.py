@@ -21,7 +21,8 @@ from app.contracts.runs import (
 from app.core.channels import conversation_channel, conversation_lock_key
 from app.core.config.registry import HuginnConfig
 from app.core.exceptions import InvalidRequestError, UnauthorizedError
-from app.core.targets import TargetScope
+from app.core.targets import Target, TargetScope
+from app.features.agents.config import AGENTS
 from app.features.agents.contracts import (
     RunGuidance,
     TranscriptServiceContract,
@@ -58,7 +59,7 @@ from lib.redis import RedisContract, RedisLock
 from lib.temporal import ClockContract
 
 from .attachments import AttachmentIntake
-from .conversation_http import ConversationHTTP
+from .conversation_http import ConversationHTTP, group_channel, public_message
 from .conversation_schemas import event_view
 from .event_auth import EventPrincipal
 from .event_schemas import CreateEvent, DeliveryReceipt, EventReceipt, Revision, RunLink
@@ -259,7 +260,14 @@ class EventHTTP:
         run: UUID | None = None,
     ) -> EventReceipt:
         history = self.history(session, principal.client)
-        await history._record(event.conversation_id)
+        _, chat = await history._record(event.conversation_id)
+        if chat.channel == group_channel(event.conversation_id):
+            if not public_message(event, principal.client):
+                raise MessageNotFoundError('Event not found')
+            return EventReceipt(
+                event=event_view(event, privacy=self.privacy),
+                run=RunLink(id=run, url=f'/v1/runs/{run}') if run else None,
+            )
         masked = event.id in await history._masked([event])
         blobs = list(
             await session.scalars(
@@ -369,10 +377,41 @@ class EventHTTP:
             if CHANNELS.key in self.config.sections
             else frozenset()
         )
-        target = TargetScope(client, channels).target(
-            body.target.channel if body.target else None,
-            body.target.chat if body.target else None,
-        )
+        group = body.target is not None and body.target.channel == 'http-group'
+        if body.target is not None and group:
+            try:
+                identifier = UUID(body.target.chat)
+            except ValueError:
+                raise MessageNotFoundError('Conversation not found') from None
+            if (
+                body.target.conversation_id not in (None, identifier)
+                or body.target.thread_key
+            ):
+                raise InvalidRequestError(
+                    'Group target cannot select another conversation',
+                )
+            if (
+                body.kind != 'message'
+                or body.sensitive
+                or body.attachments
+                or body.actions
+                or body.blocks
+                or body.context
+                or (
+                    body.text.lstrip().startswith('/')
+                    and self.privacy.sensitive_input(body.text)
+                )
+            ):
+                raise InvalidRequestError('Groups accept public text only')
+            async with self.database.session() as session:
+                member = await self.history(session, client).member(identifier)
+            target = Target(group_channel(identifier), str(identifier), 'http-group')
+        else:
+            target = TargetScope(client, channels).target(
+                body.target.channel if body.target else None,
+                body.target.chat if body.target else None,
+            )
+            member = None
         if target.public_channel != 'http' and target.chat is None:
             raise InvalidRequestError('External target requires chat')
         if target.chat is None:
@@ -393,6 +432,9 @@ class EventHTTP:
         if replay is not None:
             return replay, True
         identity, linked = await self.author(principal)
+        if member is not None:
+            identity['actor_name'] = f'member-{member.hex[-12:]}'
+
         thread_key = body.target.thread_key if body.target else ''
         if body.respond and body.target and body.target.conversation_id is not None:
             async with self.database.session() as session:
@@ -445,6 +487,8 @@ class EventHTTP:
             raise carried
         if body.attachments and not body.text and not carried:
             raise InvalidAttachmentError('nothing in this request could be read')
+        group = body.target is not None and body.target.channel == 'http-group'
+        private = None if group else linked
         account, name = identity.get('account_id'), identity.get('actor_name')
         prompt = TurnPrompt(
             text=body.text,
@@ -453,15 +497,30 @@ class EventHTTP:
             else str(
                 identity.get('actor_external_id') or f'service:{principal.client.key}',
             ),
-            handle=linked.handle if linked is not None else None,
-            memory_scope=linked.memory_scope if linked is not None else None,
-            bindings=linked.bindings if linked is not None else (),
-            exclusive_bindings=linked.exclusive_bindings if linked is not None else (),
+            handle=private.handle if private is not None else None,
+            memory_scope=private.memory_scope if private is not None else None,
+            bindings=private.bindings if private is not None else (),
+            exclusive_bindings=private.exclusive_bindings
+            if private is not None
+            else (),
             account=account if isinstance(account, str) else None,
             display_name=name if isinstance(name, str) else None,
             attachments=carried,
         )
+        discussion = tuple[str, ...]()
+        agent = body.agent or principal.client.agent
+        if group and body.respond:
+            if agent is None or agent not in principal.client.agents:
+                raise ForbiddenAgentError('Choose an allowed group agent')
+            if body.discuss:
+                others = sorted(principal.client.agents - {agent})
+                if not others:
+                    raise ForbiddenAgentError('Discussion needs two allowed agents')
+                discussion = (agent, others[0])
+            self._group_agents(discussion or (agent,))
         request = TurnRequest(
+            group=group,
+            discussion=discussion,
             channel=channel,
             chat=chat,
             thread_key=thread_key,
@@ -481,7 +540,13 @@ class EventHTTP:
             if replay is not None:
                 return replay, True
             history = self.history(session, principal.client)
-            chosen = body.target.conversation_id if body.target else None
+            chosen = (
+                UUID(chat)
+                if group
+                else body.target.conversation_id
+                if body.target
+                else None
+            )
             if principal.run is not None:
                 if chosen is not None and chosen != principal.run.conversation_id:
                     raise MessageNotFoundError('Conversation not found')
@@ -685,6 +750,22 @@ class EventHTTP:
             await self.finish(session, namespace, key, receipt)
         return receipt, False
 
+    def _group_agents(self, names: tuple[str, ...]) -> None:
+        agents = self.config.section(AGENTS).root
+        for name in names:
+            agent = agents.get(name)
+            if (
+                agent is None
+                or agent.tools
+                or agent.mcp
+                or agent.hooks
+                or agent.assets
+                or any(not isinstance(entry, str) for entry in agent.use or ())
+            ):
+                raise ForbiddenAgentError(
+                    'Group replies require a model agent without tools',
+                )
+
     async def answer(self, turn: QueuedTurn) -> None:
         accepted = HTTPInput.model_validate(turn.payload, strict=False)
         request = await accepted.restore(self.blobs, turn.claim)
@@ -720,6 +801,8 @@ class EventHTTP:
         if turn.abandoned:
             await reply.emit('retry', {})
         plan = await self.turns.plan(request)
+        if request.group:
+            self._group_agents(request.discussion or (plan.origin.agent,))
         validate_options(self.config, plan.origin.agent, plan.request)
         async with self.database.transaction() as session:
             execution = await self.transcript.start(
@@ -790,10 +873,12 @@ class EventHTTP:
                 root = await delivery.root(target)
             except LookupError:
                 raise MessageNotFoundError('Event not found') from None
-            await self.history(session, principal.client)._record(
+            _, chat_record = await self.history(session, principal.client)._record(
                 root.conversation_id,
                 lock=True,
             )
+            if chat_record.channel == group_channel(root.conversation_id):
+                raise MessageNotFoundError('Event not found')
             if (
                 principal.run is not None
                 and principal.run.conversation_id != root.conversation_id

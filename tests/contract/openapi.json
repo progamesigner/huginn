@@ -726,6 +726,11 @@
       "CreateConversationRequest": {
         "additionalProperties": false,
         "properties": {
+          "group": {
+            "default": false,
+            "title": "Group",
+            "type": "boolean"
+          },
           "target": {
             "anyOf": [
               {
@@ -792,6 +797,11 @@
             },
             "title": "Context",
             "type": "object"
+          },
+          "discuss": {
+            "default": false,
+            "title": "Discuss",
+            "type": "boolean"
           },
           "effort": {
             "anyOf": [
@@ -2039,6 +2049,28 @@
       },
       "LocaleSetting": {
         "$ref": "#/components/schemas/Locale"
+      },
+      "MembershipRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "present": {
+            "title": "Present",
+            "type": "boolean"
+          },
+          "user": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+            "title": "User",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user",
+          "present"
+        ],
+        "title": "MembershipRequest",
+        "type": "object"
       },
       "MessageUrgency": {
         "enum": [
@@ -4349,6 +4381,56 @@
           }
         },
         "summary": "Conversation Events"
+      }
+    },
+    "/v1/conversations/{identifier}/membership": {
+      "put": {
+        "operationId": "membership_v1_conversations__identifier__membership_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "identifier",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Identifier",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MembershipRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Membership"
       }
     },
     "/v1/events": {

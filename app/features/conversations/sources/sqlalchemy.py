@@ -62,6 +62,20 @@ class EventConversationRecord(AppRecord):
     ended_at: Mapped[Annotated[datetime | None, mapped_column(default=None)]]
 
 
+class HTTPGroupMemberRecord(AppRecord):
+    __tablename__ = 'http_group_member'
+    __table_args__ = (UniqueConstraint('conversation_id', 'member'),)
+
+    conversation_id: Mapped[
+        Annotated[
+            UUID,
+            mapped_column(ForeignKey('conversation.id', ondelete='CASCADE')),
+        ]
+    ]
+    member: Mapped[str]
+    owner: Mapped[bool]
+
+
 class EventRecord(AppRecord):
     __tablename__ = 'conversation_event'
     __table_args__ = (

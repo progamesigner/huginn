@@ -49,6 +49,7 @@ from .sources.sqlalchemy import (
     EventBlobRecord,
     EventConversationRecord,
     EventRecord,
+    HTTPGroupMemberRecord,
 )
 
 __all__ = (
@@ -69,6 +70,7 @@ __all__ = (
     'EventRecord',
     'EventRepository',
     'EventSessionRepository',
+    'HTTPGroupMemberRecord',
     'OutboxService',
     'OwnedMessage',
     'RenderContext',

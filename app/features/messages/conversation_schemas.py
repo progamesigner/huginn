@@ -13,6 +13,7 @@ __all__ = (
     'ConversationView',
     'CreateConversationRequest',
     'EventView',
+    'MembershipRequest',
     'TargetRequest',
     'event_view',
 )
@@ -20,8 +21,18 @@ __all__ = (
 
 class CreateConversationRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
+    group: bool = Field(default=False, strict=True)
     target: TargetRequest | None = None
     thread_key: Annotated[str, Field(max_length=256)] = ''
+
+
+class MembershipRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    user: Annotated[
+        str,
+        Field(min_length=1, max_length=256, pattern=r'^[^\x00-\x1f\x7f]+$'),
+    ]
+    present: bool
 
 
 class ConversationView(AppResponse):
