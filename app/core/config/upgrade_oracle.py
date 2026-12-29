@@ -284,7 +284,7 @@ _COVERAGE_GROUPS = (
         'excluded: Converted files keep each Telegram group separate by default.',
         _expand_fields(
             'channels',
-            {'TelegramChannelConfig': 'bot_username shared_groups'},
+            {'TelegramChannelConfig': 'bot_username shared_groups discussion_groups'},
         ),
     ),
     (

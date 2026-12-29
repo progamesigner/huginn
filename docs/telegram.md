@@ -104,6 +104,12 @@ Register both webhooks and make sure the bots can receive group messages. Only t
 
 Everyone in the group can see the replies. Huginn treats senders as anonymous in these shared turns, even if they linked an account in private. Personal memory, account bindings and personal commands stay out of the conversation. Use a private chat for account settings. Private chats and groups outside the list keep separate histories. A shared topic has one queue, so `/cancel` through either bot stops work for both in that topic.
 
+### Automatic discussion
+
+For a shared group with two bots, add `discussion_groups: [-1001234567890]` to the first bot in the example. Keep the same group ID in both bots' `shared_groups`. Ordinary text in that group starts a [three-turn discussion](discussions.md#how-huginn-runs-a-group-discussion). The first bot proposes an answer, the second reviews it and the first concludes. Huginn sends all three messages after the last answer is ready. Use `/cancel` to stop an active discussion.
+
+Mention one bot for a single response. Replies, attachments and commands do not start discussions. Leave `discussion_groups` empty to keep ordinary messages on the first bot.
+
 ### Approval cards
 
 When a [permission rule](permissions.md#tool-permissions) says `ask`, the bot posts a card that shows the tool and its arguments, and the turn ends. The tool runs only after the person whose turn it was presses Approve. If the turn failed, was cancelled or was interrupted, its card no longer works, and pressing it asks the person to send the request again. An approval that is already being carried out is not undone.

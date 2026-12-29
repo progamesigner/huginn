@@ -28,6 +28,7 @@ from app.features.agents.contracts import (
 )
 from app.features.agents.providers import TurnProvider
 from app.features.blobs.contracts import BlobServiceContract
+from app.features.channels.config import CHANNELS
 from app.features.channels.contracts import TranscriptionServiceContract
 from app.features.channels.registry import CommandRegistry
 from app.features.conversations.contracts import ConversationAnchorServiceContract
@@ -76,6 +77,7 @@ def _actor(container: ContainerContract) -> TelegramChatActor:
 def _turns(container: ContainerContract) -> TelegramTurnProcessor:
     gateways = container.resolve(ChannelGatewayFactoryContract)
     return TelegramTurnProcessor(
+        channels=lambda: container.resolve(HuginnConfig).section(CHANNELS).root,
         turns=container.resolve(TurnServiceContract),
         commands=container.resolve(CommandRegistry),
         identities=container.resolve(IdentityResolutionServiceContract),

@@ -1,5 +1,5 @@
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from uuid import UUID, uuid5
 
 from app.contracts.channels import (
@@ -26,7 +26,7 @@ from app.features.agents.entities import (
     TurnPrompt,
     TurnRequest,
 )
-from app.features.channels.config import routing_policy
+from app.features.channels.config import ChannelConfig, routing_policy
 from app.features.channels.contracts import TranscriptionServiceContract
 from app.features.channels.documents import attachment_hint, read_document
 from app.features.channels.exceptions import TranscriptionUnavailableError
@@ -45,7 +45,7 @@ from lib.documents import SUPPORTED_MIMES
 from lib.guid import parse_guid
 from lib.observability import Logger
 
-from .config import TelegramChannelConfig
+from .config import TelegramChannelConfig, shared_channels
 from .gateways import BufferedReply, OutboxGateway
 from .menus import TelegramMenuService
 
@@ -118,6 +118,7 @@ class TelegramTurnProcessor:
         commands: CommandRegistry,
         *,
         logger: Logger,
+        channels: Callable[[], Mapping[str, ChannelConfig]] = dict,
         scoped_commands: ScopedCommandsServiceContract | None = None,
         menus: TelegramMenuService | None = None,
         anchors: Callable[[], ConversationAnchorServiceContract | None] = lambda: None,
@@ -125,6 +126,7 @@ class TelegramTurnProcessor:
         work: Callable[[], WorkControlContract | None] = lambda: None,
         interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
     ) -> None:
+        self.channels = channels
         self.interactions = interactions
         self.runs = runs
         self.work = work
@@ -812,7 +814,25 @@ class TelegramTurnProcessor:
             )
             else base_policy
         )
+        discussion = tuple[str, ...]()
+        if any(
+            str(group) == messages[-1].chat for group in channel.discussion_groups
+        ) and all(
+            not message.private
+            and message.bot_channel == message.channel
+            and not message.addressed
+            and message.reply_to is None
+            and not message.attachments
+            and not message.text.lstrip().startswith('/')
+            for message in messages
+        ):
+            peers = shared_channels(self.channels(), messages[-1].chat)
+            discussion = tuple(
+                peer.agent for peer in peers.values() if peer.agent is not None
+            )
+            policy = RoutingPolicy(agent=channel.agent, allowed=frozenset(discussion))
         return TurnRequest(
+            discussion=discussion,
             channel=messages[-1].channel,
             chat=messages[-1].chat,
             thread_key=messages[-1].thread_key,

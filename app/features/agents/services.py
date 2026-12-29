@@ -1036,7 +1036,7 @@ class TurnHandler(TurnServiceContract):
             'Review the proposal. Explain what you agree with and what should change.',
             'Respond to the review and give the group a final answer.',
         )
-        staged: list[DiscussionAnswer] = []
+        staged = list[DiscussionAnswer]()
 
         async def speak(name: str, history: tuple[DiscussionTurn, ...]) -> str:
             config = self.router.agents[name]
@@ -1118,7 +1118,7 @@ class TurnHandler(TurnServiceContract):
                             else {}
                         ),
                     },
-                )
+                ),
             )
 
         async def stopped() -> bool:
@@ -1311,6 +1311,7 @@ class TurnHandler(TurnServiceContract):
         client: LLMClient,
     ) -> None:
         history = request.execution.history if request.execution is not None else ()
+        group_chat = request.group and request.channel.startswith('http:group:')
         witness = AnswerRecorder(reply)
         deadline = None
         try:
@@ -1353,9 +1354,6 @@ class TurnHandler(TurnServiceContract):
             )
             with execution(context):
                 async with asyncio.timeout_at(context.deadline) as deadline:
-                    group_chat = request.group and request.channel.startswith(
-                        'http:group:'
-                    )
                     tools, unreachable = await build_tool_set(
                         () if group_chat else self.sources.sources(),
                         agent.config,

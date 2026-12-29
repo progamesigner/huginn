@@ -84,7 +84,7 @@ async def test_failed_discussion_never_publishes_a_partial_draft() -> None:
 async def test_http_group_single_answer_excludes_dynamic_tools_and_hooks() -> None:
     handler, model = discussion(['answer'])
     request = question().model_copy(
-        update={'channel': 'http:group:42', 'discussion': ()}
+        update={'channel': 'http:group:42', 'discussion': ()},
     )
     await handler.handle(request, RecordingReply())
     assert not model.requests[0].tools

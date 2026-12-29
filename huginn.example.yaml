@@ -348,6 +348,7 @@ channels:
     # To share a group, use a fixed agent on each bot. See docs/telegram.md.
     # Default: bot_username: null
     # Default: shared_groups: []
+    # Default: discussion_groups: []
     agents:
     - scout
     - concierge

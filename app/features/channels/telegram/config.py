@@ -15,8 +15,16 @@ class TelegramChannelConfig(ChannelConfig):
     bot_username: Annotated[str | None, Field(pattern=r'^[A-Za-z0-9_]{1,32}$')] = None
     shared_groups: tuple[Annotated[int, Field(lt=0)], ...] = ()
 
+    discussion_groups: tuple[Annotated[int, Field(lt=0)], ...] = ()
+
     @override
     def validate_peers(self, channels: Mapping[str, ChannelConfig]) -> None:
+        for group in self.discussion_groups:
+            peers = shared_channels(channels, str(group))
+            if len(peers) != 2 or next(iter(peers.values())) is not self:
+                raise InvalidConfigError(
+                    'discussion_groups requires the first bot in a shared group of two',
+                )
         if self.shared_groups and (not self.bot_username or not self.agent):
             raise InvalidConfigError(
                 'Telegram shared_groups requires bot_username and a fixed agent',

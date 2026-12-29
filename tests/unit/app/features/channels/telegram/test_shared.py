@@ -96,3 +96,13 @@ def test_unilateral_opt_in_is_invalid() -> None:
     first = bot('a_bot')
     with pytest.raises(InvalidConfigError, match='at least two'):
         first.validate_peers({'a': first})
+
+
+def test_only_primary_bot_can_enable_a_two_agent_discussion() -> None:
+    first = bot('a_bot').model_copy(update={'discussion_groups': (-44,)})
+    second = bot('b_bot')
+    first.validate_peers({'a': first, 'b': second})
+    with pytest.raises(InvalidConfigError, match='discussion_groups'):
+        first.validate_peers({'b': second, 'a': first})
+    with pytest.raises(InvalidConfigError, match='discussion_groups'):
+        first.validate_peers({'a': first, 'b': second, 'c': bot('c_bot')})
