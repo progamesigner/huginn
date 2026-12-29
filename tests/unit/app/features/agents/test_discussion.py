@@ -12,7 +12,7 @@ from app.features.agents.discussion import (
 
 async def test_round_robin_uses_confirmed_checkpoints_only() -> None:
     speakers = ['A', 'B']
-    published: list[DiscussionTurn] = []
+    published = list[DiscussionTurn]()
 
     async def speak(speaker: str, history: tuple[DiscussionTurn, ...]) -> str:
         assert history == tuple(published)
