@@ -59,6 +59,16 @@ _UNSUPPORTED = Notice(code='input_unsupported')
 _NOT_A_RUN = Notice(code='command.invalid_run_id')
 
 
+def addresses_all(message: InboundMessage) -> bool:
+    return (
+        not message.attachments
+        and message.reply_to is None
+        and message.command is None
+        and message.callback_query_id is None
+        and message.text.lower().split(maxsplit=1)[:1] == ['@all']
+    )
+
+
 def _decline_note(messages: tuple[InboundMessage, ...]) -> Notice:
     attachments = tuple(
         attachment for message in messages for attachment in message.attachments
@@ -815,12 +825,15 @@ class TelegramTurnProcessor:
             else base_policy
         )
         discussion = tuple[str, ...]()
-        if any(
+        broadcast = addresses_all(messages[-1])
+        automatic = any(
             str(group) == messages[-1].chat for group in channel.discussion_groups
-        ) and all(
+        )
+        if (broadcast or automatic) and all(
             not message.private
             and message.bot_channel == message.channel
             and not message.addressed
+            and message.interaction_id is None
             and message.reply_to is None
             and not message.attachments
             and not message.text.lstrip().startswith('/')
@@ -830,9 +843,13 @@ class TelegramTurnProcessor:
             discussion = tuple(
                 peer.agent for peer in peers.values() if peer.agent is not None
             )
-            policy = RoutingPolicy(agent=channel.agent, allowed=frozenset(discussion))
+            policy = RoutingPolicy(agent=discussion[0], allowed=frozenset(discussion))
         return TurnRequest(
             discussion=discussion,
+            discussion_rounds=channel.discussion_rounds
+            if discussion and not broadcast
+            else 1,
+            discussion_summary=not (discussion and broadcast),
             channel=messages[-1].channel,
             chat=messages[-1].chat,
             thread_key=messages[-1].thread_key,

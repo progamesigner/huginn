@@ -33,6 +33,7 @@ from .actor import TelegramChatActor
 from .config import TelegramChannelConfig, shared_channels
 from .inbox import TelegramInbox
 from .menus import TelegramMenuService
+from .turns import addresses_all
 
 
 def route_group(
@@ -53,7 +54,7 @@ def route_group(
         target = names.get(command[1].lower())
         if target is None:
             return None
-    else:
+    elif not addresses_all(message):
         for mention in re.finditer(r'(?<![A-Za-z0-9_])@([A-Za-z0-9_]+)', message.text):
             if (target := names.get(mention[1].lower())) is not None:
                 break

@@ -78,7 +78,7 @@ Topics share the chat's delivery queue: messages go out in order across all of t
 
 ### Share a group across bots
 
-By default, two bots in the same group have separate histories. To share a public conversation, list the group's negative numeric chat ID under `shared_groups` on each participating channel. Give each bot its own token, webhook secret, `bot_username` without the @ sign and fixed `agent`. At least two bots must opt in. For example, these two bots share one group.
+By default, two bots in the same group have separate histories. To share a public conversation, list the group's negative numeric chat ID under `shared_groups` on each participating channel. Give each bot its own token, webhook secret, `bot_username` without the @ sign and fixed `agent`. Each shared group needs two to eight bots, each with a different agent. For example, these two bots share one group.
 
 ```yaml
 channels:
@@ -100,15 +100,19 @@ channels:
 
 The first participating channel in the file owns the group's history and handles ordinary messages. Keep that order stable. Huginn does not merge earlier histories from the other channels. Each topic keeps its own timeline. A command such as `/help@LibraryBot` goes to that bot. Otherwise, the first participating username mentioned in the text or caption selects the bot. Names are case-insensitive. A command addressed to an unrelated bot is ignored.
 
-Register both webhooks and make sure the bots can receive group messages. Only the selected bot accepts its copy, even if both receive the message. If Telegram sends a message only to another bot, Huginn misses it. Huginn ignores messages from bots. A reply uses the responding agent's bot. Wait for pending deliveries to finish before changing the bot assignments.
+Register every webhook and make sure the bots can receive group messages. Only the selected bot accepts its copy, even if all bots receive the message. If Telegram sends a message only to another bot, Huginn misses it. Huginn ignores messages from bots. A reply uses the responding agent's bot. Wait for pending deliveries to finish before changing the bot assignments.
 
-Everyone in the group can see the replies. Huginn treats senders as anonymous in these shared turns, even if they linked an account in private. Personal memory, account bindings and personal commands stay out of the conversation. Use a private chat for account settings. Private chats and groups outside the list keep separate histories. A shared topic has one queue, so `/cancel` through either bot stops work for both in that topic.
+Everyone in the group can see the replies. Huginn treats senders as anonymous in these shared turns, even if they linked an account in private. Personal memory, account bindings and personal commands stay out of the conversation. Use a private chat for account settings. Private chats and groups outside the list keep separate histories. A shared topic has one queue, so `/cancel` through any participating bot stops work for all of them in that topic.
+
+To hear from everyone once, start a plain text message with `@all`, for example `@all Which plants grow in shade?` Each bot answers once in configuration order. There is no summary. This works in any shared group, even with automatic discussion off. The prefix takes precedence over later mentions. Use `@LibraryBot` instead to hear from that bot alone.
 
 ### Automatic discussion
 
-For a shared group with two bots, add `discussion_groups: [-1001234567890]` to the first bot in the example. Keep the same group ID in both bots' `shared_groups`. Ordinary text in that group starts a [three-turn discussion](discussions.md#how-huginn-runs-a-group-discussion). The first bot proposes an answer, the second reviews it and the first concludes. Huginn sends all three messages after the last answer is ready. Use `/cancel` to stop an active discussion.
+Add `discussion_groups: [-1001234567890]` to the first bot in the example. Keep that group ID in each bot's `shared_groups`. Ordinary text now starts a [discussion](discussions.md#how-huginn-runs-a-group-discussion). Leave `discussion_groups` empty for the first bot to answer ordinary messages alone.
 
-Mention one bot for a single response. Replies, attachments and commands do not start discussions. Leave `discussion_groups` empty to keep ordinary messages on the first bot.
+Each round gives every bot one turn in configuration order. The first bot then summarizes the discussion after the last round. Set `discussion_rounds` on the first bot to an integer from 1 to 4 (default 1). This applies to all groups where that bot starts automatic discussions. With three bots and two rounds, the group gets six contributions and one summary. Huginn waits for the last answer before sending the messages.
+
+Mention a bot to get a single response or use `@all` for one round without a summary. Replies, attachments and commands never start discussions. Use `/cancel` to stop an active discussion.
 
 ### Approval cards
 

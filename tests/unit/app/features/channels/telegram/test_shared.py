@@ -1,7 +1,7 @@
 from unittest.mock import MagicMock
 
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from app.contracts.channels import InboundMessage
 from app.core.config.exceptions import InvalidConfigError
@@ -26,6 +26,9 @@ def bot(name: str) -> TelegramChannelConfig:
     ('body', 'target'),
     [
         ('hi', 'a'),
+        ('  @ALL @b_bot', 'a'),
+        ('@allies @b_bot', 'b'),
+        ('hello @all @b_bot', 'b'),
         ('hello @b_bot!', 'b'),
         ('請@b_bot幫忙', 'b'),
         ('/new@B_BOT', 'b'),
@@ -98,11 +101,41 @@ def test_unilateral_opt_in_is_invalid() -> None:
         first.validate_peers({'a': first})
 
 
-def test_only_primary_bot_can_enable_a_two_agent_discussion() -> None:
+def test_only_primary_bot_can_enable_discussion() -> None:
     first = bot('a_bot').model_copy(update={'discussion_groups': (-44,)})
     second = bot('b_bot')
     first.validate_peers({'a': first, 'b': second})
     with pytest.raises(InvalidConfigError, match='discussion_groups'):
         first.validate_peers({'b': second, 'a': first})
-    with pytest.raises(InvalidConfigError, match='discussion_groups'):
-        first.validate_peers({'a': first, 'b': second, 'c': bot('c_bot')})
+
+
+@pytest.mark.parametrize('count', [2, 3, 8, 9])
+def test_shared_group_size(count: int) -> None:
+    channels = {str(i): bot(f'bot_{i}') for i in range(count)}
+    first = channels['0']
+    if count == 9:
+        with pytest.raises(InvalidConfigError, match='eight'):
+            first.validate_peers(channels)
+        return
+    channels['0'] = first.model_copy(update={'discussion_groups': (-44,)})
+    for channel in channels.values():
+        channel.validate_peers(channels)
+
+
+@pytest.mark.parametrize('rounds', [0, 5, True, '2', 1.5])
+def test_invalid_discussion_rounds(rounds: object) -> None:
+    with pytest.raises(ValidationError, match='discussion_rounds'):
+        TelegramChannelConfig.model_validate(
+            {**bot('a_bot').model_dump(), 'discussion_rounds': rounds},
+        )
+
+
+def test_discussion_rounds() -> None:
+    first = bot('a_bot')
+    assert first.discussion_rounds == 1
+    assert (
+        TelegramChannelConfig.model_validate(
+            {**first.model_dump(), 'discussion_rounds': 4},
+        ).discussion_rounds
+        == 4
+    )

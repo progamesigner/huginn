@@ -15,8 +15,8 @@ from .test_groups_pg import told
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures('_migrated')]
 
 
-class Pair(Bot):
-    discuss = False
+class Trio(Bot):
+    rounds = 0
 
     @override
     def config(self, sections: SectionRegistry) -> HuginnConfig:
@@ -33,12 +33,24 @@ class Pair(Bot):
     secret_token: {channel}other
     agent: asks
     bot_username: AskBot
+    shared_groups: [-4321]
+  {channel}third:
+    kind: telegram
+    token: third-token
+    secret_token: {channel}third
+    agent: editor
+    bot_username: EditBot
     shared_groups: [-4321]""",
         )
-        if self.discuss:
+        config = config.replace(
+            'agents:',
+            'agents:\n  editor: {{description: edits, instructions: Edit.}}',
+        )
+        if self.rounds:
             config = config.replace(
                 '    agent: scout\n    bot_username:',
-                '    agent: scout\n    discussion_groups: [-4321]\n    bot_username:',
+                '    agent: scout\n    discussion_groups: [-4321]\n'
+                f'    discussion_rounds: {self.rounds}\n    bot_username:',
             )
         with patch.object(recovery, '_CONFIG', config):
             return super().config(sections)
@@ -70,11 +82,15 @@ async def broadcast(process: Process, number: int, body: str) -> None:
         )
         assert result.status_code == 200
 
-    await asyncio.gather(post('', number), post('other', number - 1))
+    await asyncio.gather(
+        post('', number),
+        post('other', number - 1),
+        post('third', number - 2),
+    )
 
 
 async def test_shared_topic(database_url: str, redis_url: str) -> None:
-    bot = Pair(database_url, redis_url, chat=-4321)
+    bot = Trio(database_url, redis_url, chat=-4321)
     async with bot.running(model := Model(says('first'), says('second'))) as process:
         await broadcast(process, 11, 'ferns')
         await bot.heard(1)
@@ -98,7 +114,7 @@ async def test_cancel_from_second_bot_stops_the_topic(
     database_url: str,
     redis_url: str,
 ) -> None:
-    bot = Pair(database_url, redis_url, chat=-4321)
+    bot = Trio(database_url, redis_url, chat=-4321)
     async with bot.running(model := Model()) as process:
         await broadcast(process, 11, 'wait')
         await asyncio.wait_for(model.stuck.wait(), 8)
@@ -109,45 +125,51 @@ async def test_cancel_from_second_bot_stops_the_topic(
         assert len(await process.runs()) == 2
 
 
-async def test_shared_discussion_reaches_both_bots_once(
+@pytest.mark.parametrize('rounds', [0, 2])
+async def test_shared_discussion(
     database_url: str,
     redis_url: str,
+    rounds: int,
 ) -> None:
-    bot = Pair(database_url, redis_url, chat=-4321)
-    bot.discuss = True
-    async with bot.running(
-        model := Model(
-            *[
-                (*says(text), FinishChunk(reason='stop'))
-                for text in ('proposal', 'review', 'summary', 'solo')
-            ],
-        ),
-    ) as process:
-        await broadcast(process, 11, 'topic')
+    bot = Trio(database_url, redis_url, chat=-4321)
+    bot.rounds = rounds
+    primary, second, third = (
+        '/botbot-token/sendMessage',
+        '/botsecond-token/sendMessage',
+        '/botthird-token/sendMessage',
+    )
+    cycle = [primary, second, third]
+    expected = cycle + [third] + cycle * rounds + [primary]
+    answers = [f'answer {i}' for i in range(len(expected))]
+    model = Model(*[(*says(text), FinishChunk(reason='stop')) for text in answers])
+    async with bot.running(model) as process:
+        await broadcast(process, 11, '@all topic')
         await bot.heard(3)
         await eventually(process.settled)
-        assert 'proposal' in told(model.requests[1].messages)
-        assert 'review' in told(model.requests[2].messages)
-        await broadcast(process, 11, 'topic')
-        await broadcast(process, 12, '@AskBot respond alone')
+        assert bot.senders == cycle
+        assert 'answer 0' in told(model.requests[1].messages)
+        assert 'answer 1' in told(model.requests[2].messages)
+        await broadcast(process, 11, '@all topic')
+        await broadcast(process, 12, '@EditBot respond alone')
         await bot.heard(4)
         await eventually(process.settled)
-        assert len(model.requests) == 4
-        assert bot.places == [7] * 4
-        assert bot.senders == [
-            '/botbot-token/sendMessage',
-            '/botsecond-token/sendMessage',
-            '/botbot-token/sendMessage',
-            '/botsecond-token/sendMessage',
-        ]
+        await broadcast(process, 13, 'ordinary topic')
+        await bot.heard(len(expected))
+        await eventually(process.settled)
+        await broadcast(process, 13, 'ordinary topic')
+        assert len(await process.runs()) == 3
+        assert len(model.requests) == len(expected)
+        assert bot.places == [7] * len(expected)
+        assert bot.senders == expected
+        assert [text for text, _ in bot.sent] == answers
 
 
 async def test_cancel_during_review_discards_the_staged_proposal(
     database_url: str,
     redis_url: str,
 ) -> None:
-    bot = Pair(database_url, redis_url, chat=-4321)
-    bot.discuss = True
+    bot = Trio(database_url, redis_url, chat=-4321)
+    bot.rounds = 1
     model = Model((*says('unpublished proposal'), FinishChunk(reason='stop')))
     async with bot.running(model) as process:
         await broadcast(process, 11, 'topic')
