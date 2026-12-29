@@ -361,6 +361,7 @@ class EventHTTP:
             raise ForbiddenAgentError('API key may not target this agent')
         if (
             body.respond
+            and not body.reply_all
             and body.agent is None
             and client.agent is None
             and client.routing is None
@@ -510,24 +511,26 @@ class EventHTTP:
         discussion = tuple[str, ...]()
         agent = body.agent or principal.client.agent
         if group and body.respond:
-            if agent is None or agent not in principal.client.agents:
+            allowed = principal.client.agents
+            if body.discuss or body.reply_all:
+                discussion = body.participants or tuple(
+                    sorted(allowed, key=lambda name: (name != body.agent, name)),
+                )
+                if not 2 <= len(discussion) <= 8 or not set(discussion) <= allowed:
+                    raise ForbiddenAgentError('Choose two to eight allowed agents')
+                agent = discussion[0]
+            elif agent is None or agent not in allowed:
                 raise ForbiddenAgentError('Choose an allowed group agent')
-            if body.discuss:
-                others = sorted(principal.client.agents - {agent})
-                if not others:
-                    raise ForbiddenAgentError('Discussion needs two allowed agents')
-                discussion = (agent, others[0])
             self._group_agents(discussion or (agent,))
         request = TurnRequest(
             group=group,
             discussion=discussion,
+            discussion_rounds=body.rounds,
+            discussion_summary=not body.reply_all,
             channel=channel,
             chat=chat,
             thread_key=thread_key,
-            policy=routing_policy(
-                body.agent or principal.client.agent,
-                principal.client,
-            ),
+            policy=routing_policy(agent, principal.client),
             prompts=(prompt,),
             denied_tools=principal.client.denied_tools,
             model=body.model,

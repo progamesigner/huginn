@@ -124,7 +124,7 @@ Every endpoint the server answers, and the page that describes it. A test compar
 | --- | --- |
 | `GET /healthz`, `GET /readyz` | [Health checks](docs/deployment.md#health-checks) |
 | `GET /v1/models` | [Choosing a model and effort](docs/http-api.md#choosing-a-model-and-effort) |
-| `POST /v1/events`, `GET /v1/events/{id}`, `POST /v1/events/{id}/revisions`, `PUT /v1/events/{id}/retraction`, `PUT` and `DELETE` `/v1/events/{id}/reaction` | [Writing events and starting replies](docs/http-api.md#writing-events-and-starting-replies) |
+| `POST /v1/events`, `GET /v1/events/{id}`, `POST /v1/events/{id}/revisions`, `PUT /v1/events/{id}/retraction`, `PUT` and `DELETE` `/v1/events/{id}/reaction` | [Writing events and starting replies](docs/http-api.md#writing-events-and-starting-replies), [group replies and discussions](docs/http-api.md#http-groups) |
 | `GET` and `POST` `/v1/conversations`, `GET /v1/conversations/{id}`, `PUT /v1/conversations/{id}/closure`, `GET /v1/conversations/{id}/events` | [Conversations and event streams](docs/http-api.md#conversations-and-event-streams) |
 | `PUT /v1/conversations/{id}/membership` | [HTTP groups](docs/http-api.md#http-groups) |
 | `POST /v1/interactions`, `GET /v1/interactions/{id}`, `PUT /v1/interactions/{id}/answer`, `PUT /v1/interactions/{id}/cancellation` | [Interactions](docs/http-api.md#interactions) |
