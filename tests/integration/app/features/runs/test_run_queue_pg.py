@@ -300,6 +300,14 @@ class Harness:
             json=body,
         )
 
+    async def updated_at(self, id: UUID) -> datetime:
+        async with self.database.transaction() as session:
+            return (
+                await session.scalars(
+                    select(AgentRunRecord.updated_at).where(AgentRunRecord.id == id),
+                )
+            ).one()
+
     async def state(self, id: UUID) -> tuple[str, str | None, bool]:
         run = (await self.service.get(ADMIN, id)).run
         return run.status, run.error, run.finished_at is not None
@@ -485,7 +493,10 @@ async def test_an_attempt_is_claimed_renewed_lost_and_fenced(database_url: str) 
             headers=_RUNNER,
             json={'executors': ['otter/claude/work']},
         )
+        created = await h.updated_at(run.id)
         first = await h.claim(executor)
+        started = await h.updated_at(run.id)
+        assert started > created
         empty = await h.claim(executor)
         assert (stranger.status_code, foreign.status_code) == (401, 403)
         assert (first.status_code, empty.status_code) == (201, 204)
@@ -512,6 +523,7 @@ async def test_an_attempt_is_claimed_renewed_lost_and_fenced(database_url: str) 
 
         await h.overdue(run.id, lease_until=func.now() - timedelta(seconds=1))
         assert await h.state(run.id) == ('queued', 'attempt 1 lost its lease', False)
+        assert await h.updated_at(run.id) > started
         second = (await h.claim(executor)).json()
         fresh, fresh_token = second['attempt']['id'], second['token']
         assert second['attempt']['number'] == 2

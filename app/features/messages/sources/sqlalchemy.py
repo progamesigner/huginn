@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Annotated
 
 from pydantic import JsonValue
-from sqlalchemy import CheckConstraint, Index
+from sqlalchemy import CheckConstraint, Index, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -26,5 +26,8 @@ class PushRecord(AppRecord):
     status: Mapped[str]
     receipt: Mapped[
         Annotated[JsonValue | None, mapped_column(JSONB(none_as_null=True))]
+    ]
+    created_at: Mapped[
+        Annotated[datetime, mapped_column(Timestamp(), server_default=func.now())]
     ]
     updated_at: Mapped[Annotated[datetime, mapped_column(Timestamp())]]

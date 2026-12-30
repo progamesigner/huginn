@@ -1055,12 +1055,14 @@ class RunRepository:
             await self.interactions.give_up(record.interaction_id, session=self.session)
         if record.status in {'queued', 'waiting_for_input'}:
             record.status = 'cancelled'
+            record.updated_at = now
             record.finished_at = now
             await self._terminal(record, claimed=False)
             await self.wake('finished')
         elif record.status == 'running':
             # NOTE: finished once the runner reports or its attempt ends
             record.status = 'cancelled'
+            record.updated_at = now
             await self.wake('cancelled')
         await self.session.flush()
         return await self._hydrate_one(record)
@@ -1321,6 +1323,7 @@ class RunRepository:
         token = secrets.token_urlsafe(32)
         deadline = now + timedelta(seconds=run.timeout_s)
         run.status = 'running'
+        run.updated_at = now
         run.attempt_count += 1
         attempt = AgentRunAttemptRecord(
             id=self.guid.generate(),
@@ -1530,6 +1533,7 @@ class RunRepository:
                 error = _NO_SESSION
                 retry_after = None
         restarts = lost is not None and await self._restarts(record, attempt, lost)
+        record.updated_at = now
         attempt.status = status
         attempt.error = error
         attempt.finished_at = now
@@ -1691,6 +1695,7 @@ class RunRepository:
             item = await self._input(run, 'consume')
             if item is not None and item.status == 'pending' and item.expires_at > now:
                 continue
+            run.updated_at = now
             if (
                 item is None
                 or item.status != 'resolved'
@@ -1778,6 +1783,7 @@ class RunRepository:
         )
         for attempt in overdue:
             run = await self._claimed_run(attempt.agent_run_id)
+            run.updated_at = now
             await self._input(run, 'cancel')
             error = f'attempt {attempt.number} ran past its {run.timeout_s}s timeout'
             self._end(attempt, 'timed_out', error, now)
@@ -1798,6 +1804,7 @@ class RunRepository:
         )
         for attempt in lapsed:
             run = await self._claimed_run(attempt.agent_run_id)
+            run.updated_at = now
             await self._input(run, 'cancel')
             error = f'attempt {attempt.number} lost its lease'
             self._end(attempt, 'lost', error, now)
@@ -1826,6 +1833,7 @@ class RunRepository:
             .with_for_update(key_share=True, skip_locked=True),
         )
         for run in stale:
+            run.updated_at = now
             run.status = 'failed'
             run.error = 'no runner claimed it before it expired'
             run.finished_at = now

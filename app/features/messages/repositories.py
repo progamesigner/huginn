@@ -42,6 +42,7 @@ class PushRepository:
                     request_hash=fingerprint,
                     status='pending',
                     receipt=None,
+                    created_at=now,
                     updated_at=now,
                 )
                 .on_conflict_do_nothing(index_elements=['api_key', 'idempotency_key'])
