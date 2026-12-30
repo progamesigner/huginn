@@ -131,9 +131,9 @@ def _message(channel: str, update: Update, *, logger: Logger) -> InboundMessage 
         # NOTE: an update with no message carries nothing the app can act on
         logger.info('Discarding telegram update %s without a message', update.update_id)
         return None
-    if message.sender_chat is not None or (
-        message.from_ is not None and message.from_.is_bot
-    ):
+    # Telegram may supply a placeholder bot identity when a person speaks as a chat.
+    sender = message.from_ if message.sender_chat is None else None
+    if sender is not None and sender.is_bot:
         return None
     if message.manages_topic:
         logger.info('Discarding telegram topic event %s', update.update_id)
@@ -150,8 +150,8 @@ def _message(channel: str, update: Update, *, logger: Logger) -> InboundMessage 
         text=message.text or message.caption or '',
         attachments=tuple(_attachments(message, logger=logger)),
         command=_command(message),
-        user=None if message.from_ is None else str(message.from_.id),
-        language_code=message.from_.language_code if message.from_ else None,
+        user=None if sender is None else str(sender.id),
+        language_code=sender.language_code if sender else None,
         reply_to=None if replied is None else str(replied.message_id),
         reply_bot=replied.from_.username
         if replied and replied.from_ and replied.from_.is_bot

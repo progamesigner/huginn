@@ -15,4 +15,5 @@ class TelegramRoomRecord(AppRecord):
     primary_channel: Mapped[str | None]
     active: Mapped[Annotated[list[str], mapped_column(ARRAY(Text))]]
     verified: Mapped[Annotated[dict[str, dict[str, int]], mapped_column(JSONB)]]
+    joined_at_event: Mapped[Annotated[dict[str, int], mapped_column(JSONB)]]
     last_event: Mapped[Annotated[dict[str, int], mapped_column(JSONB)]]

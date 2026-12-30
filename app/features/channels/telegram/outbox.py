@@ -39,7 +39,7 @@ from lib.temporal import ClockContract
 
 from .config import TelegramChannelConfig, shared_channels
 from .repositories import TelegramDeliveryRepository
-from .rooms import TelegramRooms
+from .rooms import TelegramRooms, group_message_id
 
 _RECEIPT_WAIT_LIMIT = 900
 _SHUTDOWN_MARGIN = 10
@@ -216,6 +216,7 @@ class TelegramOutbox:
 
     async def send(self, delivery: Delivery) -> str | None:
         channels = self.config().section(CHANNELS).root
+        sending_channel = delivery.channel
         configured = channels.get(delivery.channel)
         if not isinstance(configured, TelegramChannelConfig):
             raise DeliveryError('ChannelUnavailable')
@@ -250,16 +251,21 @@ class TelegramOutbox:
                 if isinstance(sender, str):
                     if sender not in peers:
                         raise DeliveryError('ChannelUnavailable')
-                    configured = peers[sender]
+                    sending_channel = sender
                 elif event.agent:
                     if dynamic and not any(
                         bot.agent == event.agent for bot in peers.values()
                     ):
                         raise DeliveryError('ChannelUnavailable')
-                    configured = next(
-                        (bot for bot in peers.values() if bot.agent == event.agent),
-                        configured,
+                    sending_channel = next(
+                        (
+                            name
+                            for name, bot in peers.items()
+                            if bot.agent == event.agent
+                        ),
+                        delivery.channel,
                     )
+                configured = peers[sending_channel]
             payload = await repository.prepare(
                 delivery,
                 run_status=self.run_status,
@@ -287,13 +293,17 @@ class TelegramOutbox:
                 for key, value in payload.items()
                 if key not in ('blob', 'kind', 'mime', 'size', 'name')
             }
-        return await self.transport.send(
+        external = await self.transport.send(
             configured.token,
             delivery.plan.operation,
             payload,
             delivery.plan.timeout_s,
             artifact,
         )
+
+        if external is None:
+            return None
+        return group_message_id(delivery.channel, sending_channel, external)
 
     async def receipt(self, channel: str, event: UUID) -> SentMessage | None:
         try:

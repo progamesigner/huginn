@@ -86,6 +86,8 @@ to a named outside bot unless the sender addresses a participating bot.
 An unrecognized mention ending in `bot` before any participating mention
 keeps Huginn silent. Use `@all` first to ask all enrolled bots.
 
+Messages sent on behalf of a chat, including anonymous administrator messages, have no personal identity. Ordinary groups accept them anonymously. Verified groups require the sender to use a personal account.
+
 ### Verified groups
 
 Use this mode to choose bots inside Telegram without configuring a chat ID. Start with the two channels below. On each one, **replace** `shared_groups` with these settings. The IDs are numeric Telegram user IDs. Use your own values.
@@ -104,7 +106,7 @@ Register both webhooks. To receive plain text and mentions, make sure each bot c
 
 Huginn accepts input only if the sender is allowed and verified on every enrolled bot, even for a single mention. Adding another bot requires everyone to verify with it. Unverified people can still **read** public replies. Verification grants no personal memory or account access. Private messages and manually listed groups use their existing access rules.
 
-After pending replies finish, the owner can send `/leave@LibraryBot` to clear that bot's enrollment and verifications. Remove the primary bot last and rejoin it first. Use these commands before removing bots in Telegram. Membership changes in Telegram alone do not update Huginn. A group below the minimum size stays silent. Removing an ID from a bot's settings blocks future group input after configuration reload. Work already accepted can finish.
+After pending replies finish, the owner can send `/leave@LibraryBot` to clear that bot's enrollment and verifications. Remove the primary bot last and rejoin it first. Send each leave command before removing the bot from Telegram or deleting its channel or `group_owner` from `huginn.yaml`. If you removed the settings first, restore them and the webhook temporarily so the bot can process the command. Membership changes in Telegram alone do not update Huginn. A group below the minimum size stays silent. Removing an ID from a bot's settings blocks future group input after configuration reload. Work already accepted can finish.
 
 ### Share a group across bots
 

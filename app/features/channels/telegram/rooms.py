@@ -14,6 +14,11 @@ from .config import TelegramChannelConfig
 from .sources.sqlalchemy import TelegramRoomRecord
 
 
+def group_message_id(primary: str, bot: str, number: str) -> str:
+    # In basic groups Telegram assigns message numbers separately for each bot.
+    return number if primary == bot else f'{bot}:{number}'
+
+
 async def verified_group_agents(
     session: AsyncSession,
     config: HuginnConfig,
@@ -87,7 +92,14 @@ class TelegramRooms:
         async with self.sessions.transaction() as session:
             await session.execute(
                 insert(TelegramRoomRecord)
-                .values(id=uuid4(), chat=chat, active=[], verified={}, last_event={})
+                .values(
+                    id=uuid4(),
+                    chat=chat,
+                    active=[],
+                    verified={},
+                    joined_at_event={},
+                    last_event={},
+                )
                 .on_conflict_do_nothing(index_elements=['chat']),
             )
             room = (
@@ -97,15 +109,18 @@ class TelegramRooms:
                     .with_for_update(key_share=True),
                 )
             ).one()
-            if event <= room.last_event.get(channel, 0):
-                return None
             users = room.verified.get(channel, {})
             if action == 'verify' and channel in room.active:
                 # Verifying one member must not supersede another member's earlier command.
-                if event <= users.get(user, 0) or event in users.values():
+                if (
+                    event <= users.get(user, room.joined_at_event[channel])
+                    or event in users.values()
+                ):
                     return None
                 room.verified = {**room.verified, channel: {**users, user: event}}
                 return True
+            if event <= room.last_event.get(channel, 0):
+                return None
             # A refused command must stay refused if redelivered after the roster changes.
             room.last_event = {**room.last_event, channel: event}
 
@@ -119,6 +134,7 @@ class TelegramRooms:
                 if room.primary_channel is None:
                     room.primary_channel = channel
                 room.active = [*room.active, channel]
+                room.joined_at_event = {**room.joined_at_event, channel: event}
 
             if action == 'leave':
                 if channel == room.primary_channel and len(room.active) > 1:

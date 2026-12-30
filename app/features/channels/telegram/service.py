@@ -34,7 +34,7 @@ from .actor import TelegramChatActor
 from .config import TelegramChannelConfig, shared_channels
 from .inbox import TelegramInbox
 from .menus import TelegramMenuService
-from .rooms import TelegramRooms
+from .rooms import TelegramRooms, group_message_id
 from .turns import addresses_all
 
 
@@ -87,6 +87,10 @@ def route_group(
         update={
             'channel': primary,
             'bot_channel': message.channel,
+            'id': group_message_id(primary, message.channel, message.id),
+            'reply_to': group_message_id(primary, message.channel, message.reply_to)
+            if message.reply_to
+            else None,
             'addressed': target is not None,
         },
     )

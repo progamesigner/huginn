@@ -160,3 +160,32 @@ async def test_members_can_verify_out_of_order_without_reacting_to_replays(
     assert await apply('join', 104)
     assert await apply('verify', 101, '2') is None
     assert await rooms.roster(chat, '2') == {'a': False}
+
+
+@pytest.mark.parametrize('action', ['join', 'leave'])
+async def test_unchanged_roster_preserves_pending_verification(
+    rooms: TelegramRooms,
+    action: str,
+) -> None:
+    chat = str(uuid4())
+
+    async def apply(
+        channel: str,
+        command: str,
+        event: int,
+        user: str = '1',
+    ) -> bool | None:
+        return await rooms.apply(
+            chat=chat,
+            channel=channel,
+            action=command,
+            event=event,
+            user=user,
+        )
+
+    assert await apply('a', 'join', 99)
+    assert await apply('b', 'join', 100)
+    assert await apply('a', action, 102) is (action == 'join')
+    assert await apply('a', 'verify', 101, '2')
+    assert await apply('a', action, 102) is None
+    assert await rooms.roster(chat, '2') == {'a': True, 'b': False}

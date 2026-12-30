@@ -18,6 +18,7 @@ def upgrade() -> None:
         sa.Column('primary_channel', sa.Text(), nullable=True),
         sa.Column('active', sa.ARRAY(sa.Text()), nullable=False),
         sa.Column('verified', postgresql.JSONB(), nullable=False),
+        sa.Column('joined_at_event', postgresql.JSONB(), nullable=False),
         sa.Column('last_event', postgresql.JSONB(), nullable=False),
         sa.PrimaryKeyConstraint('id', name='pk_telegram_room'),
         sa.UniqueConstraint('chat', name='uq_telegram_room_chat'),

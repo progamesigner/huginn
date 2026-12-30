@@ -4,8 +4,10 @@ from unittest.mock import patch
 
 import httpx2
 import pytest
+from sqlalchemy import select
 
 from app.core.config.registry import HuginnConfig, SectionRegistry
+from app.features.conversations.sources.sqlalchemy import EventMessageRecord
 from lib.llm import FinishChunk
 
 from . import test_crash_recovery_pg as recovery
@@ -321,3 +323,53 @@ async def test_verified_group_runs_two_rounds_in_join_order(
         ]
         assert bot.senders == cycle * 2 + cycle[:1]
         assert len(await process.runs()) == 1
+
+
+async def test_basic_group_message_numbers_are_local_to_each_bot(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    bot = Trio(database_url, redis_url, chat=-4321)
+    answer = bot.answer
+
+    async def local_number(request: httpx2.Request) -> httpx2.Response:
+        response = await answer(request)
+        if not request.url.path.endswith('/sendMessage'):
+            return response
+        body = response.json()
+        body['result']['message_id'] = 9001
+        return httpx2.Response(200, json=body)
+
+    with patch.object(bot, 'answer', local_number):
+        async with bot.running(
+            model := Model(says('first'), says('second')),
+        ) as process:
+            for suffix, text in (('', 'ferns'), ('other', '@AskBot look')):
+                message = {
+                    **process.said(11, text),
+                    'chat': {'id': bot.chat, 'type': 'group'},
+                }
+                result = await process.client.post(
+                    '/webhooks/telegram',
+                    headers={'X-Telegram-Bot-Api-Secret-Token': bot.name + suffix},
+                    json={'update_id': 11, 'message': message},
+                )
+                assert result.status_code == 200
+                await bot.heard(2 if suffix else 1)
+                await eventually(process.settled)
+            assert len(model.requests) == 2
+            assert 'ferns' in told(model.requests[-1].messages)
+            assert [text for text, _ in bot.sent] == ['first', 'second']
+            assert await process.runs() == [('api', 'succeeded', True)] * 2
+
+            async def delivered() -> bool:
+                async with process.database.session() as session:
+                    statuses = await session.scalars(
+                        select(EventMessageRecord.status).where(
+                            EventMessageRecord.channel == bot.name,
+                            EventMessageRecord.direction == 'out',
+                        ),
+                    )
+                    return list(statuses) == ['sent', 'sent']
+
+            await eventually(delivered)

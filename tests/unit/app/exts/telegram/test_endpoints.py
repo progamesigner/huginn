@@ -498,3 +498,12 @@ def test_external_bot_is_never_a_sender_but_can_be_a_reply_target() -> None:
     message = _inbound('support', reply, logger=make_logger())
     assert message is not None
     assert message.reply_bot == 'ExternalBot'
+
+
+def test_anonymous_admin_can_speak_without_asserting_a_member_identity() -> None:
+    chat = {'id': -123, 'type': 'supergroup'}
+    sender = {'id': 41, 'is_bot': True, 'first_name': 'Anonymous'}
+    update = body(chat=chat, sender_chat=chat, text='question', **{'from': sender})
+    message = _inbound('support', update, logger=make_logger())
+    assert message is not None
+    assert message.user is None
