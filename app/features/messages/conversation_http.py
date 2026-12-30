@@ -12,9 +12,14 @@ from app.contracts.channels import CommandPrivacyContract
 from app.core.channels import conversation_channel
 from app.core.config.registry import HuginnConfig
 from app.core.cursors import Cursor
-from app.core.exceptions import ForbiddenTargetError, InvalidRequestError
+from app.core.exceptions import (
+    ForbiddenAgentError,
+    ForbiddenTargetError,
+    InvalidRequestError,
+)
 from app.core.schema import Collection
 from app.core.targets import Target, TargetScope
+from app.features.agents.config import AGENTS
 from app.features.channels.config import CHANNELS
 from app.features.conversations.contracts import InteractionAnchorServiceContract
 from app.features.conversations.exceptions import ConversationNotFoundError
@@ -40,6 +45,27 @@ from .conversation_schemas import ConversationView, EventView, TargetRequest, ev
 
 def group_channel(identifier: UUID) -> str:
     return f'http:group:{identifier}'
+
+
+def allowed_agents(client: ApiClient, roster: list[str] | None) -> frozenset[str]:
+    return client.agents if roster is None else client.agents.intersection(roster)
+
+
+def validate_group_agents(config: HuginnConfig, names: Sequence[str]) -> None:
+    agents = config.section(AGENTS).root
+    for name in names:
+        agent = agents.get(name)
+        if (
+            agent is None
+            or agent.tools
+            or agent.mcp
+            or agent.hooks
+            or agent.assets
+            or any(not isinstance(entry, str) for entry in agent.use or ())
+        ):
+            raise ForbiddenAgentError(
+                'Group replies require a model agent without tools',
+            )
 
 
 def public_message(event: Event, client: ApiClient) -> bool:
@@ -92,9 +118,11 @@ class ConversationHTTP:
             {'key': self.client.key, 'user': self.client.asserted_user, **filters},
         )
 
-    async def create_group(self) -> ConversationView:
+    async def create_group(self, agents: list[str] | None = None) -> ConversationView:
         if self.client.messages is not None or self.client.asserted_user is None:
             raise ForbiddenTargetError('Group creation requires an unbound user')
+        if agents is not None:
+            self._validate_roster(agents)
         identifier = self.guid.generate()
         chat_id = await self.anchors.prepare(
             self.session,
@@ -103,6 +131,7 @@ class ConversationHTTP:
         )
         segment = EventConversationRecord(
             id=identifier,
+            group_agents=agents,
             chat_id=chat_id,
             thread_key='',
             started_at=self.clock.now(),
@@ -132,6 +161,28 @@ class ConversationHTTP:
             if member is not None:
                 return member
         raise ConversationNotFoundError('Conversation not found')
+
+    def _validate_roster(self, agents: list[str]) -> None:
+        if not set(agents) <= self.client.agents:
+            raise ForbiddenAgentError('Choose allowed group agents')
+        validate_group_agents(self.config, agents)
+
+    async def agents(self, identifier: UUID) -> list[str]:
+        segment, chat = await self._record(identifier)
+        if chat.channel != group_channel(identifier):
+            raise ConversationNotFoundError('Conversation not found')
+        return sorted(allowed_agents(self.client, segment.group_agents))
+
+    async def set_agents(self, identifier: UUID, agents: list[str]) -> list[str]:
+        segment, chat = await self._record(identifier, lock=True, owner=True)
+        if chat.channel != group_channel(identifier):
+            raise ConversationNotFoundError('Conversation not found')
+        if segment.ended_at is not None:
+            raise InvalidRequestError('Conversation is closed')
+        self._validate_roster(agents)
+        segment.group_agents = agents
+        await self.session.flush()
+        return sorted(agents)
 
     async def set_member(
         self,

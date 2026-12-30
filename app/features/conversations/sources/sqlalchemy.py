@@ -4,12 +4,14 @@ from uuid import UUID
 
 from pydantic import JsonValue
 from sqlalchemy import (
+    ARRAY,
     BigInteger,
     CheckConstraint,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
     SmallInteger,
+    Text,
     UniqueConstraint,
     func,
     text,
@@ -57,6 +59,9 @@ class EventConversationRecord(AppRecord):
     ]
     thread_key: Mapped[Annotated[str, mapped_column(server_default='')]]
     agent: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    group_agents: Mapped[
+        Annotated[list[str] | None, mapped_column(ARRAY(Text), default=None)]
+    ]
     last_seq: Mapped[Annotated[int, mapped_column(BigInteger, server_default='0')]]
     started_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
     ended_at: Mapped[Annotated[datetime | None, mapped_column(default=None)]]

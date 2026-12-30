@@ -45,7 +45,7 @@ A foreign resource UUID and a missing UUID both return 404. Conversation and eve
 
 A trusted web or app server can share one conversation among users of the same unbound API key. Authenticate each person before setting `X-Huginn-User`. Anyone who holds the key can assert any user, so keep the key on the server.
 
-1. As the creator, send `POST /v1/conversations` with `{"group":true}`. Omit the target and thread key. Save the returned `id` and `target` in your app. The ordinary HTTP list stays private to each user.
+1. As the creator, send `POST /v1/conversations` with `{"group":true,"agents":["scout","editor"]}`. Omit the target and thread key. Save the returned `id` and `target` in your app. The ordinary HTTP list stays private to each user.
 2. As the creator, send `PUT /v1/conversations/{id}/membership` with `{"user":"reader-42","present":true}`. Use the exact value your server asserts for the new member. This grants immediate access to earlier public messages. Repeat with `false` to remove access. Only the creator can change membership or close the group and the creator cannot be removed.
 3. As any member, send `POST /v1/events` with the returned target and public text. To request a reply, include `respond` and an allowed agent as shown below. A key with a default agent can omit `agent` for a single reply.
 
@@ -58,11 +58,15 @@ A trusted web or app server can share one conversation among users of the same u
 }
 ```
 
-With `"respond": true`, choose how the group answers.
+The optional `agents` list limits who can answer. Choose one or more distinct agents that the key allows and that can reply in groups. If you omit `agents`, the group follows the key's current allowlist, just like groups created before this option existed.
+
+Any member can read `GET /v1/conversations/{id}/agents`. It returns the roster in alphabetical order, for example `{"agents":["editor","scout"]}`, and omits agents the key no longer allows. Only the creator can replace the roster on an open group. Send the full list to `PUT /v1/conversations/{id}/agents` in the same format. Changes apply to new requests. Accepted runs keep their original participants.
+
+With `"respond": true`, choose how the group answers. Every selected agent, including the key's default, must be on the current roster.
 
 - **One reply.** Use `agent` as above, or omit it to use the key's default agent.
-- **Everyone replies once.** Set `"reply_all": true`. All agents on the key's allowlist reply in alphabetical order, with no summary. You can name an `agent` to go first. Otherwise you need neither a default agent nor a router.
-- **Discussion.** Set `"discuss": true` and name the first `agent` explicitly. The remaining agents on the key's allowlist follow in alphabetical order. To choose a subset or change the order, supply `participants` with the first agent listed first. Each participant speaks once per round. After the last round, the first agent adds a summary. Set `rounds` within the [configured range](discussions.md#configuring-limits) (1 to 4 by default). Omit it to use the configured minimum.
+- **Everyone replies once.** Set `"reply_all": true`. All agents on the roster reply in alphabetical order, with no summary. You can name an `agent` to go first. Otherwise you need neither a default agent nor a router.
+- **Discussion.** Set `"discuss": true` and name the first `agent` explicitly. The remaining agents on the roster follow in alphabetical order. To choose a subset or change the order, supply `participants` with the first agent listed first. Each participant speaks once per round. After the last round, the first agent adds a summary. Set `rounds` within the [configured range](discussions.md#configuring-limits) (1 to 4 by default). Omit it to use the configured minimum.
 
 For example, adding `"discuss": true, "participants": ["scout", "editor"], "rounds": 2` to the request above gives five replies. Scout and editor take turns twice, then scout summarizes.
 
@@ -181,6 +185,7 @@ curl -X PUT "$HUGINN_URL/v1/events/$EVENT_ID/retraction" \
 | Request | Result |
 | --- | --- |
 | `POST /v1/conversations` | Open a conversation segment for the target and `thread_key`, closing that thread's prior open segment; return 201. |
+| `GET` and `PUT` `/v1/conversations/{id}/agents` | Read or replace the [HTTP group](#http-groups) agent roster. |
 | `PUT /v1/conversations/{id}/membership` | Add or remove a user in an [HTTP group](#http-groups). |
 | `GET /v1/conversations` | List visible segments, including empty and closed segments. |
 | `GET /v1/conversations/{id}` | Read its target, thread key, agent, timestamps, last sequence, and preview. |
