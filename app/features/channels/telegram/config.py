@@ -33,6 +33,8 @@ class TelegramChannelConfig(ChannelConfig):
         channels: Mapping[str, ChannelConfig],
         limits: DiscussionLimits,
     ) -> None:
+        if self.group_users and self.group_owner is None:
+            raise InvalidConfigError('Telegram group_users requires group_owner')
         if self.group_owner is not None:
             if self.shared_groups:
                 raise InvalidConfigError(

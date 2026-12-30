@@ -828,7 +828,8 @@ class TelegramTurnProcessor:
         )
         discussion = tuple[str, ...]()
         broadcast = addresses_all(messages[-1])
-        automatic = any(
+        room = messages[-1].room_channels
+        automatic = (bool(room) and channel.discussion_rounds is not None) or any(
             str(group) == messages[-1].chat for group in channel.discussion_groups
         )
         if (broadcast or automatic) and all(
@@ -841,7 +842,19 @@ class TelegramTurnProcessor:
             and not message.text.lstrip().startswith('/')
             for message in messages
         ):
-            peers = shared_channels(self.channels(), messages[-1].chat)
+            channels = self.channels()
+            peers = (
+                {
+                    name: bot
+                    for name in room
+                    if isinstance(bot := channels.get(name), TelegramChannelConfig)
+                    and bot.group_owner is not None
+                }
+                if room
+                else shared_channels(channels, messages[-1].chat)
+            )
+            if room and len(peers) != len(room):
+                raise ValueError('Group channel unavailable')
             discussion = tuple(
                 peer.agent for peer in peers.values() if peer.agent is not None
             )

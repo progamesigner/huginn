@@ -52,7 +52,7 @@ class TelegramRooms:
                 await session.scalars(
                     select(TelegramRoomRecord)
                     .where(TelegramRoomRecord.chat == chat)
-                    .with_for_update(),
+                    .with_for_update(key_share=True),
                 )
             ).one()
             if event <= room.last_event.get(channel, 0):

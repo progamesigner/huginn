@@ -33,6 +33,22 @@ _PARAGRAPHS = re.compile(r'\n[^\S\n]*\n(?:[^\S\n]*\n)*')
 _SENTENCES = re.compile(r'[。\uff01？!?][^\S\n]*|\.(?:[^\S\n]+|$)')
 
 
+_REACTION = 'setMessageReaction'
+
+
+def enrollment_reaction(
+    chat: str,
+    message: int,
+    accepted: bool,
+) -> dict[str, JsonValue]:
+    return {
+        'method': _REACTION,
+        'chat_id': chat,
+        'message_id': message,
+        'reaction': [{'type': 'emoji', 'emoji': '👍' if accepted else '👎'}],
+    }
+
+
 @dataclass(frozen=True)
 class TextPart:
     text: str
@@ -161,7 +177,7 @@ class TelegramDeliveryTransport:
             'edit': 'editMessageText',
             'actions': 'editMessageReplyMarkup',
             'delete': 'deleteMessage',
-            'reaction': 'setMessageReaction',
+            'reaction': _REACTION,
         }
         files = None
         if operation == 'artifact':

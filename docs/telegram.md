@@ -2,7 +2,7 @@
 
 Telegram is the chat channel Huginn supports. Each entry under `channels` is one bot. Telegram calls Huginn's webhook for every message, so Huginn must be reachable from the internet over HTTPS.
 
-The channel config has no sender allowlist: anyone who finds the bot can message it, and an unlinked sender is answered as an isolated anonymous user without personal memory. Keep that in mind when you choose what the bot's agents can do. [Identities](identities.md) covers linking people to accounts.
+Outside [verified groups](#verified-groups), access is open by default. Anyone who finds the bot can message it, and an unlinked sender is answered as an isolated anonymous user without personal memory. Keep that in mind when you choose what the bot's agents can do. [Identities](identities.md) covers linking people to accounts.
 
 ## Configure the bot
 
@@ -75,6 +75,26 @@ Huginn doesn't create, rename or delete topics. If a topic is gone when Huginn s
 Huginn relies on Telegram to say which topic a message is in. If an app or Telegram leaves that out, the message is treated as sent outside any topic.
 
 Topics share the chat's delivery queue: messages go out in order across all of them, so a send that Telegram slows down in one topic can delay another topic's reply.
+
+### Verified groups
+
+Use this mode to choose bots inside Telegram without configuring a chat ID. Start with the two channels below. On each one, **replace** `shared_groups` with these settings. The IDs are numeric Telegram user IDs. Use your own values.
+
+```yaml
+    group_owner: 101
+    group_users: [102, 103]
+```
+
+Register both webhooks. To receive plain text and mentions, make sure each bot can read group messages. See [Telegram's privacy mode rules](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get).
+
+1. Invite both bots to the group. Each bot waits for its configured owner. A Telegram administrator has no special access to Huginn.
+2. As user 101, send `/join@GardenBot` and then `/join@LibraryBot`. Wait for each response. Joining verifies the owner on that bot. The first bot owns the timeline permanently. Other bots join in command order.
+3. As user 102 or 103, send `/verify@GardenBot` and `/verify@LibraryBot` in the group. Huginn checks the sender ID against each bot's list and remembers verification per group and bot across topics. A successful command requests a 👍 reaction and a refused command requests 👎. Telegram can suppress reactions.
+4. Ask `@LibraryBot Which plants grow in shade?` or `@all Which plants grow in shade?`. For automatic discussion on ordinary text, set `discussion_rounds` on the first bot. The [discussion limits](discussions.md#configuring-limits) apply.
+
+Huginn accepts input only if the sender is allowed and verified on every enrolled bot, even for a single mention. Adding another bot requires everyone to verify with it. Unverified people can still **read** public replies. Verification grants no personal memory or account access. Private messages and manually listed groups use their existing access rules.
+
+After pending replies finish, the owner can send `/leave@LibraryBot` to clear that bot's enrollment and verifications. Remove the primary bot last and rejoin it first. Use these commands before removing bots in Telegram. Membership changes in Telegram alone do not update Huginn. A group below the minimum size stays silent. Removing an ID from a bot's settings blocks future group input after configuration reload. Work already accepted can finish.
 
 ### Share a group across bots
 

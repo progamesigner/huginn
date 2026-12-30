@@ -230,3 +230,25 @@ def test_room_limits_do_not_apply_to_dynamic_channel_count(count: int) -> None:
     channels['peer'] = bot('peer')
     for channel in channels.values():
         channel.validate_peers(channels, DiscussionLimits())
+
+
+def test_group_users_without_owner_cannot_silently_allow_everyone() -> None:
+    channel = dynamic_bot('a').model_copy(
+        update={'group_owner': None, 'group_users': (7,)},
+    )
+    with pytest.raises(InvalidConfigError, match='group_owner'):
+        channel.validate_peers({'a': channel}, DiscussionLimits())
+
+
+def test_mention_of_an_unenrolled_bot_does_not_prompt_the_primary() -> None:
+    channels = {name: dynamic_bot(name) for name in ('one', 'two', 'three')}
+    message = InboundMessage(
+        channel='one',
+        kind='telegram',
+        chat='-44',
+        event='1',
+        id='2',
+        text='@three please answer',
+        room_channels=('one', 'two'),
+    )
+    assert route_group(channels, message) is None

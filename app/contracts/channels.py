@@ -176,6 +176,7 @@ class InboundMessage(BaseModel):
     decision_label: str | None = None
     # Shared groups keep the conversation on channel and receive updates on bot_channel.
     bot_channel: str | None = Field(default=None, exclude_if=not_)
+    room_channels: tuple[str, ...] = Field(default=(), exclude_if=not_)
     addressed: bool = Field(default=False, exclude_if=not_)
     interaction_id: UUID | None = None
     interaction_choice_index: int | None = None
@@ -188,7 +189,7 @@ class ChannelMessageHandlerContract(ABC):
     async def answer_callback(self, channel: str, callback_query_id: str) -> None: ...
 
     @abstractmethod
-    async def handle(self, message: InboundMessage) -> None: ...
+    async def handle(self, message: InboundMessage) -> bool | None: ...
 
 
 class ChannelReplyContract(ABC):

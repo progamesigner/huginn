@@ -17,6 +17,7 @@ from app.core.config.registry import HuginnConfig
 from app.core.exceptions import AppError, InternalServerError
 from app.core.history import resolve_time_zone
 from app.core.localization import config_localization_defaults, resolve_locale
+from app.features.agents.config import DEFAULTS
 from app.features.channels.config import CHANNELS, ChannelConfig
 from app.features.identities.contracts import IdentityResolutionServiceContract
 from app.features.identities.entities import LinkedPrincipal, Principal
@@ -33,6 +34,7 @@ from .actor import TelegramChatActor
 from .config import TelegramChannelConfig, shared_channels
 from .inbox import TelegramInbox
 from .menus import TelegramMenuService
+from .rooms import TelegramRooms
 from .turns import addresses_all
 
 
@@ -42,7 +44,15 @@ def route_group(
 ) -> InboundMessage | None:
     if message.private:
         return message
-    peers = shared_channels(channels, message.chat)
+    peers = (
+        {
+            name: bot
+            for name in message.room_channels
+            if isinstance(bot := channels.get(name), TelegramChannelConfig)
+        }
+        if message.room_channels
+        else shared_channels(channels, message.chat)
+    )
     if message.channel not in peers:
         return message
     primary = next(iter(peers))
@@ -58,6 +68,12 @@ def route_group(
         for mention in re.finditer(r'(?<![A-Za-z0-9_])@([A-Za-z0-9_]+)', message.text):
             if (target := names.get(mention[1].lower())) is not None:
                 break
+            if message.room_channels and any(
+                isinstance(other, TelegramChannelConfig)
+                and (other.bot_username or '').lower() == mention[1].lower()
+                for other in channels.values()
+            ):
+                return None
     # Only the addressed bot can download files referenced by its webhook.
     if (target or primary) != message.channel:
         return None
@@ -89,6 +105,7 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
         supervisor: TaskSupervisorContract,
         *,
         logger: Logger,
+        rooms: Callable[[], TelegramRooms] | None = None,
         menus: TelegramMenuService | None = None,
         identities: Callable[[], IdentityResolutionServiceContract | None] = lambda: (
             None
@@ -97,6 +114,7 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
         accepting: Callable[[], AbstractContextManager[None]] = nullcontext,
     ) -> None:
         self.accepting = accepting
+        self.rooms = rooms
         self.menus = menus
         self.identities = identities
         self.interactions = interactions
@@ -125,12 +143,12 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             )
 
     @override
-    async def handle(self, message: InboundMessage) -> None:
+    async def handle(self, message: InboundMessage) -> bool | None:
         # NOTE: the clock starts here, before dedupe, so the measured acknowledgement
         # covers everything this service does rather than only the vendor call
         try:
             with bound_contextvars(turn_id=uuid4().hex):
-                await self._accept(message)
+                return await self._accept(message)
         except Exception as failure:
             self.logger.exception(
                 'Telegram acceptance failed',
@@ -138,14 +156,71 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
             )
             raise InternalServerError('Message could not be accepted') from None
 
-    async def _accept(self, message: InboundMessage) -> None:
+    async def _room(
+        self,
+        channel: TelegramChannelConfig,
+        message: InboundMessage,
+    ) -> InboundMessage | bool | None:
+        if (
+            not self.rooms
+            or not message.user
+            or not message.user.isdecimal()
+            or not message.chat.startswith('-')
+        ):
+            return None
+        user = int(message.user)
+        rooms = self.rooms()
+        limits = self.config.section(DEFAULTS).discussion
+        command = re.fullmatch(
+            r'/(join|leave|verify)@(\w+)',
+            message.text.strip(),
+            re.IGNORECASE,
+        )
+        if command:
+            if (
+                message.callback_query_id
+                or not message.command
+                or command[2].lower() != (channel.bot_username or '').lower()
+            ):
+                return None
+            action = command[1].lower()
+            if not channel.allows_group_user(user) or (
+                action != 'verify' and user != channel.group_owner
+            ):
+                return False
+            return await rooms.apply(
+                chat=message.chat,
+                channel=message.channel,
+                user=message.user,
+                event=int(message.id),
+                action=action,
+                max_agents=limits.max_agents,
+            )
+        if not channel.allows_group_user(user):
+            return None
+        roster = await rooms.roster(message.chat, message.user)
+        if message.channel not in roster or not limits.allows_agents(len(roster)):
+            return None
+        for name, verified in roster.items():
+            peer = self._channel(name)
+            if not verified or not peer or not peer.allows_group_user(user):
+                return None
+        return message.model_copy(update={'room_channels': tuple(roster)})
+
+    async def _accept(self, message: InboundMessage) -> bool | None:
         timer = self.clock.timer()
         channel = self._channel(message.channel)
         if channel is None:
             self.logger.error('No telegram channel named %s', message.channel)
             return
 
-        if channel.shared_groups:
+        if channel.group_owner is not None and not message.private:
+            admitted = await self._room(channel, message)
+            if not isinstance(admitted, InboundMessage):
+                return admitted
+            message = admitted
+
+        if channel.shared_groups or message.room_channels:
             routed = route_group(self.config.section(CHANNELS).root, message)
             if routed is None:
                 return

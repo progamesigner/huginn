@@ -39,6 +39,7 @@ from lib.temporal import ClockContract
 
 from .config import TelegramChannelConfig, shared_channels
 from .repositories import TelegramDeliveryRepository
+from .rooms import TelegramRooms
 
 _RECEIPT_WAIT_LIMIT = 900
 _SHUTDOWN_MARGIN = 10
@@ -221,6 +222,23 @@ class TelegramOutbox:
         async with self.database().session() as session:
             repository = DeliveryRepository(session, self.guid)
             peers = shared_channels(channels, delivery.external_chat_id)
+            dynamic = (
+                configured.group_owner is not None
+                and delivery.external_chat_id.startswith('-')
+            )
+            if dynamic:
+                roster = await TelegramRooms(self.database()).roster(
+                    delivery.external_chat_id,
+                    '',
+                )
+                peers = {
+                    name: bot
+                    for name in roster
+                    if isinstance(bot := channels.get(name), TelegramChannelConfig)
+                    and bot.group_owner is not None
+                }
+                if delivery.channel not in peers:
+                    raise DeliveryError('ChannelUnavailable')
             if delivery.channel in peers:
                 event = await repository.root(delivery.event_id)
                 metadata = (
@@ -234,6 +252,10 @@ class TelegramOutbox:
                         raise DeliveryError('ChannelUnavailable')
                     configured = peers[sender]
                 elif event.agent:
+                    if dynamic and not any(
+                        bot.agent == event.agent for bot in peers.values()
+                    ):
+                        raise DeliveryError('ChannelUnavailable')
                     configured = next(
                         (bot for bot in peers.values() if bot.agent == event.agent),
                         configured,

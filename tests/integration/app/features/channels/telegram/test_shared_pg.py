@@ -16,6 +16,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.usefixtures('_migrated')]
 
 
 class Trio(Bot):
+    dynamic = False
     rounds = 0
     inherit_rounds = False
 
@@ -47,12 +48,19 @@ class Trio(Bot):
             'agents:',
             'agents:\n  editor: {{description: edits, instructions: Edit.}}',
         )
+        if self.dynamic:
+            config = config.replace(
+                'shared_groups: [-4321]',
+                'group_owner: 41\n    group_users: [42]',
+            )
         if self.rounds:
             config = config.replace(
                 '    agent: scout\n    bot_username:',
                 '    agent: scout\n    discussion_groups: [-4321]\n'
                 f'    discussion_rounds: {self.rounds}\n    bot_username:',
             )
+        if self.dynamic:
+            config = config.replace('    discussion_groups: [-4321]\n', '')
         if self.inherit_rounds:
             config = config.replace(
                 f'    discussion_rounds: {self.rounds}\n',
@@ -71,11 +79,11 @@ class Trio(Bot):
         return await super().answer(request)
 
 
-async def broadcast(process: Process, number: int, body: str) -> None:
+async def broadcast(process: Process, number: int, body: str, user: int = 41) -> None:
     message = {
         **process.said(number, body),
         'chat': {'id': process.bot.chat, 'type': 'supergroup'},
-        'from': {'id': 41, 'is_bot': False, 'first_name': 'Sam'},
+        'from': {'id': user, 'is_bot': False, 'first_name': 'Sam'},
         'message_thread_id': 7,
         'is_topic_message': True,
         'entities': [{'type': 'bot_command', 'offset': 0, 'length': len(body)}]
@@ -90,6 +98,11 @@ async def broadcast(process: Process, number: int, body: str) -> None:
             json={'update_id': update, 'message': message},
         )
         assert result.status_code == 200
+        if result.content:
+            response = result.json()
+            assert response['method'] == 'setMessageReaction'
+            assert response['message_id'] == message['message_id']
+            assert response['chat_id'] == str(process.bot.chat)
 
     await asyncio.gather(
         post('', number),
@@ -190,3 +203,70 @@ async def test_cancel_during_review_discards_the_staged_proposal(
         assert len(model.requests) == 2
         assert ('api', 'cancelled', True) in await process.runs()
         assert all('unpublished proposal' not in text for text, _ in bot.sent)
+
+
+async def test_group_requires_verification_with_every_enrolled_bot(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    bot = Trio(database_url, redis_url, chat=-67543)
+    bot.dynamic = True
+    model = Model(
+        *[
+            (*says(text), FinishChunk(reason='stop'))
+            for text in ('one', 'two', 'three')
+        ],
+    )
+    async with bot.running(model) as process:
+        await broadcast(process, 11, 'before enrollment')
+        await broadcast(process, 12, '/join@ScoutBot')
+        await broadcast(process, 13, '/join@AskBot')
+        await broadcast(process, 14, '/join@EditBot', 42)
+        await broadcast(process, 15, '/verify@ScoutBot', 42)
+        await broadcast(process, 16, 'still blocked', 42)
+        await broadcast(process, 17, '/verify@AskBot', 43)
+        await broadcast(process, 18, '/verify@ScoutBot', 43)
+        await broadcast(process, 19, '@all blocked', 43)
+        assert not await process.runs()
+        await broadcast(process, 20, '/verify@AskBot', 42)
+        await broadcast(process, 21, '@all topic', 42)
+        await bot.heard(2)
+        await eventually(process.settled)
+        await broadcast(process, 22, '@AskBot more', 42)
+        await bot.heard(3)
+        await eventually(process.settled)
+        assert bot.senders == [
+            '/botbot-token/sendMessage',
+            '/botsecond-token/sendMessage',
+            '/botsecond-token/sendMessage',
+        ]
+        assert 'one' in told(model.requests[-1].messages)
+        await broadcast(process, 23, '/leave@AskBot')
+        await broadcast(process, 24, '/join@AskBot')
+        await broadcast(process, 25, '@all blocked again', 42)
+        assert len(await process.runs()) == 2
+
+
+async def test_verified_group_runs_two_rounds_in_join_order(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    bot = Trio(database_url, redis_url, chat=-67544)
+    bot.dynamic = True
+    bot.rounds = 2
+    model = Model(
+        *[(*says(f'answer {n}'), FinishChunk(reason='stop')) for n in range(7)],
+    )
+    async with bot.running(model) as process:
+        for number, name in enumerate(('ScoutBot', 'EditBot', 'AskBot'), 11):
+            await broadcast(process, number, f'/join@{name}')
+        await broadcast(process, 14, 'discuss')
+        await bot.heard(7)
+        await eventually(process.settled)
+        cycle = [
+            '/botbot-token/sendMessage',
+            '/botthird-token/sendMessage',
+            '/botsecond-token/sendMessage',
+        ]
+        assert bot.senders == cycle * 2 + cycle[:1]
+        assert len(await process.runs()) == 1

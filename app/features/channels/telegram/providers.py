@@ -57,6 +57,7 @@ from .notifier import OutboxNotifier, TelegramCapabilities
 from .outbox import TelegramOutbox
 from .recovery import TelegramRecovery
 from .repositories import TelegramDeliveryRepository
+from .rooms import TelegramRooms
 from .service import TelegramMessageHandler
 from .turns import TelegramTurnProcessor
 
@@ -147,6 +148,7 @@ def _handler(container: ContainerContract) -> TelegramMessageHandler:
         gateways=container.resolve(ChannelGatewayFactoryContract),
         clock=container.resolve(ClockContract),
         actor=container.resolve(TelegramChatActor),
+        rooms=lambda: TelegramRooms(container.resolve(DatabaseContract)),
         menus=container.resolve(TelegramMenuService),
         accepting=lambda: container.resolve(ClaimGateContract).accepting(),
         supervisor=container.resolve(TaskSupervisorContract),

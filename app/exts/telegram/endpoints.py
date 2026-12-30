@@ -18,8 +18,9 @@ from app.core.codespaces import Code
 from app.core.dependencies import Provide
 from app.core.renderers import problem_response
 from lib.observability import Logger
-from lib.router import Depends, Header, Request, Response, Router
+from lib.router import Depends, Header, JSONResponse, Request, Response, Router
 
+from .delivery import enrollment_reaction
 from .types import (
     MEDIA,
     WEBHOOK,
@@ -130,7 +131,9 @@ def _message(channel: str, update: Update, *, logger: Logger) -> InboundMessage 
         # NOTE: an update with no message carries nothing the app can act on
         logger.info('Discarding telegram update %s without a message', update.update_id)
         return None
-    if message.from_ is not None and message.from_.is_bot:
+    if message.sender_chat is not None or (
+        message.from_ is not None and message.from_.is_bot
+    ):
         return None
     if message.manages_topic:
         logger.info('Discarding telegram topic event %s', update.update_id)
@@ -249,7 +252,11 @@ async def telegram_webhook(
 
     if (update := _update(body, logger=logger)) is not None:
         if (message := _message(channel, update, logger=logger)) is not None:
-            await handler.handle(message)
+            result = await handler.handle(message)
+            if isinstance(result, bool):
+                return JSONResponse(
+                    enrollment_reaction(message.chat, int(message.id), result),
+                )
         elif update.callback_query is not None:
             await handler.answer_callback(channel, update.callback_query.id)
 
