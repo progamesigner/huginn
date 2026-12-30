@@ -80,7 +80,7 @@ class TelegramRooms:
         action: str,
         event: int,
         max_agents: int | None = None,
-    ) -> bool:
+    ) -> bool | None:
         if action not in ('join', 'verify', 'leave'):
             return False
 
@@ -98,7 +98,14 @@ class TelegramRooms:
                 )
             ).one()
             if event <= room.last_event.get(channel, 0):
-                return False
+                return None
+            users = room.verified.get(channel, {})
+            if action == 'verify' and channel in room.active:
+                # Verifying one member must not supersede another member's earlier command.
+                if event <= users.get(user, 0) or event in users.values():
+                    return None
+                room.verified = {**room.verified, channel: {**users, user: event}}
+                return True
             # A refused command must stay refused if redelivered after the roster changes.
             room.last_event = {**room.last_event, channel: event}
 
@@ -119,7 +126,5 @@ class TelegramRooms:
                 room.active = [name for name in room.active if name != channel]
                 room.verified = {name: room.verified[name] for name in room.active}
             else:
-                users = room.verified.get(channel, [])
-                if user not in users:
-                    room.verified = {**room.verified, channel: [*users, user]}
+                room.verified = {**room.verified, channel: {**users, user: event}}
             return True

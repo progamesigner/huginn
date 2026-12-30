@@ -24,7 +24,12 @@ async def test_enrollment_and_verification_are_scoped_to_each_bot(
 ) -> None:
     chat = str(uuid4())
 
-    async def apply(channel: str, action: str, event: int, user: str = '1') -> bool:
+    async def apply(
+        channel: str,
+        action: str,
+        event: int,
+        user: str = '1',
+    ) -> bool | None:
         return await rooms.apply(
             chat=chat,
             channel=channel,
@@ -64,7 +69,7 @@ async def test_enrollment_and_verification_are_scoped_to_each_bot(
 async def test_primary_survives_an_empty_room(rooms: TelegramRooms) -> None:
     chat = str(uuid4())
 
-    async def apply(channel: str, action: str, event: int) -> bool:
+    async def apply(channel: str, action: str, event: int) -> bool | None:
         return await rooms.apply(
             chat=chat,
             channel=channel,
@@ -91,7 +96,7 @@ async def test_primary_survives_an_empty_room(rooms: TelegramRooms) -> None:
 async def test_concurrent_redelivery_commits_once(rooms: TelegramRooms) -> None:
     chat = str(uuid4())
 
-    async def join() -> bool:
+    async def join() -> bool | None:
         return await rooms.apply(
             chat=chat,
             channel='a',
@@ -100,13 +105,14 @@ async def test_concurrent_redelivery_commits_once(rooms: TelegramRooms) -> None:
             user='1',
         )
 
-    assert sorted(await asyncio.gather(join(), join())) == [False, True]
+    results = await asyncio.gather(join(), join())
+    assert results.count(True) == results.count(None) == 1
 
 
 async def test_concurrent_joins_cannot_exceed_the_cap(rooms: TelegramRooms) -> None:
     chat = str(uuid4())
 
-    async def join(channel: str, event: int) -> bool:
+    async def join(channel: str, event: int) -> bool | None:
         return await rooms.apply(
             chat=chat,
             channel=channel,
@@ -116,7 +122,7 @@ async def test_concurrent_joins_cannot_exceed_the_cap(rooms: TelegramRooms) -> N
             max_agents=1,
         )
 
-    assert sorted(await asyncio.gather(join('a', 1), join('b', 2))) == [False, True]
+    assert set(await asyncio.gather(join('a', 1), join('b', 2))) == {False, True}
     (primary,) = await rooms.roster(chat, '1')
     assert await rooms.apply(
         chat=chat,
@@ -127,3 +133,30 @@ async def test_concurrent_joins_cannot_exceed_the_cap(rooms: TelegramRooms) -> N
     )
     assert await join(primary, 4)
     assert await rooms.roster(chat, '2') == {primary: True}
+
+
+async def test_members_can_verify_out_of_order_without_reacting_to_replays(
+    rooms: TelegramRooms,
+) -> None:
+    chat = str(uuid4())
+
+    async def apply(action: str, event: int, user: str = '1') -> bool | None:
+        return await rooms.apply(
+            chat=chat,
+            channel='a',
+            action=action,
+            event=event,
+            user=user,
+        )
+
+    assert await apply('join', 100)
+    assert await apply('verify', 102, '3')
+    assert await apply('verify', 101, '2')
+    assert await apply('verify', 101, '2') is None
+    assert await apply('join', 100) is None
+    for user in ('1', '2', '3'):
+        assert await rooms.roster(chat, user) == {'a': True}
+    assert await apply('leave', 103)
+    assert await apply('join', 104)
+    assert await apply('verify', 101, '2') is None
+    assert await rooms.roster(chat, '2') == {'a': False}
