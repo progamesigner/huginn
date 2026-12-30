@@ -138,6 +138,7 @@ class Message(TelegramValue):
     chat: Annotated[Chat, Field()]
     from_: Annotated[User | None, Field(alias='from')] = None
     text: Annotated[str | None, Field()] = None
+    sender_chat: JsonValue = None
     caption: Annotated[str | None, Field()] = None
     entities: Annotated[tuple[MessageEntity, ...], Field()] = ()
     photo: Annotated[tuple[PhotoSize, ...], Field()] = ()

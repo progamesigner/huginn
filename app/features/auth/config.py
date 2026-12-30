@@ -3,6 +3,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, Field, RootModel, SecretStr
 
+from app.core.config.exceptions import InvalidConfigError
 from app.core.config.registry import HuginnConfig, SectionSpec
 from app.core.config.schema import ConfigValue
 from app.core.executors import ExecutorChoices
@@ -39,6 +40,13 @@ class ApiKeyRunsConfig(ConfigValue):
 class ApiKeyMessagesConfig(ConfigValue):
     channel: Annotated[str, Field(min_length=1)]
     chat: Annotated[str, Field(min_length=1)]
+    group_members: Annotated[
+        dict[
+            Annotated[str, Field(pattern=r'\S', max_length=256)],
+            Annotated[int, Field(strict=True, gt=0)],
+        ],
+        Field(min_length=1, default_factory=dict),
+    ]
 
 
 class ApiKeyConfig(ConfigValue):
@@ -104,6 +112,19 @@ def _validate_api_keys(config: HuginnConfig) -> None:
             raise UnknownApiKeyChannelError(
                 f'{base}.messages.channel: unknown channel {key.messages.channel!r}',
             )
+        if key.messages and key.messages.group_members:
+            channel = config.section(CHANNELS).root[key.messages.channel]
+            chat = key.messages.chat
+            if not (
+                channel.dynamic_groups
+                and chat.startswith('-')
+                and chat[1:].isascii()
+                and chat[1:].isdecimal()
+                and chat[1] != '0'
+            ):
+                raise InvalidConfigError(
+                    f'{base}.messages.group_members requires a dynamic Telegram group',
+                )
         if not key.token.get_secret_value():
             raise EmptyApiKeyTokenError(f'{base}.token: must not be empty')
 

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.contracts.auth import ApiClient
 from app.contracts.runs import RunOrigin
 from app.core.config.registry import HuginnConfig
+from app.features.agents.config import DefaultsConfig
 from app.features.agents.entities import TurnPlan, TurnRequest
 from app.features.blobs.config import BlobsConfig
 from app.features.channels.config import ChannelConfig, ChannelConfigList
@@ -63,7 +64,9 @@ def http_service(session: AsyncSession, channel: str | None = None) -> EventHTTP
     database.session = reading
     clock, guid = ClockManager(), GUIDManager()
     blobs = MemoryBlobs()
-    config = HuginnConfig(sections={'blobs': BlobsConfig()})
+    config = HuginnConfig(
+        sections={'blobs': BlobsConfig(), 'defaults': DefaultsConfig()},
+    )
     if channel is not None:
         config.sections['channels'] = ChannelConfigList(
             {channel: ChannelConfig(kind='telegram')},
@@ -1435,3 +1438,174 @@ async def test_routed_effort_is_checked_before_the_worker_calls_the_agent(
     with pytest.raises(InvalidModelOptionsError):
         await answer_next(service, session)
     service.turns.handle.assert_not_awaited()
+
+
+async def test_group_membership_history_and_run_ownership(
+    session: AsyncSession,
+) -> None:
+    from app.features.agents.config import AgentConfig, AgentConfigList
+    from app.features.conversations.exceptions import ConversationNotFoundError
+    from app.features.messages.exceptions import (
+        ForbiddenAgentError,
+        ForbiddenTargetError,
+    )
+    from app.features.runs.endpoints import _scope
+    from app.features.runs.repositories.repository import RunRepository
+
+    service = http_service(session)
+    service.config.sections['agents'] = AgentConfigList(
+        {name: AgentConfig(description='public') for name in ('scout', 'guide')},
+    )
+    owner = replace(principal('alice').client, agents=frozenset({'scout', 'guide'}))
+    member = replace(owner, asserted_user='bob')
+    group = service.history(session, owner)
+    guest = service.history(session, member)
+    with pytest.raises(ForbiddenTargetError):
+        await service.history(
+            session,
+            replace(owner, asserted_user=None),
+        ).create_group()
+    created = await group.create_group()
+    target = EventTarget(channel='http-group', chat=str(created.id))
+    assert created.target.chat == target.chat
+    body = CreateEvent(target=target, text='hello')
+    with pytest.raises(ConversationNotFoundError):
+        await service.create(body, EventPrincipal(member), None)
+    await group.set_member(created.id, 'bob', present=True)
+    await group.set_member(created.id, 'bob', present=True)
+    with pytest.raises(ConversationNotFoundError):
+        await guest.set_member(created.id, 'carol', present=True)
+    with pytest.raises(ConversationNotFoundError):
+        await guest.close(created.id)
+    with pytest.raises(ConversationNotFoundError):
+        await service.history(session, principal('bob').client).get(created.id)
+    first, _ = await service.create(body, EventPrincipal(owner), None)
+    with pytest.raises(ForbiddenAgentError):
+        await service.create(
+            body.model_copy(update={'agent': 'other'}),
+            EventPrincipal(member),
+            None,
+        )
+    ask = CreateEvent(
+        target=target,
+        text='question',
+        agent='guide',
+        respond=True,
+        discuss=True,
+    )
+    second, _ = await service.create(ask, EventPrincipal(member), 'request')
+    assert second.run is not None
+    run = await session.get(AgentRunRecord, second.run.id)
+    assert run is not None
+    assert isinstance(run.payload, dict)
+    request = TurnRequest.model_validate(run.payload['request'], strict=False)
+    assert request.group
+    assert request.discussion == ('guide', 'scout')
+    assert request.policy.agent == 'guide'
+    page = await guest.events(created.id, 1)
+    assert page.next_cursor
+    assert page.data == [first.event]
+    assert (await guest.events(created.id, 1, page.next_cursor)).data == [second.event]
+    assert first.event.author_name != second.event.author_name
+    assert (await group.events(created.id, 5)).data == [first.event, second.event]
+    runs = RunRepository(session, service.guid)
+    assert await runs.cancel(_scope(owner), run.id, service.clock.now()) is None
+    assert await runs.cancel(_scope(member), run.id, service.clock.now()) is not None
+    detail = await runs.detail(_scope(member), run.id)
+    assert detail is not None
+    assert detail.run.payload == {}
+    await group.set_member(created.id, 'bob', present=False)
+    assert await runs.detail(_scope(member), run.id) is None
+    with pytest.raises(ConversationNotFoundError):
+        await guest.events(created.id, 5)
+    with pytest.raises(ConversationNotFoundError):
+        await service.create(ask, EventPrincipal(member), 'request')
+
+
+async def test_group_history_excludes_internal_events_and_private_replies(
+    session: AsyncSession,
+) -> None:
+    from app.features.conversations.events import EventDraft
+    from app.features.messages.exceptions import MessageNotFoundError
+
+    service = http_service(session)
+    caller = principal('reader')
+    history = service.history(session, caller.client)
+    group = await history.create_group()
+    events = await EventRepository(session, service.guid, service.clock).append(
+        group.id,
+        [
+            EventDraft(
+                author='system',
+                kind='summary',
+                body={'text': 'private summary'},
+            ),
+            EventDraft(
+                author='agent',
+                agent='scout',
+                body={'text': 'hidden', 'sensitive': True},
+            ),
+            EventDraft(author='agent', agent='other', body={'text': 'unavailable'}),
+            EventDraft(author='agent', agent='scout', body={'text': 'public reply'}),
+        ],
+    )
+    page = await history.events(group.id, 1)
+    assert [event.seq for event in page.data] == [4]
+    assert page.data[0].author_name == 'scout'
+    assert page.data[0].content == {'text': 'public reply'}
+    for hidden in events[:-1]:
+        with pytest.raises(MessageNotFoundError):
+            await service.get(hidden.id, caller)
+    assert (await service.get(events[-1].id, caller)).event == page.data[0]
+
+
+async def test_group_discussion_requires_two_allowed_model_agents(
+    session: AsyncSession,
+) -> None:
+    from app.features.agents.config import AgentConfig, AgentConfigList, ToolRef
+    from app.features.messages.exceptions import ForbiddenAgentError
+
+    service = http_service(session)
+    caller = principal('reader')
+    group = await service.history(session, caller.client).create_group()
+    ask = CreateEvent(
+        target=EventTarget(channel='http-group', chat=str(group.id)),
+        text='question',
+        respond=True,
+        agent='scout',
+        discuss=True,
+    )
+    with pytest.raises(ForbiddenAgentError):
+        await service.create(ask, caller, None)
+    service.config.sections['agents'] = AgentConfigList(
+        {
+            'scout': AgentConfig(description='public'),
+            'guide': AgentConfig(
+                description='restricted',
+                tools=(ToolRef(name='private'),),
+            ),
+        },
+    )
+    both = EventPrincipal(replace(caller.client, agents=frozenset({'scout', 'guide'})))
+    with pytest.raises(ForbiddenAgentError):
+        await service.create(ask, both, None)
+    with pytest.raises(ForbiddenAgentError):
+        await service.create(
+            ask.model_copy(update={'discuss': False, 'reply_all': True}),
+            both,
+            None,
+        )
+    names = ('scout', 'guide', *(f'helper{i}' for i in range(7)))
+    service.config.sections['agents'] = AgentConfigList(
+        dict.fromkeys(names, AgentConfig(description='public')),
+    )
+    too_many = EventPrincipal(replace(caller.client, agents=frozenset(names)))
+    with pytest.raises(ForbiddenAgentError):
+        await service.create(ask, too_many, None)
+    with pytest.raises(ForbiddenAgentError):
+        await service.create(
+            ask.model_copy(update={'participants': ('scout', 'guide')}),
+            caller,
+            None,
+        )
+    assert (await service.history(session, caller.client).get(group.id)).last_seq == 0

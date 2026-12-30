@@ -25,6 +25,19 @@ class CreateEvent(BaseModel):
     target: EventTarget | None = None
     text: Annotated[str, Field(max_length=8000)] = ''
     respond: bool = False
+    discuss: bool = Field(default=False, strict=True, exclude_if=not_)
+    reply_all: bool = Field(default=False, strict=True, exclude_if=not_)
+    participants: tuple[Annotated[str, Field(pattern=r'\S')], ...] = Field(
+        default_factory=tuple,
+        min_length=2,
+        exclude_if=not_,
+    )
+    rounds: int = Field(
+        default_factory=lambda: 1,
+        strict=True,
+        ge=1,
+        exclude_if=lambda n: n == 1,
+    )
     model: str | None = Field(default=None, pattern=r'^[^/\s]+/\S+$', exclude_if=not_)
     effort: Effort | None = Field(default=None, exclude_if=not_)
     agent: Annotated[str | None, Field(min_length=1)] = None
@@ -38,6 +51,31 @@ class CreateEvent(BaseModel):
 
     @model_validator(mode='after')
     def valid(self) -> Self:
+        if self.discuss:
+            if self.reply_all or not self.agent:
+                raise ValueError(
+                    'Discussion needs an explicit agent and excludes reply_all',
+                )
+            if self.participants and (
+                self.participants[0] != self.agent
+                or len(set(self.participants)) != len(self.participants)
+            ):
+                raise ValueError(
+                    'Participants must be distinct and start with the agent',
+                )
+        elif self.participants or 'rounds' in self.model_fields_set:
+            raise ValueError('participants and rounds require discuss: true')
+        if (self.discuss or self.reply_all) and (
+            not self.respond
+            or not self.target
+            or self.target.channel == 'http'
+            or self.model is not None
+            or self.effort is not None
+            or self.max_completion_tokens is not None
+        ):
+            raise ValueError(
+                'Multiple replies require a group and respond without overrides',
+            )
         if not self.respond and (self.model is not None or self.effort is not None):
             raise ValueError('model and effort require respond: true')
         if not self.text and not self.attachments:

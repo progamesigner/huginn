@@ -726,6 +726,21 @@
       "CreateConversationRequest": {
         "additionalProperties": false,
         "properties": {
+          "agents": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GroupAgents"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "group": {
+            "default": false,
+            "title": "Group",
+            "type": "boolean"
+          },
           "target": {
             "anyOf": [
               {
@@ -793,6 +808,11 @@
             "title": "Context",
             "type": "object"
           },
+          "discuss": {
+            "default": false,
+            "title": "Discuss",
+            "type": "boolean"
+          },
           "effort": {
             "anyOf": [
               {
@@ -836,10 +856,29 @@
             ],
             "title": "Model"
           },
+          "participants": {
+            "items": {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "minItems": 2,
+            "title": "Participants",
+            "type": "array"
+          },
+          "reply_all": {
+            "default": false,
+            "title": "Reply All",
+            "type": "boolean"
+          },
           "respond": {
             "default": false,
             "title": "Respond",
             "type": "boolean"
+          },
+          "rounds": {
+            "minimum": 1.0,
+            "title": "Rounds",
+            "type": "integer"
           },
           "sensitive": {
             "default": false,
@@ -1586,6 +1625,45 @@
         ],
         "type": "string"
       },
+      "GroupAgents": {
+        "items": {
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "minItems": 1,
+        "type": "array",
+        "uniqueItems": true
+      },
+      "GroupAgentsRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "agents": {
+            "$ref": "#/components/schemas/GroupAgents"
+          }
+        },
+        "required": [
+          "agents"
+        ],
+        "title": "GroupAgentsRequest",
+        "type": "object"
+      },
+      "GroupAgentsView": {
+        "additionalProperties": false,
+        "properties": {
+          "agents": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Agents",
+            "type": "array"
+          }
+        },
+        "required": [
+          "agents"
+        ],
+        "title": "GroupAgentsView",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -2039,6 +2117,28 @@
       },
       "LocaleSetting": {
         "$ref": "#/components/schemas/Locale"
+      },
+      "MembershipRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "present": {
+            "title": "Present",
+            "type": "boolean"
+          },
+          "user": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+            "title": "User",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user",
+          "present"
+        ],
+        "title": "MembershipRequest",
+        "type": "object"
       },
       "MessageUrgency": {
         "enum": [
@@ -4203,6 +4303,94 @@
         "summary": "Conversation"
       }
     },
+    "/v1/conversations/{identifier}/agents": {
+      "get": {
+        "operationId": "group_agents_v1_conversations__identifier__agents_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "identifier",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Identifier",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupAgentsView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Group Agents"
+      },
+      "put": {
+        "operationId": "set_group_agents_v1_conversations__identifier__agents_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "identifier",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Identifier",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GroupAgentsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupAgentsView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Group Agents"
+      }
+    },
     "/v1/conversations/{identifier}/closure": {
       "put": {
         "operationId": "close_conversation_v1_conversations__identifier__closure_put",
@@ -4349,6 +4537,56 @@
           }
         },
         "summary": "Conversation Events"
+      }
+    },
+    "/v1/conversations/{identifier}/membership": {
+      "put": {
+        "operationId": "membership_v1_conversations__identifier__membership_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "identifier",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Identifier",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MembershipRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Membership"
       }
     },
     "/v1/events": {

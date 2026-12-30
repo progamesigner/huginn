@@ -20,6 +20,8 @@ from app.core.config.registry import HuginnConfig, SectionSpec
 from app.core.config.schema import ConfigValue
 from app.features.agents.config import (
     AGENTS,
+    DEFAULTS,
+    DiscussionLimits,
     RouterConfig,
     validate_router_selection,
 )
@@ -57,6 +59,17 @@ class ChannelConfig(ConfigValue):
     agent: Annotated[str | None, Field()] = None
     agents: Annotated[tuple[str, ...], Field()] = ()
     router: Annotated[RouterConfig | None, Field()] = None
+
+    @property
+    def dynamic_groups(self) -> bool:
+        return False
+
+    def validate_peers(
+        self,
+        channels: Mapping[str, ChannelConfig],
+        limits: DiscussionLimits,
+    ) -> None:
+        pass
 
 
 class ChannelConfigList(RootModel[dict[str, ChannelConfig]]):
@@ -195,6 +208,10 @@ def _validate_channels(config: HuginnConfig, registry: ChannelRegistry) -> None:
     secrets = {}
 
     for name, channel in config.section(CHANNELS).root.items():
+        channel.validate_peers(
+            config.section(CHANNELS).root,
+            config.section(DEFAULTS).discussion,
+        )
         base = f'channels.{name}'
         try:
             registry.get(channel.kind)

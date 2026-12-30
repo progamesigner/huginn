@@ -102,6 +102,9 @@ When you are done, stop the server with Ctrl+C and remove the databases with `do
 | Write or check `huginn.yaml`, keep secrets out of it, and share settings between agents | [Configuration](docs/configuration.md) |
 | Choose providers and models, or add image, speech and transcription models | [Models and media tools](docs/models.md) |
 | Connect a Telegram bot and see what people can send it | [Telegram](docs/telegram.md) |
+| Ask one agent, hear from everyone or run several rounds | [Group discussions](docs/discussions.md) and [participant and round limits](docs/discussions.md#configuring-limits) |
+| Follow one Telegram topic from a web app | [Verified groups](docs/telegram.md#verified-groups) and [HTTP access to Telegram](docs/http-api.md#share-a-verified-telegram-group-with-a-web-app) |
+| Let speakers choose when to answer or use shared resources | [Autonomous discussions](docs/discussions.md#let-speakers-choose-when-to-contribute) and [group tools, MCP and runners](docs/group-capabilities.md) |
 | Know what is stored, whether a message can be lost or sent twice, and how failures are reported | [Conversations, delivery and failures](docs/conversations.md) |
 | Send messages, read conversations and follow replies from my own program | [HTTP API](docs/http-api.md) |
 | Give an agent skills, personal commands, subagents, workflows or a shared brief | [Skills, commands, subagents, workflows and the brief](docs/assets.md) |
@@ -124,8 +127,9 @@ Every endpoint the server answers, and the page that describes it. A test compar
 | --- | --- |
 | `GET /healthz`, `GET /readyz` | [Health checks](docs/deployment.md#health-checks) |
 | `GET /v1/models` | [Choosing a model and effort](docs/http-api.md#choosing-a-model-and-effort) |
-| `POST /v1/events`, `GET /v1/events/{id}`, `POST /v1/events/{id}/revisions`, `PUT /v1/events/{id}/retraction`, `PUT` and `DELETE` `/v1/events/{id}/reaction` | [Writing events and starting replies](docs/http-api.md#writing-events-and-starting-replies) |
+| `POST /v1/events`, `GET /v1/events/{id}`, `POST /v1/events/{id}/revisions`, `PUT /v1/events/{id}/retraction`, `PUT` and `DELETE` `/v1/events/{id}/reaction` | [Writing events and starting replies](docs/http-api.md#writing-events-and-starting-replies), [group replies and discussions](docs/http-api.md#http-groups) |
 | `GET` and `POST` `/v1/conversations`, `GET /v1/conversations/{id}`, `PUT /v1/conversations/{id}/closure`, `GET /v1/conversations/{id}/events` | [Conversations and event streams](docs/http-api.md#conversations-and-event-streams) |
+| `PUT /v1/conversations/{id}/membership`, `GET` and `PUT` `/v1/conversations/{id}/agents` | [HTTP groups](docs/http-api.md#http-groups) |
 | `POST /v1/interactions`, `GET /v1/interactions/{id}`, `PUT /v1/interactions/{id}/answer`, `PUT /v1/interactions/{id}/cancellation` | [Interactions](docs/http-api.md#interactions) |
 | `POST /v1/blobs`, `GET /v1/blobs/{id}` | [Files](docs/http-api.md#files) |
 | `GET` and `POST` `/v1/runs`, `GET /v1/runs/{id}`, `GET /v1/runs/{id}/events`, `PUT /v1/runs/{id}/cancellation`, `POST /v1/runs/{id}/steers` | [Managing runs over HTTP](docs/runs.md#managing-runs-over-http) |

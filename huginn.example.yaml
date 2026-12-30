@@ -1,4 +1,10 @@
 defaults:
+  # Default: discussion:
+    # Default: autonomous: false
+    # Default: min_agents: 2
+    # Default: max_agents: 8
+    # Default: min_rounds: 1
+    # Default: max_rounds: 4
   model: openai/gpt-5-mini
   max_completion_tokens: 16384
   max_iterations: 10 # per agent overrides; built-in default: 10
@@ -289,6 +295,13 @@ agents:
       # writers: []
 
   concierge:
+    # Optional for discussions only. See docs/group-capabilities.md.
+    # group:
+    #   tools: [websearch]
+    #   mcp: {catalog: [search]}
+    # Or use a dedicated runner without tools or MCP.
+    # group:
+    #   runner: {executor: board/codex/public}
     # Omit for the API default. See docs/models.md for levels by adapter.
     # effort: medium
     description: Fallback agent for chats with no specific binding.
@@ -316,6 +329,15 @@ runners:
     token: ${HUGINN_RUNNER_WORKSTATION}
 
 api_keys:
+  # To share a verified Telegram group, dedicate a key to its primary bot.
+  # group-web:
+  #   token: ${HUGINN_GROUP_KEY}
+  #   agents: [scout]
+  #   runs: {executors: []}
+  #   messages:
+  #     channel: support_bot
+  #     chat: '-1001234567890'
+  #     group_members: {reader: 42}
   web-frontend:
     token: ${HUGINN_KEY_WEB}
     agents:
@@ -345,6 +367,15 @@ channels:
     token: ${TELEGRAM_BOT_TOKEN}
     secret_token: ${TELEGRAM_WEBHOOK_SECRET}
     webhook_base_url: https://huginn.example.com
+    # To share a group, use a fixed agent on each bot. See docs/telegram.md.
+    # Default: bot_username: null
+    # Default: shared_groups: []
+    # For dynamic groups, set bot_username, a fixed agent and group_owner. Leave shared_groups empty.
+    # The owner is always allowed. List other Telegram user IDs in group_users.
+    # Default: group_owner: null
+    # Default: group_users: []
+    # Default: discussion_groups: []
+    # Default: discussion_rounds: null
     agents:
     - scout
     - concierge

@@ -22,12 +22,14 @@ from app.core.providers.config import ConfigProvider
 from app.core.providers.http import HTTPClientProvider
 from app.core.providers.redis import RedisProvider
 from app.core.providers.temporal import ClockProvider
+from app.features.agents.config import DEFAULTS
 from app.features.agents.contracts import (
     ScopedCommandsServiceContract,
     TurnServiceContract,
 )
 from app.features.agents.providers import TurnProvider
 from app.features.blobs.contracts import BlobServiceContract
+from app.features.channels.config import CHANNELS
 from app.features.channels.contracts import TranscriptionServiceContract
 from app.features.channels.registry import CommandRegistry
 from app.features.conversations.contracts import ConversationAnchorServiceContract
@@ -55,6 +57,7 @@ from .notifier import OutboxNotifier, TelegramCapabilities
 from .outbox import TelegramOutbox
 from .recovery import TelegramRecovery
 from .repositories import TelegramDeliveryRepository
+from .rooms import TelegramRooms
 from .service import TelegramMessageHandler
 from .turns import TelegramTurnProcessor
 
@@ -76,6 +79,10 @@ def _actor(container: ContainerContract) -> TelegramChatActor:
 def _turns(container: ContainerContract) -> TelegramTurnProcessor:
     gateways = container.resolve(ChannelGatewayFactoryContract)
     return TelegramTurnProcessor(
+        min_rounds=lambda: (
+            container.resolve(HuginnConfig).section(DEFAULTS).discussion.min_rounds
+        ),
+        channels=lambda: container.resolve(HuginnConfig).section(CHANNELS).root,
         turns=container.resolve(TurnServiceContract),
         commands=container.resolve(CommandRegistry),
         identities=container.resolve(IdentityResolutionServiceContract),
@@ -141,6 +148,7 @@ def _handler(container: ContainerContract) -> TelegramMessageHandler:
         gateways=container.resolve(ChannelGatewayFactoryContract),
         clock=container.resolve(ClockContract),
         actor=container.resolve(TelegramChatActor),
+        rooms=lambda: TelegramRooms(container.resolve(DatabaseContract)),
         menus=container.resolve(TelegramMenuService),
         accepting=lambda: container.resolve(ClaimGateContract).accepting(),
         supervisor=container.resolve(TaskSupervisorContract),

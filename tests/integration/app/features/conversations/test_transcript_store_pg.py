@@ -1631,3 +1631,54 @@ async def test_preparing_keeps_the_senders_and_local_times_of_a_group(
             assert all('+08:00"' in item for item in asked)
     finally:
         await database.dispose()
+
+
+async def test_group_outputs_share_a_claim_and_only_the_conclusion_settles_it(
+    database_url: str,
+) -> None:
+    database = DatabaseManager({None: database_url})
+    try:
+        store = _store(database)
+        started = await store.start(
+            _request(_prompt('topic')),
+            'scout',
+            origin=RunOrigin(
+                agent='scout',
+                actor='user:1',
+                channel='support_bot',
+                chat=_CHAT,
+            ),
+            timeout_s=60,
+            runs=LocalRuns(database, GUIDManager(), ClockManager()),
+        )
+        assert started.claim is not None
+        await store.output(started, 'scout', 'proposal', complete=False)
+        async with database.session() as session:
+            repository = ConversationRepository(session, GUIDManager(), ClockManager())
+            assert await repository.events.completed_output([started.claim.run]) is None
+        await store.output(started, 'editor', 'review', complete=False)
+        output = await store.output(started, 'scout', 'summary')
+        async with database.session() as session:
+            records = await session.scalars(
+                select(EventRecord)
+                .where(
+                    EventRecord.conversation_id == started.conversation_id,
+                    EventRecord.author == 'agent',
+                )
+                .order_by(EventRecord.seq),
+            )
+            assert [
+                (event.agent, event.body['text'])
+                for event in records
+                if isinstance(event.body, dict)
+            ] == [
+                ('scout', 'proposal'),
+                ('editor', 'review'),
+                ('scout', 'summary'),
+            ]
+            repository = ConversationRepository(session, GUIDManager(), ClockManager())
+            event = await repository.events.completed_output([started.claim.run])
+            assert event is not None
+            assert event.id == output.text
+    finally:
+        await database.dispose()

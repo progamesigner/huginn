@@ -23,6 +23,7 @@ class ApiRouting:
 class ApiMessageTarget:
     channel: str
     chat: str
+    group_members: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)

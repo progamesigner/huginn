@@ -975,3 +975,44 @@ async def test_v019_http_options_survive_upgrade_and_rollback(
                     'succeeded',
                     {'model': 'gateway/example', 'effort': 'none'},
                 )
+
+
+@_integration
+async def test_existing_http_group_keeps_the_key_default(database_url: str) -> None:
+    previous = 'd6e7f8091a16'
+    group = uuid4()
+    async with _cloned_db(database_url, previous) as engine:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("""
+                with created as (
+                    insert into chat (id, channel, external_id, created_at, updated_at)
+                    values (gen_random_uuid(), :channel, :external, now(), now())
+                    returning id
+                )
+                insert into conversation (id, chat_id) select :group_id, id from created
+                """),
+                {
+                    'channel': f'http:group:{group}',
+                    'external': str(group),
+                    'group_id': group,
+                },
+            )
+            await connection.execute(
+                text("""
+                insert into http_group_member (id, conversation_id, member, owner)
+                values (gen_random_uuid(), :group_id, 'owner', true)
+                """),
+                {'group_id': group},
+            )
+        await _drive(engine, 'up', 'e7f8091a2b17')
+        async with engine.connect() as connection:
+            row = await connection.execute(
+                text("""
+                select c.group_agents, m.owner from conversation c
+                join http_group_member m on m.conversation_id = c.id
+                where c.id = :group_id
+                """),
+                {'group_id': group},
+            )
+            assert row.one() == (None, True)

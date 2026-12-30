@@ -83,7 +83,7 @@ _COVERAGE_GROUPS = (
             'api_keys',
             {
                 'ApiKeyConfig': 'agent agents messages models router runs tools',
-                'ApiKeyMessagesConfig': 'channel chat',
+                'ApiKeyMessagesConfig': 'channel chat group_members',
                 'ApiKeyRunsConfig': 'executors',
                 'ApiKeyToolsConfig': 'deny',
                 'ExecutorSelection': 'executor model',
@@ -277,6 +277,35 @@ _COVERAGE_GROUPS = (
             {
                 'GenericTriggerConfig': 'agent as_handle channel chat kind rate_limit_per_min session',
                 'GitHubTriggerConfig': 'agent as_handle channel chat events kind rate_limit_per_min repository session',
+            },
+        ),
+    ),
+    (
+        'excluded: Earlier versions grant no discussion capabilities.',
+        _expand_fields(
+            'agents',
+            {'AgentConfig': 'group', 'GroupCapabilities': 'tools mcp runner'},
+        )[1:],
+    ),
+    (
+        'excluded: Versions before group discussions have no discussion limits.',
+        _expand_fields(
+            'defaults',
+            {
+                'DefaultsConfig': 'discussion',
+                'DiscussionLimits': 'autonomous min_agents max_agents min_rounds max_rounds',
+            },
+        )[1:],
+    ),
+    (
+        'excluded: Converted files keep each Telegram group separate by default.',
+        _expand_fields(
+            'channels',
+            {
+                'TelegramChannelConfig': (
+                    'bot_username shared_groups group_owner group_users '
+                    'discussion_groups discussion_rounds'
+                ),
             },
         ),
     ),

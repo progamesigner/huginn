@@ -2,7 +2,7 @@
 
 Telegram is the chat channel Huginn supports. Each entry under `channels` is one bot. Telegram calls Huginn's webhook for every message, so Huginn must be reachable from the internet over HTTPS.
 
-The channel config has no sender allowlist: anyone who finds the bot can message it, and an unlinked sender is answered as an isolated anonymous user without personal memory. Keep that in mind when you choose what the bot's agents can do. [Identities](identities.md) covers linking people to accounts.
+Outside [verified groups](#verified-groups), access is open by default. Anyone who finds the bot can message it, and an unlinked sender is answered as an isolated anonymous user without personal memory. Keep that in mind when you choose what the bot's agents can do. [Identities](identities.md) covers linking people to accounts.
 
 ## Configure the bot
 
@@ -75,6 +75,74 @@ Huginn doesn't create, rename or delete topics. If a topic is gone when Huginn s
 Huginn relies on Telegram to say which topic a message is in. If an app or Telegram leaves that out, the message is treated as sent outside any topic.
 
 Topics share the chat's delivery queue: messages go out in order across all of them, so a send that Telegram slows down in one topic can delay another topic's reply.
+
+### Sharing a chat with other bots and people
+
+People and bots managed outside Huginn can stay in the chat. They may see
+public messages, including any messages your app shares with Telegram.
+Huginn ignores messages sent by bots, even when Telegram delivers them.
+In shared groups it also ignores commands aimed at another bot and replies
+to a named outside bot unless the sender addresses a participating bot.
+An unrecognized mention ending in `bot` before any participating mention
+keeps Huginn silent. Use `@all` first to ask all enrolled bots.
+
+### Verified groups
+
+Use this mode to choose bots inside Telegram without configuring a chat ID. Start with the two channels below. On each one, **replace** `shared_groups` with these settings. The IDs are numeric Telegram user IDs. Use your own values.
+
+```yaml
+    group_owner: 101
+    group_users: [102, 103]
+```
+
+Register both webhooks. To receive plain text and mentions, make sure each bot can read group messages. See [Telegram's privacy mode rules](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get).
+
+1. Invite both bots to the group. Each bot waits for its configured owner. A Telegram administrator has no special access to Huginn.
+2. As user 101, send `/join@GardenBot` and then `/join@LibraryBot`. Wait for each response. Joining verifies the owner on that bot. The first bot owns the timeline permanently. Other bots join in command order.
+3. As user 102 or 103, send `/verify@GardenBot` and `/verify@LibraryBot` in the group. Huginn checks the sender ID against each bot's list and remembers verification per group and bot across topics. A successful command requests a 👍 reaction and a refused command requests 👎. Telegram can suppress reactions.
+4. Ask `@LibraryBot Which plants grow in shade?` or `@all Which plants grow in shade?`. For automatic discussion on ordinary text, set `discussion_rounds` on the first bot. The [discussion limits](discussions.md#configuring-limits) apply.
+
+Huginn accepts input only if the sender is allowed and verified on every enrolled bot, even for a single mention. Adding another bot requires everyone to verify with it. Unverified people can still **read** public replies. Verification grants no personal memory or account access. Private messages and manually listed groups use their existing access rules.
+
+After pending replies finish, the owner can send `/leave@LibraryBot` to clear that bot's enrollment and verifications. Remove the primary bot last and rejoin it first. Use these commands before removing bots in Telegram. Membership changes in Telegram alone do not update Huginn. A group below the minimum size stays silent. Removing an ID from a bot's settings blocks future group input after configuration reload. Work already accepted can finish.
+
+### Share a group across bots
+
+By default, two bots in the same group have separate histories. To share a public conversation, list the group's negative numeric chat ID under `shared_groups` on each participating channel. Give each bot its own token, webhook secret, `bot_username` without the @ sign and fixed `agent`. Each bot needs a different agent. The [configured limits](discussions.md#configuring-limits) allow two to eight bots by default. For example, these two bots share one group.
+
+```yaml
+channels:
+  garden:
+    kind: telegram
+    token: ${GARDEN_TOKEN}
+    secret_token: ${GARDEN_SECRET}
+    bot_username: GardenBot
+    shared_groups: [-1001234567890]
+    agent: scout
+  library:
+    kind: telegram
+    token: ${LIBRARY_TOKEN}
+    secret_token: ${LIBRARY_SECRET}
+    bot_username: LibraryBot
+    shared_groups: [-1001234567890]
+    agent: librarian
+```
+
+The first participating channel in the file owns the group's history and handles ordinary messages. Keep that order stable. Huginn does not merge earlier histories from the other channels. Each topic keeps its own timeline. A command such as `/help@LibraryBot` goes to that bot. Otherwise, the first participating username mentioned in the text or caption selects the bot. Names are case-insensitive. A command addressed to an unrelated bot is ignored.
+
+Register every webhook and make sure the bots can receive group messages. Only the selected bot accepts its copy, even if all bots receive the message. If Telegram sends a message only to another bot, Huginn misses it. Huginn ignores messages from bots. A reply uses the responding agent's bot. Wait for pending deliveries to finish before changing the bot assignments.
+
+Everyone in the group can see the replies. Huginn treats senders as anonymous in these shared turns, even if they linked an account in private. Personal memory, account bindings and personal commands stay out of the conversation. Use a private chat for account settings. Private chats and groups outside the list keep separate histories. A shared topic has one queue, so `/cancel` through any participating bot stops work for all of them in that topic.
+
+To hear from everyone once, start a plain text message with `@all`, for example `@all Which plants grow in shade?` Each bot answers once in configuration order. There is no summary. This works in any shared group, even with automatic discussion off. The prefix takes precedence over later mentions. Use `@LibraryBot` instead to hear from that bot alone.
+
+### Automatic discussion
+
+Add `discussion_groups: [-1001234567890]` to the first bot in the example. Keep that group ID in each bot's `shared_groups`. Ordinary text now starts a [discussion](discussions.md#how-huginn-runs-a-group-discussion). Leave `discussion_groups` empty for the first bot to answer ordinary messages alone.
+
+By default each round gives every bot one turn in configuration order. The first bot then summarizes the discussion after the last round. Set `discussion_rounds` on the first bot within the configured range (1 to 4 by default). Omit it to use `defaults.discussion.min_rounds`. This applies to all groups where that bot starts automatic discussions. With three bots and two rounds, the group gets six contributions and one summary. Huginn queues each reply as soon as the speaker finishes. Enable [autonomous discussions](discussions.md#let-speakers-choose-when-to-contribute) for passing, invitations and early agreement.
+
+Mention a bot to get a single response or use `@all` for one round without a summary. Replies, attachments and commands never start discussions. Use `/cancel` to stop an active discussion.
 
 ### Approval cards
 

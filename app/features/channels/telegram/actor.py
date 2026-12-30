@@ -89,7 +89,7 @@ class TelegramChatActor(ChatExclusiveContract):
         if not items:
             raise LookupError('Missing turn input')
         first = items[0][0]
-        configured = self._channel(first.channel)
+        configured = self._channel(first.bot_channel or first.channel)
         if configured is None:
             raise LookupError('Missing channel')
 

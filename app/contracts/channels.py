@@ -172,8 +172,13 @@ class InboundMessage(BaseModel):
     private: bool = False
     reply_to: str | None = None
     reply_text: str | None = None
+    reply_bot: str | None = Field(default=None, exclude_if=not_)
     callback_query_id: str | None = None
     decision_label: str | None = None
+    # Shared groups keep the conversation on channel and receive updates on bot_channel.
+    bot_channel: str | None = Field(default=None, exclude_if=not_)
+    room_channels: tuple[str, ...] = Field(default=(), exclude_if=not_)
+    addressed: bool = Field(default=False, exclude_if=not_)
     interaction_id: UUID | None = None
     interaction_choice_index: int | None = None
     # NOTE: v0.16 refuses unknown fields, so only a message in a topic stores this one
@@ -185,7 +190,7 @@ class ChannelMessageHandlerContract(ABC):
     async def answer_callback(self, channel: str, callback_query_id: str) -> None: ...
 
     @abstractmethod
-    async def handle(self, message: InboundMessage) -> None: ...
+    async def handle(self, message: InboundMessage) -> bool | None: ...
 
 
 class ChannelReplyContract(ABC):

@@ -127,7 +127,7 @@ class TelegramMenuService(IdentityMenuRefreshServiceContract):
         channel: TelegramChannelConfig,
         message: InboundMessage,
     ) -> tuple[ChannelMenuContract, MenuKey] | None:
-        if message.user is None:
+        if message.user is None or message.bot_channel is not None:
             return None
         gateway = self.gateways.gateway(channel.token)
         if not isinstance(gateway, ChannelMenuContract):

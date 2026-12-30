@@ -472,3 +472,29 @@ def test_managing_a_topic_starts_no_turn(event: dict[str, object]) -> None:
     update = body(message_thread_id=9, is_topic_message=True, **event)
 
     assert _inbound('support', update, logger=make_logger()) is None
+
+
+def test_discard_bot_echo() -> None:
+    sender = {'id': 41, 'is_bot': True, 'first_name': 'Bot'}
+    assert (
+        _inbound('support', body(**{'from': sender}, text='echo'), logger=make_logger())
+        is None
+    )
+
+
+def test_external_bot_is_never_a_sender_but_can_be_a_reply_target() -> None:
+    source = body(
+        **{
+            'from': {
+                'id': 5,
+                'is_bot': True,
+                'first_name': 'Test',
+                'username': 'ExternalBot',
+            },
+        },
+    )
+    assert _inbound('support', source, logger=make_logger()) is None
+    reply = body(text='continue', reply_to_message=json.loads(source)['message'])
+    message = _inbound('support', reply, logger=make_logger())
+    assert message is not None
+    assert message.reply_bot == 'ExternalBot'

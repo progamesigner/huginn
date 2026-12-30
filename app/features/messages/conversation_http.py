@@ -1,18 +1,27 @@
 from collections.abc import Sequence
+from dataclasses import replace
 from uuid import UUID
 
-from sqlalchemy import exists, select, tuple_
+from sqlalchemy import delete, exists, select, tuple_
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.contracts.auth import ApiClient
 from app.contracts.channels import CommandPrivacyContract
+from app.core.channels import conversation_channel
 from app.core.config.registry import HuginnConfig
 from app.core.cursors import Cursor
-from app.core.exceptions import InvalidRequestError
+from app.core.exceptions import (
+    ForbiddenAgentError,
+    ForbiddenTargetError,
+    InvalidRequestError,
+)
 from app.core.schema import Collection
 from app.core.targets import Target, TargetScope
+from app.features.agents.config import AGENTS
 from app.features.channels.config import CHANNELS
+from app.features.channels.providers import verified_group_agents
 from app.features.conversations.contracts import InteractionAnchorServiceContract
 from app.features.conversations.exceptions import ConversationNotFoundError
 from app.features.conversations.providers import (
@@ -22,6 +31,7 @@ from app.features.conversations.providers import (
     EventConversationRecord,
     EventRecord,
     EventRepository,
+    HTTPGroupMemberRecord,
     bind_conversation,
     lock_chats,
 )
@@ -32,6 +42,35 @@ from lib.guid import GUIDContract
 from lib.temporal import ClockContract
 
 from .conversation_schemas import ConversationView, EventView, TargetRequest, event_view
+
+
+def group_channel(identifier: UUID) -> str:
+    return f'http:group:{identifier}'
+
+
+def allowed_agents(client: ApiClient, roster: list[str] | None) -> frozenset[str]:
+    return client.agents if roster is None else client.agents.intersection(roster)
+
+
+def validate_group_agents(config: HuginnConfig, names: Sequence[str]) -> None:
+    agents = config.section(AGENTS).root
+    for name in names:
+        agent = agents.get(name)
+        if agent is None or not agent.allows_discussion:
+            raise ForbiddenAgentError('Group replies require a group-safe agent')
+
+
+def public_message(event: Event, client: ApiClient) -> bool:
+    body = event.body if isinstance(event.body, dict) else {}
+    return (
+        event.kind == 'message'
+        and (
+            event.author == 'user'
+            or (event.author == 'agent' and event.agent in client.agents)
+        )
+        and body.get('sensitive') is not True
+        and body.get('non_replay') is not True
+    )
 
 
 class ConversationHTTP:
@@ -50,6 +89,34 @@ class ConversationHTTP:
         self.config, self.client, self.anchors = config, client, anchors
         self.identities = identities
         self.privacy = privacy
+        self.roster = None
+
+    async def check_group(self, channel: str, chat: str) -> frozenset[str] | None:
+        channels = (
+            self.config.section(CHANNELS).root
+            if CHANNELS.key in self.config.sections
+            else {}
+        )
+        configured = channels.get(channel)
+        bound = self.client.messages
+        if not (bound and bound.group_members):
+            if configured and configured.dynamic_groups and chat.startswith('-'):
+                raise ForbiddenTargetError('Group access denied')
+            return None
+        user = dict(bound.group_members).get(self.client.asserted_user or '')
+        if not user or (channel, chat) != (bound.channel, bound.chat):
+            raise ForbiddenTargetError('Group access denied')
+        enrolled = await verified_group_agents(
+            self.session,
+            self.config,
+            channel,
+            chat,
+            user,
+        )
+        self.roster = enrolled & self.client.agents
+        if not self.roster:
+            raise ForbiddenTargetError('Group access denied')
+        return self.roster
 
     def scope(self) -> TargetScope:
         channels = (
@@ -71,11 +138,116 @@ class ConversationHTTP:
             {'key': self.client.key, 'user': self.client.asserted_user, **filters},
         )
 
+    async def create_group(self, agents: list[str] | None = None) -> ConversationView:
+        if self.client.messages is not None or self.client.asserted_user is None:
+            raise ForbiddenTargetError('Group creation requires an unbound user')
+        if agents is not None:
+            self._validate_roster(agents)
+        identifier = self.guid.generate()
+        chat_id = await self.anchors.prepare(
+            self.session,
+            group_channel(identifier),
+            str(identifier),
+        )
+        segment = EventConversationRecord(
+            id=identifier,
+            group_agents=agents,
+            chat_id=chat_id,
+            thread_key='',
+            started_at=self.clock.now(),
+        )
+        self.session.add(segment)
+        await self.session.flush()
+        self.session.add(
+            HTTPGroupMemberRecord(
+                id=self.guid.generate(),
+                conversation_id=identifier,
+                member=conversation_channel(self.client),
+                owner=True,
+            ),
+        )
+        await self.session.flush()
+        return await self.get(identifier)
+
+    async def member(self, identifier: UUID, *, owner: bool = False) -> UUID:
+        if self.client.messages is None and self.client.asserted_user is not None:
+            query = select(HTTPGroupMemberRecord.id).where(
+                HTTPGroupMemberRecord.conversation_id == identifier,
+                HTTPGroupMemberRecord.member == conversation_channel(self.client),
+            )
+            if owner:
+                query = query.where(HTTPGroupMemberRecord.owner)
+            member = await self.session.scalar(query)
+            if member is not None:
+                return member
+        raise ConversationNotFoundError('Conversation not found')
+
+    def _validate_roster(self, agents: list[str]) -> None:
+        if not set(agents) <= self.client.agents:
+            raise ForbiddenAgentError('Choose allowed group agents')
+        validate_group_agents(self.config, agents)
+
+    async def agents(self, identifier: UUID) -> list[str]:
+        segment, chat = await self._record(identifier)
+        if self.roster is not None:
+            return sorted(self.roster)
+        if chat.channel != group_channel(identifier):
+            raise ConversationNotFoundError('Conversation not found')
+        return sorted(allowed_agents(self.client, segment.group_agents))
+
+    async def set_agents(self, identifier: UUID, agents: list[str]) -> list[str]:
+        segment, chat = await self._record(identifier, lock=True, owner=True)
+        if chat.channel != group_channel(identifier):
+            raise ConversationNotFoundError('Conversation not found')
+        if segment.ended_at is not None:
+            raise InvalidRequestError('Conversation is closed')
+        self._validate_roster(agents)
+        segment.group_agents = agents
+        await self.session.flush()
+        return sorted(agents)
+
+    async def set_member(
+        self,
+        identifier: UUID,
+        user: str,
+        *,
+        present: bool,
+    ) -> ConversationView:
+        segment, chat = await self._record(identifier, lock=True, owner=True)
+        if chat.channel != group_channel(identifier):
+            raise ConversationNotFoundError('Conversation not found')
+        if not user.strip() or user == self.client.asserted_user:
+            raise InvalidRequestError('Choose another user')
+        member = conversation_channel(replace(self.client, asserted_user=user))
+        if present:
+            if segment.ended_at is not None:
+                raise InvalidRequestError('Conversation is closed')
+            await self.session.execute(
+                insert(HTTPGroupMemberRecord)
+                .values(
+                    id=self.guid.generate(),
+                    conversation_id=identifier,
+                    member=member,
+                    owner=False,
+                )
+                .on_conflict_do_nothing(index_elements=['conversation_id', 'member']),
+            )
+        else:
+            await self.session.execute(
+                delete(HTTPGroupMemberRecord).where(
+                    HTTPGroupMemberRecord.conversation_id == identifier,
+                    HTTPGroupMemberRecord.member == member,
+                    HTTPGroupMemberRecord.owner.is_(False),
+                ),
+            )
+        return await self.view(segment, chat)
+
     async def _record(
         self,
         identifier: UUID,
         *,
         lock: bool = False,
+        owner: bool = False,
     ) -> tuple[EventConversationRecord, ConversationRecord]:
         row = (
             await self.session.execute(
@@ -90,12 +262,18 @@ class ConversationHTTP:
         if row is None:
             raise ConversationNotFoundError('Conversation not found')
         segment, chat = row
-        self.scope().resource(
-            chat.channel,
-            chat.chat_id,
-            segment.agent,
-            not_found=ConversationNotFoundError,
-        )
+        group = chat.channel == group_channel(identifier)
+        if group:
+            await self.member(identifier, owner=owner)
+        else:
+            self.scope().resource(
+                chat.channel,
+                chat.chat_id,
+                segment.agent,
+                not_found=ConversationNotFoundError,
+            )
+            if await self.check_group(chat.channel, chat.chat_id) is not None and owner:
+                raise ForbiddenTargetError('Telegram manages this group')
         if lock:
             await lock_chats(self.session, [chat.id])
             segment = await self.session.scalar(
@@ -106,6 +284,8 @@ class ConversationHTTP:
             )
             if segment is None:
                 raise ConversationNotFoundError('Conversation not found')
+            if group:
+                await self.member(identifier, owner=owner)
         return segment, chat
 
     async def view(
@@ -113,6 +293,26 @@ class ConversationHTTP:
         segment: EventConversationRecord,
         chat: ConversationRecord,
     ) -> ConversationView:
+        if self.roster is not None:
+            return ConversationView(
+                id=segment.id,
+                target=TargetRequest(channel=chat.channel, chat=chat.chat_id),
+                thread_key=segment.thread_key,
+                agent=None,
+                started_at=segment.started_at,
+                ended_at=segment.ended_at,
+                last_seq=segment.last_seq,
+            )
+        if chat.channel == group_channel(segment.id):
+            return ConversationView(
+                id=segment.id,
+                target=TargetRequest(channel='http-group', chat=str(segment.id)),
+                thread_key='',
+                agent=None,
+                started_at=segment.started_at,
+                ended_at=segment.ended_at,
+                last_seq=segment.last_seq,
+            )
         public_channel = (
             self.target().public_channel
             if chat.channel == self.target().channel
@@ -164,6 +364,8 @@ class ConversationHTTP:
         token: str | None,
     ) -> Collection[ConversationView]:
         target = self.target(channel, chat)
+        if target.chat is not None:
+            await self.check_group(target.channel, target.chat)
         cursor = self.cursor('conversations', channel=target.channel, chat=target.chat)
         query = (
             select(EventConversationRecord, ConversationRecord)
@@ -210,6 +412,8 @@ class ConversationHTTP:
         self,
         rows: Sequence[tuple[EventConversationRecord, ConversationRecord]],
     ) -> list[ConversationView]:
+        if self.roster is not None:
+            return [await self.view(segment, chat) for segment, chat in rows]
         if not rows:
             return []
         target_scope = self.target()
@@ -273,7 +477,7 @@ class ConversationHTTP:
         *,
         after: int = 0,
     ) -> Collection[EventView]:
-        segment, _ = await self._record(identifier)
+        segment, chat = await self._record(identifier)
         cursor = self.cursor('conversation-events', conversation=str(identifier))
         if token is not None:
             value = cursor.decode(token)
@@ -284,6 +488,34 @@ class ConversationHTTP:
             raise InvalidRequestError('Event cursor exceeds conversation sequence')
         if after == segment.last_seq:
             return Collection(data=[], next_cursor=None)
+        if self.roster is not None or chat.channel == group_channel(identifier):
+            rows = await self.session.scalars(
+                select(EventRecord)
+                .where(
+                    EventRecord.conversation_id == identifier,
+                    EventRecord.seq > after,
+                    EventRecord.kind == 'message',
+                    (EventRecord.author == 'user')
+                    | (
+                        (EventRecord.author == 'agent')
+                        & EventRecord.agent.in_(self.roster or self.client.agents)
+                    ),
+                    EventRecord.body['sensitive'].as_boolean().is_not(True),
+                    EventRecord.body['non_replay'].as_boolean().is_not(True),
+                )
+                .order_by(EventRecord.seq)
+                .limit(limit + 1),
+            )
+            data = [
+                event_view(Event.model_validate(row), privacy=self.privacy)
+                for row in rows
+            ]
+            return Collection(
+                data=data[:limit],
+                next_cursor=cursor.encode(data[limit - 1].seq)
+                if len(data) > limit
+                else None,
+            )
         events = await EventRepository(self.session, self.guid, self.clock).read(
             identifier,
             after,
@@ -408,7 +640,7 @@ class ConversationHTTP:
         await self.session.flush()
 
     async def close(self, identifier: UUID) -> ConversationView:
-        segment, chat = await self._record(identifier, lock=True)
+        segment, chat = await self._record(identifier, lock=True, owner=True)
         await self._close(segment)
         return await self.view(segment, chat)
 
@@ -421,6 +653,8 @@ class ConversationHTTP:
         target = self.target(channel, chat_id)
         if target.chat is None:
             raise InvalidRequestError('Target chat is required')
+        if await self.check_group(target.channel, target.chat) is not None:
+            raise ForbiddenTargetError('Telegram manages this group')
         chat_identifier = await self.anchors.prepare(
             self.session,
             target.channel,

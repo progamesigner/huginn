@@ -18,8 +18,9 @@ from app.core.codespaces import Code
 from app.core.dependencies import Provide
 from app.core.renderers import problem_response
 from lib.observability import Logger
-from lib.router import Depends, Header, Request, Response, Router
+from lib.router import Depends, Header, JSONResponse, Request, Response, Router
 
+from .delivery import enrollment_reaction
 from .types import (
     MEDIA,
     WEBHOOK,
@@ -130,6 +131,10 @@ def _message(channel: str, update: Update, *, logger: Logger) -> InboundMessage 
         # NOTE: an update with no message carries nothing the app can act on
         logger.info('Discarding telegram update %s without a message', update.update_id)
         return None
+    if message.sender_chat is not None or (
+        message.from_ is not None and message.from_.is_bot
+    ):
+        return None
     if message.manages_topic:
         logger.info('Discarding telegram topic event %s', update.update_id)
         return None
@@ -148,6 +153,9 @@ def _message(channel: str, update: Update, *, logger: Logger) -> InboundMessage 
         user=None if message.from_ is None else str(message.from_.id),
         language_code=message.from_.language_code if message.from_ else None,
         reply_to=None if replied is None else str(replied.message_id),
+        reply_bot=replied.from_.username
+        if replied and replied.from_ and replied.from_.is_bot
+        else None,
         reply_text=(
             None if replied is None else (replied.text or replied.caption or None)
         ),
@@ -165,7 +173,7 @@ def _pressed(
     """A press is a text reply unless it names a pressable command."""
     message, data = query.message, query.data or ''
     name, _, args = data.removeprefix(_COMMAND_PREFIX).partition(' ')
-    if message is None or not data:
+    if message is None or not data or query.from_.is_bot:
         logger.info('Discarding telegram button press %s', update.update_id)
         return None
     if data == DECISION_DONE:
@@ -247,7 +255,11 @@ async def telegram_webhook(
 
     if (update := _update(body, logger=logger)) is not None:
         if (message := _message(channel, update, logger=logger)) is not None:
-            await handler.handle(message)
+            result = await handler.handle(message)
+            if isinstance(result, bool):
+                return JSONResponse(
+                    enrollment_reaction(message.chat, int(message.id), result),
+                )
         elif update.callback_query is not None:
             await handler.answer_callback(channel, update.callback_query.id)
 

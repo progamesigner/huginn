@@ -1,5 +1,5 @@
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from uuid import UUID, uuid5
 
 from app.contracts.channels import (
@@ -26,7 +26,7 @@ from app.features.agents.entities import (
     TurnPrompt,
     TurnRequest,
 )
-from app.features.channels.config import routing_policy
+from app.features.channels.config import ChannelConfig, routing_policy
 from app.features.channels.contracts import TranscriptionServiceContract
 from app.features.channels.documents import attachment_hint, read_document
 from app.features.channels.exceptions import TranscriptionUnavailableError
@@ -34,14 +34,18 @@ from app.features.channels.registry import CommandHelp, CommandRegistry
 from app.features.conversations.contracts import ConversationAnchorServiceContract
 from app.features.conversations.entities import ConversationAnchor
 from app.features.identities.contracts import IdentityResolutionServiceContract
-from app.features.identities.entities import LinkedPrincipal, Principal
+from app.features.identities.entities import (
+    AnonymousPrincipal,
+    LinkedPrincipal,
+    Principal,
+)
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.notices.providers import render_help
 from lib.documents import SUPPORTED_MIMES
 from lib.guid import parse_guid
 from lib.observability import Logger
 
-from .config import TelegramChannelConfig
+from .config import TelegramChannelConfig, shared_channels
 from .gateways import BufferedReply, OutboxGateway
 from .menus import TelegramMenuService
 
@@ -53,6 +57,16 @@ _UNREADABLE = Notice(code='media_unreadable')
 _TOO_LARGE = Notice(code='input_too_large')
 _UNSUPPORTED = Notice(code='input_unsupported')
 _NOT_A_RUN = Notice(code='command.invalid_run_id')
+
+
+def addresses_all(message: InboundMessage) -> bool:
+    return (
+        not message.attachments
+        and message.reply_to is None
+        and message.command is None
+        and message.callback_query_id is None
+        and message.text.lower().split(maxsplit=1)[:1] == ['@all']
+    )
 
 
 def _decline_note(messages: tuple[InboundMessage, ...]) -> Notice:
@@ -114,6 +128,8 @@ class TelegramTurnProcessor:
         commands: CommandRegistry,
         *,
         logger: Logger,
+        channels: Callable[[], Mapping[str, ChannelConfig]] = dict,
+        min_rounds: Callable[[], int] = lambda: 1,
         scoped_commands: ScopedCommandsServiceContract | None = None,
         menus: TelegramMenuService | None = None,
         anchors: Callable[[], ConversationAnchorServiceContract | None] = lambda: None,
@@ -121,6 +137,8 @@ class TelegramTurnProcessor:
         work: Callable[[], WorkControlContract | None] = lambda: None,
         interactions: Callable[[], InteractionServiceContract | None] = lambda: None,
     ) -> None:
+        self.channels = channels
+        self.min_rounds = min_rounds
         self.interactions = interactions
         self.runs = runs
         self.work = work
@@ -266,6 +284,7 @@ class TelegramTurnProcessor:
         if (
             runs is None
             or message.command is not None
+            or message.addressed
             or message.attachments
             or message.reply_to is None
             or not message.text
@@ -332,7 +351,8 @@ class TelegramTurnProcessor:
         # Only a personal command the sender can use enters the turn pipeline;
         # anything else keeps the built-in unknown-command answer.
         if (
-            self.scoped_commands is None
+            message.bot_channel is not None
+            or self.scoped_commands is None
             or command.name in self.commands.names()
             or not self.scoped_commands.enabled(routing_policy(channel))
         ):
@@ -391,6 +411,12 @@ class TelegramTurnProcessor:
         if message.user is None:
             return None
 
+        if message.bot_channel is not None:
+            return AnonymousPrincipal(
+                provider=message.kind,
+                realm=message.channel,
+                external_user_id=message.user,
+            )
         principal = await self.identities.resolve(
             message.kind,
             message.channel,
@@ -511,6 +537,7 @@ class TelegramTurnProcessor:
         try:
             if (
                 command.name == 'help'
+                and message.bot_channel is None
                 and self.scoped_commands is not None
                 and channel is not None
             ):
@@ -538,7 +565,12 @@ class TelegramTurnProcessor:
                     hint=True,
                 )
             else:
-                answer = await self.commands.dispatch(command, message)
+                source = (
+                    message.model_copy(update={'user': None})
+                    if message.bot_channel
+                    else message
+                )
+                answer = await self.commands.dispatch(command, source)
         except Exception:
             if claim is not None:
                 raise
@@ -750,7 +782,11 @@ class TelegramTurnProcessor:
                     message.reply_to,
                 )
                 if anchor is not None:
-                    if anchor.agent is not None and not answered_interaction:
+                    if (
+                        anchor.agent is not None
+                        and not answered_interaction
+                        and not message.addressed
+                    ):
                         routed_agent = anchor.agent
                     if message.reply_text:
                         body = f'[Replied message: {message.reply_text}]\n{body}'
@@ -790,7 +826,46 @@ class TelegramTurnProcessor:
             )
             else base_policy
         )
+        discussion = tuple[str, ...]()
+        broadcast = addresses_all(messages[-1])
+        room = messages[-1].room_channels
+        automatic = (bool(room) and channel.discussion_rounds is not None) or any(
+            str(group) == messages[-1].chat for group in channel.discussion_groups
+        )
+        if (broadcast or automatic) and all(
+            not message.private
+            and message.bot_channel == message.channel
+            and not message.addressed
+            and message.interaction_id is None
+            and message.reply_to is None
+            and not message.attachments
+            and not message.text.lstrip().startswith('/')
+            for message in messages
+        ):
+            channels = self.channels()
+            peers = (
+                {
+                    name: bot
+                    for name in room
+                    if isinstance(bot := channels.get(name), TelegramChannelConfig)
+                    and bot.group_owner is not None
+                }
+                if room
+                else shared_channels(channels, messages[-1].chat)
+            )
+            if room and len(peers) != len(room):
+                raise ValueError('Group channel unavailable')
+            discussion = tuple(
+                peer.agent for peer in peers.values() if peer.agent is not None
+            )
+            policy = RoutingPolicy(agent=discussion[0], allowed=frozenset(discussion))
         return TurnRequest(
+            public_group=messages[-1].bot_channel is not None,
+            discussion=discussion,
+            discussion_rounds=(channel.discussion_rounds or self.min_rounds())
+            if discussion and not broadcast
+            else 1,
+            discussion_summary=not (discussion and broadcast),
             channel=messages[-1].channel,
             chat=messages[-1].chat,
             thread_key=messages[-1].thread_key,

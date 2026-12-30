@@ -33,10 +33,13 @@ from .conversation_schemas import (
     ConversationView,
     CreateConversationRequest,
     EventView,
+    GroupAgentsRequest,
+    GroupAgentsView,
+    MembershipRequest,
 )
 
 router = Router()
-type Client = Annotated[ApiClient, Depends(Authenticated())]
+type Client = Annotated[ApiClient, Depends(Authenticated(timeline=True))]
 type Database = Annotated[DatabaseContract, Depends(Provide(DatabaseContract))]
 type Limit = Annotated[int, Query(ge=1, le=100)]
 type PageCursor = Annotated[str | None, Query(max_length=2048)]
@@ -102,12 +105,71 @@ async def create_conversation(
     response: Response,
 ) -> ConversationView:
     async with database.transaction() as session:
-        result = await _service(request, session, client).create(
-            None if body.target is None else body.target.channel,
-            None if body.target is None else body.target.chat,
-            body.thread_key,
+        service = _service(request, session, client)
+        if body.group and (body.target is not None or body.thread_key):
+            raise InvalidRequestError('A group gets its own target')
+        result = (
+            await service.create_group(body.agents)
+            if body.group
+            else await service.create(
+                None if body.target is None else body.target.channel,
+                None if body.target is None else body.target.chat,
+                body.thread_key,
+            )
         )
     response.headers['Location'] = f'/v1/conversations/{result.id}'
+    response.headers['Cache-Control'] = 'no-store'
+    return result
+
+
+@router.get('/v1/conversations/{identifier}/agents')
+async def group_agents(
+    identifier: UUID,
+    request: Request,
+    client: Client,
+    database: Database,
+    response: Response,
+) -> GroupAgentsView:
+    response.headers['Cache-Control'] = 'no-store'
+    async with database.session() as session:
+        return GroupAgentsView(
+            agents=await _service(request, session, client).agents(identifier),
+        )
+
+
+@router.put('/v1/conversations/{identifier}/agents')
+async def set_group_agents(
+    identifier: UUID,
+    body: GroupAgentsRequest,
+    request: Request,
+    client: Client,
+    database: Database,
+    response: Response,
+) -> GroupAgentsView:
+    response.headers['Cache-Control'] = 'no-store'
+    async with database.transaction() as session:
+        agents = await _service(request, session, client).set_agents(
+            identifier,
+            body.agents,
+        )
+        return GroupAgentsView(agents=agents)
+
+
+@router.put('/v1/conversations/{identifier}/membership')
+async def membership(
+    identifier: UUID,
+    body: MembershipRequest,
+    request: Request,
+    client: Client,
+    database: Database,
+    response: Response,
+) -> ConversationView:
+    async with database.transaction() as session:
+        result = await _service(request, session, client).set_member(
+            identifier,
+            body.user,
+            present=body.present,
+        )
     response.headers['Cache-Control'] = 'no-store'
     return result
 

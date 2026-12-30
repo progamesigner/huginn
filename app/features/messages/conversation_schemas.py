@@ -1,7 +1,14 @@
-from typing import Annotated
+from typing import Annotated, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    model_validator,
+)
 
 from app.contracts.channels import CommandPrivacyContract
 from app.core.schema import AppResponse, UTCTimestamp
@@ -13,15 +20,57 @@ __all__ = (
     'ConversationView',
     'CreateConversationRequest',
     'EventView',
+    'GroupAgentsRequest',
+    'GroupAgentsView',
+    'MembershipRequest',
     'TargetRequest',
     'event_view',
 )
 
 
+def _distinct(names: list[str]) -> list[str]:
+    if len(names) != len(set(names)):
+        raise ValueError('Group agents must be distinct')
+    return names
+
+
+type GroupAgents = Annotated[
+    list[Annotated[str, Field(pattern=r'\S')]],
+    Field(min_length=1, json_schema_extra={'uniqueItems': True}),
+    AfterValidator(_distinct),
+]
+
+
+class GroupAgentsRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    agents: GroupAgents
+
+
+class GroupAgentsView(AppResponse):
+    agents: list[str]
+
+
 class CreateConversationRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
+    agents: GroupAgents | None = None
+    group: bool = Field(default=False, strict=True)
     target: TargetRequest | None = None
     thread_key: Annotated[str, Field(max_length=256)] = ''
+
+    @model_validator(mode='after')
+    def group_only(self) -> Self:
+        if not self.group and self.agents is not None:
+            raise ValueError('Only groups accept agents')
+        return self
+
+
+class MembershipRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    user: Annotated[
+        str,
+        Field(min_length=1, max_length=256, pattern=r'^[^\x00-\x1f\x7f]+$'),
+    ]
+    present: bool
 
 
 class ConversationView(AppResponse):

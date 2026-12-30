@@ -52,6 +52,7 @@ class RunClaim:
 class RunOrigin(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
 
+    discussion: bool = Field(default=False, exclude=True)
     conversation_id: UUID | None = None
     interaction_id: UUID | None = None
     trigger_schedule_id: UUID | None = None
@@ -339,6 +340,10 @@ class LocalRunsContract(ABC):
 
     @abstractmethod
     async def cancelled(self, run: UUID) -> bool: ...
+
+    @abstractmethod
+    async def prevent_replay(self, claim: RunClaim) -> None:
+        """Commit the last allowed attempt before performing external work."""
 
     @abstractmethod
     async def hold(self, claim: RunClaim, *, durable: bool = False) -> bool:

@@ -113,7 +113,11 @@ async def test_mutation_contention_preserves_retry_after_and_capacity_status(
     service.reserve = AsyncMock(return_value=None)
     service.guid = MagicMock()
     service.clock = MagicMock()
-    service.history = MagicMock(return_value=MagicMock(_record=AsyncMock()))
+    service.history = MagicMock(
+        return_value=MagicMock(
+            _record=AsyncMock(return_value=(MagicMock(), MagicMock(channel='web'))),
+        ),
+    )
     from app.features.conversations.sources.sqlalchemy import EventRecord
     from tests.helpers.clock import FakeClock
     from tests.helpers.records import mapped_tables

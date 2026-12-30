@@ -171,6 +171,10 @@ class TurnRequest(AppValue):
     # NOTE: accounts of the turn that led to this one; their limits still apply
     participants: Annotated[tuple[str, ...], Field()] = ()
     group: bool = False
+    public_group: bool = False
+    discussion: tuple[str, ...] = ()
+    discussion_rounds: int = Field(default=1, ge=1, strict=True)
+    discussion_summary: bool = True
     model: str | None = None
     effort: Effort | None = None
     max_completion_tokens: Annotated[int | None, Field()] = None

@@ -18,6 +18,14 @@ from .registry import ChannelKind, ChannelRegistry, Command, CommandRegistry
 from .repositories import TranscriptionRepository
 from .resolver import ChannelSecretResolver
 from .services import AttachmentReader, TranscriptionService
+from .telegram.rooms import verified_group_agents
+
+__all__ = (
+    'ChannelEndpointProvider',
+    'ChannelProvider',
+    'ChannelRegistryProvider',
+    'verified_group_agents',
+)
 
 
 def _reader(container: ContainerContract) -> AttachmentReader:

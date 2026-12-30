@@ -65,6 +65,7 @@ from app.features.conversations.providers import (
     EventRecord,
     EventRepository,
     EventSessionRepository,
+    HTTPGroupMemberRecord,
     ResumedSession,
     ResumeIdentity,
     bind_conversation,
@@ -203,6 +204,14 @@ def lease_lapsed(
     return or_(until <= now, until > now + 2 * lease)
 
 
+def _discussion_speaker(run: AgentRunRecord) -> bool:
+    return (
+        run.kind == TURN
+        and isinstance(run.origin_scope, dict)
+        and run.origin_scope.get('discussion') is True
+    )
+
+
 def _orphaned(run: AgentRunRecord) -> bool:
     # NOTE: deleting a parent clears the foreign key but leaves its claim behind
     return run.parent_claim is not None and run.parent_run_id is None
@@ -261,7 +270,7 @@ def _http_turn(run: AgentRunRecord) -> bool:
 
 
 def _http_options(payload: JsonValue) -> dict[str, JsonValue]:
-    # While queued the request is private. Settlement keeps only the two public choices.
+    # Only model and effort are public, including after the queued request is discarded.
     if not isinstance(payload, dict):
         return {}
     request = payload.get('request', payload)
@@ -377,6 +386,26 @@ def _visible(scope: RunScope) -> ColumnElement[bool]:
     channels = list[ColumnElement[bool]]()
     if scope.channel is not None:
         channels.append(_CHAT.c.channel == scope.channel)
+    if (
+        scope.channel is not None
+        and scope.bound_channel is None
+        and scope.agents is not None
+    ):
+        channels.append(
+            and_(
+                _CHAT.c.channel.startswith('http:group:'),
+                AgentRunRecord.created_by == 'http:' + _CHAT.c.channel,
+                AgentRunRecord.agent.in_(scope.agents),
+                AgentRunRecord.payload['owner'].as_string() == scope.channel,
+                exists(
+                    select(HTTPGroupMemberRecord.id).where(
+                        HTTPGroupMemberRecord.conversation_id
+                        == AgentRunRecord.conversation_id,
+                        HTTPGroupMemberRecord.member == scope.channel,
+                    ),
+                ),
+            ),
+        )
     if scope.channel_prefix is not None:
         channels.append(
             _CHAT.c.channel.startswith(scope.channel_prefix, autoescape=True),
@@ -718,7 +747,10 @@ class RunRepository:
             'payload': spec.payload,
             'origin_scope': None
             if spec.origin_scope is None
-            else spec.origin_scope.model_dump(mode='json'),
+            else {
+                **spec.origin_scope.model_dump(mode='json'),
+                **({'discussion': True} if spec.origin_scope.discussion else {}),
+            },
             'depth': 0 if spec.origin_scope is None else spec.origin_scope.depth,
             'notify_policy': spec.notify,
             'timeout_s': spec.timeout_s,
@@ -987,7 +1019,13 @@ class RunRepository:
                 .values(message=null()),
             )
         elif _http_turn(run):
-            run.payload = _http_options(run.payload)
+            options = _http_options(run.payload)
+            if run.created_by.startswith('http:http:group:') and isinstance(
+                run.payload,
+                dict,
+            ):
+                options['owner'] = run.payload.get('owner')
+            run.payload = options
             run.output = {
                 **(run.output if isinstance(run.output, dict) else {}),
                 'http_pending': {
@@ -1532,7 +1570,8 @@ class RunRepository:
             payload['session_through_seq'] = record.input_through_seq or 0
             record.payload = payload
         if ended:
-            if record.conversation_id is not None:
+            # Discussion answers commit together after every speaker has finished.
+            if record.conversation_id is not None and not _discussion_speaker(record):
                 result_text = output.get('text') if isinstance(output, dict) else output
                 blobs = tuple(
                     await self.session.scalars(
@@ -1994,6 +2033,9 @@ class RunRepository:
         pinned: bool,
     ) -> JsonValue:
         payload = dict(run.payload) if isinstance(run.payload, dict) else {}
+        # The speaker prompt already contains the visible history and contributions.
+        if _discussion_speaker(run):
+            return payload
         sessions = dict[str, JsonValue]()
         states = {}
         carries = run.task_id is not None and run.workspace_key == task_workspace(
@@ -2288,7 +2330,9 @@ class RunRepository:
                 of=(AgentRunRecord, AgentRunAttemptRecord),
             )
         row = await self.session.scalar(query)
-        return None if row is None else await self._hydrate_one(row)
+        if row is None or _discussion_speaker(row):
+            return None
+        return await self._hydrate_one(row)
 
     async def running(self, token: str) -> Run | None:
         run = await self.session.scalar(
@@ -2407,6 +2451,14 @@ class RunRepository:
         )
         await self.session.flush()
         return RunClaim(run=run_id, number=1)
+
+    async def prevent_replay(self, claim: RunClaim) -> None:
+        await check_claim(self.session, claim, 'write')
+        await self.session.execute(
+            update(AgentRunRecord)
+            .where(AgentRunRecord.id == claim.run)
+            .values(max_attempts=AgentRunRecord.attempt_count),
+        )
 
     async def take_steers(self, claim: RunClaim, now: datetime) -> list[RunSteer]:
         pending = select(AgentRunSteerRecord).where(
