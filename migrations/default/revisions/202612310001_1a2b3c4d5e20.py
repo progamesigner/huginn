@@ -10,7 +10,14 @@ depends_on = None
 
 def upgrade() -> None:
     op.execute('ALTER TABLE public.message_push ADD COLUMN created_at timestamptz')
-    op.execute('UPDATE public.message_push SET created_at = updated_at')
+    # Even an empty UPDATE fires the statement trigger that blocks event store downgrades.
+    op.execute("""
+        DO $$ BEGIN
+            IF EXISTS (SELECT 1 FROM public.message_push) THEN
+                UPDATE public.message_push SET created_at = updated_at;
+            END IF;
+        END $$
+    """)
     op.execute(
         'ALTER TABLE public.message_push ALTER COLUMN created_at SET DEFAULT now(), '
         'ALTER COLUMN created_at SET NOT NULL',
