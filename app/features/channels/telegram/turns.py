@@ -860,6 +860,7 @@ class TelegramTurnProcessor:
             )
             policy = RoutingPolicy(agent=discussion[0], allowed=frozenset(discussion))
         return TurnRequest(
+            public_group=messages[-1].bot_channel is not None,
             discussion=discussion,
             discussion_rounds=(channel.discussion_rounds or self.min_rounds())
             if discussion and not broadcast

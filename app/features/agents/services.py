@@ -1237,6 +1237,8 @@ class TurnHandler(TurnServiceContract):
         ):
             choices = tuple(group)
             if delegated:
+                if request.public_group:
+                    continue
                 executors = tuple(
                     entry for entry in choices if isinstance(entry, ExecutorSelection)
                 )
@@ -1345,7 +1347,9 @@ class TurnHandler(TurnServiceContract):
         client: LLMClient,
     ) -> None:
         history = request.execution.history if request.execution is not None else ()
-        group_chat = request.group and request.channel.startswith('http:group:')
+        group_chat = request.public_group or (
+            request.group and request.channel.startswith('http:group:')
+        )
         witness = AnswerRecorder(reply)
         deadline = None
         try:

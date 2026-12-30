@@ -75,3 +75,10 @@ async def test_steering_invalidates_votes_even_if_a_speaker_passes() -> None:
     assert len(model.requests) == 5
     messages = str(model.requests[-1].messages)
     assert messages.count('new constraint') == messages.count('another constraint') == 1
+
+
+async def test_telegram_shared_single_does_not_inherit_personal_tools() -> None:
+    handler, model = discussion(['answer'])
+    request = question().model_copy(update={'discussion': (), 'public_group': True})
+    await handler.handle(request, RecordingReply())
+    assert not model.requests[0].tools
