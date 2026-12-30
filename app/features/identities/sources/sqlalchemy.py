@@ -146,6 +146,10 @@ class IdentityAuditEventRecord(AppRecord):
 class IdentityLinkInviteRecord(AppRecord):
     __tablename__ = 'identity_invite'
     __table_args__ = (
+        CheckConstraint(
+            "kind IN ('link', 'register_new', 'register_existing')",
+            name='kind_known',
+        ),
         UniqueConstraint('token_digest'),
         CheckConstraint(
             'NOT (consumed_at IS NOT NULL AND revoked_at IS NOT NULL)',

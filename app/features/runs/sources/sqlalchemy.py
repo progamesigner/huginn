@@ -47,6 +47,11 @@ _RUN_ATTEMPT_STATUSES = (
 class TriggerScheduleRecord(TimestampRecordMixin, AppRecord):
     __tablename__ = 'trigger_schedule'
     __table_args__ = (
+        CheckConstraint(
+            'kind COLLATE "C" ~ \'^[a-z0-9._:-]{1,64}$\'',
+            name='kind_format',
+        ),
+        CheckConstraint('max_attempts > 0', name='max_attempts_positive'),
         ForeignKeyConstraint(
             ['chat_id'],
             ['chat.id'],
@@ -105,6 +110,8 @@ class TriggerScheduleRecord(TimestampRecordMixin, AppRecord):
 class AgentRunRecord(TimestampRecordMixin, AppRecord):
     __tablename__ = 'agent_run'
     __table_args__ = (
+        CheckConstraint('attempt_count >= 0', name='attempt_count_nonnegative'),
+        CheckConstraint('max_attempts > 0', name='max_attempts_positive'),
         Index(
             'ix_agent_run_schedule_id',
             'schedule_id',
