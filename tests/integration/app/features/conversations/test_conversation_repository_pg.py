@@ -2,7 +2,6 @@ from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import func, select
-from sqlalchemy import table as sql_table
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.features.blobs.repositories import BlobRepository
@@ -24,13 +23,6 @@ def repository(session: AsyncSession) -> ConversationRepository:
 async def test_event_history_cutoff_summary_and_reset(session: AsyncSession) -> None:
     repo = repository(session)
     chat = await repo.get_or_create('telegram', 'history')
-    before = {
-        table.name: await session.scalar(select(func.count()).select_from(table))
-        for table in (
-            sql_table('legacy_conversation_turn'),
-            sql_table('legacy_conversation_part'),
-        )
-    }
     assert (await repo.get_or_create('telegram', 'history')).id == chat.id
     assert chat.event_conversation_id is not None
     rows = await repo.events.append(
@@ -73,14 +65,6 @@ async def test_event_history_cutoff_summary_and_reset(session: AsyncSession) -> 
     assert await repo.load_turns_since_summary(reset) == ()
     assert await repo.load_current_summary(reset) is None
     assert await repo.reset(compacted, compacted.compact_version) is None
-    for table in (
-        sql_table('legacy_conversation_turn'),
-        sql_table('legacy_conversation_part'),
-    ):
-        assert (
-            await session.scalar(select(func.count()).select_from(table))
-            == before[table.name]
-        )
 
 
 async def test_routing_uses_user_boundaries_and_excludes_current_input(

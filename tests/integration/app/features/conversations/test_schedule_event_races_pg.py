@@ -162,7 +162,4 @@ async def test_dispatch_skips_busy_chat_without_reserving_its_schedule(
                 text('DELETE FROM chat WHERE id = :id'),
                 {'id': chat_id},
             )
-            await connection.execute(
-                text('UPDATE conversation_event_store_meta SET dirty = false'),
-            )
         await engine.dispose()

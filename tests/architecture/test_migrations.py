@@ -29,6 +29,7 @@ _integration = pytest.mark.integration
 # NOTE: mirrors _VERSION_TABLE in migrations/default/env.py, which cannot be imported
 # because importing it runs the migrations
 _VERSION_TABLE = 'migrations'
+_LAST_REVERSIBLE = '4d5e6f7a8b23'
 # Alembic compares a CHECK constraint's name but never its expression, so a rewritten
 # predicate is invisible to autogenerate. Rather than diff expression text -- which
 # PostgreSQL rewrites on the way in, casts and parentheses and all -- build the declared
@@ -69,7 +70,8 @@ def _runtime_object(
     reflected: bool,
     compare_to: SchemaItem | None,
 ) -> bool:
-    return not (kind == 'table' and name is not None and name.startswith('legacy_'))
+    # v0.22.0 selects this column until the last old worker exits.
+    return not (kind == 'column' and str(obj) == 'message_push.outbox_migration')
 
 
 def _drift(connection: Connection) -> list[object]:
@@ -113,8 +115,8 @@ def _db_url(database_url: str, name: str) -> str:
 @asynccontextmanager
 async def _cloned_db(database_url: str, revision: str) -> AsyncGenerator[AsyncEngine]:
     # Clone a cached migrated template DB instead of replaying every revision from base.
-    template = f'_tpl_{revision}'
-    clone = f'_mig_{uuid4().hex[:12]}'
+    template = f'huginn_tpl_{revision}'
+    clone = f'huginn_mig_{uuid4().hex[:12]}'
     admin = create_async_engine(database_url, isolation_level='AUTOCOMMIT')
     try:
         if template not in _TEMPLATES:
@@ -245,14 +247,10 @@ async def test_the_orm_matches_the_migrated_schema(database_url: str) -> None:
 @_integration
 async def test_migration_upgrade_downgrade_upgrade_roundtrip(database_url: str) -> None:
     tables = mapped_tables()
-    engine = create_async_engine(database_url)
-    try:
-        # NOTE: the database is shared across the suite and may already be at head, so
-        # reach base first; only then does a snapshot mean "what upgrade did not create"
-        await _drive(engine, 'down', 'default@base')
+    async with _cloned_db(database_url, 'base') as engine:
         baseline = await _public_objects(engine)
 
-        await _drive(engine, 'up', 'default@head')
+        await _drive(engine, 'up', _LAST_REVERSIBLE)
         assert tables <= await _public_tables(engine)
 
         await _drive(engine, 'down', 'default@base')
@@ -273,23 +271,18 @@ async def test_migration_upgrade_downgrade_upgrade_roundtrip(database_url: str) 
         # NOTE: a downgrade that does not fully undo itself shows up here rather than
         # as a missing table -- the re-upgrade has to land back on the declared schema
         assert not await _drifted(engine)
-    finally:
-        await engine.dispose()
 
 
 @_integration
 async def test_shared_history_migration_merges_agent_conversations_without_losing_turns(
     database_url: str,
 ) -> None:
-    engine = create_async_engine(database_url)
     quick_conversation = UUID(int=1)
     deep_conversation = UUID(int=2)
     quick_turn = UUID(int=11)
     summary_turn = UUID(int=12)
     deep_turn = UUID(int=13)
-    try:
-        await _drive(engine, 'down', 'default@base')
-        await _drive(engine, 'up', '38d458bfb6ac')
+    async with _cloned_db(database_url, '38d458bfb6ac') as engine:
         async with engine.begin() as connection:
             for id_, agent in (
                 (quick_conversation, 'quick'),
@@ -360,9 +353,6 @@ async def test_shared_history_migration_merges_agent_conversations_without_losin
             (quick_turn, quick_conversation, 'quick'),
             (deep_turn, quick_conversation, 'deep'),
         ]
-    finally:
-        await _drive(engine, 'down', 'default@base')
-        await engine.dispose()
 
 
 # NOTE: the last revision v0.10.0 shipped; v0.11.0 upgrades databases standing here
@@ -419,7 +409,6 @@ select (select count(*) from agent_run), (select count(*) from agent_run_executo
 async def test_v0_11_upgrades_a_v0_10_database_with_runs_and_grants_in_place(
     database_url: str,
 ) -> None:
-    engine = create_async_engine(database_url)
     ids = {
         name: str(UUID(int=index))
         for index, name in enumerate(
@@ -438,9 +427,7 @@ async def test_v0_11_upgrades_a_v0_10_database_with_runs_and_grants_in_place(
         )
     }
     ids |= {'workspace': f'conv:{ids["conversation"]}', 'owner': f'run:{ids["run"]}'}
-    try:
-        await _drive(engine, 'down', 'default@base')
-        await _drive(engine, 'up', _V0_10)
+    async with _cloned_db(database_url, _V0_10) as engine:
         async with engine.begin() as connection:
             for statement in _V0_10_RUN:
                 await connection.execute(text(statement), ids)
@@ -489,23 +476,6 @@ async def test_v0_11_upgrades_a_v0_10_database_with_runs_and_grants_in_place(
                 text('select kind from conversation_anchor'),
             )
             assert kinds.scalars().all() == ['run_result']
-    finally:
-        # NOTE: revisions older than v0.10.0 know only their own run kinds, not 'dev'
-        async with engine.begin() as connection:
-            if await connection.scalar(text("select to_regclass('agent_run')")):
-                if await connection.scalar(text("select to_regclass('chat')")):
-                    await connection.execute(
-                        text('truncate agent_run, blob, chat cascade'),
-                    )
-                    await connection.execute(
-                        text('update conversation_event_store_meta set dirty = false'),
-                    )
-                else:
-                    await connection.execute(
-                        text('truncate agent_run, blob, conversation cascade'),
-                    )
-        await _drive(engine, 'down', 'default@base')
-        await engine.dispose()
 
 
 def test_migration_history_has_a_single_head() -> None:
@@ -527,10 +497,7 @@ async def test_identity_migration_refuses_unsafe_handles_before_schema_changes(
 ) -> None:
     from sqlalchemy.exc import DBAPIError
 
-    engine = create_async_engine(database_url)
-    try:
-        await _drive(engine, 'down', 'default@base')
-        await _drive(engine, 'up', '5c2e8a1f7b34')
+    async with _cloned_db(database_url, '5c2e8a1f7b34') as engine:
         async with engine.begin() as connection:
             await connection.execute(
                 text(
@@ -555,9 +522,6 @@ async def test_identity_migration_refuses_unsafe_handles_before_schema_changes(
                 .all()
             )
             assert 'memory_scope' not in columns
-    finally:
-        await _drive(engine, 'down', 'default@base')
-        await engine.dispose()
 
 
 @_integration
@@ -567,10 +531,10 @@ async def test_event_log_downgrade_refuses_after_runtime_writes(
     from sqlalchemy.exc import DBAPIError
 
     async with _cloned_db(database_url, 'b8c9d0e1f208') as engine:
-        await _drive(engine, 'up', 'default@head')
+        await _drive(engine, 'up', _LAST_REVERSIBLE)
         # NOTE: the backfill itself must not count as a runtime write
         await _drive(engine, 'down', 'b8c9d0e1f208')
-        await _drive(engine, 'up', 'default@head')
+        await _drive(engine, 'up', _LAST_REVERSIBLE)
         async with engine.begin() as connection:
             await connection.execute(
                 text('UPDATE conversation SET last_seq = last_seq'),
@@ -723,7 +687,7 @@ async def test_v0_17_data_survives_tasks_and_their_removal(database_url: str) ->
         )
         before = await stored(engine)
         assert before == {old: ('active', now, 'options', 'pending', 'queued')}
-        await _drive(engine, 'up', 'head')
+        await _drive(engine, 'up', _LAST_REVERSIBLE)
         assert await stored(engine) == before
         await add(
             engine,
@@ -756,7 +720,7 @@ async def test_v0_17_data_survives_tasks_and_their_removal(database_url: str) ->
         # NOTE: v0.17 must neither run a check without an end nor offer a dead card
         after = before | {new: ('cancelled', None, 'options', 'cancelled', 'queued')}
         assert await stored(engine) == after
-        await _drive(engine, 'up', 'head')
+        await _drive(engine, 'up', _LAST_REVERSIBLE)
         assert await stored(engine) == after
 
 
@@ -774,7 +738,7 @@ async def test_the_digest_choice_leaves_accounts_as_they_were(
             await connection.execute(
                 insert(people).values(dict(zip(columns, row, strict=True))),
             )
-        await _drive(engine, 'up', 'head')
+        await _drive(engine, 'up', _LAST_REVERSIBLE)
         async with engine.begin() as connection:
             chosen = light_table(
                 'task_digest',
@@ -895,7 +859,7 @@ async def test_turn_queue_downgrade_requires_a_drained_queue(database_url: str) 
                         'schedule:a', 'cancelled', now(), now())
                 """),
             )
-        await _drive(engine, 'up', 'head')
+        await _drive(engine, 'up', _LAST_REVERSIBLE)
         async with engine.connect() as connection:
             assert (
                 await connection.scalar(text('select topic_key from agent_run')) is None
@@ -914,7 +878,7 @@ async def test_downgrade_waits_for_jobs_and_http_outcomes(
     database_url: str,
     state: str,
 ) -> None:
-    async with _cloned_db(database_url, 'head') as engine:
+    async with _cloned_db(database_url, _LAST_REVERSIBLE) as engine:
         async with engine.begin() as connection:
             await connection.execute(
                 text("""
@@ -965,7 +929,7 @@ async def test_v019_http_options_survive_upgrade_and_rollback(
                         jsonb_build_object('model', 'gateway/example', 'effort', 'none'))
                 """),
             )
-        for direction, revision in (('up', 'head'), ('down', previous)):
+        for direction, revision in (('up', _LAST_REVERSIBLE), ('down', previous)):
             await _drive(engine, direction, revision)
             async with engine.connect() as connection:
                 row = await connection.execute(
@@ -1037,3 +1001,22 @@ async def test_decision_trigger_preserves_existing_rooms(database_url: str) -> N
                 await connection.scalar(text('SELECT count(*) FROM trigger_decision'))
                 == 0
             )
+
+
+@_integration
+async def test_legacy_cleanup_is_irreversible(database_url: str) -> None:
+    async with _cloned_db(database_url, _LAST_REVERSIBLE) as engine:
+        await _drive(engine, 'up', 'head')
+        tables = await _public_tables(engine)
+        assert not any(name.startswith('legacy_') for name in tables)
+        assert 'conversation_event_store_meta' not in tables
+        assert not any(
+            kind == 'routine' and name.startswith('conversation_event_store_')
+            for kind, name in await _public_objects(engine)
+        )
+        async with engine.connect() as connection:
+            await connection.execute(
+                text('SELECT outbox_migration FROM message_push LIMIT 0'),
+            )
+        with pytest.raises(RuntimeError, match=r'restore.*backup'):
+            await _drive(engine, 'down', _LAST_REVERSIBLE)

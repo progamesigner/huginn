@@ -22,7 +22,6 @@ class PushRecord(AppRecord):
     api_key: Mapped[str]
     idempotency_key: Mapped[str]
     request_hash: Mapped[str]
-    outbox_migration: Mapped[Annotated[str | None, mapped_column(default=None)]]
     status: Mapped[str]
     receipt: Mapped[
         Annotated[JsonValue | None, mapped_column(JSONB(none_as_null=True))]

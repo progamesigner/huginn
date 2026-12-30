@@ -354,13 +354,3 @@ class EventSessionRecord(AppRecord):
     executor: Mapped[Annotated[str | None, mapped_column(default=None)]]
     external_session_id: Mapped[Annotated[str | None, mapped_column(default=None)]]
     through_seq: Mapped[Annotated[int | None, mapped_column(BigInteger, default=None)]]
-
-
-class EventStoreMetaRecord(AppRecord):
-    __tablename__ = 'conversation_event_store_meta'
-    __table_args__ = (CheckConstraint('singleton', name='singleton_true'),)
-
-    singleton: Mapped[
-        Annotated[bool, mapped_column(unique=True, server_default=text('true'))]
-    ]
-    dirty: Mapped[Annotated[bool, mapped_column(server_default=text('false'))]]

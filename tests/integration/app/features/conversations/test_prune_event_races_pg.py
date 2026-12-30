@@ -88,9 +88,6 @@ async def test_prune_skips_run_held_by_event_fk_without_waiting(
                 text('DELETE FROM chat WHERE id = :id'),
                 {'id': chat_id},
             )
-            await connection.execute(
-                text('UPDATE conversation_event_store_meta SET dirty = false'),
-            )
         await engine.dispose()
 
 
@@ -150,8 +147,5 @@ async def test_live_blob_prune_skips_event_fk_but_dry_run_stays_read_only(
             await connection.execute(
                 text('DELETE FROM blob WHERE id = :id'),
                 {'id': blob_id},
-            )
-            await connection.execute(
-                text('UPDATE conversation_event_store_meta SET dirty = false'),
             )
         await engine.dispose()

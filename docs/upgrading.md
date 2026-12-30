@@ -23,7 +23,19 @@ SELECT
 If any count is nonzero, investigate the affected rows before deploying.
 The migration rolls back on a CHECK violation and leaves those rows unchanged.
 
+Before deploying, back up `legacy_conversation_turn`, `legacy_conversation_part`,
+`legacy_conversation_session`, `legacy_conversation_anchor`, `legacy_message_owner`
+and `conversation_event_store_meta`. Revision `5e6f7a8b9c24` permanently deletes
+these tables and removes the downgrade guards. Check that the events and
+attachments you need are present before proceeding. If you need time to
+verify the copies, stop at `alembic upgrade 4d5e6f7a8b23`. Alembic cannot
+downgrade past the deletion. Recovery requires the backup.
+
 Run `alembic upgrade default@head` before rolling out the new workers.
+The database keeps `message_push.outbox_migration` because v0.22.0 still reads
+it. The new workers no longer map it. Drop it only in a later release after
+all v0.22.0 workers have retired.
+
 v0.22.0 workers can keep running during the upgrade. Index builds and table
 checks can briefly block writes. Alembic now waits up to five seconds for
 each lock. If it times out, retry once the conflicting transaction ends.

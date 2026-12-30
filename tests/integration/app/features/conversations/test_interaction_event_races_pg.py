@@ -158,7 +158,4 @@ async def test_replace_message_and_append_follow_one_lock_order(
                 text('DELETE FROM chat WHERE id = :id'),
                 {'id': chat_id},
             )
-            await connection.execute(
-                text('UPDATE conversation_event_store_meta SET dirty = false'),
-            )
         await engine.dispose()

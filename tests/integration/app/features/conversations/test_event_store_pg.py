@@ -5,11 +5,10 @@ from typing import override
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import delete, false, insert, select, text, update
+from sqlalchemy import delete, insert, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from app.core.records import AppRecord
 from app.features.conversations.events import EventDraft
 from app.features.conversations.repositories.events import EventRepository
 from app.features.conversations.repositories.repository import ConversationRepository
@@ -249,9 +248,6 @@ async def test_concurrent_appends_have_contiguous_commit_order(
             await connection.execute(
                 delete(ConversationRecord).where(ConversationRecord.id == chat_id),
             )
-            await connection.execute(
-                text('UPDATE conversation_event_store_meta SET dirty = false'),
-            )
         await engine.dispose()
 
 
@@ -316,48 +312,7 @@ async def test_append_then_end_racing_end_open_has_one_lock_order(
             await connection.execute(
                 delete(ConversationRecord).where(ConversationRecord.id == chat_id),
             )
-            await connection.execute(
-                text('UPDATE conversation_event_store_meta SET dirty = false'),
-            )
         await engine.dispose()
-
-
-@pytest.mark.parametrize(
-    'table_name',
-    [
-        'conversation',
-        'conversation_event',
-        'conversation_event_blob',
-        'conversation_event_message',
-        'conversation_session',
-    ],
-)
-@pytest.mark.parametrize('action', ['insert', 'update', 'delete'])
-async def test_every_tracked_statement_marks_dirty(
-    session: AsyncSession,
-    table_name: str,
-    action: str,
-) -> None:
-    mapped_tables()
-    table = AppRecord.metadata.tables[table_name]
-    await session.execute(
-        text('UPDATE conversation_event_store_meta SET dirty = false'),
-    )
-    if action == 'insert':
-        statement = insert(table).from_select(
-            [column.name for column in table.columns],
-            select(table).where(false()),
-        )
-    elif action == 'update':
-        column = next(iter(table.columns))
-        statement = update(table).where(false()).values({column.name: column})
-    else:
-        statement = delete(table).where(false())
-    await session.execute(statement)
-    assert (
-        await session.scalar(text('SELECT dirty FROM conversation_event_store_meta'))
-        is True
-    )
 
 
 async def test_ended_late_run_requires_exact_conversation(

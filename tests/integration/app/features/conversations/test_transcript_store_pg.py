@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import column, delete, func, select, table, update
+from sqlalchemy import delete, func, select, update
 
 from app.contracts.channels import ReplyArtifact
 from app.contracts.runs import CardQueueContract, RunClaim, RunOrigin
@@ -368,20 +368,6 @@ async def test_start_commits_input_and_run_before_output_and_cuts_off_history(
         ]
         assert second.first_seq == 4
         assert _texts(first.history) == []
-        legacy_turns = table('legacy_conversation_turn', column('conversation_id'))
-        async with database.session() as session:
-            assert (
-                await session.scalar(
-                    select(func.count())
-                    .select_from(legacy_turns)
-                    .join(
-                        ConversationRecord,
-                        legacy_turns.c.conversation_id == ConversationRecord.id,
-                    )
-                    .where(ConversationRecord.chat_id == _CHAT),
-                )
-                == 0
-            )
     finally:
         await database.dispose()
 
