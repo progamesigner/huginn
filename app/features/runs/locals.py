@@ -86,6 +86,11 @@ class LocalRuns(LocalRunsContract):
             return await RunRepository(session, self.guid).status(run) == 'cancelled'
 
     @override
+    async def prevent_replay(self, claim: RunClaim) -> None:
+        async with self.database.transaction() as session:
+            await RunRepository(session, self.guid).prevent_replay(claim)
+
+    @override
     async def hold(self, claim: RunClaim, *, durable: bool = False) -> bool:
         async with self.database.transaction() as session:
             if not durable:

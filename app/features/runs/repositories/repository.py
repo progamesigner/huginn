@@ -2435,6 +2435,14 @@ class RunRepository:
         await self.session.flush()
         return RunClaim(run=run_id, number=1)
 
+    async def prevent_replay(self, claim: RunClaim) -> None:
+        await check_claim(self.session, claim, 'write')
+        await self.session.execute(
+            update(AgentRunRecord)
+            .where(AgentRunRecord.id == claim.run)
+            .values(max_attempts=AgentRunRecord.attempt_count),
+        )
+
     async def take_steers(self, claim: RunClaim, now: datetime) -> list[RunSteer]:
         pending = select(AgentRunSteerRecord).where(
             AgentRunSteerRecord.agent_run_id == claim.run,
