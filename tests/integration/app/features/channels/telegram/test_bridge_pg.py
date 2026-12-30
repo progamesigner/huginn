@@ -182,3 +182,48 @@ async def test_shared_timeline(database_url: str, redis_url: str) -> None:
         assert (
             await client.post('/v1/events', headers=retry, json=post)
         ).status_code == 403
+
+
+async def test_members_can_reply_across_bots_in_the_same_topic(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    bot = Bridge(database_url, redis_url, chat=-67549)
+    headers = {'Authorization': 'Bearer web-key', 'X-Huginn-User': 'alice'}
+    async with bot.running(Model(says('one'), says('two'), says('three'))) as process:
+        await broadcast(process, 11, '/join@ScoutBot')
+        await broadcast(process, 12, '/join@EditBot')
+        await broadcast(process, 13, '/verify@ScoutBot', 42)
+        await broadcast(process, 14, '/verify@EditBot', 42)
+        previous = {}
+        for index, (suffix, text) in enumerate(
+            [('', 'first'), ('third', '@EditBot second'), ('', '@ScoutBot third')],
+            start=1,
+        ):
+            message = {
+                **process.said(20 + index, text),
+                'chat': {'id': bot.chat, 'type': 'supergroup'},
+                'message_thread_id': 7,
+                'is_topic_message': True,
+                'from': {'id': 42, 'is_bot': False, 'first_name': 'Sam'},
+            }
+            update = {**message, 'reply_to_message': previous} if previous else message
+            response = await process.client.post(
+                '/webhooks/telegram',
+                headers={'X-Telegram-Bot-Api-Secret-Token': bot.name + suffix},
+                json={'update_id': 20 + index, 'message': update},
+            )
+            assert response.status_code == 200
+            await bot.heard(index)
+            await eventually(process.settled)
+            previous = message
+        path = '/v1/conversations'
+        [segment] = (await process.client.get(path, headers=headers)).json()['data']
+        response = await process.client.get(
+            path + '/' + segment['id'] + '/events',
+            headers=headers,
+        )
+        page = response.json()['data']
+        assert len(page) == 6
+        assert page[2]['reply_to_id'] == page[0]['id']
+        assert page[4]['reply_to_id'] == page[2]['id']

@@ -39,8 +39,9 @@ async def test_enrollment_and_verification_are_scoped_to_each_bot(
         )
 
     assert await rooms.primary(chat) is None
-    assert not await apply('a', 'verify', 2, '2')
+    assert not await apply('a', 'verify', 1, '2')
     assert await rooms.primary(chat) is None
+    assert not await apply('a', 'leave', 2)
     assert not await apply('a', 'join', 1)
     assert await apply('z', 'join', 10)
     assert await apply('a', 'join', 3)
@@ -191,3 +192,24 @@ async def test_unchanged_roster_preserves_pending_verification(
     assert await apply('a', action, 102) is None
     assert await apply('a', 'verify', 103) is None
     assert await rooms.roster(chat, '2') == {'a': True, 'b': False}
+
+
+async def test_refused_verification_cannot_cancel_a_pending_join(
+    rooms: TelegramRooms,
+) -> None:
+    chat = str(uuid4())
+
+    async def apply(command: str, event: int, user: str) -> bool | None:
+        return await rooms.apply(
+            chat=chat,
+            channel='a',
+            action=command,
+            event=event,
+            user=user,
+        )
+
+    assert await apply('verify', 103, '2') is False
+    assert await apply('join', 100, '1')
+    assert await apply('verify', 103, '2') is None
+    assert await rooms.roster(chat, '2') == {'a': False}
+    assert await apply('verify', 104, '2')

@@ -108,6 +108,7 @@ class TurnPrompt(AppValue):
     update_id: int | None = None
     event_id: UUID | None = None
     reply_to: str | None = None
+    reply_aliases: tuple[str, ...] = ()
     source: ExternalSource | None = None
     interaction_id: UUID | None = None
     # NOTE: an `interaction` answer wraps model-written text, so it asks for nothing itself

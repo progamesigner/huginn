@@ -108,7 +108,7 @@ class TelegramRooms:
                     chat=chat,
                     active=[],
                     verified={},
-                    joined_at_event={},
+                    verify_after={},
                     last_event={},
                 )
                 .on_conflict_do_nothing(index_elements=['chat']),
@@ -121,12 +121,15 @@ class TelegramRooms:
                 )
             ).one()
             users = room.verified.get(channel, {})
-            if action == 'verify' and channel in room.active:
+            if action == 'verify':
+                if event <= room.verify_after.get(channel, 0):
+                    return None
+                if channel not in room.active:
+                    # A refused verification must not suppress an earlier join still in transit.
+                    room.verify_after = {**room.verify_after, channel: event}
+                    return False
                 # Verifying one member must not supersede another member's earlier command.
-                if (
-                    event <= users.get(user, room.joined_at_event[channel])
-                    or event in users.values()
-                ):
+                if event <= users.get(user, 0) or event in users.values():
                     return None
                 room.verified = {**room.verified, channel: {**users, user: event}}
                 return True
@@ -145,7 +148,10 @@ class TelegramRooms:
                 if room.primary_channel is None:
                     room.primary_channel = channel
                 room.active = [*room.active, channel]
-                room.joined_at_event = {**room.joined_at_event, channel: event}
+                room.verify_after = {
+                    **room.verify_after,
+                    channel: max(event, room.verify_after.get(channel, 0)),
+                }
 
             if action == 'leave':
                 if channel == room.primary_channel and len(room.active) > 1:

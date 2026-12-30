@@ -48,6 +48,7 @@ from lib.observability import Logger
 from .config import TelegramChannelConfig, shared_channels
 from .gateways import BufferedReply, OutboxGateway
 from .menus import TelegramMenuService
+from .rooms import group_message_id
 
 type GatewayFactory = Callable[[TelegramChannelConfig], ChannelGatewayContract]
 
@@ -795,6 +796,22 @@ class TelegramTurnProcessor:
                         body = f'[Replied anchor ({anchor.kind}): {serialized}]\n{body}'
                 elif message.reply_text:
                     body = f'[Replied message: {message.reply_text}]\n{body}'
+            aliases = tuple[str, ...]()
+            if (
+                message.supergroup
+                and message.bot_channel
+                and message.reply_to
+                and not message.reply_bot
+            ):
+                # A member's message may have been accepted by another bot in the same supergroup.
+                number = message.reply_to.rpartition(':')[2]
+                receivers = message.room_channels or tuple(
+                    shared_channels(self.channels(), message.chat),
+                )
+                aliases = tuple(
+                    group_message_id(message.channel, name, number)
+                    for name in receivers
+                )
             prompts.append(
                 _prompt(body, attachments, actors[key]).model_copy(
                     update={
@@ -809,6 +826,7 @@ class TelegramTurnProcessor:
                         else None,
                         'interaction_id': answer_id,
                         'reply_to': message.reply_to,
+                        'reply_aliases': aliases,
                         'origin': 'interaction' if answered_by_card else 'user',
                     },
                 ),

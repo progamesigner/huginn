@@ -74,6 +74,7 @@ from .repositories.claims import check_claim
 from .repositories.delivery import DeliveryRepository
 from .sources.sqlalchemy import (
     EventConversationRecord,
+    EventMessageRecord,
     EventRecord,
 )
 from .tool_events import tool_drafts
@@ -822,7 +823,28 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                     .limit(1),
                 )
             external_reply = None
-            if prompt.reply_to is not None and reply_to is None:
+            if prompt.reply_aliases and reply_to is None:
+                matches = await session.scalars(
+                    select(EventRecord.id)
+                    .join(
+                        EventMessageRecord,
+                        EventMessageRecord.event_id == EventRecord.id,
+                    )
+                    .where(
+                        EventRecord.conversation_id == segment.id,
+                        EventMessageRecord.direction == 'in',
+                        EventMessageRecord.external_message_id.in_(
+                            prompt.reply_aliases,
+                        ),
+                    )
+                    .limit(2),
+                )
+                candidates = matches.all()
+                if len(candidates) == 1:
+                    reply_to = candidates[0]
+                else:
+                    external_reply = prompt.reply_to
+            elif prompt.reply_to is not None and reply_to is None:
                 mapping = await DeliveryRepository(session, self.guid).lookup(
                     request.channel,
                     request.chat,
