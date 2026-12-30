@@ -1107,9 +1107,11 @@ class TurnHandler(TurnServiceContract):
         ):
             raise ValueError('Invalid discussion participants')
         external = [
-            config for name in names
+            config
+            for name in names
             if (config := self.router.agents[name]).group.runner
-            or config.group.tools or config.group.mcp
+            or config.group.tools
+            or config.group.mcp
         ]
         if any(not config.allows_discussion for config in external):
             raise ValueError('Invalid discussion capabilities')
@@ -1284,7 +1286,11 @@ class TurnHandler(TurnServiceContract):
                 }
             else:
                 ref = resolve_agent_selection(config, self.defaults)
-                answering = {'model': ref.model, 'provider': ref.provider, 'executor': None}
+                answering = {
+                    'model': ref.model,
+                    'provider': ref.provider,
+                    'executor': None,
+                }
                 if config.effort is not None:
                     answering['effort'] = config.effort
             output = await self.store.output(

@@ -763,7 +763,8 @@ async def test_sweep_skips_a_busy_chat_before_counting_the_batch(
 
 @pytest.mark.parametrize('source', ['telegram:', 'http:'])
 async def test_discussion_work_blocks_takeover_before_first_public_reply(
-    queue: Queue, source: str,
+    queue: Queue,
+    source: str,
 ) -> None:
     await queue.queue_source(source)
     first = await queue.take(source)
@@ -772,7 +773,9 @@ async def test_discussion_work_blocks_takeover_before_first_public_reply(
     async with queue.database.transaction() as session:
         await TurnRepository(session, queue.guid).hand_over(first, queue.clock.now())
     second = await queue.take(source)
-    assert second is not None and second.blocked and second.saved is None
+    assert second is not None
+    assert second.blocked
+    assert second.saved is None
     with pytest.raises(RunCancelledError):
         await queue.runs.prevent_replay(first.claim)
     await queue.cancel()

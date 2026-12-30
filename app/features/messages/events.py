@@ -833,12 +833,16 @@ class EventHTTP:
             await self.finish(session, namespace, key, receipt)
         return receipt, False
 
-    def _discussion_runners(self, names: tuple[str, ...]) -> dict[str, ExecutorSelection]:
+    def _discussion_runners(
+        self,
+        names: tuple[str, ...],
+    ) -> dict[str, ExecutorSelection]:
         if not names:
             return {}
         agents = self.config.section(AGENTS).root
         return {
-            name: target for name in names
+            name: target
+            for name in names
             if name in agents and (target := agents[name].group.runner) is not None
         }
 
@@ -870,13 +874,18 @@ class EventHTTP:
         validate_group_agents(self.config, names)
         if (body.discuss or body.reply_all) and client.run_executors != '*':
             permitted = client.run_executors or frozenset()
-            if any(runner.executor not in permitted for runner in self._discussion_runners(names).values()):
+            if any(
+                runner.executor not in permitted
+                for runner in self._discussion_runners(names).values()
+            ):
                 raise ForbiddenAgentError('Discussion runner is not permitted')
         return names
 
     async def answer(self, turn: QueuedTurn) -> None:
         accepted = HTTPInput.model_validate(turn.payload, strict=False)
-        if accepted.discussion_runners != self._discussion_runners(accepted.request.discussion):
+        if accepted.discussion_runners != self._discussion_runners(
+            accepted.request.discussion,
+        ):
             raise ForbiddenAgentError('Discussion runners changed after acceptance')
         request = await accepted.restore(self.blobs, turn.claim)
         lock = RedisLock(

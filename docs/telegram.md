@@ -140,7 +140,7 @@ To hear from everyone once, start a plain text message with `@all`, for example 
 
 Add `discussion_groups: [-1001234567890]` to the first bot in the example. Keep that group ID in each bot's `shared_groups`. Ordinary text now starts a [discussion](discussions.md#how-huginn-runs-a-group-discussion). Leave `discussion_groups` empty for the first bot to answer ordinary messages alone.
 
-Each round gives every bot one turn in configuration order. The first bot then summarizes the discussion after the last round. Set `discussion_rounds` on the first bot within the configured range (1 to 4 by default). Omit it to use `defaults.discussion.min_rounds`. This applies to all groups where that bot starts automatic discussions. With three bots and two rounds, the group gets six contributions and one summary. Huginn waits for the last answer before sending the messages.
+By default each round gives every bot one turn in configuration order. The first bot then summarizes the discussion after the last round. Set `discussion_rounds` on the first bot within the configured range (1 to 4 by default). Omit it to use `defaults.discussion.min_rounds`. This applies to all groups where that bot starts automatic discussions. With three bots and two rounds, the group gets six contributions and one summary. Huginn queues each reply as soon as the speaker finishes. Enable [autonomous discussions](discussions.md#let-speakers-choose-when-to-contribute) for passing, invitations and early agreement.
 
 Mention a bot to get a single response or use `@all` for one round without a summary. Replies, attachments and commands never start discussions. Use `/cancel` to stop an active discussion.
 

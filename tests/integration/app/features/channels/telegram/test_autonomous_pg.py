@@ -28,7 +28,8 @@ class Autonomous(Trio):
 
 
 async def test_unanimous_group_stops_after_handoff_and_delivers_only_public_text(
-    database_url: str, redis_url: str,
+    database_url: str,
+    redis_url: str,
 ) -> None:
     bot = Autonomous(database_url, redis_url, chat=-67548)
     responses = ['[[next:3]]\nplan', 'change', '[[agree]]', '[[agree]]', 'final']
@@ -44,7 +45,9 @@ async def test_unanimous_group_stops_after_handoff_and_delivers_only_public_text
         assert len(model.requests) == 5
         assert [text for text, _ in bot.sent] == ['plan', 'change', 'final']
         assert bot.senders == [
-            '/botbot-token/sendMessage', '/botthird-token/sendMessage', '/botbot-token/sendMessage',
+            '/botbot-token/sendMessage',
+            '/botthird-token/sendMessage',
+            '/botbot-token/sendMessage',
         ]
         assert len(await process.runs()) == 1
 
@@ -68,7 +71,8 @@ api_keys:
 
 
 async def test_http_discussion_and_reply_all_reach_same_telegram_topic(
-    database_url: str, redis_url: str,
+    database_url: str,
+    redis_url: str,
 ) -> None:
     bot = SharedTimeline(database_url, redis_url, chat=-67550)
     headers = {'Authorization': 'Bearer web-test-key', 'X-Huginn-User': 'alice'}
@@ -87,15 +91,27 @@ async def test_http_discussion_and_reply_all_reach_same_telegram_topic(
             ({'text': 'discuss', 'discuss': True, 'rounds': 4}, 3),
             ({'text': 'everyone', 'reply_all': True}, 6),
         ]:
-            response = await client.post('/v1/events', headers=headers, json=base | options)
+            response = await client.post(
+                '/v1/events',
+                headers=headers,
+                json=base | options,
+            )
             assert response.status_code == 201, response.text
             await bot.heard(count)
             await eventually(process.settled)
         listing = await client.get('/v1/conversations', headers=headers)
         [segment] = listing.json()['data']
-        page = await client.get(f"/v1/conversations/{segment['id']}/events", headers=headers)
+        page = await client.get(
+            f'/v1/conversations/{segment["id"]}/events',
+            headers=headers,
+        )
         assert [item['content']['text'] for item in page.json()['data']] == [
-            'discuss', 'proposal', 'conclusion', 'everyone', 'one', 'two',
+            'discuss',
+            'proposal',
+            'conclusion',
+            'everyone',
+            'one',
+            'two',
         ]
         assert len(model.requests) == 5
         assert bot.places == [7] * 6

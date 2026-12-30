@@ -24,15 +24,21 @@ pytestmark = pytest.mark.integration
 
 @pytest.mark.parametrize('changed', [False, True])
 async def test_runner_approval_and_metadata_survive_the_queue(
-    session: AsyncSession, changed: bool,
+    session: AsyncSession,
+    changed: bool,
 ) -> None:
     service = http_service(session)
     handler, model = discussion(['first', 'summary'])
     executor = 'shared/test/public'
-    agents = handler.router.agents
-    agents['editor'] = agents['editor'].model_copy(update={
-        'group': GroupCapabilities.model_validate({'runner': {'executor': executor}}),
-    })
+    agents = dict(handler.router.agents)
+    handler.router.agents = agents
+    agents['editor'] = agents['editor'].model_copy(
+        update={
+            'group': GroupCapabilities.model_validate(
+                {'runner': {'executor': executor}},
+            ),
+        },
+    )
     handler.store = service.transcript
     handler.runs = LocalRuns(service.database, service.guid, service.clock)
     delegate = AsyncMock()
@@ -43,10 +49,15 @@ async def test_runner_approval_and_metadata_survive_the_queue(
     owner = replace(principal('alice').client, agents=frozenset(agents))
     group = service.history(session, owner)
     created = await group.create_group()
-    body = CreateEvent.model_validate({
-        'target': {'channel': 'http-group', 'chat': str(created.id)},
-        'text': 'Discuss', 'agent': 'scout', 'respond': True, 'discuss': True,
-    })
+    body = CreateEvent.model_validate(
+        {
+            'target': {'channel': 'http-group', 'chat': str(created.id)},
+            'text': 'Discuss',
+            'agent': 'scout',
+            'respond': True,
+            'discuss': True,
+        },
+    )
     with pytest.raises(ForbiddenAgentError):
         await service.create(body, EventPrincipal(owner), None)
     assert not (await group.events(created.id, 10)).data
@@ -56,7 +67,9 @@ async def test_runner_approval_and_metadata_survive_the_queue(
     turn = await queue.claim(service.clock.now(), topic=True, sources=('http:',))
     assert turn is not None
     if changed:
-        agents['editor'] = agents['editor'].model_copy(update={'group': GroupCapabilities()})
+        agents['editor'] = agents['editor'].model_copy(
+            update={'group': GroupCapabilities()},
+        )
         service.config.sections['agents'] = AgentConfigList(dict(agents))
         with pytest.raises(ForbiddenAgentError):
             await service.answer(turn)
@@ -64,16 +77,32 @@ async def test_runner_approval_and_metadata_survive_the_queue(
         delegate.run.assert_not_awaited()
         return
 
-    delegate.run.return_value = DelegatedTurn(text='review', executor=executor, model='actual')
+    delegate.run.return_value = DelegatedTurn(
+        text='review',
+        executor=executor,
+        model='actual',
+    )
     await service.answer(turn)
     delegate.run.assert_awaited_once()
     row = await session.get(AgentRunRecord, turn.claim.run, populate_existing=True)
-    assert row and row.max_attempts == row.attempt_count
-    event = await session.scalar(select(EventRecord).where(
-        EventRecord.agent_run_id == turn.claim.run, EventRecord.agent == 'editor',
-    ))
-    assert event and isinstance(event.body, dict)
-    assert event.body['answering'] == {'model':'actual', 'executor':executor, 'provider':None}
+    assert row is not None
+    assert row.max_attempts == row.attempt_count
+    event = await session.scalar(
+        select(EventRecord).where(
+            EventRecord.agent_run_id == turn.claim.run,
+            EventRecord.agent == 'editor',
+        ),
+    )
+    assert event is not None
+    assert isinstance(event.body, dict)
+    assert event.body['answering'] == {
+        'model': 'actual',
+        'executor': executor,
+        'provider': None,
+    }
     assert [e.content['text'] for e in (await group.events(created.id, 10)).data] == [
-        'Discuss', 'first', 'review', 'summary',
+        'Discuss',
+        'first',
+        'review',
+        'summary',
     ]

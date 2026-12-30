@@ -39,7 +39,10 @@ from .event_reply import RunStreamReply
 
 class HTTPInput(AppValue):
     request: TurnRequest
-    discussion_runners: dict[str, ExecutorSelection] = Field(default_factory=dict, exclude_if=not_)
+    discussion_runners: dict[str, ExecutorSelection] = Field(
+        default_factory=dict,
+        exclude_if=not_,
+    )
     blobs: tuple[UUID, ...]
     owner: str
 

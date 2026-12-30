@@ -483,7 +483,16 @@ def test_discard_bot_echo() -> None:
 
 
 def test_external_bot_is_never_a_sender_but_can_be_a_reply_target() -> None:
-    source = body(**{'from': {'id': 5, 'is_bot': True, 'first_name': 'Test', 'username': 'ExternalBot'}})
+    source = body(
+        **{
+            'from': {
+                'id': 5,
+                'is_bot': True,
+                'first_name': 'Test',
+                'username': 'ExternalBot',
+            },
+        },
+    )
     assert _inbound('support', source, logger=make_logger()) is None
     reply = body(text='continue', reply_to_message=json.loads(source)['message'])
     message = _inbound('support', reply, logger=make_logger())

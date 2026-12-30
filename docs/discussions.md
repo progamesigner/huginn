@@ -69,7 +69,7 @@ defaults:
     max_rounds: 4
 ```
 
-Use integers. A discussion needs at least two agents and one round. Each
+Use integers for the four limits. A discussion needs at least two agents and one round. Each
 maximum must be at least its minimum. Raise `max_agents` to 12 and
 `max_rounds` to 6 to allow twelve agents and six rounds.
 

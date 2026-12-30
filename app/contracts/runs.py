@@ -341,9 +341,9 @@ class LocalRunsContract(ABC):
     @abstractmethod
     async def cancelled(self, run: UUID) -> bool: ...
 
+    @abstractmethod
     async def prevent_replay(self, claim: RunClaim) -> None:
         """Commit the last allowed attempt before performing external work."""
-        raise NotImplementedError('This run store cannot prevent replay')
 
     @abstractmethod
     async def hold(self, claim: RunClaim, *, durable: bool = False) -> bool:

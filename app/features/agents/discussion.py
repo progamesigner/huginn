@@ -168,7 +168,10 @@ async def run_discussion(
                             continue
                         text = contribution
                     turn = DiscussionTurn(
-                        index + 1, speaker, text, chair.summary if chair else last
+                        index + 1,
+                        speaker,
+                        text,
+                        chair.summary if chair else last,
                     )
                     failure = 'publish_failed'
                     await publish(turn)

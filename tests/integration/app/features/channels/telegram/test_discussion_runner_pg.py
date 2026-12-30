@@ -44,7 +44,8 @@ async def test_runner_answers_once_after_seeing_other_bots(
             json={'executors': [_EXECUTOR], 'wait': 10},
         )
         assert result.status_code == 201
-        assert not bot.sent
+        await bot.heard(2)
+        assert [text for text, _ in bot.sent] == ['one', 'two']
         claim = result.json()
         payload = claim['run']['payload']
         assert 'topic' in payload['prompt']

@@ -80,12 +80,24 @@ def test_runner_discussion_requires_explicit_executor_permission() -> None:
     service.config = make_config(api_key())
     agents = service.config.section(AGENTS).root
     runner = 'shared/test/public'
-    agents['scout'] = agents['scout'].model_copy(update={'group': GroupCapabilities.model_validate({'runner': {'executor': runner}})})
-    client = ApiClient('web', frozenset({'scout', 'concierge'}), run_executors=frozenset())
-    body = CreateEvent.model_validate({
-        'target': {'channel':'http-group','chat':'group'},'text':'Plan',
-        'respond': True,'reply_all': True,
-    })
+    agents['scout'] = agents['scout'].model_copy(
+        update={
+            'group': GroupCapabilities.model_validate({'runner': {'executor': runner}}),
+        },
+    )
+    client = ApiClient(
+        'web',
+        frozenset({'scout', 'concierge'}),
+        run_executors=frozenset(),
+    )
+    body = CreateEvent.model_validate(
+        {
+            'target': {'channel': 'http-group', 'chat': 'group'},
+            'text': 'Plan',
+            'respond': True,
+            'reply_all': True,
+        },
+    )
     with pytest.raises(ForbiddenAgentError):
         service._group_reply(body, client, None)
     approved = replace(client, run_executors=frozenset({runner}))

@@ -154,7 +154,8 @@ def _message(channel: str, update: Update, *, logger: Logger) -> InboundMessage 
         language_code=message.from_.language_code if message.from_ else None,
         reply_to=None if replied is None else str(replied.message_id),
         reply_bot=replied.from_.username
-        if replied and replied.from_ and replied.from_.is_bot else None,
+        if replied and replied.from_ and replied.from_.is_bot
+        else None,
         reply_text=(
             None if replied is None else (replied.text or replied.caption or None)
         ),
