@@ -5,6 +5,33 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
+## After v0.22.0
+
+Before upgrading, run this read-only query. Each count should be zero.
+
+```sql
+SELECT
+    (SELECT count(*) FROM identity_invite
+     WHERE kind NOT IN ('link', 'register_new', 'register_existing')) AS invalid_invites,
+    (SELECT count(*) FROM trigger_schedule
+     WHERE kind COLLATE "C" !~ '^[a-z0-9._:-]{1,64}$'
+        OR max_attempts <= 0) AS invalid_schedules,
+    (SELECT count(*) FROM agent_run
+     WHERE attempt_count < 0 OR max_attempts <= 0) AS invalid_runs;
+```
+
+If any count is nonzero, investigate the affected rows before deploying.
+The migration rolls back on a CHECK violation and leaves those rows unchanged.
+
+Run `alembic upgrade default@head` before rolling out the new workers.
+v0.22.0 workers can keep running during the upgrade. Index builds and table
+checks can briefly block writes. Alembic now waits up to five seconds for
+each lock. If it times out, retry once the conflicting transaction ends.
+
+Existing pushes use their last `updated_at` as an estimate of `created_at`.
+New pushes record their creation time. Runner state changes now update
+`agent_run.updated_at`. To roll back, restart v0.22.0 with the upgraded schema.
+
 ## From v0.21.0 to v0.22.0
 
 Existing settings need no changes. Before starting v0.22.0, run
