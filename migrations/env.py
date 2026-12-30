@@ -45,6 +45,7 @@ def _run_migrations(
         version_table_schema=schema,
     )
     with context.begin_transaction():
+        context.execute("SET LOCAL lock_timeout = '5s'")
         context.run_migrations()
 
 
