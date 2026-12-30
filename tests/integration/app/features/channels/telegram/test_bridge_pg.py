@@ -32,12 +32,13 @@ api_keys:
     runs: {{executors: []}}
     messages:
       channel: {channel}
-      chat: '-67549'
+      chat: '{chat_id}'
       group_members: {{alice: 42}}
   plain:
     token: plain-key
     'agents': [scout]
 """
+        keys = keys.replace('{chat_id}', str(self.chat))
         with patch.object(recovery, '_CONFIG', recovery._CONFIG + keys):
             return super().config(sections)
 
@@ -188,7 +189,7 @@ async def test_members_can_reply_across_bots_in_the_same_topic(
     database_url: str,
     redis_url: str,
 ) -> None:
-    bot = Bridge(database_url, redis_url, chat=-67549)
+    bot = Bridge(database_url, redis_url, chat=-67550)
     headers = {'Authorization': 'Bearer web-key', 'X-Huginn-User': 'alice'}
     async with bot.running(Model(says('one'), says('two'), says('three'))) as process:
         await broadcast(process, 11, '/join@ScoutBot')
