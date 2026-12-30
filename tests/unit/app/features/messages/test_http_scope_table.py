@@ -54,6 +54,8 @@ CASES = [
     ('PUT', '/v1/interactions/{interaction}/cancellation', None),
     ('GET', '/v1/conversations/{conversation}', None),
     ('GET', '/v1/conversations/{conversation}/events', None),
+    ('GET', '/v1/conversations/{conversation}/agents', None),
+    ('PUT', '/v1/conversations/{conversation}/agents', {'agents': ['scout']}),
     ('PUT', '/v1/conversations/{conversation}/closure', None),
     (
         'PUT',

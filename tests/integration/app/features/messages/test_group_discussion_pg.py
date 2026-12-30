@@ -166,3 +166,68 @@ async def test_http_enforces_configured_limits_before_queueing(
     )
     assert duplicate
     assert replay.event.id == receipt.event.id
+
+
+async def test_owner_changes_the_roster_for_subsequent_group_replies(
+    session: AsyncSession,
+) -> None:
+    from app.core.exceptions import InvalidRequestError
+    from app.features.conversations.exceptions import ConversationNotFoundError
+    from app.features.messages.exceptions import ForbiddenAgentError
+
+    service = http_service(session)
+    handler, _ = discussion(['first', 'second'])
+    handler.router.agents = {
+        **handler.router.agents,
+        'observer': handler.router.agents['scout'],
+    }
+    handler.store = service.transcript
+    service.turns = handler
+    service.config.sections['agents'] = AgentConfigList(dict(handler.router.agents))
+    service.config.sections['compaction'] = CompactionConfig()
+    owner = replace(principal('alice').client, agents=frozenset(handler.router.agents))
+    member = replace(owner, asserted_user='bob')
+    group = service.history(session, owner)
+    reader = service.history(session, member)
+    created = await group.create_group(['observer'])
+    with pytest.raises(ConversationNotFoundError):
+        await reader.agents(created.id)
+    await group.set_member(created.id, 'bob', present=True)
+    assert await reader.agents(created.id) == ['observer']
+    with pytest.raises(ConversationNotFoundError):
+        await reader.set_agents(created.id, ['editor'])
+    with pytest.raises(ForbiddenAgentError):
+        await group.set_agents(created.id, ['unknown'])
+    assert await group.set_agents(created.id, ['scout', 'editor']) == [
+        'editor',
+        'scout',
+    ]
+    session.expire_all()
+    assert await reader.agents(created.id) == ['editor', 'scout']
+    data = {
+        'target': {'channel': 'http-group', 'chat': str(created.id)},
+        'text': 'Plan',
+        'respond': True,
+    }
+    with pytest.raises(ForbiddenAgentError):
+        await service.create(
+            CreateEvent.model_validate({**data, 'agent': 'observer'}),
+            EventPrincipal(member),
+            None,
+        )
+    assert not (await group.events(created.id, 10)).data
+    await service.create(
+        CreateEvent.model_validate({**data, 'reply_all': True}),
+        EventPrincipal(member),
+        None,
+    )
+    queue = TurnRepository(session, service.guid)
+    turn = await queue.claim(service.clock.now(), topic=True, sources=('http:',))
+    assert turn is not None
+    await service.answer(turn)
+    await queue.end(turn, None, service.clock.now())
+    events = await reader.events(created.id, 10)
+    assert [event.author_name for event in events.data[1:]] == ['editor', 'scout']
+    await group.close(created.id)
+    with pytest.raises(InvalidRequestError):
+        await group.set_agents(created.id, ['observer'])

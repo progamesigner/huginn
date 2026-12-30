@@ -37,6 +37,10 @@
   ],
   [
     "GET",
+    "/v1/conversations/{identifier}/agents"
+  ],
+  [
+    "GET",
     "/v1/conversations/{identifier}/events"
   ],
   [
@@ -178,6 +182,10 @@
   [
     "PUT",
     "/v1/attempts/{attempt}/result"
+  ],
+  [
+    "PUT",
+    "/v1/conversations/{identifier}/agents"
   ],
   [
     "PUT",

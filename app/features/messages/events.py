@@ -22,7 +22,7 @@ from app.core.channels import conversation_channel, conversation_lock_key
 from app.core.config.registry import HuginnConfig
 from app.core.exceptions import InvalidRequestError, UnauthorizedError
 from app.core.targets import Target, TargetScope
-from app.features.agents.config import AGENTS, DEFAULTS
+from app.features.agents.config import DEFAULTS
 from app.features.agents.contracts import (
     RunGuidance,
     TranscriptServiceContract,
@@ -59,7 +59,13 @@ from lib.redis import RedisContract, RedisLock
 from lib.temporal import ClockContract
 
 from .attachments import AttachmentIntake
-from .conversation_http import ConversationHTTP, group_channel, public_message
+from .conversation_http import (
+    ConversationHTTP,
+    allowed_agents,
+    group_channel,
+    public_message,
+    validate_group_agents,
+)
 from .conversation_schemas import event_view
 from .event_auth import EventPrincipal
 from .event_schemas import CreateEvent, DeliveryReceipt, EventReceipt, Revision, RunLink
@@ -514,46 +520,6 @@ class EventHTTP:
             display_name=name if isinstance(name, str) else None,
             attachments=carried,
         )
-        discussion = tuple[str, ...]()
-        rounds = body.rounds
-        agent = body.agent or principal.client.agent
-        if group and body.respond:
-            allowed = principal.client.agents
-            if body.discuss or body.reply_all:
-                discussion = body.participants or tuple(
-                    sorted(allowed, key=lambda name: (name != body.agent, name)),
-                )
-                limits = self.config.section(DEFAULTS).discussion
-                # Resolve omitted rounds after fingerprinting so config changes preserve replays.
-                if body.discuss and 'rounds' not in body.model_fields_set:
-                    rounds = limits.min_rounds
-                if (
-                    not limits.allows_agents(len(discussion))
-                    or not set(discussion) <= allowed
-                ):
-                    raise ForbiddenAgentError(
-                        f'Choose {limits.min_agents} to {limits.max_agents} allowed agents',
-                    )
-                agent = discussion[0]
-            elif agent is None or agent not in allowed:
-                raise ForbiddenAgentError('Choose an allowed group agent')
-            self._group_agents(discussion or (agent,))
-        request = TurnRequest(
-            group=group,
-            discussion=discussion,
-            discussion_rounds=rounds,
-            discussion_summary=not body.reply_all,
-            channel=channel,
-            chat=chat,
-            thread_key=thread_key,
-            policy=routing_policy(agent, principal.client),
-            prompts=(prompt,),
-            denied_tools=principal.client.denied_tools,
-            model=body.model,
-            effort=body.effort,
-            max_completion_tokens=body.max_completion_tokens,
-        )
-        validate_options(self.config, request.policy.agent, request)
         async with self.database.transaction() as session:
             replay = await self.reserve(session, namespace, key, fingerprint)
             if replay is not None:
@@ -587,6 +553,32 @@ class EventHTTP:
                 raise InvalidRequestError('Conversation is closed')
             if body.respond and await topic_busy(session, channel, chat, thread_key):
                 raise ConversationBusyError('Conversation is already answering')
+            discussion = tuple[str, ...]()
+            rounds = body.rounds
+            agent = body.agent or principal.client.agent
+            if group and body.respond:
+                names = self._group_reply(body, principal.client, segment.group_agents)
+                agent = names[0]
+                if body.discuss or body.reply_all:
+                    discussion = names
+                if body.discuss and 'rounds' not in body.model_fields_set:
+                    rounds = self.config.section(DEFAULTS).discussion.min_rounds
+            request = TurnRequest(
+                group=group,
+                discussion=discussion,
+                discussion_rounds=rounds,
+                discussion_summary=not body.reply_all,
+                channel=channel,
+                chat=chat,
+                thread_key=thread_key,
+                policy=routing_policy(agent, principal.client),
+                prompts=(prompt,),
+                denied_tools=principal.client.denied_tools,
+                model=body.model,
+                effort=body.effort,
+                max_completion_tokens=body.max_completion_tokens,
+            )
+            validate_options(self.config, request.policy.agent, request)
             await self.check_attempt(session, principal)
             blobs = []
             for attachment in carried:
@@ -769,21 +761,33 @@ class EventHTTP:
             await self.finish(session, namespace, key, receipt)
         return receipt, False
 
-    def _group_agents(self, names: tuple[str, ...]) -> None:
-        agents = self.config.section(AGENTS).root
-        for name in names:
-            agent = agents.get(name)
+    def _group_reply(
+        self,
+        body: CreateEvent,
+        client: ApiClient,
+        roster: list[str] | None,
+    ) -> tuple[str, ...]:
+        allowed = allowed_agents(client, roster)
+        if body.discuss or body.reply_all:
+            names = body.participants or tuple(
+                sorted(allowed, key=lambda name: (name != body.agent, name)),
+            )
+            limits = self.config.section(DEFAULTS).discussion
             if (
-                agent is None
-                or agent.tools
-                or agent.mcp
-                or agent.hooks
-                or agent.assets
-                or any(not isinstance(entry, str) for entry in agent.use or ())
+                not limits.allows_agents(len(names))
+                or not set(names) <= allowed
+                or (body.agent is not None and body.agent not in allowed)
             ):
                 raise ForbiddenAgentError(
-                    'Group replies require a model agent without tools',
+                    f'Choose {limits.min_agents} to {limits.max_agents} allowed agents',
                 )
+        else:
+            agent = body.agent or client.agent
+            if agent is None or agent not in allowed:
+                raise ForbiddenAgentError('Choose an allowed group agent')
+            names = (agent,)
+        validate_group_agents(self.config, names)
+        return names
 
     async def answer(self, turn: QueuedTurn) -> None:
         accepted = HTTPInput.model_validate(turn.payload, strict=False)
@@ -821,7 +825,10 @@ class EventHTTP:
             await reply.emit('retry', {})
         plan = await self.turns.plan(request)
         if request.group:
-            self._group_agents(request.discussion or (plan.origin.agent,))
+            validate_group_agents(
+                self.config,
+                request.discussion or (plan.origin.agent,),
+            )
         validate_options(self.config, plan.origin.agent, plan.request)
         async with self.database.transaction() as session:
             execution = await self.transcript.start(
