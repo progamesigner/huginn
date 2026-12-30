@@ -380,14 +380,7 @@ class RoutingTargets(AppValue):
     entries: Annotated[Mapping[str, RoutingTarget], Field()]
 
 
-class DiscussionAnswer(AppValue):
-    agent: str
-    text: str
-    answering: dict[str, JsonValue]
-
-
 class TranscriptExecution(AppValue):
-    discussion_answers: tuple[DiscussionAnswer, ...] = ()
     summary_seq: int | None = None
     answering: dict[str, JsonValue] = Field(default_factory=dict)
     input_headers: tuple[str, ...] = ()

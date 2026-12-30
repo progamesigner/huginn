@@ -16,6 +16,10 @@ Runner sessions track the last input sequence consumed by each agent and executo
 
 An event and its complete outbound delivery plan commit in one PostgreSQL transaction. A channel outbox worker then delivers the plan. External sends cannot roll back a committed event, so the event log is the record of what was said, and each event's delivery receipt says whether it reached the channel.
 
+In a group discussion, Huginn saves each speaker's reply and queues any channel delivery before calling the next speaker. HTTP group members can read the reply in the conversation history right away. Telegram delivery runs separately, so the next speaker can start before the previous reply arrives.
+
+Stopping the discussion or losing a later reply leaves earlier replies in the history and their deliveries in the queue. If a worker stops after publishing a reply, its replacement uses the final answer if one was saved. Otherwise it marks the run as failed without repeating the discussion.
+
 Telegram shows typing status and sends completed segments. It does not stream character-by-character drafts.
 
 ### Outbound messages are sent at most once

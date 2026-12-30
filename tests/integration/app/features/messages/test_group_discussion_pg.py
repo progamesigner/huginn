@@ -1,14 +1,19 @@
+from collections.abc import AsyncIterator
 from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
+from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.contracts.runs import STOPPED
 from app.features.agents.config import AgentConfigList
 from app.features.conversations.config import CompactionConfig
 from app.features.messages.event_auth import EventPrincipal
 from app.features.messages.event_schemas import CreateEvent, EventTarget
 from app.features.runs.repositories.background import TurnRepository
 from app.features.runs.sources.sqlalchemy import AgentRunRecord
+from lib.llm import CompletionChunk, CompletionRequest
 from tests.unit.app.features.agents.test_group_turn import discussion
 
 from .test_event_http_pg import http_service, principal
@@ -70,7 +75,21 @@ async def test_http_members_read_one_ordered_discussion_after_replay(
     queue = TurnRepository(session, service.guid)
     turn = await queue.claim(service.clock.now(), topic=True, sources=('http:',))
     assert turn is not None
-    await service.answer(turn)
+    stream = model.stream
+    observed = list[list[JsonValue]]()
+
+    async def watch(request: CompletionRequest) -> AsyncIterator[CompletionChunk]:
+        page = await group.events(created.id, 10)
+        observed.append([event.content['text'] for event in page.data[1:]])
+        async for chunk in stream(request):
+            yield chunk
+
+    with patch.object(model, 'stream', watch):
+        await service.answer(turn)
+    assert observed == [answers[:i] for i in range(len(answers))]
+    for i, request in enumerate(model.requests):
+        for answer in answers[:i]:
+            assert str(request.messages).count(answer) == 1
     await queue.hand_over(turn, service.clock.now())
     recovered = await queue.claim(service.clock.now(), topic=True, sources=('http:',))
     assert recovered is not None
@@ -91,6 +110,47 @@ async def test_http_members_read_one_ordered_discussion_after_replay(
         *answers,
     ]
     assert [event.author_name for event in first.data[1:]] == authors
+
+
+async def test_takeover_fails_after_a_published_answer_without_replaying_it(
+    session: AsyncSession,
+) -> None:
+    service = http_service(session)
+    handler, model = discussion(['proposal', ''])
+    handler.store = service.transcript
+    service.turns = handler
+    service.config.sections['agents'] = AgentConfigList(dict(handler.router.agents))
+    service.config.sections['compaction'] = CompactionConfig()
+    owner = replace(principal('alice').client, agents=frozenset(handler.router.agents))
+    group = service.history(session, owner)
+    created = await group.create_group()
+    body = CreateEvent.model_validate(
+        {
+            'target': EventTarget(channel='http-group', chat=str(created.id)),
+            'text': 'Plan',
+            'respond': True,
+            'reply_all': True,
+        },
+    )
+    receipt, _ = await service.create(body, EventPrincipal(owner), 'partial')
+    assert receipt.run is not None
+    queue = TurnRepository(session, service.guid)
+    turn = await queue.claim(service.clock.now(), topic=True, sources=('http:',))
+    assert turn is not None
+    with pytest.raises(RuntimeError, match='Discussion interrupted'):
+        await service.answer(turn)
+    await queue.hand_over(turn, service.clock.now())
+    recovered = await queue.claim(service.clock.now(), topic=True, sources=('http:',))
+    assert recovered is not None
+    assert recovered.blocked
+    assert recovered.saved is None
+    await queue.end(recovered, STOPPED, service.clock.now())
+    run = await session.get(AgentRunRecord, receipt.run.id, populate_existing=True)
+    assert run is not None
+    assert run.status == 'failed'
+    assert len(model.requests) == 2
+    page = await group.events(created.id, 10)
+    assert [event.content['text'] for event in page.data] == ['Plan', 'proposal']
 
 
 async def test_http_enforces_configured_limits_before_queueing(
