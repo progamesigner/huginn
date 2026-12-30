@@ -100,6 +100,7 @@ async def run_discussion(
     publish: Callable[[DiscussionTurn], Awaitable[None]],
     should_stop: Callable[[], Awaitable[bool]],
     chair: DiscussionChair | None = None,
+    before_select: Callable[[int], Awaitable[None]] | None = None,
 ) -> DiscussionResult:
     """Run one authorized group in order, counting each attempted speaker call."""
     order = tuple(speakers)
@@ -144,6 +145,9 @@ async def run_discussion(
                     if stopped:
                         return DiscussionResult('stopped', turns, calls)
 
+                    if before_select is not None:
+                        await before_select(len(turns))
+                        check_deadline()
                     last = index == max_rounds - 1
                     speaker = (
                         chair.select(order, last)

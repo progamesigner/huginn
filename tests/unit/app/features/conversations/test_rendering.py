@@ -14,6 +14,7 @@ from app.core.history import (
 from app.features.conversations.events import Event
 from app.features.conversations.rendering import (
     RenderContext,
+    author_name,
     estimate_tokens,
     render_events,
 )
@@ -36,6 +37,29 @@ def event(seq: int, author: str = 'user', **values: object) -> Event:
         }
         | values,
     )
+
+
+@pytest.mark.parametrize('alias', ['member-abcdef123456', None])
+def test_http_group_keeps_member_alias_for_current_input_and_history(
+    alias: str | None,
+) -> None:
+    account = UUID(int=42)
+    message = event(
+        1,
+        account_id=account,
+        actor_external_id=None,
+        actor_name=alias,
+        body={
+            'text': 'Plan',
+            'request': {'channel': f'http:group:{UUID(int=1000)}'},
+        },
+    )
+    context = RenderContext(names={account: 'Private Name'}, include_user_author=True)
+    expected = alias or 'unknown'
+    assert author_name(message, context) == expected
+    (item,) = render_events((message,), context)
+    assert f'from="{expected}"' in item.text
+    assert 'Private Name' not in item.text
 
 
 def test_representative_conversation_golden() -> None:

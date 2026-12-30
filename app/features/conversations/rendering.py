@@ -54,6 +54,12 @@ class RenderedItem:
 
 def author_name(event: Event, context: RenderContext) -> str:
     if event.author == 'user':
+        request = event.body.get('request') if isinstance(event.body, dict) else None
+        if (
+            isinstance(request, dict)
+            and request.get('channel') == f'http:group:{event.conversation_id}'
+        ):
+            return event.actor_name or 'unknown'
         return (
             (
                 context.names.get(event.account_id, '')

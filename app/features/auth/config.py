@@ -112,12 +112,16 @@ def _validate_api_keys(config: HuginnConfig) -> None:
             raise UnknownApiKeyChannelError(
                 f'{base}.messages.channel: unknown channel {key.messages.channel!r}',
             )
-        if key.messages and key.messages.group_members:
+        if key.messages:
             channel = config.section(CHANNELS).root[key.messages.channel]
             chat = key.messages.chat
-            if not (
-                channel.dynamic_groups
-                and chat.startswith('-')
+            dynamic_group = channel.dynamic_groups and chat.startswith('-')
+            if dynamic_group and not key.messages.group_members:
+                raise InvalidConfigError(
+                    f'{base}.messages.group_members is required for a dynamic Telegram group',
+                )
+            if key.messages.group_members and not (
+                dynamic_group
                 and chat[1:].isascii()
                 and chat[1:].isdecimal()
                 and chat[1] != '0'

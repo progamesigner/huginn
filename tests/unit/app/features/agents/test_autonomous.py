@@ -92,7 +92,10 @@ async def test_reply_all_keeps_one_answer_each() -> None:
     assert '[[agree]]' not in str(model.requests[0].messages)
 
 
-async def test_steering_invalidates_votes_even_if_a_speaker_passes() -> None:
+@pytest.mark.parametrize('first_correction', [2, 3])
+async def test_steering_invalidates_votes_even_if_a_speaker_passes(
+    first_correction: int,
+) -> None:
     from app.contracts.runs import RunSteer
     from app.features.agents.contracts import guided
 
@@ -100,7 +103,7 @@ async def test_steering_invalidates_votes_even_if_a_speaker_passes() -> None:
         def __init__(self) -> None:
             self.next = iter(
                 [
-                    (),
+                    *[()] * (first_correction - 1),
                     (RunSteer(text='new constraint'),),
                     (RunSteer(text='another constraint'),),
                 ],
@@ -119,7 +122,10 @@ async def test_steering_invalidates_votes_even_if_a_speaker_passes() -> None:
             RecordingReply(),
         )
     assert len(model.requests) == 5
+    assert 'new constraint' in str(model.requests[first_correction - 1].messages)
+    assert 'Round 2.' in str(model.requests[2].messages)
     messages = str(model.requests[-1].messages)
+    assert 'final answer' in messages
     assert messages.count('new constraint') == messages.count('another constraint') == 1
 
 

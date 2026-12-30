@@ -57,6 +57,8 @@ api_keys:
       group_members: {reader: 102}
 ```
 
+On a Telegram channel with `group_owner`, Huginn rejects a key bound to a negative chat ID unless it lists `messages.group_members`. This rule does not apply to private chats or static groups. Even with `runs`, a group key can request replies through `POST /v1/events` but cannot use `/v1/runs`.
+
 Keep the key on the server. Anyone holding it can assert any listed user. For each request, authenticate the person and set `X-Huginn-User: reader`. Telegram user 102 must be allowed and verified on every enrolled bot. The group must meet the configured size limits. A regular key or a chat binding alone cannot open this timeline.
 
 Send `POST /v1/events` with an `Idempotency-Key` and a public text message. For example, to ask for one reply in topic 7, send

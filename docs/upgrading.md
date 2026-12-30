@@ -5,6 +5,24 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
+## From v0.20.1 to v0.21.0
+
+Existing bots and HTTP clients can keep their settings. To enable groups, choose
+[Telegram enrollment](telegram.md) or [HTTP groups](http-api.md#http-groups).
+Review who can read the shared history before connecting the two.
+
+1. Pause incoming traffic. Let workers finish accepted turns and drain pending deliveries.
+2. Stop the old workers and back up the database. Validate the config with v0.21.0.
+3. Run `alembic upgrade default@head` with v0.21.0. The migrations add HTTP membership, agent rosters and Telegram enrollment records.
+4. Start the new workers and resume traffic. Check a private conversation before enabling shared groups.
+
+### Rolling back to v0.20.1
+
+Drain and stop v0.21.0 first. Save a fresh backup. Running
+`alembic downgrade c5d6e7f80915` with v0.21.0 drops group membership, agent
+rosters and Telegram verification records. Remove group settings before
+starting v0.20.1. Upgrading again cannot recover the dropped records.
+
 ## From v0.20.0 to v0.20.1
 
 Speech conversion now uses `opusenc` from `opus-tools` instead of ffmpeg with libopus. Local installs that use Gemini speech or OpenAI Realtime speech must install `opus-tools` and put `opusenc` on `PATH` before restarting Huginn. On Debian or Ubuntu, run `apt-get install opus-tools`; on macOS, run `brew install opus-tools`. Having ffmpeg alone no longer satisfies the startup check. The Docker image includes the new dependency. No config change or database migration is needed for this replacement.

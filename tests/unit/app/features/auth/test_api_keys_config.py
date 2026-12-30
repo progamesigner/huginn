@@ -382,3 +382,45 @@ def test_group_members_require_dynamic_enrollment() -> None:
     config.section(CHANNELS).root['bot'] = ChannelConfig(kind='telegram')
     with pytest.raises(ConfigError, match='group_members'):
         validate(config)
+
+
+@pytest.mark.parametrize(
+    ('owner', 'chat', 'members', 'allowed'),
+    [
+        (1, '-42', None, False),
+        (1, '-42', {'reader': 42}, True),
+        (1, '42', None, True),
+        (None, '-42', None, True),
+    ],
+)
+def test_run_keys_require_members_only_for_dynamic_groups(
+    owner: int | None,
+    chat: str,
+    members: dict[str, int] | None,
+    allowed: bool,
+) -> None:
+    from app.features.channels.telegram.config import TelegramChannelConfig
+
+    messages = dict[str, object](channel='bot', chat=chat)
+    if members:
+        messages['group_members'] = members
+    configured = ApiKeyConfig.model_validate(
+        {**key().model_dump(), 'messages': messages, 'runs': {'executors': ()}},
+    )
+    config = make_config({'web': configured})
+    config.section(CHANNELS).root['bot'] = TelegramChannelConfig(
+        kind='telegram',
+        token=SecretStr('bot-token'),
+        secret_token=SecretStr('webhook-secret'),
+        bot_username='garden_bot',
+        agent='scout',
+        group_owner=owner,
+    )
+    if allowed:
+        validate(config)
+    else:
+        with pytest.raises(
+            ConfigError,
+            match=r'api_keys\.web\.messages\.group_members',
+        ):
+            validate(config)

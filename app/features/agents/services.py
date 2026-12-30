@@ -1147,6 +1147,15 @@ class TurnHandler(TurnServiceContract):
         snapshots = dict[str, TranscriptExecution]()
         corrections = dict[int, tuple[Message, ...]]()
 
+        async def take_guidance(index: int) -> None:
+            if (source := current_guidance()) is None:
+                return
+            updates = tuple(_guidance_messages(await source.take()))
+            if updates:
+                if chair:
+                    chair.support.clear()
+                corrections[index] = corrections.get(index, ()) + updates
+
         async def speak(name: str, history: tuple[DiscussionTurn, ...]) -> str:
             config = self.router.agents[name]
             ref = resolve_agent_selection(config, self.defaults)
@@ -1189,14 +1198,6 @@ class TurnHandler(TurnServiceContract):
                 previous_at=prepared.previous_at,
             )
             messages = list(_build_messages(turn, logger=self.logger))
-            if (source := current_guidance()) is not None:
-                updates = tuple(_guidance_messages(await source.take()))
-                if updates:
-                    if chair:
-                        chair.support.clear()
-                    corrections[len(history)] = (
-                        corrections.get(len(history), ()) + updates
-                    )
             for index, part in enumerate(history):
                 messages.extend(corrections.get(index, ()))
                 messages.append(
@@ -1321,6 +1322,7 @@ class TurnHandler(TurnServiceContract):
             publish=stage,
             should_stop=stopped,
             chair=chair,
+            before_select=take_guidance,
         )
         if result.reason != 'completed' or final_output is None:
             raise RuntimeError(f'Discussion interrupted ({result.reason})')
