@@ -36,7 +36,7 @@ def discussion(texts: list[str]) -> tuple[TurnHandler, FakeLLM]:
     return handler, model
 
 
-async def test_group_shares_public_contributions_and_commits_once() -> None:
+async def test_group_shares_public_contributions_and_publishes_each_answer() -> None:
     handler, model = discussion(['proposal', 'feedback', 'conclusion'])
     reply = RecordingReply()
     await handler.handle(question(), reply)
@@ -50,11 +50,16 @@ async def test_group_shares_public_contributions_and_commits_once() -> None:
     assert 'feedback' in str(model.requests[2].messages)
     assert 'review carefully' not in str(model.requests[2].messages)
     assert isinstance(handler.store, FakeStore)
-    assert len(handler.store.outputs) == 1
-    assert [
-        (part.agent, part.text) for part in handler.store.outputs[0].discussion_answers
-    ] == [('scout', 'proposal'), ('editor', 'feedback')]
-    assert handler.store.transcript.recorded == [(('What is the plan?',), 'conclusion')]
+    assert [item.answering['model'] for item in handler.store.outputs] == [
+        'scout-model',
+        'review-model',
+        'scout-model',
+    ]
+    assert [text for _, text in handler.store.transcript.recorded] == [
+        'proposal',
+        'feedback',
+        'conclusion',
+    ]
     assert reply.finished
 
 
@@ -72,13 +77,13 @@ async def test_invalid_group_does_not_call_a_model(private: bool) -> None:
     assert not model.requests
 
 
-async def test_failed_discussion_never_publishes_a_partial_draft() -> None:
+async def test_failed_discussion_keeps_only_finished_answers() -> None:
     handler, model = discussion(['proposal', ''])
     with pytest.raises(RuntimeError):
         await handler.handle(question(), RecordingReply())
     assert len(model.requests) == 2
     assert isinstance(handler.store, FakeStore)
-    assert handler.store.outputs == []
+    assert handler.store.transcript.recorded == [(('What is the plan?',), 'proposal')]
 
 
 async def test_http_group_single_answer_excludes_dynamic_tools_and_hooks() -> None:
@@ -109,9 +114,9 @@ async def test_each_speaker_gets_every_round(rounds: int, summary: bool) -> None
     )
     await handler.handle(request, RecordingReply())
     assert isinstance(handler.store, FakeStore)
-    assert [part.agent for part in handler.store.outputs[0].discussion_answers] == list(
-        expected[:-1],
-    )
+    assert [item.answering['model'] for item in handler.store.outputs] == [
+        request.model for request in model.requests
+    ]
     assert len(model.requests) == len(expected)
     assert model.requests[-1].model == ('scout-model' if summary else 'observer')
     for i, call in enumerate(model.requests):
@@ -159,8 +164,7 @@ async def test_eight_speakers_share_one_history_snapshot_per_agent() -> None:
     assert len(model.requests) == 33
     assert isinstance(handler.store, FakeStore)
     assert len(handler.store.prepared) == len(names)
-    assert len(handler.store.outputs) == 1
-    assert len(handler.store.outputs[0].discussion_answers) == 32
+    assert len(handler.store.outputs) == 33
 
 
 @pytest.mark.parametrize('rounds', [0, 5])

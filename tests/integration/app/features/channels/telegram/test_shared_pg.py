@@ -188,21 +188,72 @@ async def test_shared_discussion(
         assert [text for text, _ in bot.sent] == answers
 
 
-async def test_cancel_during_review_discards_the_staged_proposal(
+async def test_slow_first_send_keeps_later_speakers_in_order(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    bot = Trio(database_url, redis_url, chat=-4321)
+    answers = ['first', 'second', 'third']
+    model = Model(*[(*says(text), FinishChunk(reason='stop')) for text in answers])
+    release = asyncio.Event()
+    send = bot.answer
+
+    async def slow(request: httpx2.Request) -> httpx2.Response:
+        response = await send(request)
+        if request.url.path == '/botbot-token/sendMessage':
+            await release.wait()
+        return response
+
+    with patch.object(bot, 'answer', slow):
+        async with bot.running(model) as process:
+            try:
+                await broadcast(process, 11, '@all topic')
+                await bot.heard(1)
+                await eventually(process.settled)
+                assert len(model.requests) == 3
+                assert [text for text, _ in bot.sent] == ['first']
+            finally:
+                release.set()
+            await bot.heard(3)
+            assert [text for text, _ in bot.sent] == answers
+
+
+async def test_cancel_during_review_keeps_the_published_proposal(
     database_url: str,
     redis_url: str,
 ) -> None:
     bot = Trio(database_url, redis_url, chat=-4321)
     bot.rounds = 1
-    model = Model((*says('unpublished proposal'), FinishChunk(reason='stop')))
+    model = Model((*says('first proposal'), FinishChunk(reason='stop')))
     async with bot.running(model) as process:
         await broadcast(process, 11, 'topic')
         await asyncio.wait_for(model.stuck.wait(), 8)
+        assert (await bot.heard(1))[0][0] == 'first proposal'
         await broadcast(process, 12, '/cancel@AskBot')
         await eventually(process.settled)
         assert len(model.requests) == 2
         assert ('api', 'cancelled', True) in await process.runs()
-        assert all('unpublished proposal' not in text for text, _ in bot.sent)
+        assert [text for text, _ in bot.sent].count('first proposal') == 1
+
+
+async def test_takeover_after_a_proposal_fails_without_repeating_the_discussion(
+    database_url: str,
+    redis_url: str,
+) -> None:
+    bot = Trio(database_url, redis_url, chat=-4321)
+    bot.rounds = 1
+    model = Model((*says('proposal'), FinishChunk(reason='stop')))
+    async with bot.running(model) as first:
+        await broadcast(first, 11, 'topic')
+        await asyncio.wait_for(model.stuck.wait(), 8)
+        await bot.heard(1)
+        await first.die()
+        async with bot.running(resumed := Model()) as second:
+            await bot.heard(2)
+            await eventually(second.settled)
+            assert await second.runs() == [('api', 'failed', True)]
+            assert not resumed.requests
+            assert [text for text, _ in bot.sent].count('proposal') == 1
 
 
 async def test_group_requires_verification_with_every_enrolled_bot(

@@ -11,7 +11,6 @@ from app.contracts.runs import CardQueueContract, RunClaim, RunOrigin
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AgentConfig, AgentConfigList
 from app.features.agents.entities import (
-    DiscussionAnswer,
     PromptAttachment,
     RoutingContext,
     RoutingPolicy,
@@ -1653,15 +1652,12 @@ async def test_group_outputs_share_a_claim_and_only_the_conclusion_settles_it(
             runs=LocalRuns(database, GUIDManager(), ClockManager()),
         )
         assert started.claim is not None
-        batch = started.model_copy(
-            update={
-                'discussion_answers': (
-                    DiscussionAnswer(agent='scout', text='proposal', answering={}),
-                    DiscussionAnswer(agent='editor', text='review', answering={}),
-                ),
-            },
-        )
-        output = await store.output(batch, 'scout', 'summary')
+        await store.output(started, 'scout', 'proposal', complete=False)
+        async with database.session() as session:
+            repository = ConversationRepository(session, GUIDManager(), ClockManager())
+            assert await repository.events.completed_output([started.claim.run]) is None
+        await store.output(started, 'editor', 'review', complete=False)
+        output = await store.output(started, 'scout', 'summary')
         async with database.session() as session:
             records = await session.scalars(
                 select(EventRecord)

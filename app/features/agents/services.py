@@ -113,7 +113,6 @@ from .contracts import (
 from .discussion import DiscussionTurn, run_discussion
 from .entities import (
     CUT_OFF,
-    DiscussionAnswer,
     RoutedAgent,
     RoutingContext,
     Step,
@@ -1052,7 +1051,7 @@ class TurnHandler(TurnServiceContract):
                 'Respond to the group. Review earlier contributions and add new information.'
             )
 
-        staged = list[DiscussionAnswer]()
+        final_output = None
         snapshots = dict[str, TranscriptExecution]()
         corrections = dict[int, tuple[Message, ...]]()
 
@@ -1134,24 +1133,21 @@ class TurnHandler(TurnServiceContract):
             return draft.text
 
         async def stage(turn: DiscussionTurn) -> None:
+            nonlocal final_output
             config = self.router.agents[turn.speaker]
             ref = resolve_agent_selection(config, self.defaults)
-            staged.append(
-                DiscussionAnswer(
-                    agent=turn.speaker,
-                    text=turn.text,
-                    answering={
-                        'model': ref.model,
-                        'provider': ref.provider,
-                        'executor': None,
-                        **(
-                            {'effort': config.effort}
-                            if config.effort is not None
-                            else {}
-                        ),
-                    },
-                ),
+            answering = {'model': ref.model, 'provider': ref.provider, 'executor': None}
+            if config.effort is not None:
+                answering['effort'] = config.effort
+            final = turn.round_number == limit
+            output = await self.store.output(
+                execution.model_copy(update={'answering': answering}),
+                turn.speaker,
+                turn.text,
+                complete=final,
             )
+            if final:
+                final_output = output
 
         async def stopped() -> bool:
             return (
@@ -1172,17 +1168,10 @@ class TurnHandler(TurnServiceContract):
             publish=stage,
             should_stop=stopped,
         )
-        if result.reason != 'completed':
+        if result.reason != 'completed' or final_output is None:
             raise RuntimeError(f'Discussion interrupted ({result.reason})')
-        final = staged[-1]
-        batch = execution.model_copy(
-            update={
-                'discussion_answers': tuple(staged[:-1]),
-                'answering': final.answering,
-            },
-        )
-        output = await self.store.output(batch, final.agent, final.text)
-        await self._bind_delivery(request, reply, output, final.agent)
+        final = result.turns[-1]
+        await self._bind_delivery(request, reply, final_output, final.speaker)
         await reply.on_text(final.text)
         await reply.finish()
 
