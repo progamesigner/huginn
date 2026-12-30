@@ -1,7 +1,7 @@
 import asyncio
 from typing import override
 from unittest.mock import patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -44,7 +44,7 @@ api_keys:
 
 
 async def test_shared_timeline(database_url: str, redis_url: str) -> None:
-    bot = Bridge(database_url, redis_url, chat=-67549)
+    bot = Bridge(database_url, redis_url, chat=-(uuid4().int % 10**12 + 1))
     headers = {'Authorization': 'Bearer web-key', 'X-Huginn-User': 'alice'}
     target = {'channel': bot.name, 'chat': str(bot.chat), 'thread_key': '7'}
     post = {'target': target, 'text': 'web', 'respond': True, 'agent': 'editor'}
@@ -189,7 +189,7 @@ async def test_members_can_reply_across_bots_in_the_same_topic(
     database_url: str,
     redis_url: str,
 ) -> None:
-    bot = Bridge(database_url, redis_url, chat=-67550)
+    bot = Bridge(database_url, redis_url, chat=-(uuid4().int % 10**12 + 1))
     headers = {'Authorization': 'Bearer web-key', 'X-Huginn-User': 'alice'}
     async with bot.running(Model(says('one'), says('two'), says('three'))) as process:
         await broadcast(process, 11, '/join@ScoutBot')
