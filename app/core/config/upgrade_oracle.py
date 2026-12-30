@@ -83,7 +83,7 @@ _COVERAGE_GROUPS = (
             'api_keys',
             {
                 'ApiKeyConfig': 'agent agents messages models router runs tools',
-                'ApiKeyMessagesConfig': 'channel chat',
+                'ApiKeyMessagesConfig': 'channel chat group_members',
                 'ApiKeyRunsConfig': 'executors',
                 'ApiKeyToolsConfig': 'deny',
                 'ExecutorSelection': 'executor model',

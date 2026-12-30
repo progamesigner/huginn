@@ -60,6 +60,10 @@ class ChannelConfig(ConfigValue):
     agents: Annotated[tuple[str, ...], Field()] = ()
     router: Annotated[RouterConfig | None, Field()] = None
 
+    @property
+    def dynamic_groups(self) -> bool:
+        return False
+
     def validate_peers(
         self,
         channels: Mapping[str, ChannelConfig],

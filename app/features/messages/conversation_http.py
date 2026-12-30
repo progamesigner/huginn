@@ -21,6 +21,7 @@ from app.core.schema import Collection
 from app.core.targets import Target, TargetScope
 from app.features.agents.config import AGENTS
 from app.features.channels.config import CHANNELS
+from app.features.channels.providers import verified_group_agents
 from app.features.conversations.contracts import InteractionAnchorServiceContract
 from app.features.conversations.exceptions import ConversationNotFoundError
 from app.features.conversations.providers import (
@@ -97,6 +98,34 @@ class ConversationHTTP:
         self.config, self.client, self.anchors = config, client, anchors
         self.identities = identities
         self.privacy = privacy
+        self.roster = None
+
+    async def check_group(self, channel: str, chat: str) -> frozenset[str] | None:
+        channels = (
+            self.config.section(CHANNELS).root
+            if CHANNELS.key in self.config.sections
+            else {}
+        )
+        configured = channels.get(channel)
+        bound = self.client.messages
+        if not (bound and bound.group_members):
+            if configured and configured.dynamic_groups and chat.startswith('-'):
+                raise ForbiddenTargetError('Group access denied')
+            return None
+        user = dict(bound.group_members).get(self.client.asserted_user or '')
+        if not user or (channel, chat) != (bound.channel, bound.chat):
+            raise ForbiddenTargetError('Group access denied')
+        enrolled = await verified_group_agents(
+            self.session,
+            self.config,
+            channel,
+            chat,
+            user,
+        )
+        self.roster = enrolled & self.client.agents
+        if not self.roster:
+            raise ForbiddenTargetError('Group access denied')
+        return self.roster
 
     def scope(self) -> TargetScope:
         channels = (
@@ -169,6 +198,8 @@ class ConversationHTTP:
 
     async def agents(self, identifier: UUID) -> list[str]:
         segment, chat = await self._record(identifier)
+        if self.roster is not None:
+            return sorted(self.roster)
         if chat.channel != group_channel(identifier):
             raise ConversationNotFoundError('Conversation not found')
         return sorted(allowed_agents(self.client, segment.group_agents))
@@ -250,6 +281,8 @@ class ConversationHTTP:
                 segment.agent,
                 not_found=ConversationNotFoundError,
             )
+            if await self.check_group(chat.channel, chat.chat_id) is not None and owner:
+                raise ForbiddenTargetError('Telegram manages this group')
         if lock:
             await lock_chats(self.session, [chat.id])
             segment = await self.session.scalar(
@@ -269,6 +302,16 @@ class ConversationHTTP:
         segment: EventConversationRecord,
         chat: ConversationRecord,
     ) -> ConversationView:
+        if self.roster is not None:
+            return ConversationView(
+                id=segment.id,
+                target=TargetRequest(channel=chat.channel, chat=chat.chat_id),
+                thread_key=segment.thread_key,
+                agent=None,
+                started_at=segment.started_at,
+                ended_at=segment.ended_at,
+                last_seq=segment.last_seq,
+            )
         if chat.channel == group_channel(segment.id):
             return ConversationView(
                 id=segment.id,
@@ -330,6 +373,8 @@ class ConversationHTTP:
         token: str | None,
     ) -> Collection[ConversationView]:
         target = self.target(channel, chat)
+        if target.chat is not None:
+            await self.check_group(target.channel, target.chat)
         cursor = self.cursor('conversations', channel=target.channel, chat=target.chat)
         query = (
             select(EventConversationRecord, ConversationRecord)
@@ -376,6 +421,8 @@ class ConversationHTTP:
         self,
         rows: Sequence[tuple[EventConversationRecord, ConversationRecord]],
     ) -> list[ConversationView]:
+        if self.roster is not None:
+            return [await self.view(segment, chat) for segment, chat in rows]
         if not rows:
             return []
         target_scope = self.target()
@@ -450,7 +497,7 @@ class ConversationHTTP:
             raise InvalidRequestError('Event cursor exceeds conversation sequence')
         if after == segment.last_seq:
             return Collection(data=[], next_cursor=None)
-        if chat.channel == group_channel(identifier):
+        if self.roster is not None or chat.channel == group_channel(identifier):
             rows = await self.session.scalars(
                 select(EventRecord)
                 .where(
@@ -460,7 +507,7 @@ class ConversationHTTP:
                     (EventRecord.author == 'user')
                     | (
                         (EventRecord.author == 'agent')
-                        & EventRecord.agent.in_(self.client.agents)
+                        & EventRecord.agent.in_(self.roster or self.client.agents)
                     ),
                     EventRecord.body['sensitive'].as_boolean().is_not(True),
                     EventRecord.body['non_replay'].as_boolean().is_not(True),
@@ -615,6 +662,8 @@ class ConversationHTTP:
         target = self.target(channel, chat_id)
         if target.chat is None:
             raise InvalidRequestError('Target chat is required')
+        if await self.check_group(target.channel, target.chat) is not None:
+            raise ForbiddenTargetError('Telegram manages this group')
         chat_identifier = await self.anchors.prepare(
             self.session,
             target.channel,

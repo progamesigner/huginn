@@ -62,7 +62,7 @@ async def test_lifecycle_and_json_event_contracts(
         },
     )
     app.include_router(endpoints.router)
-    app.dependency_overrides[Authenticated()] = lambda: ApiClient(
+    app.dependency_overrides[Authenticated(timeline=True)] = lambda: ApiClient(
         key='web',
         agents=frozenset(),
     )

@@ -30,6 +30,7 @@ def _client(name: str, key: ApiKeyConfig) -> ApiClient:
         else ApiMessageTarget(
             channel=key.messages.channel,
             chat=key.messages.chat,
+            group_members=tuple(key.messages.group_members.items()),
         ),
         agents=frozenset(key.agents),
         agent=key.agent,

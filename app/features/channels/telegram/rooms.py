@@ -2,10 +2,52 @@ from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config.registry import HuginnConfig
+from app.core.exceptions import ForbiddenTargetError
+from app.features.agents.config import DEFAULTS
+from app.features.channels.config import CHANNELS
 from lib.database import DatabaseContract
 
+from .config import TelegramChannelConfig
 from .sources.sqlalchemy import TelegramRoomRecord
+
+
+async def verified_group_agents(
+    session: AsyncSession,
+    config: HuginnConfig,
+    channel: str,
+    chat: str,
+    user: int,
+) -> frozenset[str]:
+    room = await session.scalar(
+        select(TelegramRoomRecord)
+        .where(TelegramRoomRecord.chat == chat)
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True),
+    )
+    if (
+        room is None
+        or room.primary_channel != channel
+        or not room.active
+        or room.active[0] != channel
+        or not config.section(DEFAULTS).discussion.allows_agents(len(room.active))
+    ):
+        raise ForbiddenTargetError('Group access denied')
+    channels = config.section(CHANNELS).root
+    agents = set[str]()
+    for name in room.active:
+        bot = channels.get(name)
+        if (
+            not isinstance(bot, TelegramChannelConfig)
+            or not bot.agent
+            or not bot.allows_group_user(user)
+            or str(user) not in room.verified.get(name, ())
+        ):
+            raise ForbiddenTargetError('Group access denied')
+        agents.add(bot.agent)
+    return frozenset(agents)
 
 
 class TelegramRooms:

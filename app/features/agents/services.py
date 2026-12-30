@@ -1343,7 +1343,9 @@ class TurnHandler(TurnServiceContract):
         client: LLMClient,
     ) -> None:
         history = request.execution.history if request.execution is not None else ()
-        group_chat = request.group and request.channel.startswith('http:group:')
+        group_chat = request.public_group or (
+            request.group and request.channel.startswith('http:group:')
+        )
         witness = AnswerRecorder(reply)
         deadline = None
         try:

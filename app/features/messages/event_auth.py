@@ -36,7 +36,7 @@ async def event_principal(request: Request) -> EventPrincipal:
             headers={'WWW-Authenticate': 'Bearer'},
         )
     if Provide(AuthContract)(request).authenticate(token) is not None:
-        return EventPrincipal(Authenticated()(request))
+        return EventPrincipal(Authenticated(timeline=True)(request))
     database = Provide(DatabaseContract)(request)
     async with database.session() as session:
         run = (

@@ -352,3 +352,33 @@ def test_api_key_models_must_be_valid_chat_models(model: str) -> None:
     )
     with pytest.raises(ConfigError, match=r'api_keys.web.models\[0\]'):
         validate(config)
+
+
+@pytest.mark.parametrize('members', [{}, {'reader': True}, {'reader': 0}, {' ': 42}])
+def test_group_members_must_map_users_to_telegram_ids(members: dict[str, int]) -> None:
+    with pytest.raises(ValidationError, match='group_members'):
+        ApiKeyConfig.model_validate(
+            {
+                **key().model_dump(),
+                'messages': {'channel': 'bot', 'chat': '-42', 'group_members': members},
+            },
+        )
+
+
+def test_group_members_require_dynamic_enrollment() -> None:
+    from app.features.channels.config import ChannelConfig
+
+    configured = ApiKeyConfig.model_validate(
+        {
+            **key().model_dump(),
+            'messages': {
+                'channel': 'bot',
+                'chat': '-42',
+                'group_members': {'reader': 42},
+            },
+        },
+    )
+    config = make_config({'web': configured})
+    config.section(CHANNELS).root['bot'] = ChannelConfig(kind='telegram')
+    with pytest.raises(ConfigError, match='group_members'):
+        validate(config)

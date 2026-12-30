@@ -22,6 +22,11 @@ class TelegramChannelConfig(ChannelConfig):
     discussion_groups: tuple[Annotated[int, Field(lt=0)], ...] = ()
     discussion_rounds: Annotated[int | None, Field(ge=1, strict=True)] = None
 
+    @property
+    @override
+    def dynamic_groups(self) -> bool:
+        return self.group_owner is not None
+
     def allows_group_user(self, user_id: int) -> bool:
         return self.group_owner is not None and (
             user_id == self.group_owner or user_id in self.group_users

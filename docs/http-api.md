@@ -41,6 +41,41 @@ On a Telegram channel the `thread_key` is the number of a [topic](telegram.md#to
 
 A foreign resource UUID and a missing UUID both return 404. Conversation and event reads enforce target binding and agent access. Run reads also enforce run permissions and executor access. Attempt credentials can access only their run's conversation; they cannot create schedules, manage conversation lifecycle, or change service-owned cards.
 
+## Share a verified Telegram group with a web app
+
+Set up a [verified group](telegram.md#verified-groups) first. Give your web server a dedicated key. Bind it to the first bot that joined and the group's negative chat ID. Map each authenticated web user to their numeric Telegram user ID.
+
+```yaml
+api_keys:
+  garden-web:
+    token: ${HUGINN_GROUP_KEY}
+    agents: [scout, editor]
+    runs: {executors: []}
+    messages:
+      channel: garden_bot
+      chat: '-1001234567890'
+      group_members: {reader: 102}
+```
+
+Keep the key on the server. Anyone holding it can assert any listed user. For each request, authenticate the person and set `X-Huginn-User: reader`. Telegram user 102 must be allowed and verified on every enrolled bot. The group must meet the configured size limits. A regular key or a chat binding alone cannot open this timeline.
+
+Send `POST /v1/events` with an `Idempotency-Key` and a public text message. For example, to ask for one reply in topic 7, send
+
+```json
+{
+  "target": {"channel": "garden_bot", "chat": "-1001234567890", "thread_key": "7"},
+  "text": "Which plants need shade?",
+  "respond": true,
+  "agent": "editor"
+}
+```
+
+Omit `respond` and `agent` to post without requesting a reply. Omit the target for the default thread. A topic number must be a positive decimal integer. If you supply a conversation ID, any topic you also supply must match it. Use `GET /v1/conversations` to find the conversation and `GET /v1/conversations/{id}/agents` to see which enrolled agents the key allows. Replies require a model agent without tools. Telegram manages membership and conversation closure.
+
+Both clients use the same conversation, sequence numbers and model history. Huginn queues the web post and the agent's reply for Telegram delivery through the [outbox](conversations.md#what-delivery-promises). Read `GET /v1/conversations/{id}/events` as JSON or SSE. The feed includes earlier public user messages and replies from allowed enrolled agents. Internal events and sensitive messages can leave gaps in the sequence. Membership is checked again on each page, including while following a stream. Losing access does not cancel work already accepted.
+
+Read `GET /v1/events/{id}` to check each message's delivery receipt. On your own web post, `event.content.run_status` reports the requested reply's progress or failure. The key grants access only to the timeline. It cannot read private run details, change earlier messages, send cards or attach files.
+
 ## HTTP groups
 
 A trusted web or app server can share one conversation among users of the same unbound API key. Authenticate each person before setting `X-Huginn-User`. Anyone who holds the key can assert any user, so keep the key on the server.
