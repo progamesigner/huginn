@@ -295,7 +295,10 @@ _COVERAGE_GROUPS = (
         _expand_fields(
             'channels',
             {
-                'TelegramChannelConfig': 'bot_username shared_groups discussion_groups discussion_rounds',
+                'TelegramChannelConfig': (
+                    'bot_username shared_groups group_owner group_users '
+                    'discussion_groups discussion_rounds'
+                ),
             },
         ),
     ),

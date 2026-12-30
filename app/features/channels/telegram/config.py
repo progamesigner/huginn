@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Annotated, Literal, override
 
 from pydantic import Field, HttpUrl, SecretStr
@@ -6,6 +6,8 @@ from pydantic import Field, HttpUrl, SecretStr
 from app.core.config.exceptions import InvalidConfigError
 from app.features.agents.config import DiscussionLimits
 from app.features.channels.config import ChannelConfig
+
+type TelegramUserId = Annotated[int, Field(gt=0, strict=True)]
 
 
 class TelegramChannelConfig(ChannelConfig):
@@ -15,8 +17,15 @@ class TelegramChannelConfig(ChannelConfig):
     webhook_base_url: Annotated[HttpUrl | None, Field()] = None
     bot_username: Annotated[str | None, Field(pattern=r'^[A-Za-z0-9_]{1,32}$')] = None
     shared_groups: tuple[Annotated[int, Field(lt=0)], ...] = ()
+    group_owner: TelegramUserId | None = None
+    group_users: tuple[TelegramUserId, ...] = ()
     discussion_groups: tuple[Annotated[int, Field(lt=0)], ...] = ()
     discussion_rounds: Annotated[int | None, Field(ge=1, strict=True)] = None
+
+    def allows_group_user(self, user_id: int) -> bool:
+        return self.group_owner is not None and (
+            user_id == self.group_owner or user_id in self.group_users
+        )
 
     @override
     def validate_peers(
@@ -24,6 +33,24 @@ class TelegramChannelConfig(ChannelConfig):
         channels: Mapping[str, ChannelConfig],
         limits: DiscussionLimits,
     ) -> None:
+        if self.group_owner is not None:
+            if self.shared_groups:
+                raise InvalidConfigError(
+                    'Telegram group_owner cannot be used with shared_groups',
+                )
+            if not self.bot_username or not self.agent:
+                raise InvalidConfigError(
+                    'Telegram group_owner requires bot_username and a fixed agent',
+                )
+            dynamic = [
+                c
+                for c in channels.values()
+                if isinstance(c, TelegramChannelConfig) and c.group_owner is not None
+            ]
+            if not _distinct_bots(dynamic):
+                raise InvalidConfigError(
+                    'Telegram group_owner requires distinct bots, usernames and agents',
+                )
         if self.discussion_rounds is not None and not limits.allows_rounds(
             self.discussion_rounds,
         ):
@@ -42,18 +69,22 @@ class TelegramChannelConfig(ChannelConfig):
             )
         for group in self.shared_groups:
             peers = shared_channels(channels, str(group))
-            if not limits.allows_agents(len(peers)) or any(
-                len(values) != len(peers)
-                for values in (
-                    {c.agent for c in peers.values()},
-                    {(c.bot_username or '').lower() for c in peers.values()},
-                    {c.token for c in peers.values()},
-                )
+            if not limits.allows_agents(len(peers)) or not _distinct_bots(
+                peers.values(),
             ):
                 raise InvalidConfigError(
                     f'Telegram shared_groups needs {limits.min_agents} to {limits.max_agents} '
                     'distinct bots, usernames and agents',
                 )
+
+
+def _distinct_bots(peers: Collection[TelegramChannelConfig]) -> bool:
+    return (
+        len({c.agent for c in peers})
+        == len({(c.bot_username or '').lower() for c in peers})
+        == len({c.token for c in peers})
+        == len(peers)
+    )
 
 
 def shared_channels(

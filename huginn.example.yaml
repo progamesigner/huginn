@@ -353,6 +353,10 @@ channels:
     # To share a group, use a fixed agent on each bot. See docs/telegram.md.
     # Default: bot_username: null
     # Default: shared_groups: []
+    # For dynamic groups, set bot_username, a fixed agent and group_owner. Leave shared_groups empty.
+    # The owner is always allowed. List other Telegram user IDs in group_users.
+    # Default: group_owner: null
+    # Default: group_users: []
     # Default: discussion_groups: []
     # Default: discussion_rounds: null
     agents:
