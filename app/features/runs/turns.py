@@ -158,6 +158,14 @@ class TurnDelegate(TurnDelegateContract):
         if gave_up and done.status != 'succeeded':
             return DelegatedTurn(text='', ending='timeout', executor=executor)
         if done.status == 'succeeded':
+            if origin.discussion and not (
+                isinstance(done.output, str)
+                or (
+                    isinstance(done.output, dict)
+                    and isinstance(done.output.get('text'), str)
+                )
+            ):
+                raise DelegatedTurnError('Discussion runner did not return text')
             return DelegatedTurn(
                 text=_text(done.output),
                 executor=executor,

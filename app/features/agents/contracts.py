@@ -238,6 +238,8 @@ class GuardedTool(Tool):
 
 
 class ToolSource(ABC):
+    discussion_source: bool = False
+
     @abstractmethod
     async def collect(self, agent: AgentConfig, scope: TurnScope) -> ToolHarvest: ...
 

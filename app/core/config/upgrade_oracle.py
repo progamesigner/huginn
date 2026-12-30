@@ -281,6 +281,13 @@ _COVERAGE_GROUPS = (
         ),
     ),
     (
+        'excluded: Earlier versions grant no discussion capabilities.',
+        _expand_fields(
+            'agents',
+            {'AgentConfig': 'group', 'GroupCapabilities': 'tools mcp runner'},
+        )[1:],
+    ),
+    (
         'excluded: Versions before group discussions have no discussion limits.',
         _expand_fields(
             'defaults',

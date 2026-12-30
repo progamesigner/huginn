@@ -238,7 +238,28 @@ class ProfilesConfig(RootModel[dict[str, UseChain]]):
     pass
 
 
+class GroupCapabilities(ConfigValue):
+    tools: tuple[str, ...] = ()
+    mcp: dict[str, Annotated[tuple[str, ...], Field(min_length=1)]] = Field(
+        default_factory=dict,
+    )
+    runner: ExecutorSelection | None = None
+
+    @model_validator(mode='after')
+    def explicit_grants(self) -> Self:
+        if self.runner and (self.tools or self.mcp):
+            raise ValueError('group.runner cannot borrow group tools or MCP')
+        for names in (self.tools, *self.mcp.values()):
+            if len(set(names)) != len(names) or any(
+                not name.strip() or name == '*' for name in names
+            ):
+                raise ValueError('Group grants require unique, explicit names')
+        return self
+
+
 class AgentConfig(ConfigValue):
+    group: GroupCapabilities = Field(default_factory=GroupCapabilities)
+
     vars: Annotated[dict[str, ScalarValue], Field()] = Field(default_factory=dict)
     description: Annotated[str, Field()]
     use: Annotated[UseChain | None, Field()] = None
@@ -263,6 +284,17 @@ class AgentConfig(ConfigValue):
     documents: Annotated[DocumentsConfig, Field()] = Field(
         default_factory=DocumentsConfig,
     )
+
+    @property
+    def allows_discussion(self) -> bool:
+        return not (
+            self.tools
+            or self.mcp
+            or self.hooks
+            or self.assets
+            or self.subagents.definitions
+            or any(not isinstance(entry, str) for entry in self.use or ())
+        )
 
     @model_validator(mode='after')
     def asset_switches(self) -> Self:
@@ -305,6 +337,12 @@ def _validate_agents(config: HuginnConfig) -> None:
                 f'{base}: exactly one of instructions/instructions_file is required',
             )
 
+        if (
+            agent.group.runner or agent.group.tools or agent.group.mcp
+        ) and not agent.allows_discussion:
+            raise InvalidConfigError(
+                f'{base}.group requires a model agent without private capabilities',
+            )
         entries = agent.use
         if entries is None:
             ref = resolve_selection(None, config.section(DEFAULTS), f'{base}.use')

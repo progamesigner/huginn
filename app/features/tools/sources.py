@@ -13,6 +13,7 @@ from .registry import ToolRegistry
 
 
 class ConfiguredToolSource(ToolSource):
+    discussion_source = True
     logger: Logger
     config: HuginnConfig
     registry: ToolRegistry

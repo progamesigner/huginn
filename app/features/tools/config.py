@@ -160,6 +160,14 @@ def _validate_agent_tool_refs(config: HuginnConfig, registry: ToolRegistry) -> N
     configured = config.section(TOOLS).root
 
     for agent_name, agent in config.section(AGENTS).root.items():
+        for name in agent.group.tools:
+            if name not in configured or configured[name].kind not in {
+                'fetch',
+                'websearch',
+            }:
+                raise UnknownToolReferenceError(
+                    f'agents.{agent_name}.group.tools requires configured fetch or websearch tools',
+                )
         for index, ref in enumerate(agent.tools):
             base = f'agents.{agent_name}.tools[{index}]'
             if ref.name not in configured:

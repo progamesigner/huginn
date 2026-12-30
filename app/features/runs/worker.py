@@ -239,6 +239,8 @@ class WorkerMCP:
         _params: PaginatedRequestParams | None,
     ) -> ListToolsResult:
         _, run = await self._claimed_run(ctx)
+        if run and run.origin_scope and run.origin_scope.discussion:
+            return ListToolsResult(tools=[])
         listed = list[Tool]()
         if await self._offered(run, NOTIFY.name):
             listed.append(NOTIFY)
@@ -338,6 +340,8 @@ class WorkerMCP:
         params: CallToolRequestParams,
     ) -> CallToolResult:
         token, run = await self._claimed_run(ctx)
+        if run and run.origin_scope and run.origin_scope.discussion:
+            return _text('Discussion runners cannot borrow tools', error=True)
         arguments = dict(params.arguments or {})
         try:
             if params.name == NOTIFY.name:

@@ -204,6 +204,14 @@ def lease_lapsed(
     return or_(until <= now, until > now + 2 * lease)
 
 
+def _discussion_speaker(run: AgentRunRecord) -> bool:
+    return (
+        run.kind == TURN
+        and isinstance(run.origin_scope, dict)
+        and run.origin_scope.get('discussion') is True
+    )
+
+
 def _orphaned(run: AgentRunRecord) -> bool:
     # NOTE: deleting a parent clears the foreign key but leaves its claim behind
     return run.parent_claim is not None and run.parent_run_id is None
@@ -739,7 +747,10 @@ class RunRepository:
             'payload': spec.payload,
             'origin_scope': None
             if spec.origin_scope is None
-            else spec.origin_scope.model_dump(mode='json'),
+            else {
+                **spec.origin_scope.model_dump(mode='json'),
+                **({'discussion': True} if spec.origin_scope.discussion else {}),
+            },
             'depth': 0 if spec.origin_scope is None else spec.origin_scope.depth,
             'notify_policy': spec.notify,
             'timeout_s': spec.timeout_s,
@@ -1559,7 +1570,8 @@ class RunRepository:
             payload['session_through_seq'] = record.input_through_seq or 0
             record.payload = payload
         if ended:
-            if record.conversation_id is not None:
+            # Discussion answers commit together after every speaker has finished.
+            if record.conversation_id is not None and not _discussion_speaker(record):
                 result_text = output.get('text') if isinstance(output, dict) else output
                 blobs = tuple(
                     await self.session.scalars(
@@ -2021,6 +2033,9 @@ class RunRepository:
         pinned: bool,
     ) -> JsonValue:
         payload = dict(run.payload) if isinstance(run.payload, dict) else {}
+        # The speaker prompt already contains the visible history and contributions.
+        if _discussion_speaker(run):
+            return payload
         sessions = dict[str, JsonValue]()
         states = {}
         carries = run.task_id is not None and run.workspace_key == task_workspace(
@@ -2315,7 +2330,9 @@ class RunRepository:
                 of=(AgentRunRecord, AgentRunAttemptRecord),
             )
         row = await self.session.scalar(query)
-        return None if row is None else await self._hydrate_one(row)
+        if row is None or _discussion_speaker(row):
+            return None
+        return await self._hydrate_one(row)
 
     async def running(self, token: str) -> Run | None:
         run = await self.session.scalar(
