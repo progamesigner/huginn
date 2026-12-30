@@ -17,7 +17,7 @@ from lib.observability import Logger
 from lib.redis import RedisContract, RedisLock
 from lib.temporal import ClockContract
 
-from .config import TRIGGERS
+from .config import TRIGGERS, DecisionTriggerConfig
 from .reply import TriggerReply
 from .repositories.deliveries import ClaimedDelivery, DeliveryRepository
 
@@ -102,7 +102,12 @@ class TriggerTurns:
             else cfg.section(TRIGGERS).root.get(claimed.trigger_name)
         )
         user = None
-        if identities is not None and trigger is not None and trigger.as_handle:
+        if (
+            identities is not None
+            and trigger is not None
+            and not isinstance(trigger, DecisionTriggerConfig)
+            and trigger.as_handle
+        ):
             user = await identities.find_by_handle(trigger.as_handle)
         elif claimed.account is not None:
             # NOTE: a callback answers for the person whose agent handed it out

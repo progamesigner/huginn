@@ -184,3 +184,29 @@ def test_a_decision_router_is_not_shadowed(tmp_path: Path) -> None:
 
     with pytest.raises(RouterShadowError, match='only an llm router'):
         _resolve(tmp_path, config)
+
+
+@pytest.mark.parametrize('model', ['llm/chat', 'jev/missing', 'missing/jev', 'jev/jev'])
+def test_decision_trigger_model(tmp_path: Path, model: str) -> None:
+    config = (
+        _CONFIG
+        + f"""
+triggers:
+  inbox:
+    kind: decision
+    token: test
+    model: {model}
+    instructions: Classify mail.
+    choices:
+      skip: Routine
+      notify: Urgent
+"""
+    )
+    if model == 'jev/jev':
+        _resolve(tmp_path, config)
+    else:
+        with pytest.raises(
+            (UnknownProviderReferenceError, ProviderModelMismatchError),
+            match=r'triggers\.inbox\.model',
+        ):
+            _resolve(tmp_path, config)

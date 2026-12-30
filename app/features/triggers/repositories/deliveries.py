@@ -32,7 +32,7 @@ from app.features.conversations.providers import (
     bind_conversation,
     lock_chats,
 )
-from app.features.triggers.config import TriggerConfig
+from app.features.triggers.config import TurnTriggerConfig
 from app.features.triggers.sources.sqlalchemy import (
     TriggerCallbackRecord,
     TriggerWebhookRecord,
@@ -250,7 +250,7 @@ class DeliveryRepository:
         trigger_name: str,
         delivery: UUID,
         digest: str,
-        target: TriggerConfig,
+        target: TurnTriggerConfig,
         prompt: str,
         now: datetime,
     ) -> None:

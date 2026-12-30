@@ -5,8 +5,9 @@ from pydantic import Field, RootModel, SecretStr
 from app.core.config.exceptions import InvalidConfigError
 from app.core.config.registry import HuginnConfig, SectionSpec
 from app.core.config.schema import ConfigValue
-from app.features.agents.config import AGENTS
+from app.features.agents.config import AGENTS, validate_decision_model
 from app.features.channels.config import CHANNELS
+from lib.decision import MAX_CHOICES
 
 type TriggerSession = Literal['shared', 'per_delivery']
 
@@ -36,8 +37,17 @@ class GenericTriggerConfig(ConfigValue):
     session: Annotated[TriggerSession, Field()] = 'shared'
 
 
+class DecisionTriggerConfig(ConfigValue):
+    kind: Annotated[Literal['decision'], Field()]
+    token: Annotated[SecretStr, Field(min_length=1)]
+    model: Annotated[str, Field(min_length=1)]
+    instructions: Annotated[str, Field(min_length=1)]
+    choices: Annotated[dict[str, str], Field(min_length=1, max_length=MAX_CHOICES)]
+
+
+type TurnTriggerConfig = GitHubTriggerConfig | GenericTriggerConfig
 type TriggerConfig = Annotated[
-    GitHubTriggerConfig | GenericTriggerConfig,
+    TurnTriggerConfig | DecisionTriggerConfig,
     Field(discriminator='kind'),
 ]
 
@@ -50,6 +60,9 @@ def _validate(config: HuginnConfig) -> None:
     agents = config.section(AGENTS).root
     channels = config.section(CHANNELS).root
     for name, trigger in config.section(TRIGGERS).root.items():
+        if isinstance(trigger, DecisionTriggerConfig):
+            validate_decision_model(config, f'triggers.{name}.model', trigger.model)
+            continue
         if trigger.agent not in agents:
             raise InvalidConfigError(
                 f'triggers.{name}.agent must name a configured agent',

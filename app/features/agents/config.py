@@ -451,7 +451,7 @@ def validate_router_selection(
         if engine != 'llm':
             raise RouterShadowError(f'{base}.shadow: only an llm router is shadowed')
         _validate_decision_candidates(config, base, allowed)
-        _validate_decision_model(config, f'{base}.shadow.model', shadow.model)
+        validate_decision_model(config, f'{base}.shadow.model', shadow.model)
     if engine == 'llm':
         ref = resolve_selection(model, config.section(DEFAULTS), f'{base}.model')
         validate_selection(config, f'{base}.model', ref)
@@ -459,7 +459,7 @@ def validate_router_selection(
     if not model:
         raise MissingModelError(f'{base}.model: decision routing requires a model')
     _validate_decision_candidates(config, base, allowed)
-    _validate_decision_model(config, f'{base}.model', model)
+    validate_decision_model(config, f'{base}.model', model)
 
 
 def _validate_decision_candidates(
@@ -477,7 +477,7 @@ def _validate_decision_candidates(
         )
 
 
-def _validate_decision_model(config: HuginnConfig, path: str, model: str) -> None:
+def validate_decision_model(config: HuginnConfig, path: str, model: str) -> None:
     ref = parse_model_ref(model, path)
     providers = decision_providers(config)
     if (provider := providers.get(ref.provider or '')) is None:

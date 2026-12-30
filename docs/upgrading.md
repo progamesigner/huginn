@@ -5,6 +5,18 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
+## From v0.21.0 to v0.22.0
+
+Existing settings need no changes. Before starting v0.22.0, run
+`alembic upgrade default@head` with the new version. The migration adds only
+the `trigger_decision` table for [decision triggers](automation.md#decision-triggers).
+
+### Rolling back to v0.21.0
+
+Remove any `kind: decision` triggers before starting v0.21.0. You can leave
+the table in place. Running `alembic downgrade f8091a2b3c18` with v0.22.0
+drops the table and deletes all saved decisions.
+
 ## From v0.20.1 to v0.21.0
 
 Existing bots and HTTP clients can keep their settings. To enable groups, choose

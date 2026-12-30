@@ -972,6 +972,8 @@ async def test_full_isolated_pool_leaves_room_for_shared_deliveries(
             lambda: True,
             source.answer,
         )
+        target = _config().section(TRIGGERS).root['repo_b']
+        assert isinstance(target, GitHubTriggerConfig)
         queued = [uuid4() for _ in range(5)]
         try:
             async with database.transaction() as session:
@@ -981,7 +983,7 @@ async def test_full_isolated_pool_leaves_room_for_shared_deliveries(
                         'repo_b',
                         uuid4(),
                         'digest',
-                        _config().section(TRIGGERS).root['repo_b'],
+                        target,
                         'test',
                         h.clock.now(),
                     )
@@ -1025,6 +1027,7 @@ async def test_new_conversation_keeps_the_same_topic_key_across_segments(
                 update={'chat': chat, 'channel': channel},
             )
         )
+        assert isinstance(target, GitHubTriggerConfig)
         await deliveries.accept(run, 'repo_a', uuid4(), 'digest', target, 'test', now)
         row = await session.get(AgentRunRecord, run)
         assert row is not None
@@ -1136,6 +1139,7 @@ async def test_ordinary_failure_settles_under_the_claim_that_ran_the_last_try(
     now = datetime(2000, 1, 1, tzinfo=UTC)
     run = uuid4()
     target = _config().section(TRIGGERS).root['repo_a']
+    assert isinstance(target, GitHubTriggerConfig)
     await DeliveryRepository(session).accept(
         run,
         'repo_a',

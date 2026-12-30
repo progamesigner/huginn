@@ -281,6 +281,13 @@ _COVERAGE_GROUPS = (
         ),
     ),
     (
+        'excluded: v0.13 had no decision triggers to migrate.',
+        _expand_fields(
+            'triggers',
+            {'DecisionTriggerConfig': 'choices instructions kind model token'},
+        )[1:],
+    ),
+    (
         'excluded: Earlier versions grant no discussion capabilities.',
         _expand_fields(
             'agents',

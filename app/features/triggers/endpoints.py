@@ -6,22 +6,43 @@ from uuid import UUID, uuid5
 
 from pydantic import ValidationError
 
+from app.core.config.llm import parse_model_ref
 from app.core.config.registry import HuginnConfig
 from app.core.dependencies import Provide
 from app.core.exceptions import (
+    InternalServerError,
     InvalidRequestError,
     NotFoundError,
     PayloadTooLargeError,
     UnauthorizedError,
 )
 from lib.database import DatabaseContract
+from lib.decision import (
+    ChoiceQuestion,
+    DecisionContract,
+    DecisionError,
+    DecisionHTTPError,
+    DecisionRef,
+    DecisionRequest,
+    DecisionResponseError,
+    DecisionTransportError,
+)
 from lib.guid import GUIDContract
+from lib.observability import Logger
 from lib.router import Depends, Request, Response, Router
 from lib.temporal import ClockContract
 
-from .config import TRIGGERS, GenericTriggerConfig, GitHubTriggerConfig
+from .config import (
+    TRIGGERS,
+    DecisionTriggerConfig,
+    GenericTriggerConfig,
+    GitHubTriggerConfig,
+)
+from .exceptions import DecisionUnavailableError
+from .repositories.decisions import DecisionRepository
 from .repositories.deliveries import DeliveryRepository
 from .repositories.github import push_prompt
+from .schemas import DecisionPayload
 
 router = Router()
 _MAX_BODY = 25 * 1024 * 1024
@@ -104,7 +125,7 @@ async def generic_trigger(
     config: Annotated[HuginnConfig, Depends(Provide(HuginnConfig))],
 ) -> Response:
     target = config.section(TRIGGERS).root.get(name)
-    if not isinstance(target, GenericTriggerConfig):
+    if not isinstance(target, GenericTriggerConfig | DecisionTriggerConfig):
         raise NotFoundError('Webhook or trigger not found')
     expected = target.token.get_secret_value().encode()
     presented = _bearer(request).encode()
@@ -115,8 +136,10 @@ async def generic_trigger(
         if len(body) + len(chunk) > _MAX_BODY:
             raise PayloadTooLargeError('Payload is too large')
         body.extend(chunk)
-    prompt = _generic_prompt(bytes(body))
     idempotency = request.headers.get('idempotency-key', '').strip()
+    if isinstance(target, DecisionTriggerConfig):
+        return await _decision_trigger(name, request, target, idempotency, body)
+    prompt = _generic_prompt(bytes(body))
     guid = Provide(GUIDContract)(request)
     delivery = (
         uuid5(_GENERIC_NAMESPACE, f'{name}:{idempotency}')
@@ -131,6 +154,71 @@ async def generic_trigger(
             hashlib.sha256(body).hexdigest(),
             target,
             prompt,
+            Provide(ClockContract)(request).now(),
+        )
+    return Response(status_code=202)
+
+
+async def _decision_trigger(
+    name: str,
+    request: Request,
+    target: DecisionTriggerConfig,
+    key: str,
+    body: bytearray,
+) -> Response:
+    if not key:
+        raise InvalidRequestError('Idempotency-Key is required')
+    database = Provide(DatabaseContract)(request)
+    async with database.session() as session:
+        if await DecisionRepository(session).exists(name, key):
+            return Response(status_code=202)
+    try:
+        payload = DecisionPayload.model_validate_json(body)
+    except ValidationError:
+        raise InvalidRequestError('Invalid decision trigger payload') from None
+
+    ref = parse_model_ref(target.model)
+    client = Provide(DecisionContract)(request).client_for(
+        DecisionRef(provider=ref.provider, model=ref.model),
+    )
+    if client is None:
+        raise InternalServerError('Decision model not configured')
+    question = ChoiceQuestion(instructions=target.instructions, criteria=target.choices)
+    try:
+        result = await client.decide(
+            DecisionRequest(
+                model=ref.model,
+                state=payload.context,
+                questions={'decision': question},
+            ),
+        )
+        answer = result.answers.get('decision')
+        if answer is None or answer.choice not in target.choices:
+            raise DecisionResponseError('Invalid decision answer')
+    except DecisionError as error:
+        reason = type(error).__name__
+        if isinstance(error, DecisionHTTPError):
+            reason = f'{reason}, status={error.status}'
+        Provide(Logger)(request).warning(
+            'Decision trigger %s failed (%s)',
+            name,
+            reason,
+        )
+        if isinstance(error, DecisionTransportError) or (
+            isinstance(error, DecisionHTTPError)
+            and (error.status == 429 or 500 <= error.status < 600)
+        ):
+            raise DecisionUnavailableError('Decision model unavailable') from None
+        raise InternalServerError('Decision failed') from None
+
+    async with database.transaction() as session:
+        await DecisionRepository(session).save(
+            Provide(GUIDContract)(request).generate(),
+            name,
+            key,
+            payload.correlation,
+            answer,
+            result.model,
             Provide(ClockContract)(request).now(),
         )
     return Response(status_code=202)

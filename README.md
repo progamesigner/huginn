@@ -111,7 +111,7 @@ When you are done, stop the server with Ctrl+C and remove the databases with `do
 | Decide which tools run freely, ask a person first or are denied, run hooks, and let people configure their own agent | [Permissions, hooks and personal settings](docs/permissions.md) |
 | Run agents on another machine, or queue and steer background work | [Runs and runners](docs/runs.md) |
 | Let an agent follow a goal until it is done, and see what waits for a person | [Tasks](docs/tasks.md) |
-| Start turns from a schedule, a GitHub or generic webhook, or a callback URL | [Schedules, triggers and callbacks](docs/automation.md) |
+| Start turns from a schedule, a GitHub or generic webhook, or a callback URL, and record decisions with a decision trigger | [Schedules, triggers and callbacks](docs/automation.md) |
 | Invite people, link their Telegram and HTTP identities, and bind their memory | [Identities](docs/identities.md) |
 | Run the container image, wire config and secrets, and publish a release | [Deployment](docs/deployment.md) |
 | Move to a new version or convert an old config | [Upgrading](docs/upgrading.md) |

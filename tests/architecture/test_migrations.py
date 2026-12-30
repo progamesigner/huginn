@@ -1016,3 +1016,24 @@ async def test_existing_http_group_keeps_the_key_default(database_url: str) -> N
                 {'group_id': group},
             )
             assert row.one() == (None, True)
+
+
+@_integration
+async def test_decision_trigger_preserves_existing_rooms(database_url: str) -> None:
+    async with _cloned_db(database_url, 'f8091a2b3c18') as engine:
+        room = uuid4()
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    'INSERT INTO telegram_room (id, chat, primary_channel, active, verified, verify_after, last_event) '
+                    "VALUES (:id, '42', 'support', '{support}', '{}', '{}', '{}')",
+                ),
+                {'id': room},
+            )
+        await _drive(engine, 'up', '091a2b3c4d19')
+        async with engine.connect() as connection:
+            assert await connection.scalar(text('SELECT id FROM telegram_room')) == room
+            assert (
+                await connection.scalar(text('SELECT count(*) FROM trigger_decision'))
+                == 0
+            )

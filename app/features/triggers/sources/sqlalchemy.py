@@ -104,3 +104,17 @@ class TriggerCallbackRecord(AppRecord):
         Annotated[datetime | None, mapped_column(Timestamp(), default=None)]
     ]
     created_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
+
+
+class TriggerDecisionRecord(AppRecord):
+    __tablename__ = 'trigger_decision'
+    __table_args__ = (UniqueConstraint('trigger_name', 'idempotency_key'),)
+
+    trigger_name: Mapped[str]
+    idempotency_key: Mapped[str]
+    correlation: Mapped[Annotated[JsonValue, mapped_column(nullable=False)]]
+    choice: Mapped[str]
+    confidence: Mapped[float | None]
+    probabilities: Mapped[Annotated[JsonValue, mapped_column(nullable=False)]]
+    model: Mapped[str]
+    created_at: Mapped[datetime]
