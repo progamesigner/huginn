@@ -257,7 +257,14 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
         ]
     ]
     input_through_seq: Mapped[
-        Annotated[int | None, mapped_column(BigInteger, default=None)]
+        Annotated[
+            int | None,
+            mapped_column(
+                BigInteger,
+                default=None,
+                comment='NULL means no conversation input boundary has been recorded.',
+            ),
+        ]
     ]
     chat_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     account_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
@@ -295,13 +302,37 @@ class AgentRunRecord(TimestampRecordMixin, AppRecord):
     max_attempts: Mapped[Annotated[int, mapped_column(server_default=text('1'))]]
     not_before_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
     expires_at: Mapped[
-        Annotated[datetime | None, mapped_column(Timestamp(), default=None)]
+        Annotated[
+            datetime | None,
+            mapped_column(
+                Timestamp(),
+                default=None,
+                comment='NULL means there is no deadline for claiming the queued run.',
+            ),
+        ]
     ]
     idempotency_key: Mapped[Annotated[str | None, mapped_column(default=None)]]
     created_by: Mapped[str]
-    parent_run_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
+    parent_run_id: Mapped[
+        Annotated[
+            UUID | None,
+            mapped_column(
+                default=None,
+                comment='NULL with a parent_claim means the parent was deleted.',
+            ),
+        ]
+    ]
     # NOTE: the parent's claim, only when the run answers inside that turn
-    parent_claim: Mapped[Annotated[int | None, mapped_column(BigInteger, default=None)]]
+    parent_claim: Mapped[
+        Annotated[
+            int | None,
+            mapped_column(
+                BigInteger,
+                default=None,
+                comment='NULL means this run is not tied to a particular claim of its parent.',
+            ),
+        ]
+    ]
     schedule_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     webhook_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
     callback_id: Mapped[Annotated[UUID | None, mapped_column(default=None)]]
