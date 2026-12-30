@@ -1,5 +1,6 @@
 defaults:
   # Default: discussion:
+    # Default: autonomous: false
     # Default: min_agents: 2
     # Default: max_agents: 8
     # Default: min_rounds: 1

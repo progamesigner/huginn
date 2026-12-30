@@ -68,11 +68,17 @@ def route_group(
         for mention in re.finditer(r'(?<![A-Za-z0-9_])@([A-Za-z0-9_]+)', message.text):
             if (target := names.get(mention[1].lower())) is not None:
                 break
+            if mention[1].lower().endswith('bot'):
+                return None
             if message.room_channels and any(
                 isinstance(other, TelegramChannelConfig)
                 and (other.bot_username or '').lower() == mention[1].lower()
                 for other in channels.values()
             ):
+                return None
+        if target is None and message.reply_bot:
+            target = names.get(message.reply_bot.lower())
+            if target is None:
                 return None
     # Only the addressed bot can download files referenced by its webhook.
     if (target or primary) != message.channel:

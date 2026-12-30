@@ -110,7 +110,7 @@ from .contracts import (
     guided,
     identify,
 )
-from .discussion import DiscussionTurn, run_discussion
+from .discussion import DiscussionChair, DiscussionTurn, run_discussion
 from .entities import (
     CUT_OFF,
     DiscussionAnswer,
@@ -1040,7 +1040,15 @@ class TurnHandler(TurnServiceContract):
         contributions = len(names) * request.discussion_rounds
         limit = contributions + int(request.discussion_summary)
 
-        def instructions(index: int) -> str:
+        chair = (
+            DiscussionChair()
+            if limits.autonomous and request.discussion_summary
+            else None
+        )
+
+        def instructions(index: int, speaker: str) -> str:
+            if chair:
+                return chair.instructions(names, speaker)
             if index == contributions:
                 return 'Respond to the discussion and give the group a final answer.'
             if not request.discussion_summary and request.discussion_rounds == 1:
@@ -1075,7 +1083,7 @@ class TurnHandler(TurnServiceContract):
                     config,
                     (),
                     logger=self.logger,
-                    extra=(instructions(len(history)),),
+                    extra=(instructions(len(history), name),),
                 ),
                 prompts=request.prompts,
                 model=ref.model,
@@ -1091,9 +1099,13 @@ class TurnHandler(TurnServiceContract):
             )
             messages = list(_build_messages(turn, logger=self.logger))
             if (source := current_guidance()) is not None:
-                corrections[len(history)] = tuple(
-                    _guidance_messages(await source.take()),
-                )
+                updates = tuple(_guidance_messages(await source.take()))
+                if updates:
+                    if chair:
+                        chair.support.clear()
+                    corrections[len(history)] = (
+                        corrections.get(len(history), ()) + updates
+                    )
             for index, part in enumerate(history):
                 messages.extend(corrections.get(index, ()))
                 messages.append(
@@ -1171,6 +1183,7 @@ class TurnHandler(TurnServiceContract):
             speak=speak,
             publish=stage,
             should_stop=stopped,
+            chair=chair,
         )
         if result.reason != 'completed':
             raise RuntimeError(f'Discussion interrupted ({result.reason})')

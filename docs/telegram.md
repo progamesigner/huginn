@@ -76,6 +76,16 @@ Huginn relies on Telegram to say which topic a message is in. If an app or Teleg
 
 Topics share the chat's delivery queue: messages go out in order across all of them, so a send that Telegram slows down in one topic can delay another topic's reply.
 
+### Sharing a chat with other bots and people
+
+People and bots managed outside Huginn can stay in the chat. They may see
+public messages, including any messages your app shares with Telegram.
+Huginn ignores messages sent by bots, even when Telegram delivers them.
+In shared groups it also ignores commands aimed at another bot and replies
+to a named outside bot unless the sender addresses a participating bot.
+An unrecognized mention ending in `bot` before any participating mention
+keeps Huginn silent. Use `@all` first to ask all enrolled bots.
+
 ### Verified groups
 
 Use this mode to choose bots inside Telegram without configuring a chat ID. Start with the two channels below. On each one, **replace** `shared_groups` with these settings. The IDs are numeric Telegram user IDs. Use your own values.

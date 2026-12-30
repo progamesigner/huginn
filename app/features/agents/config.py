@@ -48,6 +48,7 @@ MAX_ROUTED_AGENTS = MAX_CHOICES - 1
 
 
 class DiscussionLimits(ConfigValue):
+    autonomous: bool = Field(default=False, strict=True)
     min_agents: int = Field(default=2, ge=2)
     max_agents: int = Field(default=8, ge=2)
     min_rounds: int = Field(default=1, ge=1)

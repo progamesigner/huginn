@@ -13,7 +13,7 @@ group can still read the answer.
 
 ## How Huginn runs a group discussion
 
-A round gives each participant one turn in order. By default a group can use
+By default, a round gives each participant one turn in order. By default a group can use
 two to eight agents and one to four rounds. After the last
 round the first agent summarizes the discussion in one extra turn. Asking
 everyone to reply once skips this summary.
@@ -33,6 +33,26 @@ discussion and all-agent modes have no tools or runner sessions. The original
 request determines who can speak and how often. Model replies cannot add
 participants or extend the discussion.
 
+## Let speakers choose when to contribute
+
+Set `defaults.discussion.autonomous` to `true` to enable this for discussions on
+both channels. Direct questions and requests for everyone to answer keep their
+usual behavior. Each speaker gets one opportunity per round. A speaker can
+propose a change, invite a participant who has yet to speak this round, pass,
+or endorse the latest public contribution. Invitations use the participant's
+position in the roster. They cannot add someone to the group.
+
+The author supports their own proposal. A new contribution replaces it and
+clears the earlier votes. A correction from the user also clears the votes.
+Only unanimous support moves the discussion straight to the first speaker's
+summary. A pass never counts as agreement. When the round limit is reached
+without agreement, the first speaker still summarizes the open questions.
+
+For example, A proposes a plan and asks C to go next. C revises it, B agrees,
+then A agrees at the start of the next round. Readers see the proposal, the
+revision and the summary. The two votes cost speaker calls but stay out of
+the public history.
+
 ## Configuring limits
 
 Set the following values under `defaults` in `huginn.yaml`. These built-in
@@ -41,6 +61,7 @@ defaults apply to both Telegram and HTTP.
 ```yaml
 defaults:
   discussion:
+    autonomous: false
     min_agents: 2
     max_agents: 8
     min_rounds: 1

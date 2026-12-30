@@ -252,3 +252,20 @@ def test_mention_of_an_unenrolled_bot_does_not_prompt_the_primary() -> None:
         room_channels=('one', 'two'),
     )
     assert route_group(channels, message) is None
+
+
+@pytest.mark.parametrize(('body', 'reply_bot', 'target'), [
+    ('@ExternalBot weather', None, None),
+    ('what next?', 'ExternalBot', None),
+    ('continue', 'B_bot', 'b'),
+    ('@a_bot please comment', 'ExternalBot', 'a'),
+    ('@all check @ExternalBot', 'ExternalBot', 'a'),
+])
+def test_shared_bots_respect_another_bots_conversation(
+    body: str, reply_bot: str | None, target: str | None,
+) -> None:
+    channels = {'a': bot('a_bot'), 'b': bot('b_bot')}
+    for name in channels:
+        message = InboundMessage(channel=name, kind='telegram', chat='-44', event='1',
+            id='2', text=body, reply_bot=reply_bot)
+        assert (route_group(channels, message) is not None) == (name == target)

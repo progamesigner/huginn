@@ -286,7 +286,7 @@ _COVERAGE_GROUPS = (
             'defaults',
             {
                 'DefaultsConfig': 'discussion',
-                'DiscussionLimits': 'min_agents max_agents min_rounds max_rounds',
+                'DiscussionLimits': 'autonomous min_agents max_agents min_rounds max_rounds',
             },
         )[1:],
     ),

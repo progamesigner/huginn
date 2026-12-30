@@ -34,7 +34,7 @@ async def test_round_robin_uses_confirmed_checkpoints_only() -> None:
     expected = (
         DiscussionTurn(1, 'A', 'A1'),
         DiscussionTurn(2, 'B', 'B2'),
-        DiscussionTurn(3, 'A', 'A3'),
+        DiscussionTurn(3, 'A', 'A3', final=True),
     )
     assert tuple(published) == expected
     assert result == DiscussionResult('completed', expected, 3)
