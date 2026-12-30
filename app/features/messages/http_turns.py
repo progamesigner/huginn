@@ -1,14 +1,16 @@
 import asyncio
 from collections.abc import Callable
 from datetime import datetime
+from operator import not_
 from typing import override
 from uuid import UUID
 
-from pydantic import JsonValue
+from pydantic import Field, JsonValue
 from sqlalchemy import select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.runs import (
+    ExecutorSelection,
     QueuedTurn,
     RunClaim,
     RunFrame,
@@ -37,6 +39,7 @@ from .event_reply import RunStreamReply
 
 class HTTPInput(AppValue):
     request: TurnRequest
+    discussion_runners: dict[str, ExecutorSelection] = Field(default_factory=dict, exclude_if=not_)
     blobs: tuple[UUID, ...]
     owner: str
 
@@ -48,6 +51,8 @@ class HTTPInput(AppValue):
         events: tuple[UUID, ...],
         blobs: tuple[UUID, ...],
         owner: str,
+        *,
+        discussion_runners: dict[str, ExecutorSelection] | None = None,
     ) -> HTTPInput:
         prompt = request.prompts[0]
         # Keep the transcription, but read binary data from the blobs the events already own.
@@ -67,6 +72,7 @@ class HTTPInput(AppValue):
             ),
             blobs=blobs,
             owner=owner,
+            discussion_runners=discussion_runners or {},
         )
 
     async def restore(self, blobs: BlobServiceContract, claim: RunClaim) -> TurnRequest:

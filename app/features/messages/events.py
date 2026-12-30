@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.contracts.auth import ApiClient
 from app.contracts.channels import CommandPrivacyContract, MessageOptions
 from app.contracts.runs import (
+    ExecutorSelection,
     LocalRunsContract,
     QueuedTurn,
     RunStreamContract,
@@ -22,7 +23,7 @@ from app.core.channels import conversation_channel, conversation_lock_key
 from app.core.config.registry import HuginnConfig
 from app.core.exceptions import InvalidRequestError, UnauthorizedError
 from app.core.targets import Target, TargetScope
-from app.features.agents.config import DEFAULTS
+from app.features.agents.config import AGENTS, DEFAULTS
 from app.features.agents.contracts import (
     RunGuidance,
     TranscriptServiceContract,
@@ -751,6 +752,7 @@ class EventHTTP:
                         tuple(item.id for item in events),
                         tuple(blobs),
                         conversation_channel(principal.client),
+                        discussion_runners=self._discussion_runners(request.discussion),
                     ).model_dump(mode='json')
             receipt = await self.view(
                 session,
@@ -760,6 +762,15 @@ class EventHTTP:
             )
             await self.finish(session, namespace, key, receipt)
         return receipt, False
+
+    def _discussion_runners(self, names: tuple[str, ...]) -> dict[str, ExecutorSelection]:
+        if not names:
+            return {}
+        agents = self.config.section(AGENTS).root
+        return {
+            name: target for name in names
+            if name in agents and (target := agents[name].group.runner) is not None
+        }
 
     def _group_reply(
         self,
@@ -787,10 +798,16 @@ class EventHTTP:
                 raise ForbiddenAgentError('Choose an allowed group agent')
             names = (agent,)
         validate_group_agents(self.config, names)
+        if (body.discuss or body.reply_all) and client.run_executors != '*':
+            permitted = client.run_executors or frozenset()
+            if any(runner.executor not in permitted for runner in self._discussion_runners(names).values()):
+                raise ForbiddenAgentError('Discussion runner is not permitted')
         return names
 
     async def answer(self, turn: QueuedTurn) -> None:
         accepted = HTTPInput.model_validate(turn.payload, strict=False)
+        if accepted.discussion_runners != self._discussion_runners(accepted.request.discussion):
+            raise ForbiddenAgentError('Discussion runners changed after acceptance')
         request = await accepted.restore(self.blobs, turn.claim)
         lock = RedisLock(
             self.redis,

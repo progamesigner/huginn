@@ -69,3 +69,29 @@ def test_reply_all_intersects_the_current_key_with_the_roster() -> None:
         assert service._group_reply(body, client, roster) == ('concierge', 'scout')
     with pytest.raises(ForbiddenAgentError):
         service._group_reply(body, client, ['scout'])
+
+
+def test_runner_discussion_requires_explicit_executor_permission() -> None:
+    from dataclasses import replace
+
+    from app.features.agents.config import GroupCapabilities
+
+    service = object.__new__(EventHTTP)
+    service.config = make_config(api_key())
+    agents = service.config.section(AGENTS).root
+    runner = 'shared/test/public'
+    agents['scout'] = agents['scout'].model_copy(update={'group': GroupCapabilities.model_validate({'runner': {'executor': runner}})})
+    client = ApiClient('web', frozenset({'scout', 'concierge'}), run_executors=frozenset())
+    body = CreateEvent.model_validate({
+        'target': {'channel':'http-group','chat':'group'},'text':'Plan',
+        'respond': True,'reply_all': True,
+    })
+    with pytest.raises(ForbiddenAgentError):
+        service._group_reply(body, client, None)
+    approved = replace(client, run_executors=frozenset({runner}))
+    names = service._group_reply(body, approved, None)
+    assert names == ('concierge', 'scout')
+    old = service._discussion_runners(names)
+    assert old['scout'].executor == runner
+    agents['scout'] = agents['scout'].model_copy(update={'group': GroupCapabilities()})
+    assert service._discussion_runners(names) != old

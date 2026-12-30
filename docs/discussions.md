@@ -28,8 +28,9 @@ For example, three agents A, B and C answer in this order.
 | Discuss for two rounds | A, B, C, A, B, C, then A summarizes | 7 |
 
 Each speaker sees the group's history and the text of earlier contributions
-in the same discussion. Each uses its own instructions and model. The group
-discussion and all-agent modes have no tools or runner sessions. The original
+in the same discussion. Each uses its own instructions and model. By default, group
+speakers have no tools or runner sessions. An operator can explicitly grant
+[group capabilities](group-capabilities.md). The original
 request determines who can speak and how often. Model replies cannot add
 participants or extend the discussion.
 
@@ -81,10 +82,13 @@ uses one turn per agent, even when `min_rounds` is higher.
 ## Limits and stops
 
 The shortest turn timeout among participants applies to the entire discussion.
-Each call requests at most 4,096 output tokens and disables provider retries.
-The maximum number of model calls per attempt is
-`max_agents × max_rounds + 1` including the summary (33 by default). A worker that takes over before the replies commit may repeat
-model calls. The limits do not guarantee a maximum price.
+Each native model call requests at most 4,096 output tokens with provider retries off.
+The maximum number of speaker turns is `max_agents × max_rounds + 1`, including
+the summary (33 by default). Tools can require additional model calls within
+a turn. Runner work has its own executor costs. A worker that takes over before
+the first public reply can repeat a model call. Huginn disables replay before
+starting a discussion with external capabilities. These limits do not bound
+the total price.
 
 Use `/cancel` in the Telegram topic or cancel the requesting member's run
 through the [HTTP run endpoints](runs.md#managing-runs-over-http).
@@ -92,12 +96,13 @@ Huginn checks for cancellation before each model call and after each response.
 
 ## History and delivery
 
-Huginn holds the replies in memory until all speakers finish. It commits the
-messages in order in one database transaction. The conversation event feed
-identifies each speaker. Only the last message marks the run complete.
-A failed or cancelled attempt cannot publish a partial discussion. An empty
-answer also stops the attempt.
+Huginn commits each public contribution and its outgoing delivery before
+calling the next speaker. Readers can follow the conversation event feed
+while the discussion continues. A message can reach Telegram later than it
+appears in the API. Each send has its own delivery receipt.
 
-Telegram delivers each message separately after the commit. One send can fail
-after another succeeds. Cancelling cannot recall messages that have already
-been sent. See [delivery receipts](conversations.md#what-delivery-promises).
+Only the last message marks the run complete. If a later speaker fails or a
+user cancels, earlier replies stay visible. A replacement worker fails an
+interrupted discussion that already published a reply instead of repeating
+it. If the final answer was saved, the worker can finish without regenerating
+it. See [delivery receipts](conversations.md#what-delivery-promises).
