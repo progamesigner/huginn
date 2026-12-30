@@ -105,6 +105,11 @@ class TriggerScheduleRecord(TimestampRecordMixin, AppRecord):
 class AgentRunRecord(TimestampRecordMixin, AppRecord):
     __tablename__ = 'agent_run'
     __table_args__ = (
+        Index(
+            'ix_agent_run_schedule_id',
+            'schedule_id',
+            postgresql_where=text('schedule_id IS NOT NULL'),
+        ),
         ForeignKeyConstraint(
             ['chat_id', 'conversation_id'],
             ['conversation.chat_id', 'conversation.id'],

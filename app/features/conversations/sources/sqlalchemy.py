@@ -84,6 +84,11 @@ class HTTPGroupMemberRecord(AppRecord):
 class EventRecord(AppRecord):
     __tablename__ = 'conversation_event'
     __table_args__ = (
+        Index(
+            'ix_conversation_event_trigger_schedule_id',
+            'trigger_schedule_id',
+            postgresql_where=text('trigger_schedule_id IS NOT NULL'),
+        ),
         UniqueConstraint('conversation_id', 'seq'),
         UniqueConstraint(
             'conversation_id',

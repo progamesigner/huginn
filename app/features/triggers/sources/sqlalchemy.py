@@ -61,6 +61,11 @@ class TriggerWebhookRecord(TimestampRecordMixin, AppRecord):
 class TriggerCallbackRecord(AppRecord):
     __tablename__ = 'trigger_callback'
     __table_args__ = (
+        Index(
+            'ix_trigger_callback_parent_run_id',
+            'parent_run_id',
+            postgresql_where=text('parent_run_id IS NOT NULL'),
+        ),
         ForeignKeyConstraint(
             ['chat_id'],
             ['chat.id'],

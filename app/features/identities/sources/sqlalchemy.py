@@ -92,7 +92,6 @@ class IdentityBindingRecord(TimestampRecordMixin, AppRecord):
             unique=True,
             postgresql_where=text('is_exclusive IS TRUE'),
         ),
-        Index('ix_identity_binding_account_id', 'account_id'),
     )
 
     account_id: Mapped[
