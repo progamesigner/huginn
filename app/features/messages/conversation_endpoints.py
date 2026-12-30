@@ -39,7 +39,7 @@ from .conversation_schemas import (
 )
 
 router = Router()
-type Client = Annotated[ApiClient, Depends(Authenticated())]
+type Client = Annotated[ApiClient, Depends(Authenticated(timeline=True))]
 type Database = Annotated[DatabaseContract, Depends(Provide(DatabaseContract))]
 type Limit = Annotated[int, Query(ge=1, le=100)]
 type PageCursor = Annotated[str | None, Query(max_length=2048)]

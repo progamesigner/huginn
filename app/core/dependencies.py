@@ -5,7 +5,7 @@ from app.contracts.auth import ApiClient, AuthContract
 from lib.container import Container
 from lib.router import Request
 
-from .exceptions import InvalidRequestError, UnauthorizedError
+from .exceptions import ForbiddenTargetError, InvalidRequestError, UnauthorizedError
 
 _SCHEME = 'bearer'
 _CHALLENGE = {'WWW-Authenticate': 'Bearer'}
@@ -21,6 +21,8 @@ class Provide[T]:
 
 @dataclass(frozen=True)
 class Authenticated:
+    timeline: bool = False
+
     def __call__(self, request: Request) -> ApiClient:
         header = request.headers.get('authorization') or ''
         scheme, _, credential = header.partition(' ')
@@ -45,4 +47,12 @@ class Authenticated:
                     'X-Huginn-User must contain 1 to 256 printable characters',
                 )
             client = replace(client, asserted_user=asserted)
+        if (
+            client.messages
+            and client.messages.group_members
+            and (
+                not self.timeline or asserted not in dict(client.messages.group_members)
+            )
+        ):
+            raise ForbiddenTargetError('Group access denied')
         return client

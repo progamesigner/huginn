@@ -41,6 +41,41 @@ On a Telegram channel the `thread_key` is the number of a [topic](telegram.md#to
 
 A foreign resource UUID and a missing UUID both return 404. Conversation and event reads enforce target binding and agent access. Run reads also enforce run permissions and executor access. Attempt credentials can access only their run's conversation; they cannot create schedules, manage conversation lifecycle, or change service-owned cards.
 
+## Share a verified Telegram group with a web app
+
+Set up a [verified group](telegram.md#verified-groups) first. Give your web server a dedicated key. Bind it to the first bot that joined and the group's negative chat ID. Map each authenticated web user to their numeric Telegram user ID.
+
+```yaml
+api_keys:
+  garden-web:
+    token: ${HUGINN_GROUP_KEY}
+    agents: [scout, editor]
+    runs: {executors: []}
+    messages:
+      channel: garden_bot
+      chat: '-1001234567890'
+      group_members: {reader: 102}
+```
+
+Keep the key on the server. Anyone holding it can assert any listed user. For each request, authenticate the person and set `X-Huginn-User: reader`. Telegram user 102 must be allowed and verified on every enrolled bot. The group must meet the configured size limits. A regular key or a chat binding alone cannot open this timeline.
+
+Send `POST /v1/events` with an `Idempotency-Key` and a public text message. For example, to ask for one reply in topic 7, send
+
+```json
+{
+  "target": {"channel": "garden_bot", "chat": "-1001234567890", "thread_key": "7"},
+  "text": "Which plants need shade?",
+  "respond": true,
+  "agent": "editor"
+}
+```
+
+Omit `respond` and `agent` to post without requesting a reply. Omit the target for the default thread. A topic number must be a positive decimal integer. If you supply a conversation ID, any topic you also supply must match it. Use `GET /v1/conversations` to find the conversation and `GET /v1/conversations/{id}/agents` to see which enrolled agents the key allows. For group replies use the same `discuss`, `rounds`, `participants` or `reply_all` options as HTTP groups, with an explicit Telegram target. Telegram manages membership and conversation closure.
+
+Both clients use the same conversation, sequence numbers and model history. Huginn queues the web post and the agent's reply for Telegram delivery through the [outbox](conversations.md#what-delivery-promises). Read `GET /v1/conversations/{id}/events` as JSON or SSE. The feed includes earlier public user messages and replies from allowed enrolled agents. Internal events and sensitive messages can leave gaps in the sequence. Membership is checked again on each page, including while following a stream. Losing access does not cancel work already accepted.
+
+Read `GET /v1/events/{id}` to check each message's delivery receipt. On your own web post, `event.content.run_status` reports the requested reply's progress or failure. The key grants access only to the timeline. It cannot read private run details, change earlier messages, send cards or attach files.
+
 ## HTTP groups
 
 A trusted web or app server can share one conversation among users of the same unbound API key. Authenticate each person before setting `X-Huginn-User`. Anyone who holds the key can assert any user, so keep the key on the server.
@@ -66,13 +101,13 @@ With `"respond": true`, choose how the group answers. Every selected agent, incl
 
 - **One reply.** Use `agent` as above, or omit it to use the key's default agent.
 - **Everyone replies once.** Set `"reply_all": true`. All agents on the roster reply in alphabetical order, with no summary. You can name an `agent` to go first. Otherwise you need neither a default agent nor a router.
-- **Discussion.** Set `"discuss": true` and name the first `agent` explicitly. The remaining agents on the roster follow in alphabetical order. To choose a subset or change the order, supply `participants` with the first agent listed first. Each participant speaks once per round. After the last round, the first agent adds a summary. Set `rounds` within the [configured range](discussions.md#configuring-limits) (1 to 4 by default). Omit it to use the configured minimum.
+- **Discussion.** Set `"discuss": true` and name the first `agent` explicitly. The remaining agents on the roster follow in alphabetical order. To choose a subset or change the order, supply `participants` with the first agent listed first. Each participant has one opportunity per round. [Autonomous discussions](discussions.md#let-speakers-choose-when-to-contribute) can finish early. After the last round, the first agent adds a summary. Set `rounds` within the [configured range](discussions.md#configuring-limits) (1 to 4 by default). Omit it to use the configured minimum.
 
 For example, adding `"discuss": true, "participants": ["scout", "editor"], "rounds": 2` to the request above gives five replies. Scout and editor take turns twice, then scout summarizes.
 
 Choose either `discuss` or `reply_all`. Both use the configured number range for distinct allowed agents (2 to 8 by default) and reject model, effort and token limit overrides. Only discussions accept `participants` and `rounds`. Huginn rejects the whole request if any selected agent is unavailable or ineligible. It saves the selected order, round count and summary choice with the run so another worker can take over.
 
-Group replies require the key's usual run permission and model agents without runners, tools, MCP servers, hooks or assets. Groups reject sensitive messages, cards, attachments, actions, blocks and extra context.
+Group replies require the key's usual run permission and model agents without personal tools, MCP servers, hooks, assets or private runner chains. Discussions and broadcasts can use [explicitly shared capabilities](group-capabilities.md). Each shared runner must be allowed by the key's `runs.executors`. Changes to the selected runners between acceptance and execution cause the run to fail. Groups reject sensitive messages, cards, attachments, actions, blocks and extra context.
 
 Read `GET /v1/conversations/{id}/events` as JSON or SSE. Messages appear in sequence order. Gaps can occur because the feed omits internal events such as summaries and tool results. `author_name` identifies each member by a group-specific alias and each responding agent by name. Only the requesting member can follow or cancel their run through the [run endpoints](runs.md#managing-runs-over-http). Removing a member blocks subsequent reads and posts. It does not recall delivered messages or cancel accepted work.
 

@@ -329,6 +329,15 @@ runners:
     token: ${HUGINN_RUNNER_WORKSTATION}
 
 api_keys:
+  # To share a verified Telegram group, dedicate a key to its primary bot.
+  # group-web:
+  #   token: ${HUGINN_GROUP_KEY}
+  #   agents: [scout]
+  #   runs: {executors: []}
+  #   messages:
+  #     channel: support_bot
+  #     chat: '-1001234567890'
+  #     group_members: {reader: 42}
   web-frontend:
     token: ${HUGINN_KEY_WEB}
     agents:

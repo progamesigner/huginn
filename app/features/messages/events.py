@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+from dataclasses import replace
 from datetime import timedelta
 from typing import Literal
 from uuid import UUID
@@ -52,7 +53,7 @@ from app.features.identities.entities import LinkedPrincipal
 from app.features.interactions.entities import Choice, InteractionSpec
 from app.features.interactions.exceptions import InteractionRefusedError
 from app.features.interactions.providers import InteractionRepository
-from app.features.runs.providers import RunRepository
+from app.features.runs.providers import AgentRunRecord, RunRepository
 from lib.database import DatabaseContract
 from lib.guid import GUIDContract
 from lib.observability import Logger
@@ -219,6 +220,13 @@ class EventHTTP:
         client = principal.client
         if client.asserted_user is None:
             return {'author': 'service', 'api_key': client.key}, None
+        if client.messages and client.messages.group_members:
+            actor = conversation_channel(client)
+            return {
+                'author': 'user',
+                'actor_external_id': actor,
+                'actor_name': 'member-' + actor[-12:],
+            }, None
         who = await self.identities.resolve('http', client.key, client.asserted_user)
         return {
             'author': 'user',
@@ -275,6 +283,11 @@ class EventHTTP:
                 event=event_view(event, privacy=self.privacy),
                 run=RunLink(id=run, url=f'/v1/runs/{run}') if run else None,
             )
+        if history.roster is not None and not public_message(
+            event,
+            replace(principal.client, agents=history.roster),
+        ):
+            raise MessageNotFoundError('Event not found')
         masked = event.id in await history._masked([event])
         blobs = list(
             await session.scalars(
@@ -302,11 +315,13 @@ class EventHTTP:
                 event.model_copy(update={'body': {'sensitive': True}})
                 if masked
                 else event,
-                blobs,
+                blobs if history.roster is None else None,
                 privacy=self.privacy,
             ),
             receipt=receipt,
-            run=RunLink(id=run, url=f'/v1/runs/{run}') if run else None,
+            run=RunLink(id=run, url=f'/v1/runs/{run}')
+            if run and history.roster is None
+            else None,
         )
 
     async def get(self, identifier: UUID, principal: EventPrincipal) -> EventReceipt:
@@ -350,6 +365,18 @@ class EventHTTP:
                 }.get(row.kind),
                 row.agent_run_id,
             )
+            if (
+                principal.client.messages
+                and principal.client.messages.group_members
+                and row.agent_run_id
+                and row.author == 'user'
+                and row.actor_external_id == conversation_channel(principal.client)
+            ):
+                receipt.event.content['run_status'] = await session.scalar(
+                    select(AgentRunRecord.status).where(
+                        AgentRunRecord.id == row.agent_run_id,
+                    ),
+                )
             refreshed = await MessageReceipts(self.guid).refresh(session, receipt)
             if not isinstance(refreshed, EventReceipt):
                 raise TypeError('Invalid event receipt')
@@ -386,6 +413,28 @@ class EventHTTP:
             else frozenset()
         )
         group = body.target is not None and body.target.channel == 'http-group'
+        bridge = bool(client.messages and client.messages.group_members)
+        if (body.discuss or body.reply_all) and not (group or bridge):
+            raise InvalidRequestError('Multiple replies require a shared group')
+        if body.discuss and 'rounds' in body.model_fields_set:
+            limits = self.config.section(DEFAULTS).discussion
+            if not limits.allows_rounds(body.rounds):
+                raise InvalidRequestError(
+                    f'rounds must be between {limits.min_rounds} and {limits.max_rounds}',
+                )
+        if (group or bridge) and (
+            body.kind != 'message'
+            or body.sensitive
+            or body.attachments
+            or body.actions
+            or body.blocks
+            or body.context
+            or (
+                body.text.lstrip().startswith('/')
+                and self.privacy.sensitive_input(body.text)
+            )
+        ):
+            raise InvalidRequestError('Groups accept public text only')
         if body.target is not None and group:
             try:
                 identifier = UUID(body.target.chat)
@@ -398,27 +447,8 @@ class EventHTTP:
                 raise InvalidRequestError(
                     'Group target cannot select another conversation',
                 )
-            if (
-                body.kind != 'message'
-                or body.sensitive
-                or body.attachments
-                or body.actions
-                or body.blocks
-                or body.context
-                or (
-                    body.text.lstrip().startswith('/')
-                    and self.privacy.sensitive_input(body.text)
-                )
-            ):
-                raise InvalidRequestError('Groups accept public text only')
             async with self.database.session() as session:
                 member = await self.history(session, client).member(identifier)
-            if body.discuss and 'rounds' in body.model_fields_set:
-                limits = self.config.section(DEFAULTS).discussion
-                if not limits.allows_rounds(body.rounds):
-                    raise InvalidRequestError(
-                        f'rounds must be between {limits.min_rounds} and {limits.max_rounds}',
-                    )
             target = Target(group_channel(identifier), str(identifier), 'http-group')
         else:
             target = TargetScope(client, channels).target(
@@ -430,6 +460,14 @@ class EventHTTP:
             raise InvalidRequestError('External target requires chat')
         if target.chat is None:
             raise InvalidRequestError('Target chat is required')
+        if not group and target.public_channel != 'http':
+            async with self.database.session() as session:
+                roster = await self.history(session, client).check_group(
+                    target.channel,
+                    target.chat,
+                )
+                if roster is not None and body.agent and body.agent not in roster:
+                    raise ForbiddenAgentError('Choose an enrolled group agent')
         namespace = self.namespace(
             principal,
             'create',
@@ -450,11 +488,28 @@ class EventHTTP:
             identity['actor_name'] = f'member-{member.hex[-12:]}'
 
         thread_key = body.target.thread_key if body.target else ''
-        if body.respond and body.target and body.target.conversation_id is not None:
+        if (
+            bridge
+            and thread_key
+            and (
+                not thread_key.isascii()
+                or not thread_key.isdecimal()
+                or thread_key.startswith('0')
+                or int(thread_key) > 2147483647
+            )
+        ):
+            raise InvalidRequestError('Invalid Telegram topic')
+        if (
+            (body.respond or bridge)
+            and body.target
+            and body.target.conversation_id is not None
+        ):
             async with self.database.session() as session:
                 segment, _ = await self.history(session, client)._record(
                     body.target.conversation_id,
                 )
+                if bridge and thread_key and thread_key != segment.thread_key:
+                    raise InvalidRequestError('Conversation belongs to another topic')
                 thread_key = segment.thread_key
         if body.respond:
             async with self.database.session() as session:
@@ -502,6 +557,8 @@ class EventHTTP:
         if body.attachments and not body.text and not carried:
             raise InvalidAttachmentError('nothing in this request could be read')
         group = body.target is not None and body.target.channel == 'http-group'
+        bound = principal.client.messages
+        bridge = bool(bound and bound.group_members)
         private = None if group else linked
         account, name = identity.get('account_id'), identity.get('actor_name')
         prompt = TurnPrompt(
@@ -522,10 +579,13 @@ class EventHTTP:
             attachments=carried,
         )
         async with self.database.transaction() as session:
+            history = self.history(session, principal.client)
+            roster = await history.check_group(channel, chat) if bridge else None
+            if roster is not None and body.agent and body.agent not in roster:
+                raise ForbiddenAgentError('Choose an enrolled group agent')
             replay = await self.reserve(session, namespace, key, fingerprint)
             if replay is not None:
                 return replay, True
-            history = self.history(session, principal.client)
             chosen = (
                 UUID(chat)
                 if group
@@ -557,22 +617,32 @@ class EventHTTP:
             discussion = tuple[str, ...]()
             rounds = body.rounds
             agent = body.agent or principal.client.agent
-            if group and body.respond:
-                names = self._group_reply(body, principal.client, segment.group_agents)
+            if (group or bridge) and body.respond:
+                names = self._group_reply(
+                    body,
+                    principal.client,
+                    list(roster) if roster else segment.group_agents,
+                )
                 agent = names[0]
                 if body.discuss or body.reply_all:
                     discussion = names
                 if body.discuss and 'rounds' not in body.model_fields_set:
                     rounds = self.config.section(DEFAULTS).discussion.min_rounds
             request = TurnRequest(
-                group=group,
+                group=group or bridge,
+                public_group=bridge,
                 discussion=discussion,
                 discussion_rounds=rounds,
                 discussion_summary=not body.reply_all,
                 channel=channel,
                 chat=chat,
                 thread_key=thread_key,
-                policy=routing_policy(agent, principal.client),
+                policy=routing_policy(
+                    agent,
+                    replace(principal.client, agents=roster, routing=None)
+                    if roster
+                    else principal.client,
+                ),
                 prompts=(prompt,),
                 denied_tools=principal.client.denied_tools,
                 model=body.model,
@@ -876,6 +946,8 @@ class EventHTTP:
     ) -> tuple[EventReceipt, bool]:
         from app.contracts.channels import DECISION_DONE, ActionButton
 
+        if principal.client.messages and principal.client.messages.group_members:
+            raise ForbiddenTargetError('Group messages cannot be changed')
         if operation != 'reaction' and (
             principal.run is not None or principal.client.asserted_user is not None
         ):

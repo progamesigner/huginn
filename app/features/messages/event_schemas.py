@@ -68,7 +68,7 @@ class CreateEvent(BaseModel):
         if (self.discuss or self.reply_all) and (
             not self.respond
             or not self.target
-            or self.target.channel != 'http-group'
+            or self.target.channel == 'http'
             or self.model is not None
             or self.effort is not None
             or self.max_completion_tokens is not None
