@@ -152,8 +152,8 @@ def test_gemini_speech_uses_google_defaults_and_requires_opus(
     from app.features.tools.speech import config as speech_config
     from app.features.tools.speech.config import SpeechToolConfig
 
-    # NOTE: the image build checks the ffmpeg it ships, so this test needs none
-    monkeypatch.setattr(speech_config, 'opus_encoder', lambda: 'ffmpeg')
+    # NOTE: the image build checks the opusenc it ships, so this test needs none
+    monkeypatch.setattr(speech_config, 'opus_encoder', lambda: 'opusenc')
     config = SpeechToolConfig(
         kind='speech',
         vendor='gemini',
@@ -173,14 +173,14 @@ def test_gemini_speech_uses_google_defaults_and_requires_opus(
         )
 
 
-def test_realtime_speech_requires_opus_openai_and_ffmpeg(
+def test_realtime_speech_requires_opus_openai_and_opusenc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from pydantic import ValidationError
 
     from app.features.tools.speech import config as speech_config
 
-    monkeypatch.setattr(speech_config, 'opus_encoder', lambda: 'ffmpeg')
+    monkeypatch.setattr(speech_config, 'opus_encoder', lambda: 'opusenc')
     assert config().transport == 'http'
     assert config(transport='realtime').format == 'opus'
     with pytest.raises(ValidationError, match='realtime speech supports only opus'):
@@ -189,9 +189,9 @@ def test_realtime_speech_requires_opus_openai_and_ffmpeg(
         config(transport='realtime', vendor='gemini')
 
     def missing() -> str:
-        raise ValueError('requires ffmpeg')
+        raise ValueError('requires opusenc')
 
     monkeypatch.setattr(speech_config, 'opus_encoder', missing)
-    with pytest.raises(ValidationError, match='requires ffmpeg'):
+    with pytest.raises(ValidationError, match='requires opusenc'):
         config(transport='realtime')
     assert config(format='mp3').format == 'mp3'

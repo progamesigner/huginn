@@ -117,7 +117,7 @@ def test_media_inherits_provider_without_chat_allowlist(
     adapter: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(speech_settings, 'opus_encoder', lambda: 'ffmpeg')
+    monkeypatch.setattr(speech_settings, 'opus_encoder', lambda: 'opusenc')
     body = (
         'transcription:\n  model: media/media-model\n'
         if kind == 'transcription'
@@ -259,7 +259,7 @@ async def test_gemini_media_final_request_urls(
     base_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(speech_settings, 'opus_encoder', lambda: 'ffmpeg')
+    monkeypatch.setattr(speech_settings, 'opus_encoder', lambda: 'opusenc')
 
     async def encode(data: bytes, *, sample_rate: int = 24000) -> bytes:
         return b'encoded'
@@ -436,7 +436,7 @@ async def test_realtime_speech_goes_through_the_configured_provider(
     async def encode(data: bytes, *, sample_rate: int = 24000) -> bytes:
         return b'encoded'
 
-    monkeypatch.setattr(speech_settings, 'opus_encoder', lambda: 'ffmpeg')
+    monkeypatch.setattr(speech_settings, 'opus_encoder', lambda: 'opusenc')
     monkeypatch.setattr(realtime_speech, 'encode_opus', encode)
     async with FakeRealtime([reading('hi')]).running() as server:
         path = tmp_path / 'config.yaml'

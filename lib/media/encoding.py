@@ -1,51 +1,29 @@
 import asyncio
 import shutil
-import subprocess
 from functools import cache
 
 
 @cache
 def opus_encoder() -> str:
-    executable = shutil.which('ffmpeg')
+    executable = shutil.which('opusenc')
     if executable is None:
-        raise ValueError(
-            'converting speech to opus requires ffmpeg with the libopus encoder',
-        )
-    result = subprocess.run(
-        [executable, '-hide_banner', '-encoders'],
-        capture_output=True,
-        timeout=5,
-        check=True,
-    )
-    if b'libopus' not in result.stdout:
-        raise ValueError(
-            'converting speech to opus requires ffmpeg with the libopus encoder',
-        )
+        raise ValueError('converting speech to opus requires opusenc from opus-tools')
     return executable
 
 
 async def encode_opus(data: bytes, *, sample_rate: int = 24000) -> bytes:
     process = await asyncio.create_subprocess_exec(
         opus_encoder(),
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-nostdin',
-        '-f',
-        's16le',
-        '-ar',
+        '--quiet',
+        '--raw',
+        '--raw-rate',
         str(sample_rate),
-        '-ac',
+        '--raw-chan',
         '1',
-        '-i',
-        'pipe:0',
-        '-c:a',
-        'libopus',
-        '-b:a',
-        '48k',
-        '-f',
-        'ogg',
-        'pipe:1',
+        '--bitrate',
+        '48',
+        '-',
+        '-',
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -58,5 +36,5 @@ async def encode_opus(data: bytes, *, sample_rate: int = 24000) -> bytes:
             process.kill()
             await process.wait()
     if process.returncode != 0 or not output.startswith(b'OggS'):
-        raise ValueError('ffmpeg could not encode the generated speech as ogg/opus')
+        raise ValueError('opusenc could not encode the generated speech as ogg/opus')
     return output
