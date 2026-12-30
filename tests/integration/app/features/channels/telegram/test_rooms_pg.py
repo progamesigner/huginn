@@ -185,7 +185,9 @@ async def test_unchanged_roster_preserves_pending_verification(
 
     assert await apply('a', 'join', 99)
     assert await apply('b', 'join', 100)
+    assert await apply('a', 'verify', 103)
     assert await apply('a', action, 102) is (action == 'join')
     assert await apply('a', 'verify', 101, '2')
     assert await apply('a', action, 102) is None
+    assert await apply('a', 'verify', 103) is None
     assert await rooms.roster(chat, '2') == {'a': True, 'b': False}

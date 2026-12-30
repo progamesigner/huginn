@@ -141,6 +141,6 @@ class TelegramRooms:
                     return False
                 room.active = [name for name in room.active if name != channel]
                 room.verified = {name: room.verified[name] for name in room.active}
-            else:
+            elif event > users.get(user, 0):
                 room.verified = {**room.verified, channel: {**users, user: event}}
             return True
