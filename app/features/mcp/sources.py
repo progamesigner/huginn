@@ -11,6 +11,7 @@ from .bridge import BriefGuard, build_mcp_tools
 
 
 class MCPToolSource(ToolSource):
+    discussion_source = True
     logger: Logger
     client: MCPClientContract
 

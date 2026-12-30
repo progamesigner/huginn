@@ -35,6 +35,22 @@ def _validate_agent_mcp_refs(config: HuginnConfig) -> None:
     servers = config.section(MCP_SERVERS).root
 
     for agent_name, agent in config.section(AGENTS).root.items():
+        for server, methods in agent.group.mcp.items():
+            shared = servers.get(server)
+            if (
+                shared is None
+                or shared.auth is not None
+                or shared.bind
+                or shared.inject
+                or shared.url.username
+                or shared.url.password
+                or shared.url.query
+                or set(methods).intersection(shared.delegate)
+                or (shared.allow and not set(methods).issubset(shared.allow))
+            ):
+                raise InvalidConfigError(
+                    f'agents.{agent_name}.group.mcp requires allowed methods on an unbound public server',
+                )
         for server, ref in agent.mcp.items():
             if server not in servers:
                 available = ', '.join(sorted(servers)) or 'none'

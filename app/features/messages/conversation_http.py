@@ -55,17 +55,8 @@ def validate_group_agents(config: HuginnConfig, names: Sequence[str]) -> None:
     agents = config.section(AGENTS).root
     for name in names:
         agent = agents.get(name)
-        if (
-            agent is None
-            or agent.tools
-            or agent.mcp
-            or agent.hooks
-            or agent.assets
-            or any(not isinstance(entry, str) for entry in agent.use or ())
-        ):
-            raise ForbiddenAgentError(
-                'Group replies require a model agent without tools',
-            )
+        if agent is None or not agent.allows_discussion:
+            raise ForbiddenAgentError('Group replies require a group-safe agent')
 
 
 def public_message(event: Event, client: ApiClient) -> bool:

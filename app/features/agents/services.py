@@ -79,6 +79,8 @@ from .budget import metered
 from .config import (
     AgentConfig,
     DefaultsConfig,
+    MCPRef,
+    ToolRef,
     load_instructions,
     parse_model_ref,
     resolve_agent_selection,
@@ -1011,6 +1013,74 @@ class TurnHandler(TurnServiceContract):
             raise
         await runs.finish(claim, outcome, error)
 
+    async def _discussion_model(
+        self,
+        config: AgentConfig,
+        scope: TurnScope,
+        client: LLMClient,
+        completion: CompletionRequest,
+        stopped: Callable[[], Awaitable[bool]],
+    ) -> str:
+        budget = resolve_budget(config, self.defaults)
+        grants = config.group
+        tools = ToolSet(logger=self.logger)
+        if grants.tools or grants.mcp:
+            shared = AgentConfig(
+                description='Group discussion',
+                tools=tuple(ToolRef(name=name) for name in grants.tools),
+                mcp={
+                    server: MCPRef(allow=methods)
+                    for server, methods in grants.mcp.items()
+                },
+            )
+            sources = tuple(
+                source for source in self.sources.sources() if source.discussion_source
+            )
+            async with asyncio.timeout(budget.tool_timeout):
+                tools, unavailable = await build_tool_set(
+                    sources,
+                    shared,
+                    scope,
+                    scope.denied_tools,
+                    logger=self.logger,
+                    gate=self.gate,
+                )
+            if unavailable:
+                raise RuntimeError('Discussion tools unavailable')
+        messages = list(completion.messages)
+        remaining = budget.max_iterations - 1
+        for _ in range(budget.max_iterations):
+            if await stopped():
+                raise RunCancelledError('Discussion cancelled')
+            draft = TurnDraft()
+            step = completion.model_copy(
+                update={'messages': tuple(messages), 'tools': tools.schemas()},
+            )
+            await _consume(client.stream(step), SubagentStream(), draft)
+            calls = draft.tool_calls()
+            if draft.reason == 'stop' and not calls and draft.text.strip():
+                return draft.text
+            if (
+                draft.reason != 'tool_calls'
+                or not calls
+                or len(calls) > remaining
+                or any(call.name not in tools.tools for call in calls)
+            ):
+                break
+            remaining -= len(calls)
+            messages.append(
+                _assistant_message(draft.text, calls, tuple(draft.thinking)),
+            )
+            for call in calls:
+                if await stopped():
+                    raise RunCancelledError('Discussion cancelled')
+                async with asyncio.timeout(budget.tool_timeout):
+                    result, artifacts = await tools.execute(call)
+                if result.error or artifacts:
+                    raise RuntimeError('Discussion tool failed')
+                messages.extend(_tool_result_messages((result,)))
+        raise RuntimeError('Incomplete discussion answer')
+
     async def _discuss(
         self,
         request: TurnRequest,
@@ -1036,6 +1106,18 @@ class TurnHandler(TurnServiceContract):
             or not set(names) <= self.router.agents.keys()
         ):
             raise ValueError('Invalid discussion participants')
+        external = [
+            config for name in names
+            if (config := self.router.agents[name]).group.runner
+            or config.group.tools or config.group.mcp
+        ]
+        if any(not config.allows_discussion for config in external):
+            raise ValueError('Invalid discussion capabilities')
+        if external and execution.claim is not None:
+            if self.runs is None:
+                raise RuntimeError('Discussion claim unavailable')
+            await self.runs.prevent_replay(execution.claim)
+        runner_answers = dict[str, DelegatedTurn]()
         contributions = len(names) * request.discussion_rounds
         limit = contributions + int(request.discussion_summary)
 
@@ -1066,9 +1148,14 @@ class TurnHandler(TurnServiceContract):
         async def speak(name: str, history: tuple[DiscussionTurn, ...]) -> str:
             config = self.router.agents[name]
             ref = resolve_agent_selection(config, self.defaults)
-            client = self.llm.client_for(ref)
-            if client is None:
-                raise UnservableModelError('Discussion model unavailable')
+            scope = TurnScope(
+                actor='group',
+                agent=name,
+                channel=request.channel,
+                chat=request.chat,
+                thread_key=request.thread_key,
+                denied_tools=request.denied_tools,
+            )
             if name not in snapshots:
                 snapshots[name] = await self.store.prepare(
                     execution,
@@ -1084,7 +1171,10 @@ class TurnHandler(TurnServiceContract):
                     logger=self.logger,
                     extra=(instructions(len(history), name),),
                 ),
-                prompts=request.prompts,
+                prompts=tuple(
+                    prompt.model_copy(update={'attachments': ()})
+                    for prompt in request.prompts
+                ),
                 model=ref.model,
                 capabilities=self.llm.capabilities(ref),
                 now=self.clock.now(),
@@ -1126,6 +1216,41 @@ class TurnHandler(TurnServiceContract):
                     ),
                 )
             messages.extend(corrections.get(len(history), ()))
+            if runner := config.group.runner:
+                if self.delegate is None or await stopped():
+                    raise RunnerUnavailableError('Discussion runner unavailable')
+                timeout = math.ceil(resolve_budget(config, self.defaults).turn_timeout)
+                origin = RunOrigin(
+                    discussion=True,
+                    agent=name,
+                    actor='group',
+                    channel=request.channel,
+                    chat=request.chat,
+                    thread_key=request.thread_key,
+                    conversation_id=execution.conversation_id,
+                    run_id=execution.claim.run if execution.claim else None,
+                    run_claim=execution.claim,
+                )
+                answer = await self.delegate.run(
+                    origin,
+                    (runner,),
+                    '\n\n'.join(
+                        _message_transcript_text(message) for message in messages[1:]
+                    ),
+                    instructions=turn.instructions,
+                    resume=False,
+                    isolated=True,
+                    group=True,
+                    timeout_s=timeout,
+                    claim_timeout_s=min(timeout, math.ceil(config.claim_timeout)),
+                )
+                if answer.ending != 'complete' or not answer.text.strip():
+                    raise RuntimeError('Incomplete discussion answer')
+                runner_answers[name] = answer
+                return answer.text
+            client = self.llm.client_for(ref)
+            if client is None:
+                raise UnservableModelError('Discussion model unavailable')
             completion = CompletionRequest(
                 model=ref.model,
                 messages=tuple(messages),
@@ -1133,32 +1258,42 @@ class TurnHandler(TurnServiceContract):
                 effort=config.effort,
                 max_completion_tokens=min(
                     4096,
+                    request.max_completion_tokens or 4096,
                     config.max_completion_tokens
                     or self.default_max_completion_tokens
                     or 4096,
                 ),
             )
-            draft = TurnDraft()
-            await _consume(client.stream(completion), SubagentStream(), draft)
-            if draft.reason != 'stop' or draft.calls or not draft.text.strip():
-                raise RuntimeError('Incomplete discussion answer')
-            return draft.text
+            return await self._discussion_model(
+                config,
+                scope,
+                client,
+                completion,
+                stopped,
+            )
 
         async def stage(turn: DiscussionTurn) -> None:
             nonlocal final_output
             config = self.router.agents[turn.speaker]
-            ref = resolve_agent_selection(config, self.defaults)
-            answering = {'model': ref.model, 'provider': ref.provider, 'executor': None}
-            if config.effort is not None:
-                answering['effort'] = config.effort
-            final = turn.final
+            if runner := config.group.runner:
+                result = runner_answers[turn.speaker]
+                answering = {
+                    'executor': result.executor or runner.executor,
+                    'model': result.model or runner.model,
+                    'provider': None,
+                }
+            else:
+                ref = resolve_agent_selection(config, self.defaults)
+                answering = {'model': ref.model, 'provider': ref.provider, 'executor': None}
+                if config.effort is not None:
+                    answering['effort'] = config.effort
             output = await self.store.output(
                 execution.model_copy(update={'answering': answering}),
                 turn.speaker,
                 turn.text,
-                complete=final,
+                complete=turn.final,
             )
-            if final:
+            if turn.final:
                 final_output = output
 
         async def stopped() -> bool:

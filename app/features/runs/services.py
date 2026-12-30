@@ -547,7 +547,8 @@ class RunService(RunServiceContract):
         """The payload with what is true of its task now, which is never stored."""
         tasks, payload = self.tasks(), run.payload
         if (
-            tasks is None
+            (run.origin_scope is not None and run.origin_scope.discussion)
+            or tasks is None
             or not isinstance(payload, dict)
             or not isinstance(prompt := payload.get('prompt'), str)
             or (brief := await tasks.brief(run.id)) is None
@@ -633,6 +634,8 @@ class RunService(RunServiceContract):
         name: str | None = None,
     ) -> Artifact:
         running, run = await self._holding(attempt, token)
+        if run.origin_scope and run.origin_scope.discussion:
+            raise InvalidRunError('Discussion runners return text only')
         blobs = self.blobs()
         if blobs is None:
             raise InvalidRunError('this deployment cannot keep files for runs')
@@ -1001,6 +1004,8 @@ class RunService(RunServiceContract):
         ending: RunEnding | None = None,
     ) -> int:
         """How many leading frames were written; all of them when they had nowhere to go."""
+        if run.origin_scope and run.origin_scope.discussion and ending is None:
+            return len(frames)
         stream = self.stream()
         if stream is None or run.origin_channel is None:
             return len(frames)
@@ -1041,7 +1046,7 @@ class RunService(RunServiceContract):
         return written
 
     def _announce_later(self, run: Run, attempt: Attempt) -> None:
-        if run.kind != TURN:
+        if run.kind != TURN or (run.origin_scope and run.origin_scope.discussion):
             return
         task = asyncio.create_task(self._delayed_announce(run, attempt))
         self._tasks.add(task)

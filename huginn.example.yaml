@@ -295,6 +295,13 @@ agents:
       # writers: []
 
   concierge:
+    # Optional for discussions only. See docs/group-capabilities.md.
+    # group:
+    #   tools: [websearch]
+    #   mcp: {catalog: [search]}
+    # Or use a dedicated runner without tools or MCP.
+    # group:
+    #   runner: {executor: board/codex/public}
     # Omit for the API default. See docs/models.md for levels by adapter.
     # effort: medium
     description: Fallback agent for chats with no specific binding.
