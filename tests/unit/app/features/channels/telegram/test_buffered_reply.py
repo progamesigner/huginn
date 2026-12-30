@@ -188,7 +188,8 @@ async def test_decision_acknowledgment_queues_actions_revision(
         service.mutate.assert_not_awaited()
 
 
-async def test_unmapped_legacy_decision_uses_direct_marker() -> None:
+@pytest.mark.parametrize('bot', [None, 'secondary'])
+async def test_unmapped_legacy_decision_uses_direct_marker(bot: str | None) -> None:
     from app.features.channels.telegram.gateways import OutboxGateway
 
     gateway = AsyncMock()
@@ -206,7 +207,8 @@ async def test_unmapped_legacy_decision_uses_direct_marker() -> None:
         text='approve',
         decision_label='Approve',
         callback_query_id='cb',
-        reply_to='7',
+        bot_channel=bot,
+        reply_to='secondary:7' if bot else '7',
     )
     await OutboxGateway(gateway, outbox, legacy_decision=marker).acknowledge(message)
     marker.assert_awaited_once_with('1', '7', 'Approve')

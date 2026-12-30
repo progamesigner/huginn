@@ -64,6 +64,61 @@ def test_summary_is_a_collapse_barrier_even_when_it_is_not_selected(
     ] == [(1, 1), (3, 3)]
 
 
+@pytest.mark.parametrize(
+    ('http_group', 'zone', 'offset'),
+    [(True, 'Asia/Tokyo', '+09:00'), (False, 'Asia/Taipei', '+08:00')],
+)
+async def test_only_http_groups_ignore_the_senders_time_zone(
+    http_group: bool,
+    zone: str,
+    offset: str,
+) -> None:
+    from tests.unit.app.features.agents.test_turn_handler import request
+
+    account = UUID(int=42)
+    current = event(2, account_id=account)
+    channel = f'http:group:{current.conversation_id}' if http_group else 'support_bot'
+    turn = request('hello').model_copy(
+        update={
+            'channel': channel,
+            'group': True,
+            'prompts': (TurnPrompt(text='hello', actor='user:1', event_id=current.id),),
+        },
+    )
+    store = object.__new__(ConversationTranscriptStore)
+    store.config = MagicMock(
+        sections={'defaults': SimpleNamespace(time_zone='Asia/Tokyo')},
+    )
+    store.blobs = MagicMock()
+    repository = MagicMock()
+    repository.events.append = AsyncMock(return_value=[])
+    repository.events.between = AsyncMock(return_value=(current,))
+    repository.with_run_kinds = AsyncMock(return_value=(current,))
+    repository.read_events = AsyncMock(return_value=(event(1),))
+    repository.render_context = AsyncMock(
+        return_value=RenderContext(time_zones={account: 'Asia/Taipei'}),
+    )
+    repository.load_document_blob_ids = AsyncMock(return_value=frozenset())
+    session = AsyncMock()
+    session.scalars.return_value = []
+    execution = await store._start_locked(
+        session,
+        turn,
+        MagicMock(),
+        60,
+        None,
+        repository,
+        MagicMock(channel=channel),
+        MagicMock(id=current.conversation_id, last_seq=2),
+        {current.id: current},
+    )
+    assert execution.time_zone == zone
+    assert offset in execution.input_headers[0]
+    segment = execution.history[0].segments[0]
+    assert isinstance(segment, TextSegment)
+    assert offset in segment.text
+
+
 async def test_routing_reuses_the_snapshots_collapsed_items() -> None:
     events = (
         event(1),

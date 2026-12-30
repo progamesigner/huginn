@@ -153,6 +153,7 @@ def _message(channel: str, update: Update, *, logger: Logger) -> InboundMessage 
         user=None if sender is None else str(sender.id),
         language_code=sender.language_code if sender else None,
         reply_to=None if replied is None else str(replied.message_id),
+        supergroup=message.chat.type == 'supergroup' and replied is not None,
         reply_bot=replied.from_.username
         if replied and replied.from_ and replied.from_.is_bot
         else None,

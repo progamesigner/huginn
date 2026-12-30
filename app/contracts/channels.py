@@ -172,6 +172,7 @@ class InboundMessage(BaseModel):
     private: bool = False
     reply_to: str | None = None
     reply_text: str | None = None
+    supergroup: bool = Field(default=False, exclude_if=not_)
     reply_bot: str | None = Field(default=None, exclude_if=not_)
     callback_query_id: str | None = None
     decision_label: str | None = None

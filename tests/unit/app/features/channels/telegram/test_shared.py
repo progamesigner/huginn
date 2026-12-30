@@ -281,3 +281,47 @@ def test_shared_bots_respect_another_bots_conversation(
             reply_bot=reply_bot,
         )
         assert (route_group(channels, message) is not None) == (name == target)
+
+
+def test_group_wire_numbers_belong_to_the_sending_bot() -> None:
+    from app.features.channels.telegram.outbox import prepare_group_payload
+    from app.features.conversations.providers import DeliveryError
+
+    for sender, own, other in [('a', '11', 'b:11'), ('b', 'b:11', '11')]:
+        payload = prepare_group_payload(
+            'a',
+            sender,
+            {
+                'message_id': own,
+                'reply_parameters': {'message_id': own},
+            },
+        )
+        assert payload == {'message_id': 11, 'reply_parameters': {'message_id': 11}}
+        assert (
+            prepare_group_payload(
+                'a',
+                sender,
+                {'reply_parameters': {'message_id': other}},
+            )
+            == {}
+        )
+        with pytest.raises(DeliveryError):
+            prepare_group_payload('a', sender, {'message_id': other})
+
+
+def test_supergroup_reply_to_another_bot_uses_its_stored_number() -> None:
+    channels = {'a': bot('a_bot'), 'b': bot('b_bot')}
+    message = InboundMessage(
+        channel='b',
+        chat='-44',
+        event='2',
+        id='12',
+        kind='telegram',
+        text='@b_bot look',
+        reply_bot='a_bot',
+        reply_to='11',
+        supergroup=True,
+    )
+    routed = route_group(channels, message)
+    assert routed is not None
+    assert routed.reply_to == '11'

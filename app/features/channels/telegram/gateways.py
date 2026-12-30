@@ -25,6 +25,7 @@ from app.features.conversations.providers import failure_diagnostic
 from lib.observability import create_logger
 
 from .outbox import TelegramOutbox
+from .rooms import bot_message_number
 
 logger = create_logger(__name__)
 
@@ -247,11 +248,16 @@ class OutboxGateway(ChannelGatewayContract, ChannelMenuContract):
                             ),
                         )
                     except LookupError:
-                        if self.legacy_decision is not None:
+                        number = bot_message_number(
+                            message.channel,
+                            message.bot_channel or message.channel,
+                            message.reply_to,
+                        )
+                        if self.legacy_decision is not None and number is not None:
                             try:
                                 await self.legacy_decision(
                                     message.chat,
-                                    message.reply_to,
+                                    number,
                                     message.decision_label or message.text,
                                 )
                             except Exception:

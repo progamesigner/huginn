@@ -19,6 +19,17 @@ def group_message_id(primary: str, bot: str, number: str) -> str:
     return number if primary == bot else f'{bot}:{number}'
 
 
+def bot_message_number(primary: str, bot: str, stored: str) -> str | None:
+    owner, separator, number = stored.rpartition(':')
+    if (
+        (owner if separator else primary) != bot
+        or not number.isascii()
+        or not number.isdecimal()
+    ):
+        return None
+    return number
+
+
 async def verified_group_agents(
     session: AsyncSession,
     config: HuginnConfig,

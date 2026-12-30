@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import Callable
 from uuid import UUID
 
-from pydantic import SecretStr
+from pydantic import JsonValue, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,10 +39,31 @@ from lib.temporal import ClockContract
 
 from .config import TelegramChannelConfig, shared_channels
 from .repositories import TelegramDeliveryRepository
-from .rooms import TelegramRooms, group_message_id
+from .rooms import TelegramRooms, bot_message_number, group_message_id
 
 _RECEIPT_WAIT_LIMIT = 900
 _SHUTDOWN_MARGIN = 10
+
+
+def prepare_group_payload(
+    primary: str,
+    bot: str,
+    payload: dict[str, JsonValue],
+) -> dict[str, JsonValue]:
+    result = dict(payload)
+    if 'message_id' in payload:
+        target = bot_message_number(primary, bot, str(payload['message_id']))
+        if target is None:
+            raise DeliveryError('TargetUnavailable')
+        result['message_id'] = int(target)
+    reply = payload.get('reply_parameters')
+    if isinstance(reply, dict):
+        quoted = bot_message_number(primary, bot, str(reply.get('message_id')))
+        if quoted is None:
+            result.pop('reply_parameters')
+        else:
+            result['reply_parameters'] = {**reply, 'message_id': int(quoted)}
+    return result
 
 
 class TelegramOutbox:
@@ -270,6 +291,8 @@ class TelegramOutbox:
                 delivery,
                 run_status=self.run_status,
             )
+        if delivery.channel in peers:
+            payload = prepare_group_payload(delivery.channel, sending_channel, payload)
         artifact = None
         if delivery.plan.operation == 'artifact':
             blob_id = payload.get('blob')

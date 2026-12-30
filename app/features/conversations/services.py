@@ -973,7 +973,9 @@ class ConversationTranscriptStore(TranscriptServiceContract):
             None,
         )
         time_zone = resolve_time_zone(
-            context.time_zones.get(account) if account is not None else None,
+            context.time_zones.get(account)
+            if account is not None and request.channel != f'http:group:{segment.id}'
+            else None,
             config_localization_defaults(self.config)[1],
         ).key
         include_user_author = request.group or len(request.participants) > 1

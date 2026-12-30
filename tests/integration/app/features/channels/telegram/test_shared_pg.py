@@ -124,6 +124,7 @@ async def test_shared_topic(database_url: str, redis_url: str) -> None:
         await eventually(process.settled)
         await broadcast(process, 13, '/help@askbot')
         await bot.heard(3)
+        assert bot.sent[-1][1] == '13'
         assert len(model.requests) == 2
         assert 'ferns' in told(model.requests[-1].messages)
         assert bot.places == [7, 7, 7]

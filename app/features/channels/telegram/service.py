@@ -83,12 +83,15 @@ def route_group(
     # Only the addressed bot can download files referenced by its webhook.
     if (target or primary) != message.channel:
         return None
+    reply_channel = message.channel
+    if message.supergroup and message.reply_bot:
+        reply_channel = names.get(message.reply_bot.lower(), message.channel)
     return message.model_copy(
         update={
             'channel': primary,
             'bot_channel': message.channel,
             'id': group_message_id(primary, message.channel, message.id),
-            'reply_to': group_message_id(primary, message.channel, message.reply_to)
+            'reply_to': group_message_id(primary, reply_channel, message.reply_to)
             if message.reply_to
             else None,
             'addressed': target is not None,
