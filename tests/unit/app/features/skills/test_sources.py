@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -14,14 +15,15 @@ from app.features.assets.config import (
     AssetsConfig,
     FilesystemAssetSourceConfig,
 )
-from app.features.skills.repositories import SkillRepositories, SkillRepository
-from app.features.skills.sources.contracts import SkillSource
-from app.features.skills.tools import SkillToolSource
+from app.features.assets.contracts import AssetsServiceContract
+from app.features.assets.services import AssetsService
+from app.features.assets.skills import SkillTool, SkillToolSource
 from app.providers.contributions import (
     AgentContributions,
     CoreContributions,
     SkillContributions,
 )
+from tests.helpers.clock import FakeClock
 from tests.helpers.logging import make_logger
 from tests.helpers.settings import app_with, make_settings
 
@@ -53,9 +55,9 @@ async def test_filesystem_tool_enabled_allow_and_cached_inventory_without_mcp(
         CoreContributions(),
         SkillContributions(),
     )
-    repository = app.resolve(SkillRepositories).get('default')
+    assets = app.resolve(AssetsServiceContract)
     tools = SkillToolSource(
-        lambda name: repository,
+        assets,
         AssetsConfig(
             sources={
                 'default': FilesystemAssetSourceConfig(
@@ -74,26 +76,59 @@ async def test_filesystem_tool_enabled_allow_and_cached_inventory_without_mcp(
         skills=AgentSkills(allow=('triage',)),
     )
     harvest = await tools.collect(agent, scope)
-    assert await harvest.tools[0][1].invoke('{"name":"triage"}') == 'Steps'
+    with patch.object(assets, 'inventory', wraps=assets.inventory) as inventory:
+        assert await harvest.tools[0][1].invoke('{"name":"triage"}') == 'Steps'
+        inventory.assert_awaited_once_with('default', 'skill', {})
+    write_skill(
+        tmp_path,
+        content='---\nname: triage\ndescription: Triage issues\n---\nEdited',
+    )
+    assert await harvest.tools[0][1].invoke('{"name":"triage"}') == 'Edited'
     unknown = await harvest.tools[0][1].invoke('{"name":"other"}')
     assert isinstance(unknown, str)
     assert 'unknown skill' in unknown
     write_skill(tmp_path, 'later', '---\nname: later\ndescription: Later\n---\nNew')
-    assert len(await repository.inventory({})) == 1
+    assert len(await assets.inventory('default', 'skill', {})) == 1
     disabled = agent.model_copy(update={'assets': ()})
     assert (await tools.collect(disabled, scope)).tools == ()
+
+
+@pytest.mark.parametrize('refresh', [False, True])
+async def test_loading_a_listed_skill_after_its_file_disappears(
+    tmp_path: Path,
+    refresh: bool,
+) -> None:
+    path = write_skill(tmp_path / 'skills')
+    assets = AssetsService(
+        AssetsConfig(
+            sources={
+                'default': FilesystemAssetSourceConfig(
+                    kind='filesystem',
+                    root=tmp_path,
+                ),
+            },
+        ),
+        None,
+        FakeClock(),
+        logger=make_logger(),
+    )
+    inventory = await assets.inventory('default', 'skill', {})
+    tool = SkillTool(assets, 'default', inventory, {})
+    path.unlink()
+    if refresh:
+        assets.invalidate()
+    assert await tool.invoke('{"name":"triage"}') == (
+        "unknown skill 'triage'; available: triage"
+    )
 
 
 async def test_local_inventory_failure_is_not_reported_as_unavailable(
     tmp_path: Path,
 ) -> None:
-    from unittest.mock import AsyncMock
-
-    source = AsyncMock(spec=SkillSource)
-    source.list.side_effect = OSError('local read failure')
-    repository = SkillRepository(source)
+    assets = AsyncMock(spec=AssetsServiceContract)
+    assets.inventory.side_effect = OSError('local read failure')
     tools = SkillToolSource(
-        lambda name: repository,
+        assets,
         AssetsConfig(
             sources={
                 'default': FilesystemAssetSourceConfig(
@@ -168,9 +203,8 @@ async def test_named_filesystem_sources_keep_same_named_skills_separate(
     from app.core.config.registry import HuginnConfig
 
     config = app.resolve(HuginnConfig)
-    repositories = app.resolve(SkillRepositories)
     tools = SkillToolSource(
-        repositories.get,
+        app.resolve(AssetsServiceContract),
         config.section(ASSETS),
         logger=make_logger(),
     )

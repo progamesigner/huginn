@@ -1,59 +1,43 @@
-import builtins
-from collections.abc import Mapping
-from typing import override
+from unittest.mock import AsyncMock
 
 import pytest
-from pydantic import JsonValue
 
 from app.features.agents.config import AgentConfig, SkillsConfig
 from app.features.agents.entities import TurnScope
 from app.features.agents.tooling import ToolSet
 from app.features.assets.config import AssetsConfig, MCPAssetSourceConfig
-from app.features.skills.entities import Skill, SkillMeta
-from app.features.skills.repositories import SkillRepository
-from app.features.skills.sources.contracts import SkillSource
-from app.features.skills.tools import SkillParams, SkillToolSource, _build_skill_tool
+from app.features.assets.contracts import AssetsServiceContract
+from app.features.assets.entities import Asset, AssetMeta
+from app.features.assets.skills import SkillParams, SkillTool, SkillToolSource
 from lib.llm import ToolCallSegment
 from tests.helpers.logging import make_logger
 
 
-class FakeSource(SkillSource):
-    metas: tuple[SkillMeta, ...]
-    list_scopes: builtins.list[dict[str, JsonValue]]
-    load_scopes: builtins.list[dict[str, JsonValue]]
-
-    def __init__(self, metas: tuple[SkillMeta, ...]) -> None:
-        self.metas = metas
-        self.list_scopes = []
-        self.load_scopes = []
-
-    @override
-    async def list(self, scope: Mapping[str, JsonValue]) -> tuple[SkillMeta, ...]:
-        self.list_scopes.append(dict(scope))
-        return self.metas
-
-    @override
-    async def load(self, path: str, scope: Mapping[str, JsonValue]) -> Skill:
-        self.load_scopes.append(dict(scope))
-        meta = next(meta for meta in self.metas if meta.path == path)
-        return Skill(meta=meta, body=f'# {meta.name}\n\ndo the thing')
+def _meta(name: str) -> AssetMeta:
+    return AssetMeta(
+        name=name,
+        kind='skill',
+        source='default',
+        frontmatter={'description': f'{name} does things'},
+        path=f's/{name}.md',
+    )
 
 
-def _meta(name: str) -> SkillMeta:
-    return SkillMeta(name=name, description=f'{name} does things', path=f's/{name}.md')
+def _assets(*names: str) -> AsyncMock:
+    assets = AsyncMock(spec=AssetsServiceContract)
+    assets.inventory.return_value = tuple(_meta(name) for name in names)
+    return assets
 
 
-async def build(*names: str) -> tuple[ToolSet, SkillRepository]:
-    source = FakeSource(tuple(_meta(name) for name in names))
-    repository = SkillRepository(source)
-    inventory = await repository.inventory({})
+def build(*names: str) -> tuple[ToolSet, AsyncMock]:
+    assets = _assets(*names)
     tools = ToolSet(logger=make_logger())
-    tools.add('skill', _build_skill_tool(repository, inventory, {}))
-    return tools, repository
+    tools.add('skill', SkillTool(assets, 'default', assets.inventory.return_value, {}))
+    return tools, assets
 
 
-async def test_description_embeds_the_inventory() -> None:
-    tools, _ = await build('alpha', 'beta')
+def test_description_embeds_the_inventory() -> None:
+    tools, _ = build('alpha', 'beta')
 
     description = tools.tools['skill'].description
 
@@ -68,7 +52,8 @@ def test_schema_exposes_only_name() -> None:
 
 
 async def test_loading_a_skill_returns_its_body() -> None:
-    tools, _ = await build('alpha')
+    tools, assets = build('alpha')
+    assets.load.return_value = Asset(meta=_meta('alpha'), body='do the thing')
 
     result, _ = await tools.execute(
         ToolCallSegment(id='c1', name='skill', arguments='{"name": "alpha"}'),
@@ -78,25 +63,9 @@ async def test_loading_a_skill_returns_its_body() -> None:
     assert 'do the thing' in result.content
 
 
-class BrokenSource(SkillSource):
-    @override
-    async def list(self, scope: Mapping[str, JsonValue]) -> tuple[SkillMeta, ...]:
-        raise RuntimeError('memory: not connected')
-
-    @override
-    async def load(self, path: str, scope: Mapping[str, JsonValue]) -> Skill:
-        raise RuntimeError('memory: not connected')
-
-
-def _broken_repository() -> SkillRepository:
-    return SkillRepository(BrokenSource())
-
-
 def _source(*names: str) -> SkillToolSource:
-    source = FakeSource(tuple(_meta(name) for name in names))
-    repository = SkillRepository(source)
     return SkillToolSource(
-        lambda name: repository,
+        _assets(*names),
         AssetsConfig(sources={'default': MCPAssetSourceConfig(server='memory')}),
         logger=make_logger(),
     )
@@ -122,6 +91,9 @@ async def test_source_narrows_the_inventory_to_the_allowlist() -> None:
 
     assert 'triage' in harvest.tools[0][1].description
     assert 'report' not in harvest.tools[0][1].description
+    assert await harvest.tools[0][1].invoke('{"name":"report"}') == (
+        "unknown skill 'report'; available: triage"
+    )
 
 
 async def test_source_offers_everything_when_the_allowlist_is_empty() -> None:
@@ -145,10 +117,9 @@ async def test_source_contributes_nothing_when_the_agent_disables_skills() -> No
 
 
 async def test_source_withholds_skills_when_a_bound_scope_is_missing() -> None:
-    source = FakeSource((_meta('triage'),))
-    repository = SkillRepository(source)
+    assets = _assets('triage')
     tools = SkillToolSource(
-        lambda name: repository,
+        assets,
         AssetsConfig(
             sources={
                 'default': MCPAssetSourceConfig(
@@ -166,10 +137,9 @@ async def test_source_withholds_skills_when_a_bound_scope_is_missing() -> None:
 
 
 async def test_source_carries_bound_scope_from_inventory_into_load() -> None:
-    source = FakeSource((_meta('triage'),))
-    repository = SkillRepository(source)
+    assets = _assets('triage')
     tools = SkillToolSource(
-        lambda name: repository,
+        assets,
         AssetsConfig(
             sources={
                 'default': MCPAssetSourceConfig(
@@ -181,6 +151,7 @@ async def test_source_carries_bound_scope_from_inventory_into_load() -> None:
         ),
         logger=make_logger(),
     )
+    assets.load.return_value = Asset(meta=_meta('triage'), body='do the thing')
     scope = TurnScope(
         actor='user:1',
         agent='test',
@@ -195,8 +166,8 @@ async def test_source_carries_bound_scope_from_inventory_into_load() -> None:
     assert isinstance(result, str)
     assert 'do the thing' in result
     expected = {'agent': 'default', 'user': 'alice'}
-    assert source.list_scopes == [expected, expected]
-    assert source.load_scopes == [expected]
+    assets.inventory.assert_awaited_once_with('default', 'skill', expected)
+    assets.load.assert_awaited_once_with('default', 'skill', 'triage', expected)
 
 
 # NOTE: the inventory is read off a remote server, so this is a thing that happens --
@@ -204,8 +175,10 @@ async def test_source_carries_bound_scope_from_inventory_into_load() -> None:
 async def test_a_source_that_cannot_read_the_inventory_offers_no_skills(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    assets = _assets()
+    assets.inventory.side_effect = RuntimeError('memory: not connected')
     source = SkillToolSource(
-        lambda name: _broken_repository(),
+        assets,
         AssetsConfig(sources={'default': MCPAssetSourceConfig(server='memory')}),
         logger=make_logger(),
     )
@@ -219,7 +192,7 @@ async def test_a_source_that_cannot_read_the_inventory_offers_no_skills(
 
 
 async def test_unknown_skill_lists_the_available_ones() -> None:
-    tools, _ = await build('alpha', 'beta')
+    tools, assets = build('alpha', 'beta')
 
     result, _ = await tools.execute(
         ToolCallSegment(id='c1', name='skill', arguments='{"name": "gamma"}'),
@@ -227,3 +200,4 @@ async def test_unknown_skill_lists_the_available_ones() -> None:
 
     assert "unknown skill 'gamma'" in result.content
     assert 'alpha, beta' in result.content
+    assets.load.assert_not_awaited()

@@ -1,16 +1,12 @@
-from collections.abc import Mapping
-from typing import override
-
-from pydantic import JsonValue
+from unittest.mock import AsyncMock
 
 from app.features.agents.config import AgentConfig
 from app.features.agents.entities import TurnInput, TurnPrompt, TurnScope
 from app.features.agents.services import AgentRunner, build_tool_set
 from app.features.assets.config import AssetsConfig, MCPAssetSourceConfig
-from app.features.skills.entities import Skill, SkillMeta
-from app.features.skills.repositories import SkillRepository
-from app.features.skills.sources.contracts import SkillSource
-from app.features.skills.tools import SkillToolSource
+from app.features.assets.contracts import AssetsServiceContract
+from app.features.assets.entities import Asset, AssetMeta
+from app.features.assets.skills import SkillToolSource
 from lib.llm import (
     FinishChunk,
     ModelCapabilities,
@@ -18,7 +14,6 @@ from lib.llm import (
     ToolCallChunk,
     ToolResultSegment,
 )
-from lib.mcp import MCPClientContract, MCPToolInfo
 from lib.temporal import ClockManager
 from tests.helpers.clock import FakeClock
 from tests.helpers.logging import make_logger
@@ -26,40 +21,17 @@ from tests.helpers.replies import RecordingReply
 from tests.unit.app.features.agents.test_agent_runner import FakeLLM
 
 
-class FakeSource(SkillSource):
-    @override
-    async def list(self, scope: Mapping[str, JsonValue]) -> tuple[SkillMeta, ...]:
-        return (SkillMeta(name='triage', description='triage', path='s/triage.md'),)
-
-    @override
-    async def load(self, path: str, scope: Mapping[str, JsonValue]) -> Skill:
-        return Skill(
-            meta=SkillMeta(name='triage', description='triage', path=path),
-            body='# Triage\n\n1. Stay calm.',
-        )
-
-
-class NoMCP(MCPClientContract):
-    @override
-    async def call_tool(
-        self,
-        server: str,
-        tool: str,
-        arguments: Mapping[str, JsonValue],
-    ) -> str:
-        return ''
-
-    @override
-    async def list_tools(self, server: str) -> tuple[MCPToolInfo, ...]:
-        return ()
-
-    @override
-    def unavailable(self) -> tuple[str, ...]:
-        return ()
-
-
 async def test_agent_loads_a_skill_through_the_tool_loop() -> None:
-    repository = SkillRepository(FakeSource())
+    assets = AsyncMock(spec=AssetsServiceContract)
+    meta = AssetMeta(
+        kind='skill',
+        source='default',
+        name='triage',
+        path='s/triage.md',
+        frontmatter={},
+    )
+    assets.inventory.return_value = (meta,)
+    assets.load.return_value = Asset(meta=meta, body='# Triage\n\n1. Stay calm.')
     agent = AgentConfig(
         description='x',
         instructions='y',
@@ -68,7 +40,7 @@ async def test_agent_loads_a_skill_through_the_tool_loop() -> None:
     tools, _ = await build_tool_set(
         (
             SkillToolSource(
-                lambda name: repository,
+                assets,
                 AssetsConfig(
                     sources={'default': MCPAssetSourceConfig(server='memory')},
                 ),
@@ -79,6 +51,7 @@ async def test_agent_loads_a_skill_through_the_tool_loop() -> None:
         TurnScope(actor='user:1', agent='test', channel='test', chat='1'),
         logger=make_logger(),
     )
+    assert "<skill name='triage'>triage</skill>" in tools.tools['skill'].description
     llm = FakeLLM(
         [
             [

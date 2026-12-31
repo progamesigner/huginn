@@ -196,8 +196,6 @@ async def test_cancelling_last_reader_reclaims_the_remote_refresh() -> None:
 async def test_dated_metadata_and_duplicate_skills_do_not_hide_the_inventory(
     tmp_path: Path,
 ) -> None:
-    from app.features.skills.sources.assets import AssetSkillSource
-
     root = tmp_path / 'assets'
     for folder, front in (
         ('dated', 'name: dated\nupdated: 2026-10-18\nseen: [2026-10-18 09:30:00]'),
@@ -222,8 +220,7 @@ async def test_dated_metadata_and_duplicate_skills_do_not_hide_the_inventory(
     assert sorted(metas) == ['dated', 'twin']
     assert metas['dated'].frontmatter['updated'] == '2026-10-18'
     assert metas['dated'].frontmatter['seen'] == ['2026-10-18T09:30:00']
-    with pytest.raises(FileNotFoundError):
-        await AssetSkillSource(assets, 'files').load('skills/gone/SKILL.md', {})
+    assert await assets.load('files', 'skill', 'gone', {}) is None
 
 
 def test_non_string_frontmatter_keys_remain_invalid() -> None:

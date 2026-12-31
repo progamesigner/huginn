@@ -13,7 +13,6 @@ from app.features.mcp.providers import MCPProvider
 from app.features.messages.providers import MessageProvider
 from app.features.notices.catalog import load_catalogs
 from app.features.runs.providers import RunProvider
-from app.features.skills.providers import SkillsProvider
 from app.features.tasks.providers import TaskProvider
 from app.features.tools.providers import ToolProvider
 from app.features.triggers.providers import TriggerProvider
@@ -56,7 +55,6 @@ class HuginnProvider(ProviderContract):
         RunProvider,
         MCPProvider,
         MessageProvider,
-        SkillsProvider,
         TaskProvider,
         TelegramProvider,
         ToolProvider,

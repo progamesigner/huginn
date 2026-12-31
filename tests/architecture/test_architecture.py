@@ -562,10 +562,10 @@ def test_cross_feature_check_allows_the_public_face_of_a_dependency() -> None:
     assert _cross_feature_violation('agents', 'app.features.agents.config') is None
     assert _cross_feature_violation('agents', 'lib.llm') is None
     assert _cross_feature_violation('channels', 'app.features.agents.config') is None
-    assert _cross_feature_violation('skills', 'app.features.agents.contracts') is None
+    assert _cross_feature_violation('assets', 'app.features.agents.contracts') is None
     assert _cross_feature_violation('tools', 'app.features.agents.entities') is None
     assert _cross_feature_violation('mcp', 'app.features.agents.providers') is None
-    assert _cross_feature_violation('skills', 'app.features.mcp.providers') is None
+    assert _cross_feature_violation('assets', 'app.features.mcp.providers') is None
 
 
 def test_cross_feature_check_flags_violations() -> None:
@@ -573,13 +573,11 @@ def test_cross_feature_check_flags_violations() -> None:
     assert _cross_feature_violation('tools', 'app.features.agents') is not None
     # against the wiring: agents depends on no capability, so it must not reach one
     assert _cross_feature_violation('agents', 'app.features.tools.registry') is not None
+    assert _cross_feature_violation('agents', 'app.features.assets.skills') is not None
+    # unrelated: no provider of channels depends on briefs
     assert (
-        _cross_feature_violation('agents', 'app.features.skills.repositories')
+        _cross_feature_violation('channels', 'app.features.briefs.providers')
         is not None
-    )
-    # unrelated: no provider of channels depends on skills
-    assert (
-        _cross_feature_violation('channels', 'app.features.skills.entities') is not None
     )
     # downward but too deep: services is an implementation slice, not vocabulary
     assert _cross_feature_violation('tools', 'app.features.agents.services') is not None
@@ -931,7 +929,7 @@ def test_ext_reach_check_allows_only_repositories_and_sources() -> None:
     assert not list(
         _ext_client_reach(Path('conversations/repositories/repository.py'), client),
     )
-    assert not list(_ext_client_reach(Path('skills/sources/muninn.py'), client))
+    assert not list(_ext_client_reach(Path('assets/sources/muninn.py'), client))
     # a transport is wired at the root, so not even the feature's own wiring names it
     assert list(_ext_client_reach(Path('channels/telegram/service.py'), transport))
     assert list(_ext_client_reach(Path('channels/telegram/providers.py'), transport))

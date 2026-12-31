@@ -41,6 +41,7 @@ from app.features.assets.config import (
 )
 from app.features.assets.contracts import AssetsServiceContract
 from app.features.assets.providers import AssetsProvider
+from app.features.assets.skills import SkillToolSource
 from app.features.auth.config import build_sections as auth_sections
 from app.features.auth.providers import AuthProvider
 from app.features.blobs.config import BLOBS
@@ -96,9 +97,6 @@ from app.features.runs.contracts import RunServiceContract, ScheduleServiceContr
 from app.features.runs.handlers import resume_handler
 from app.features.runs.inputs import TurnInputs
 from app.features.runs.providers import RunProvider
-from app.features.skills.providers import SkillsProvider
-from app.features.skills.repositories import SkillRepositories
-from app.features.skills.tools import SkillToolSource
 from app.features.subagents.providers import SubagentsProvider
 from app.features.subagents.tools import SubagentToolSource
 from app.features.tasks.config import TASKS
@@ -557,14 +555,14 @@ class PermissionContributions(ProviderContract):
 
 
 class SkillContributions(ProviderContract):
-    dependencies = (AgentProvider, AssetContributions, SkillsProvider)
+    dependencies = (AgentProvider, AssetContributions)
 
     @override
     def __call__(self, container: ContainerContract) -> None:
         container.contribute(
             ToolSource,
             lambda c: SkillToolSource(
-                lambda name: c.resolve(SkillRepositories).get(name),
+                c.resolve(AssetsServiceContract),
                 asset_settings(c.resolve(HuginnConfig)),
                 logger=c.resolve(Logger),
             ),

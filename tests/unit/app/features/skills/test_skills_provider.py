@@ -4,8 +4,8 @@ import pytest
 
 from app.core.application import App
 from app.features.agents.contracts import ToolSourceRegistry
-from app.features.skills.repositories import SkillRepositories, SkillRepository
-from app.features.skills.tools import SkillToolSource
+from app.features.assets.contracts import AssetsServiceContract
+from app.features.assets.skills import SkillToolSource
 from app.providers.contributions import (
     AgentContributions,
     CoreContributions,
@@ -55,33 +55,33 @@ def build(path: Path) -> App:
     )
 
 
-def test_repository_resolves_when_a_source_is_configured(tmp_path: Path) -> None:
+def test_assets_service_resolves_when_a_source_is_configured(tmp_path: Path) -> None:
     config = tmp_path / 'huginn.yaml'
     config.write_text(_CONFIGURED)
 
     container = build(config)
 
     assert isinstance(
-        container.resolve(SkillRepositories).get('default'),
-        SkillRepository,
+        container.resolve(AssetsServiceContract),
+        AssetsServiceContract,
     )
 
 
-def test_repository_is_shared(tmp_path: Path) -> None:
+def test_assets_service_is_shared(tmp_path: Path) -> None:
     config = tmp_path / 'huginn.yaml'
     config.write_text(_CONFIGURED)
 
     container = build(config)
 
-    assert container.resolve(SkillRepositories).get('default') is container.resolve(
-        SkillRepositories,
-    ).get('default')
+    assert container.resolve(AssetsServiceContract) is container.resolve(
+        AssetsServiceContract,
+    )
 
 
 def test_provider_binds_without_a_config_file(tmp_path: Path) -> None:
     container = build(tmp_path / 'does-not-exist.yaml')
 
-    assert container.bound(SkillRepositories)
+    assert container.bound(AssetsServiceContract)
 
 
 def test_provider_contributes_a_tool_source(tmp_path: Path) -> None:
@@ -110,9 +110,7 @@ async def test_agents_keep_inventory_load_and_cache_in_their_selected_source(
     from app.core.config.registry import HuginnConfig
     from app.features.agents.config import AGENTS
     from app.features.agents.entities import TurnScope
-    from app.features.assets.config import ASSETS
     from lib.mcp import MCPClientContract, MCPToolInfo
-    from tests.helpers.logging import make_logger
 
     class ScopedMCP(MCPClientContract):
         def __init__(self) -> None:
@@ -209,12 +207,10 @@ async def test_agents_keep_inventory_load_and_cache_in_their_selected_source(
     client = ScopedMCP()
     with container.use(MCPClientContract, client):
         config = container.resolve(HuginnConfig)
-        repositories = container.resolve(SkillRepositories)
-        assert repositories is container.resolve(SkillRepositories)
-        tools = SkillToolSource(
-            repositories.get,
-            config.section(ASSETS),
-            logger=make_logger(),
+        tools = next(
+            source
+            for source in container.resolve(ToolSourceRegistry).sources()
+            if isinstance(source, SkillToolSource)
         )
         for name in ('advisor', 'reviewer', 'advisor'):
             scope = TurnScope(agent=name, actor='user:1', channel='test', chat='1')
@@ -237,4 +233,3 @@ async def test_agents_keep_inventory_load_and_cache_in_their_selected_source(
                 'Agents/advisor/**/SKILL.md',
                 'Agents/reviewer/**/SKILL.md',
             }
-            assert repositories.get('advisor') is not repositories.get('reviewer')

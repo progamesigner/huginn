@@ -1,4 +1,4 @@
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping
 from typing import Annotated, override
 
 from pydantic import Field, JsonValue
@@ -12,39 +12,20 @@ from app.features.agents.contracts import (
     TypedTool,
 )
 from app.features.agents.entities import TurnScope
-from app.features.assets.config import (
+from lib.observability import Logger
+
+from .config import (
     AssetsConfig,
     FilesystemAssetSourceConfig,
     MCPAssetSourceConfig,
 )
-from lib.observability import Logger
-
-from .entities import SkillMeta
-from .repositories import SkillRepository
+from .contracts import AssetsServiceContract
+from .entities import AssetMeta
 
 _LIBRARY = 'skills'
 
 
-def _build_skill_tool(
-    repository: SkillRepository,
-    inventory: tuple[SkillMeta, ...],
-    scope: Mapping[str, JsonValue],
-) -> SkillTool:
-    return SkillTool(repository, inventory, scope)
-
-
-async def _build_agent_skills(
-    repository: SkillRepository,
-    allow: Sequence[str],
-    scope: Mapping[str, JsonValue],
-) -> SkillTool:
-    inventory = await repository.inventory(scope)
-    # NOTE: an empty allowlist offers every skill; a non-empty one narrows
-    selected = tuple(meta for meta in inventory if not allow or meta.name in allow)
-    return _build_skill_tool(repository, selected, scope)
-
-
-def _describe(inventory: tuple[SkillMeta, ...]) -> str:
+def _describe(inventory: tuple[AssetMeta, ...]) -> str:
     intro = (
         'Load specialized, step-by-step instructions for a task on demand.'
         ' Call this before a task that matches one of the available skills.'
@@ -53,7 +34,8 @@ def _describe(inventory: tuple[SkillMeta, ...]) -> str:
         return f'{intro} No skills are currently available.'
 
     entries = '\n'.join(
-        f'  <skill name={meta.name!r}>{meta.description}</skill>' for meta in inventory
+        f'  <skill name={meta.name!r}>{meta.frontmatter.get("description") or meta.name}</skill>'
+        for meta in inventory
     )
     return f'{intro}\n<skills>\n{entries}\n</skills>'
 
@@ -66,49 +48,51 @@ class SkillTool(TypedTool[SkillParams]):
     name = 'skill'
     params = SkillParams
 
-    repository: SkillRepository
     available: frozenset[str]
     scope: dict[str, JsonValue]
 
     def __init__(
         self,
-        repository: SkillRepository,
-        inventory: tuple[SkillMeta, ...],
+        assets: AssetsServiceContract,
+        source: str,
+        inventory: tuple[AssetMeta, ...],
         scope: Mapping[str, JsonValue],
     ) -> None:
-        self.repository = repository
+        self.assets = assets
+        self.source = source
         self.available = frozenset(meta.name for meta in inventory)
         self.scope = dict(scope)
         self.description = _describe(inventory)
 
     @override
     async def run(self, params: SkillParams) -> ToolOutput:
-        skill = (
-            await self.repository.load(params.name, self.scope)
-            if params.name in self.available
-            else None
-        )
-        if skill is None:
-            offered = ', '.join(sorted(self.available)) or 'none'
-            return f'unknown skill {params.name!r}; available: {offered}'
-        return skill.body
+        if params.name in self.available:
+            asset = await self.assets.load(
+                self.source,
+                'skill',
+                params.name,
+                self.scope,
+            )
+            if asset is not None:
+                return asset.body
+        offered = ', '.join(sorted(self.available)) or 'none'
+        return f'unknown skill {params.name!r}; available: {offered}'
 
 
 class SkillToolSource(ToolSource):
     logger: Logger
     config: AssetsConfig
-    repository: Callable[[str], SkillRepository]
 
     def __init__(
         self,
-        repository: Callable[[str], SkillRepository],
+        assets: AssetsServiceContract,
         config: AssetsConfig,
         *,
         logger: Logger,
     ) -> None:
         self.logger = logger.bind(component='skills')
         self.config = config
-        self.repository = repository
+        self.assets = assets
 
     @override
     async def collect(self, agent: AgentConfig, scope: TurnScope) -> ToolHarvest:
@@ -128,11 +112,7 @@ class SkillToolSource(ToolSource):
             return ToolHarvest()
 
         try:
-            tool = await _build_agent_skills(
-                self.repository(source_name),
-                agent.skills.allow,
-                inject,
-            )
+            inventory = await self.assets.inventory(source_name, 'skill', inject)
         except Exception:
             if isinstance(source, FilesystemAssetSourceConfig):
                 raise
@@ -141,4 +121,7 @@ class SkillToolSource(ToolSource):
             )
             return ToolHarvest(unreachable=(_LIBRARY,))
 
+        allow = agent.skills.allow
+        selected = tuple(meta for meta in inventory if not allow or meta.name in allow)
+        tool = SkillTool(self.assets, source_name, selected, inject)
         return ToolHarvest(tools=((tool.name, tool),))
