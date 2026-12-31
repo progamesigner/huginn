@@ -55,7 +55,9 @@ Types are checked with `uv run ty check`. All rules run at error severity.
 
 ## Reproducing CI locally
 
-CI runs four jobs: `lint`, `test`, `integration` and `docker`. The `lint` check runs every pre-commit hook on every file (ruff, yamlfmt, taplo, `ty`, import-linter and the lock check), and a hook that changes a file fails it. `test` runs `uv run pytest -m 'not integration'`, `integration` runs `uv run pytest -m integration`, and `docker` builds the image and runs its entrypoints. To reproduce lint and the unit tests before pushing:
+CI runs integration tests on 12 runners, each with its own PostgreSQL and Redis containers. To reproduce shard 8, run `uv run pytest -m integration --shard 8 12 --durations=10`. Shards start at zero and take every twelfth test in collection order. Omit `--shard 8 12` to run them all.
+
+The Docker job builds the image and runs its entrypoints. To reproduce the lint and unit test jobs, run the following commands. A hook that changes a file fails the lint job.
 
 ```sh
 uv run pre-commit run --all-files && uv run pytest -m 'not integration'
