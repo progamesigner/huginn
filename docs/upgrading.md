@@ -22,6 +22,8 @@ you upgrade.
 `huginn config upgrade` is gone. [Convert a v0.13 config](#converting-a-v013-config) with
 v0.24.0.
 
+Huginn rejects `version: 1`. Set `version: 2`; nothing else in the file has to change.
+
 ## From v0.23.0 to v0.24.0
 
 If your `huginn.yaml` has no `version`, add `version: 2` at the top before upgrading. v0.23.0 already accepts it.

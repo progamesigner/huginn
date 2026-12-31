@@ -32,7 +32,7 @@ class SectionRegistry:
             'type': 'object',
             'additionalProperties': False,
             'properties': {
-                'version': {'type': 'integer', 'enum': [1, 2]},
+                'version': {'type': 'integer', 'const': 2},
                 **{spec.key: spec.resolved.model_json_schema() for spec in self},
             },
             'required': ['version', *(spec.key for spec in self if spec.required)],

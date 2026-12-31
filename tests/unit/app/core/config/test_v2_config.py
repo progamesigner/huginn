@@ -198,7 +198,7 @@ agents:
 
 @pytest.mark.parametrize(
     ('header', 'expected'),
-    [('', '(none)'), ('version: 3\n', '3')],
+    [('', '(none)'), ('version: 1\n', '1'), ('version: 3\n', '3')],
 )
 def test_version_checked_before_includes(
     tmp_path: Path,
@@ -209,4 +209,4 @@ def test_version_checked_before_includes(
     path.write_text(header + 'includes: [missing.yaml]\n')
     with pytest.raises(InvalidConfigError) as error:
         load_config(path, SectionRegistry(()))
-    assert str(error.value) == f'unsupported config version {expected}; expected 1 or 2'
+    assert str(error.value) == f'unsupported config version {expected}; expected 2'

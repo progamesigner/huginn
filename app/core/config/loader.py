@@ -180,10 +180,10 @@ def _load_with_includes(
 
     if not stack:
         version = raw.get('version')
-        if version not in (1, 2):
+        if version != 2:
             found = repr(version) if 'version' in raw else '(none)'
             raise InvalidConfigError(
-                f'unsupported config version {found}; expected 1 or 2',
+                f'unsupported config version {found}; expected 2',
             )
 
     includes = raw.get('includes')
