@@ -14,6 +14,7 @@ from app.core.config.registry import HuginnConfig
 from app.features.channels.config import ChannelConfigList
 from app.features.channels.telegram.actor import TelegramChatActor
 from app.features.channels.telegram.config import TelegramChannelConfig
+from app.features.channels.telegram.menus import TelegramMenuService
 from app.features.channels.telegram.outbox import TelegramOutbox
 from app.features.workflows.config import WORKFLOWS, WorkflowsConfig
 from bin.server import build
@@ -134,6 +135,7 @@ async def webhook_client(
         application.use(RedisContract, redis),
         application.use(TelegramChatActor, actor),
     ):
+        application.resolve(TelegramMenuService).backoff = 0
         app = application.resolve(RouterContract).app
         assert isinstance(app, FastAPI)
         async with app.router.lifespan_context(app):

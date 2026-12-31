@@ -241,9 +241,7 @@ def test_pre_epoch_snapshot_expires_instead_of_emitting_invalid_cursor() -> None
         )
 
 
-async def test_busy_stream_resets_heartbeat_and_reads_once_per_tick(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_busy_stream_resets_heartbeat_and_reads_once_per_tick() -> None:
     from datetime import UTC, datetime
     from unittest.mock import AsyncMock, MagicMock
     from uuid import uuid4
@@ -276,8 +274,10 @@ async def test_busy_stream_resets_heartbeat_and_reads_once_per_tick(
             for seq in range(1, 36)
         ],
     )
-    monkeypatch.setattr(streams.asyncio, 'sleep', AsyncMock())
-    frames = [frame async for frame in streams.RunEvents(stream).follow(run, None)]
+    frames = []
+    async for frame in streams.RunEvents(stream).follow(run, None):
+        frames.append(frame)
+        streams.SIGNALS.notify(f'run:stream:{run.id}')
     assert len(frames) == 35
     assert all(not frame.startswith(':') for frame in frames)
     assert stream.read.await_count == 35
