@@ -30,7 +30,7 @@ from .repositories.claims import check_claim
 
 _DEFAULT_KEEP_TURNS = 8
 _DEFAULT_TOKEN_THRESHOLD = 50_000
-_DEFAULT_MAX_RETRIES = 1
+_DEFAULT_MAX_RETRIES = 0
 _INSTRUCTION = (
     'Summarize the conversation above for future context. Respond with only a JSON '
     'object matching this shape: {"summary": "<narrative recap>", "key_facts": '

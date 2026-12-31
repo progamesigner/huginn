@@ -24,7 +24,7 @@ class FakeLLMContract(LLMContract):
 
 
 @pytest.mark.parametrize('raw', ['not JSON', '{"summary":123}', '{"summary":""}'])
-async def test_invalid_summary_retries_without_creating_a_draft(raw: str) -> None:
+async def test_an_invalid_summary_creates_no_draft_and_is_not_retried(raw: str) -> None:
     client = FakeLLM([[TextChunk(text=raw)], [TextChunk(text=raw)]])
     service = CompactionService(FakeLLMContract(client), logger=make_logger())
     assert (
@@ -36,7 +36,7 @@ async def test_invalid_summary_retries_without_creating_a_draft(raw: str) -> Non
         )
         is None
     )
-    assert len(client.requests) == 2
+    assert len(client.requests) == 1
 
 
 async def test_valid_summary_after_retry_preserves_facts_and_open_items() -> None:
@@ -52,6 +52,7 @@ async def test_valid_summary_after_retry_preserves_facts_and_open_items() -> Non
     )
     result = await CompactionService(
         FakeLLMContract(client),
+        max_retries=1,
         logger=make_logger(),
     ).summarize((event(1),), RenderContext(), ModelRef(model='test'), force=True)
     assert result is not None
