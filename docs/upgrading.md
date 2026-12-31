@@ -5,6 +5,16 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
+## From v0.24.0
+
+Upgrade to v0.24.0 first if you run anything older.
+
+Run `alembic upgrade default@head` before rolling out the new workers. It drops
+`message_push.outbox_migration`, which v0.22.0 and older still read. v0.23.0 and
+v0.24.0 workers can keep running. To go back to v0.22.0, first run
+`alembic downgrade 5e6f7a8b9c24` with the new version, which adds the empty column
+again.
+
 ## From v0.23.0 to v0.24.0
 
 If your `huginn.yaml` has no `version`, add `version: 2` at the top before upgrading. v0.23.0 already accepts it.
@@ -37,8 +47,7 @@ downgrade past the deletion. Recovery requires the backup.
 
 Run `alembic upgrade default@head` before rolling out the new workers.
 The database keeps `message_push.outbox_migration` because v0.22.0 still reads
-it. The new workers no longer map it. Drop it only in a later release after
-all v0.22.0 workers have retired.
+it. The new workers no longer map it.
 
 v0.22.0 workers can keep running during the upgrade. Index builds and table
 checks can briefly block writes. Alembic now waits up to five seconds for

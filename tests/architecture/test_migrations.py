@@ -14,7 +14,6 @@ from sqlalchemy import MetaData, column, insert, text
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.sql import table as light_table
-from sqlalchemy.sql.schema import SchemaItem
 
 from app.contracts.runs import RunOrigin
 from app.core.records import AppRecord
@@ -63,17 +62,6 @@ select 'extension', extname from pg_extension
 """
 
 
-def _runtime_object(
-    obj: SchemaItem,
-    name: str | None,
-    kind: str,
-    reflected: bool,
-    compare_to: SchemaItem | None,
-) -> bool:
-    # v0.22.0 selects this column until the last old worker exits.
-    return not (kind == 'column' and str(obj) == 'message_push.outbox_migration')
-
-
 def _drift(connection: Connection) -> list[object]:
     # NOTE: alembic compares types by default but not server defaults, and this has to
     # catch both; it deliberately ignores its own version table
@@ -82,7 +70,6 @@ def _drift(connection: Connection) -> list[object]:
         opts={
             'version_table': _VERSION_TABLE,
             'compare_server_default': True,
-            'include_object': _runtime_object,
         },
     )
     return cast(list[object], compare_metadata(context, AppRecord.metadata))
@@ -1014,9 +1001,33 @@ async def test_legacy_cleanup_is_irreversible(database_url: str) -> None:
             kind == 'routine' and name.startswith('conversation_event_store_')
             for kind, name in await _public_objects(engine)
         )
-        async with engine.connect() as connection:
-            await connection.execute(
-                text('SELECT outbox_migration FROM message_push LIMIT 0'),
-            )
         with pytest.raises(RuntimeError, match=r'restore.*backup'):
             await _drive(engine, 'down', _LAST_REVERSIBLE)
+
+
+@_integration
+async def test_pushes_survive_the_dropped_marker(database_url: str) -> None:
+    async with _cloned_db(database_url, '5e6f7a8b9c24') as engine:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("""
+                insert into message_push
+                    (id, api_key, idempotency_key, request_hash, status, updated_at,
+                     outbox_migration)
+                values (gen_random_uuid(), 'ops', 'k', 'h', 'pending', now(), 'd0e1f2a3b410')
+                """),
+            )
+        await _drive(engine, 'up', '6f7a8b9c0d25')
+        async with engine.connect() as connection:
+            row = (await connection.execute(text('select * from message_push'))).one()
+        assert 'outbox_migration' not in row._mapping
+        assert (row.api_key, row.idempotency_key, row.status) == ('ops', 'k', 'pending')
+
+        await _drive(engine, 'down', '5e6f7a8b9c24')
+        async with engine.connect() as connection:
+            assert (
+                await connection.scalar(
+                    text('select outbox_migration from message_push'),
+                )
+                is None
+            )
