@@ -182,32 +182,11 @@ report a missing file as structured content `{"code": "not_found"}`, with or wit
 a document and every folder above it without following symlinks, so a linked or
 broken one makes the document unreadable.
 
-### Migrating from `skills.sources`
+### Muninn paths
 
 Muninn keeps private notes under `Agents/@/`; `Agents/<name>/` is a shared channel.
-An MCP source no longer has built-in tool names or paths. Spell them out as in the
-`personal` source above, in every such entry of `assets.sources`, `skills.sources`
-(which takes `glob` instead of `globs`) and `skills.source`, and add `kind: mcp`
-where it is missing. Delete old `Agents/skills`, `Agents/commands` or
-`Agents/agents` globs. A filesystem source that still uses that layout under its
-`root` must now set those globs and `brief_path: Agents/AGENTS.md` explicitly.
-
-Existing `skills.sources` and legacy `skills.source` remain supported. Migrate one source at a time, preserving each name, role selector, injection, binding, and allowlist:
-
-| Existing configuration | Asset configuration |
-| --- | --- |
-| `skills.source` | `assets.sources.default` |
-| `skills.sources.<name>` | `assets.sources.<name>` |
-| source `glob` | source `globs.skill` (copy the exact value) |
-| source `kind`, `server`, `root`, `list_tool`, `read_tool`, `inject`, `bind` | same fields on the named asset source |
-| `agents.<role>.skills.{source,allow}` | unchanged |
-| `agents.<role>.skills.enabled: true` | add `skills` to `agents.<role>.assets` |
-
-Migration rules:
-
-- Distinct names may coexist during migration. Duplicate names across the old and new sections are rejected.
-- A legacy source is never implicitly used for commands, subagents, or the brief.
-- Migrate the deployed config the same way before enabling commands, subagents or the brief.
+An MCP source has no built-in tool names or paths. Spell them out as in the `personal`
+source above.
 
 ## Personal commands and Telegram menus
 

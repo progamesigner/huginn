@@ -9,8 +9,7 @@ from pydantic import JsonValue
 from app.features.agents.config import AgentConfig, SkillsConfig
 from app.features.agents.entities import TurnScope
 from app.features.agents.tooling import ToolSet
-from app.features.skills.config import MCPSkillSourceConfig
-from app.features.skills.config import SkillsConfig as SourceConfig
+from app.features.assets.config import AssetsConfig, MCPAssetSourceConfig
 from app.features.skills.entities import Skill, SkillMeta
 from app.features.skills.repositories import SkillRepository
 from app.features.skills.sources.contracts import SkillSource
@@ -100,7 +99,7 @@ def _source(*names: str) -> SkillToolSource:
     repository = SkillRepository(source, FakeClock(), ttl=timedelta(minutes=15))
     return SkillToolSource(
         lambda name: repository,
-        SourceConfig(source=MCPSkillSourceConfig(server='memory')),
+        AssetsConfig(sources={'default': MCPAssetSourceConfig(server='memory')}),
         logger=make_logger(),
     )
 
@@ -152,8 +151,13 @@ async def test_source_withholds_skills_when_a_bound_scope_is_missing() -> None:
     repository = SkillRepository(source, FakeClock(), ttl=timedelta(minutes=15))
     tools = SkillToolSource(
         lambda name: repository,
-        SourceConfig(
-            source=MCPSkillSourceConfig(server='memory', bind={'user': 'handle'}),
+        AssetsConfig(
+            sources={
+                'default': MCPAssetSourceConfig(
+                    server='memory',
+                    bind={'user': 'handle'},
+                ),
+            },
         ),
         logger=make_logger(),
     )
@@ -168,12 +172,14 @@ async def test_source_carries_bound_scope_from_inventory_into_load() -> None:
     repository = SkillRepository(source, FakeClock(), ttl=timedelta(minutes=15))
     tools = SkillToolSource(
         lambda name: repository,
-        SourceConfig(
-            source=MCPSkillSourceConfig(
-                server='memory',
-                inject={'agent': 'default'},
-                bind={'user': 'handle'},
-            ),
+        AssetsConfig(
+            sources={
+                'default': MCPAssetSourceConfig(
+                    server='memory',
+                    inject={'agent': 'default'},
+                    bind={'user': 'handle'},
+                ),
+            },
         ),
         logger=make_logger(),
     )
@@ -201,7 +207,7 @@ async def test_a_source_that_cannot_read_the_inventory_offers_no_skills(
 ) -> None:
     source = SkillToolSource(
         lambda name: _broken_repository(),
-        SourceConfig(source=MCPSkillSourceConfig(server='memory')),
+        AssetsConfig(sources={'default': MCPAssetSourceConfig(server='memory')}),
         logger=make_logger(),
     )
 

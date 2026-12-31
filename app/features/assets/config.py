@@ -258,7 +258,7 @@ def _validate(config: HuginnConfig) -> None:
                 f'assets.sources.{name}',
             )
     for name, agent in config.section(AGENTS).root.items():
-        for kind in ('commands', 'subagents', 'brief'):
+        for kind in ('skills', 'commands', 'subagents', 'brief'):
             setting = getattr(agent, kind, None)
             if setting is not None and (
                 kind in agent.assets or setting.source is not None
@@ -274,7 +274,9 @@ def _validate(config: HuginnConfig) -> None:
                 source = assets.resolve_source(source_name)
                 if kind in agent.assets and isinstance(source, MCPAssetSourceConfig):
                     asset_kind = (
-                        'command'
+                        'skill'
+                        if kind == 'skills'
+                        else 'command'
                         if kind == 'commands'
                         else 'subagent'
                         if kind == 'subagents'

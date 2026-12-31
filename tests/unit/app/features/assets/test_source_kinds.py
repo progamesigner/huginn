@@ -25,14 +25,12 @@ from app.features.assets.services import AssetsService
 from app.features.briefs.tools import BriefToolSource, UpdateBriefParams
 from app.features.mcp.bridge import MCPTool
 from app.features.mcp.config import MCPServerConfig
-from app.features.skills.config import SKILLS
 from app.providers.contributions import brief_guards
 from lib.llm import ModelRef
 from lib.mcp import MCPToolInfo
 from tests.helpers.clock import FakeClock
 from tests.helpers.config import registry
 from tests.helpers.logging import make_logger
-from tests.helpers.muninn import SKILL_SOURCE
 from tests.helpers.muninn import SOURCE as MUNINN
 from tests.unit.app.features.assets.test_default_paths import _matching
 from tests.unit.app.features.mcp.test_bridge import FakeClient
@@ -277,22 +275,6 @@ def test_an_omitted_kind_says_what_to_set(tmp_path: Path) -> None:
         _load(tmp_path, _config({}))
 
 
-@pytest.mark.parametrize('legacy', ['source', 'sources'])
-def test_legacy_skill_sources_need_the_same_settings(
-    tmp_path: Path,
-    legacy: str,
-) -> None:
-    data = _config({}, 'skills')
-    del data['assets']
-    entry = {'kind': 'mcp', 'server': 'memory'}
-    data['skills'] = {legacy: entry if legacy == 'source' else {'default': entry}}
-    with pytest.raises(ConfigError, match='missing list_tool, read_tool, glob'):
-        _load(tmp_path, data)
-    entry.update(SKILL_SOURCE)
-    loaded = _load(tmp_path, data).section(SKILLS).resolve_source('default')
-    assert loaded.glob == 'Agents/@/skills/**/SKILL.md'
-
-
 _ANCHORED = """
 version: 2
 providers: {p: {adapter: openai, api_key: key, models: [chat]}}
@@ -341,3 +323,9 @@ def test_the_documented_example_loads(tmp_path: Path) -> None:
     sources = load_config(path, registry(), {}).section(ASSETS).sources
     assert sources['team'].model_dump()['inject']['user'] == 'team'
     assert sources['personal'].model_dump()['bind']['user'] == 'memory_scope'
+
+
+def test_a_top_level_skills_section_names_its_replacement(tmp_path: Path) -> None:
+    data = _config({'kind': 'mcp'}) | {'skills': {'sources': {}}}
+    with pytest.raises(ConfigError, match=r'skills: removed; .* assets\.sources'):
+        _load(tmp_path, data)

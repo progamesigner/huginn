@@ -7,8 +7,7 @@ from pydantic import JsonValue
 from app.features.agents.config import AgentConfig
 from app.features.agents.entities import TurnInput, TurnPrompt, TurnScope
 from app.features.agents.services import AgentRunner, build_tool_set
-from app.features.skills.config import MCPSkillSourceConfig
-from app.features.skills.config import SkillsConfig as SourceConfig
+from app.features.assets.config import AssetsConfig, MCPAssetSourceConfig
 from app.features.skills.entities import Skill, SkillMeta
 from app.features.skills.repositories import SkillRepository
 from app.features.skills.sources.contracts import SkillSource
@@ -71,7 +70,9 @@ async def test_agent_loads_a_skill_through_the_tool_loop() -> None:
         (
             SkillToolSource(
                 lambda name: repository,
-                SourceConfig(source=MCPSkillSourceConfig(server='memory')),
+                AssetsConfig(
+                    sources={'default': MCPAssetSourceConfig(server='memory')},
+                ),
                 logger=make_logger(),
             ),
         ),

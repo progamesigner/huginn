@@ -389,6 +389,10 @@ def _normalize_agent_shorthands(body: dict[str, JsonValue]) -> dict[str, JsonVal
 def _normalize_v2(resolved: dict[str, JsonValue]) -> dict[str, JsonValue]:
     data = dict(resolved)
     data.pop('version', None)
+    if 'skills' in data:
+        raise InvalidConfigError(
+            'skills: removed; move each source to assets.sources and its glob to globs.skill',
+        )
 
     if 'mcp' in data:
         if 'mcp_servers' in data:
@@ -661,10 +665,6 @@ def _validate_vars(data: dict[str, JsonValue]) -> None:
     servers = mapping(data.get('mcp_servers'))
     hooks = mapping(data.get('hooks'))
     sources = mapping(mapping(data.get('assets')).get('sources'))
-    legacy = mapping(data.get('skills'))
-    skill_sources = mapping(legacy.get('sources'))
-    if isinstance(source := legacy.get('source'), dict):
-        skill_sources = {**skill_sources, 'default': source}
     for name, raw in mapping(data.get('agents')).items():
         agent = mapping(raw)
         variables = mapping(agent.get('vars'))
@@ -723,8 +723,6 @@ def _validate_vars(data: dict[str, JsonValue]) -> None:
                     f'assets.sources.{source_name}',
                     defaults=True,
                 )
-            elif kind == 'skills' and source_name in skill_sources:
-                check(skill_sources[source_name], f'skills.sources.{source_name}')
 
 
 def load_config(

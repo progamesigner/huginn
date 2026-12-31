@@ -11,10 +11,14 @@ from app.features.agents.contracts import (
     ToolSource,
     TypedTool,
 )
-from app.features.agents.entities import TurnScope, resolve_bindings
+from app.features.agents.entities import TurnScope
+from app.features.assets.config import (
+    AssetsConfig,
+    FilesystemAssetSourceConfig,
+    MCPAssetSourceConfig,
+)
 from lib.observability import Logger
 
-from .config import FilesystemSkillSourceConfig, MCPSkillSourceConfig, SkillsConfig
 from .entities import SkillMeta
 from .repositories import SkillRepository
 
@@ -92,13 +96,13 @@ class SkillTool(TypedTool[SkillParams]):
 
 class SkillToolSource(ToolSource):
     logger: Logger
-    config: SkillsConfig
+    config: AssetsConfig
     repository: Callable[[str], SkillRepository]
 
     def __init__(
         self,
         repository: Callable[[str], SkillRepository],
-        config: SkillsConfig,
+        config: AssetsConfig,
         *,
         logger: Logger,
     ) -> None:
@@ -113,16 +117,12 @@ class SkillToolSource(ToolSource):
 
         source_name = agent.skills.source or 'default'
         source = self.config.resolve_source(source_name)
-        inject = (
-            resolve_bindings(source.inject, source.bind, scope)
-            if isinstance(source, MCPSkillSourceConfig)
-            else {}
-        )
+        inject = self.config.binding(source_name, scope)
         if inject is None:
             self.logger.info(
                 'skill library omitted because bound keys are unavailable: %s',
                 ', '.join(sorted(source.bind))
-                if isinstance(source, MCPSkillSourceConfig)
+                if isinstance(source, MCPAssetSourceConfig)
                 else '',
             )
             return ToolHarvest()
@@ -134,7 +134,7 @@ class SkillToolSource(ToolSource):
                 inject,
             )
         except Exception:
-            if isinstance(source, FilesystemSkillSourceConfig):
+            if isinstance(source, FilesystemAssetSourceConfig):
                 raise
             self.logger.exception(
                 'Could not read the skill inventory; offering no skills',

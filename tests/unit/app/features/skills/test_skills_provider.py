@@ -4,7 +4,6 @@ import pytest
 
 from app.core.application import App
 from app.features.agents.contracts import ToolSourceRegistry
-from app.features.skills.exceptions import SkillsNotConfiguredError
 from app.features.skills.repositories import SkillRepositories, SkillRepository
 from app.features.skills.tools import SkillToolSource
 from app.providers.contributions import (
@@ -35,30 +34,15 @@ mcp_servers:
     transport: http
     url: https://memory.test
 
-skills:
-  source:
-    kind: mcp
-    list_tool: list_memory_notes
-    read_tool: read_memory_note
-    server: memory
-    inject:
-      agent: default
-"""
-
-_UNCONFIGURED = """version: 2
-providers:
-  openai:
-    adapter: openai
-    api_key: test
-    models: [gpt-5-mini]
-
-defaults:
-  model: openai/gpt-5-mini
-
-agents:
-  scout:
-    description: Research agent
-    instructions: You are scout.
+assets:
+  sources:
+    default:
+      kind: mcp
+      list_tool: list_memory_notes
+      read_tool: read_memory_note
+      server: memory
+      inject:
+        agent: default
 """
 
 
@@ -95,16 +79,6 @@ def test_repository_is_shared(tmp_path: Path) -> None:
     ).get('default')
 
 
-def test_repository_reports_an_unconfigured_source_on_resolve(tmp_path: Path) -> None:
-    config = tmp_path / 'huginn.yaml'
-    config.write_text(_UNCONFIGURED)
-
-    container = build(config)
-
-    with pytest.raises(SkillsNotConfiguredError):
-        container.resolve(SkillRepositories).get('default')
-
-
 def test_provider_binds_without_a_config_file(tmp_path: Path) -> None:
     container = build(tmp_path / 'does-not-exist.yaml')
 
@@ -137,12 +111,22 @@ async def test_agents_keep_inventory_load_and_cache_in_their_selected_source(
     from app.core.config.registry import HuginnConfig
     from app.features.agents.config import AGENTS
     from app.features.agents.entities import TurnScope
-    from app.features.skills.config import SKILLS
-    from lib.mcp import MCPClientContract
+    from app.features.assets.config import ASSETS
+    from lib.mcp import MCPClientContract, MCPToolInfo
     from tests.helpers.logging import make_logger
-    from tests.unit.app.features.skills.test_mcp_source import FakeMCP
 
-    class ScopedMCP(FakeMCP):
+    class ScopedMCP(MCPClientContract):
+        def __init__(self) -> None:
+            self.calls = list[tuple[str, str, dict[str, JsonValue]]]()
+
+        @override
+        async def list_tools(self, server: str) -> tuple[MCPToolInfo, ...]:
+            return ()
+
+        @override
+        def unavailable(self) -> tuple[str, ...]:
+            return ()
+
         @override
         async def call_tool(
             self,
@@ -168,7 +152,7 @@ async def test_agents_keep_inventory_load_and_cache_in_their_selected_source(
             'list_tool': 'list_memory_notes',
             'read_tool': 'read_memory_note',
             'server': name if mode == 'servers' else 'memory',
-            'glob': f'Agents/{name}/**/SKILL.md',
+            'globs': {'skill': f'Agents/{name}/**/SKILL.md'},
             'inject': {
                 'agent': '${TEST_' + name.upper() + '_SCOPE}'
                 if mode == 'scopes'
@@ -185,7 +169,7 @@ async def test_agents_keep_inventory_load_and_cache_in_their_selected_source(
                 'list_tool': 'list_memory_notes',
                 'read_tool': 'read_memory_note',
                 'server': 'memory',
-                'glob': 'Agents/skills/**/SKILL.md',
+                'globs': {'skill': 'Agents/skills/**/SKILL.md'},
                 'inject': {'user': 'alice'},
                 'bind': {'agent': 'agent'},
             },
@@ -218,7 +202,7 @@ async def test_agents_keep_inventory_load_and_cache_in_their_selected_source(
                     name: {'transport': 'http', 'url': f'https://{name}.test'}
                     for name in ('memory', 'advisor', 'reviewer')
                 },
-                'skills': {'sources': sources},
+                'assets': {'sources': sources},
             },
         ),
     )
@@ -230,7 +214,7 @@ async def test_agents_keep_inventory_load_and_cache_in_their_selected_source(
         assert repositories is container.resolve(SkillRepositories)
         tools = SkillToolSource(
             repositories.get,
-            config.section(SKILLS),
+            config.section(ASSETS),
             logger=make_logger(),
         )
         for name in ('advisor', 'reviewer', 'advisor'):

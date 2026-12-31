@@ -11,18 +11,16 @@ GLOBS = dict[str, JsonValue](
         'subagent': 'Agents/@/agents/*/PROMPT.md',
     },
 )
-_TOOLS = dict[str, JsonValue](
+SOURCE = dict[str, JsonValue](
     {
         'kind': 'mcp',
         'server': 'memory',
         'list_tool': 'list_memory_notes',
         'read_tool': 'read_memory_note',
+        'globs': GLOBS,
+        'brief_path': 'Agents/@/AGENTS.md',
     },
 )
-SOURCE = dict[str, JsonValue](
-    {**_TOOLS, 'globs': GLOBS, 'brief_path': 'Agents/@/AGENTS.md'},
-)
-SKILL_SOURCE = dict[str, JsonValue]({**_TOOLS, 'glob': GLOBS['skill']})
 
 
 def muninn_source(**overrides: JsonValue) -> MCPAssetSourceConfig:

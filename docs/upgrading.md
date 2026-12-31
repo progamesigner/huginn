@@ -24,6 +24,19 @@ v0.24.0.
 
 Huginn rejects `version: 1`. Set `version: 2`; nothing else in the file has to change.
 
+The top-level `skills` section is gone. Move each of its sources to `assets`, which
+v0.24.0 already reads:
+
+| Old setting | New setting |
+| --- | --- |
+| `skills.source` | `assets.sources.default` |
+| `skills.sources.<name>` | `assets.sources.<name>` |
+| `glob` in a source | `globs.skill`, with the same value |
+
+A filesystem source without a `glob` read `**/SKILL.md`. Set `globs.skill` to that value to
+keep it, because the default in `assets` is `skills/**/SKILL.md`. Other source fields and
+`agents.<name>.skills` stay the same.
+
 ## From v0.23.0 to v0.24.0
 
 If your `huginn.yaml` has no `version`, add `version: 2` at the top before upgrading. v0.23.0 already accepts it.
@@ -425,5 +438,4 @@ The executor migration backfills each existing attempt's position. Downgrading r
 
 - v0.11.0 renamed `/v1/jobs` to `/v1/runs`, the `job` fields of its answers to `run`, the tool kind `jobs` to `runs`, the API key setting `jobs` to `runs`, the `huginn jobs` commands to `huginn runs`, and the errors `INVALID_JOB` and `FORBIDDEN_JOBS` to `INVALID_RUN` and `FORBIDDEN_RUNS` (their codes, 15 and 16, stay). The old names are gone.
 - v0.11.0 registers `callback_query` updates as well as `message` with Telegram. After upgrading from an older version, run `huginn telegram set-webhook` again so that button presses arrive.
-- `skills.sources` and `skills.source` still load. [Migrating from `skills.sources`](assets.md#migrating-from-skillssources) shows how to move them to `assets.sources`.
 - Identity links replaced an older registration flow. [Legacy registration cutover](identities.md#legacy-registration-cutover) has the steps.

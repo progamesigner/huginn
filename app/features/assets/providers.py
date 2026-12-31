@@ -10,19 +10,9 @@ from lib.mcp import MCPClientContract
 from lib.observability import Logger
 from lib.temporal import ClockContract
 
-from .config import AssetsConfig, MCPAssetSourceConfig, asset_settings
+from .config import MCPAssetSourceConfig, asset_settings
 from .contracts import AssetsServiceContract
 from .services import AssetsService
-
-
-def build_assets(
-    config: AssetsConfig,
-    client: MCPClientContract | None,
-    clock: ClockContract,
-    *,
-    logger: Logger,
-) -> AssetsServiceContract:
-    return AssetsService(config, client, clock, logger=logger)
 
 
 class AssetsProvider(ProviderContract):

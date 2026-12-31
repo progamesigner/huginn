@@ -47,7 +47,7 @@ def test_base_provider_registers_every_feature_section() -> None:
 
     keys = {spec.key for spec in container.resolve(SectionRegistry)}
 
-    assert {'agents', 'channels', 'mcp_servers', 'skills', 'tools'} <= keys
+    assert {'agents', 'assets', 'channels', 'mcp_servers', 'tools'} <= keys
     assert 'websearch' in container.resolve(ToolRegistry).tools
     assert 'read_document' in container.resolve(ToolRegistry).tools
 

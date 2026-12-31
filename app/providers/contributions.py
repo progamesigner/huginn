@@ -96,7 +96,6 @@ from app.features.runs.contracts import RunServiceContract, ScheduleServiceContr
 from app.features.runs.handlers import resume_handler
 from app.features.runs.inputs import TurnInputs
 from app.features.runs.providers import RunProvider
-from app.features.skills.config import SKILLS, effective_skills
 from app.features.skills.providers import SkillsProvider
 from app.features.skills.repositories import SkillRepositories
 from app.features.skills.tools import SkillToolSource
@@ -562,12 +561,11 @@ class SkillContributions(ProviderContract):
 
     @override
     def __call__(self, container: ContainerContract) -> None:
-        _section(container, SKILLS)
         container.contribute(
             ToolSource,
             lambda c: SkillToolSource(
                 lambda name: c.resolve(SkillRepositories).get(name),
-                effective_skills(c.resolve(HuginnConfig)),
+                asset_settings(c.resolve(HuginnConfig)),
                 logger=c.resolve(Logger),
             ),
         )
