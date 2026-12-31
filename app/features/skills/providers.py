@@ -1,17 +1,15 @@
 from typing import override
 
-from app.core.providers.temporal import ClockProvider
 from app.features.assets.contracts import AssetsServiceContract
 from app.features.assets.providers import AssetsProvider
 from lib.container import ContainerContract, ProviderContract
-from lib.temporal import ClockContract
 
 from .repositories import SkillRepositories, SkillRepository
 from .sources.assets import AssetSkillSource
 
 
 class SkillsProvider(ProviderContract):
-    dependencies = (AssetsProvider, ClockProvider)
+    dependencies = (AssetsProvider,)
 
     @override
     def __call__(self, container: ContainerContract) -> None:
@@ -20,7 +18,6 @@ class SkillsProvider(ProviderContract):
             factory=lambda c: SkillRepositories(
                 lambda name: SkillRepository(
                     AssetSkillSource(c.resolve(AssetsServiceContract), name),
-                    c.resolve(ClockContract),
                 ),
             ),
             shared=True,

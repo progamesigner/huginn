@@ -1,65 +1,20 @@
-import json
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from datetime import datetime, timedelta
 
 from pydantic import JsonValue
-
-from lib.temporal import ClockContract
 
 from .entities import Skill, SkillMeta
 from .sources.contracts import SkillSource
 
-_DEFAULT_TTL = timedelta(minutes=15)
-
-type _ScopeKey = tuple[tuple[str, str], ...]
-
-
-@dataclass(frozen=True)
-class _Inventory:
-    expires_at: datetime
-    skills: tuple[SkillMeta, ...]
-
 
 class SkillRepository:
-    source: SkillSource
-    clock: ClockContract
-    ttl: timedelta
-    cache: dict[_ScopeKey, _Inventory]
-
-    def __init__(
-        self,
-        source: SkillSource,
-        clock: ClockContract,
-        ttl: timedelta = _DEFAULT_TTL,
-    ) -> None:
+    def __init__(self, source: SkillSource) -> None:
         self.source = source
-        self.clock = clock
-        self.ttl = ttl
-        self.cache = {}
 
     async def inventory(
         self,
         scope: Mapping[str, JsonValue],
     ) -> tuple[SkillMeta, ...]:
-        if not self.source.cache_inventory:
-            return await self.source.list(scope)
-        now = self.clock.now()
-        self.cache = {
-            key: cached for key, cached in self.cache.items() if cached.expires_at > now
-        }
-        key = tuple(
-            sorted(
-                (name, json.dumps(value, sort_keys=True))
-                for name, value in scope.items()
-            ),
-        )
-        cached = self.cache.get(key)
-        if cached is None:
-            cached = _Inventory(now + self.ttl, await self.source.list(scope))
-            if len(self.cache) < 256:
-                self.cache[key] = cached
-        return cached.skills
+        return await self.source.list(scope)
 
     async def load(
         self,

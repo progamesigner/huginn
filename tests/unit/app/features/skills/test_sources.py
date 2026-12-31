@@ -89,11 +89,9 @@ async def test_local_inventory_failure_is_not_reported_as_unavailable(
 ) -> None:
     from unittest.mock import AsyncMock
 
-    from tests.helpers.clock import FakeClock
-
     source = AsyncMock(spec=SkillSource)
     source.list.side_effect = OSError('local read failure')
-    repository = SkillRepository(source, FakeClock())
+    repository = SkillRepository(source)
     tools = SkillToolSource(
         lambda name: repository,
         AssetsConfig(

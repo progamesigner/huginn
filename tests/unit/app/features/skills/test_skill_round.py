@@ -1,5 +1,4 @@
 from collections.abc import Mapping
-from datetime import timedelta
 from typing import override
 
 from pydantic import JsonValue
@@ -60,7 +59,7 @@ class NoMCP(MCPClientContract):
 
 
 async def test_agent_loads_a_skill_through_the_tool_loop() -> None:
-    repository = SkillRepository(FakeSource(), FakeClock(), ttl=timedelta(minutes=15))
+    repository = SkillRepository(FakeSource())
     agent = AgentConfig(
         description='x',
         instructions='y',

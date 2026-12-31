@@ -73,7 +73,6 @@ def test_repository_is_shared(tmp_path: Path) -> None:
 
     container = build(config)
 
-    # NOTE: the TTL cache is worthless unless every caller gets the same instance
     assert container.resolve(SkillRepositories).get('default') is container.resolve(
         SkillRepositories,
     ).get('default')

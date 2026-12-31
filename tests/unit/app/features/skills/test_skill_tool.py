@@ -1,6 +1,5 @@
 import builtins
 from collections.abc import Mapping
-from datetime import timedelta
 from typing import override
 
 import pytest
@@ -15,7 +14,6 @@ from app.features.skills.repositories import SkillRepository
 from app.features.skills.sources.contracts import SkillSource
 from app.features.skills.tools import SkillParams, SkillToolSource, _build_skill_tool
 from lib.llm import ToolCallSegment
-from tests.helpers.clock import FakeClock
 from tests.helpers.logging import make_logger
 
 
@@ -47,7 +45,7 @@ def _meta(name: str) -> SkillMeta:
 
 async def build(*names: str) -> tuple[ToolSet, SkillRepository]:
     source = FakeSource(tuple(_meta(name) for name in names))
-    repository = SkillRepository(source, FakeClock(), ttl=timedelta(minutes=15))
+    repository = SkillRepository(source)
     inventory = await repository.inventory({})
     tools = ToolSet(logger=make_logger())
     tools.add('skill', _build_skill_tool(repository, inventory, {}))
@@ -91,12 +89,12 @@ class BrokenSource(SkillSource):
 
 
 def _broken_repository() -> SkillRepository:
-    return SkillRepository(BrokenSource(), FakeClock(), ttl=timedelta(minutes=15))
+    return SkillRepository(BrokenSource())
 
 
 def _source(*names: str) -> SkillToolSource:
     source = FakeSource(tuple(_meta(name) for name in names))
-    repository = SkillRepository(source, FakeClock(), ttl=timedelta(minutes=15))
+    repository = SkillRepository(source)
     return SkillToolSource(
         lambda name: repository,
         AssetsConfig(sources={'default': MCPAssetSourceConfig(server='memory')}),
@@ -148,7 +146,7 @@ async def test_source_contributes_nothing_when_the_agent_disables_skills() -> No
 
 async def test_source_withholds_skills_when_a_bound_scope_is_missing() -> None:
     source = FakeSource((_meta('triage'),))
-    repository = SkillRepository(source, FakeClock(), ttl=timedelta(minutes=15))
+    repository = SkillRepository(source)
     tools = SkillToolSource(
         lambda name: repository,
         AssetsConfig(
@@ -169,7 +167,7 @@ async def test_source_withholds_skills_when_a_bound_scope_is_missing() -> None:
 
 async def test_source_carries_bound_scope_from_inventory_into_load() -> None:
     source = FakeSource((_meta('triage'),))
-    repository = SkillRepository(source, FakeClock(), ttl=timedelta(minutes=15))
+    repository = SkillRepository(source)
     tools = SkillToolSource(
         lambda name: repository,
         AssetsConfig(
@@ -196,8 +194,9 @@ async def test_source_carries_bound_scope_from_inventory_into_load() -> None:
 
     assert isinstance(result, str)
     assert 'do the thing' in result
-    assert source.list_scopes == [{'agent': 'default', 'user': 'alice'}]
-    assert source.load_scopes == [{'agent': 'default', 'user': 'alice'}]
+    expected = {'agent': 'default', 'user': 'alice'}
+    assert source.list_scopes == [expected, expected]
+    assert source.load_scopes == [expected]
 
 
 # NOTE: the inventory is read off a remote server, so this is a thing that happens --

@@ -18,8 +18,6 @@ def _meta(name: str, path: str, front: Mapping[str, JsonValue]) -> SkillMeta:
 
 
 class AssetSkillSource(SkillSource):
-    cache_inventory = False
-
     def __init__(self, assets: AssetsServiceContract, name: str) -> None:
         self.assets = assets
         self.name = name
