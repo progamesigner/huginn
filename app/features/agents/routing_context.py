@@ -34,17 +34,7 @@ def routing_state(
 ) -> dict[str, JsonValue]:
     if budget < 128:
         raise ValueError('routing budget must be at least 128 characters')
-    previous = list[JsonValue](
-        [
-            {
-                'handled_by': turn.agent,
-                'user': [clip(text, USER_BUDGET) for text in turn.user],
-                'assistant': clip(turn.answer, ANSWER_BUDGET),
-                'attachments': [clip(hint, 200) for hint in turn.attachments],
-            }
-            for turn in context.turns
-        ],
-    )
+    previous = list[JsonValue]()
     current = list[JsonValue](prompt_text(prompt) for prompt in context.current)
     state = dict[str, JsonValue](
         {
@@ -53,10 +43,26 @@ def routing_state(
             'current': current,
         },
     )
-    while previous and len(_encoded(state)) > budget:
-        previous.pop(0)
-    if len(_encoded(state)) > budget:
-        state['summary'] = None
+    remaining = budget - len(_encoded(state))
+    if remaining >= 0:
+        for turn in reversed(context.turns):
+            item = dict[str, JsonValue](
+                {
+                    'handled_by': turn.agent,
+                    'user': [clip(text, USER_BUDGET) for text in turn.user],
+                    'assistant': clip(turn.answer, ANSWER_BUDGET),
+                    'attachments': [clip(hint, 200) for hint in turn.attachments],
+                },
+            )
+            # Count the comma between turns in compact JSON.
+            remaining -= len(_encoded(item)) + (1 if previous else 0)
+            if remaining < 0:
+                break
+            previous.append(item)
+        previous.reverse()
+        return state
+
+    state['summary'] = None
     if len(_encoded(state)) > budget:
         # NOTE: only an oversized current turn is flattened and truncated, and the
         # budget counts the serialised form, escaping and structure included
