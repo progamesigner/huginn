@@ -28,7 +28,7 @@ Telegram has no idempotency key, so Huginn cannot ask whether an unanswered send
 
 Huginn retries only when it knows nothing was sent or when repeating is harmless:
 
-- A failed connection, a connection-pool timeout and HTTP 429 are retried. The wait doubles from one second up to five minutes, and Telegram's `Retry-After` is honored when it is longer. A delivery fails for good after eight attempts.
+- A failed connection, a connection-pool timeout and HTTP 429 are retried. The wait doubles from one second up to five minutes, and Telegram's `Retry-After` is honored when it is longer. A delivery fails for good after twenty attempts, about an hour.
 - Edits, deletions, reactions and button updates are retried even after an unknown outcome, because repeating them changes nothing.
 - Any other refusal from Telegram is permanent and is recorded without a retry.
 

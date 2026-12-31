@@ -8,6 +8,9 @@ from pydantic import Field, JsonValue
 
 from app.core.schema import AppEntity, AppValue
 
+# NOTE: with the waits of `retry_delay`, about an hour of failed connections
+MAX_ATTEMPTS = 20
+
 
 class DeliveryPlan(AppValue):
     operation: Literal['message', 'edit', 'delete', 'reaction', 'actions', 'artifact']

@@ -107,6 +107,24 @@ async def test_head_of_line_backoff_failure_and_separate_chats(
     assert [r.status for r in all_rows] == ['failed'] * 3
 
 
+async def test_an_unreached_message_is_retried_until_the_twentieth_attempt(
+    session: AsyncSession,
+) -> None:
+    _, event, _, _ = await queued(session)
+    repository = outbox(session)
+    for attempts, status in ((8, 'pending'), (18, 'pending'), (19, 'failed')):
+        await session.execute(
+            update(EventMessageRecord)
+            .where(EventMessageRecord.event_id == event.id)
+            .values(attempts=attempts, next_attempt_at=None),
+        )
+        claimed = await repository.claim('event-test')
+        assert claimed
+        error = DeliveryError('ConnectError', retryable=True)
+        await repository.fail(claimed, error, jitter=0)
+        assert (await repository.for_event(event.id))[0].status == status
+
+
 async def test_an_expired_message_lease_is_not_resent_and_a_late_receipt_still_maps(
     session: AsyncSession,
 ) -> None:

@@ -23,7 +23,7 @@ from app.features.channels.registry import CommandRegistry
 from app.features.channels.telegram.notifier import OutboxNotifier
 from app.features.channels.telegram.outbox import TelegramOutbox
 from app.features.channels.telegram.repositories import TelegramDeliveryRepository
-from app.features.conversations.delivery import Delivery
+from app.features.conversations.delivery import MAX_ATTEMPTS, Delivery
 from app.features.conversations.delivery_worker import DeliveryWorker
 from app.features.conversations.outbox import OutboxService
 from app.features.conversations.repositories.delivery import DeliveryRepository
@@ -189,7 +189,9 @@ async def _case(
                 .where(EventMessageRecord.id == row.id)
                 .values(
                     next_attempt_at=None,
-                    attempts=7 if failure == '429_exhausted' else row.attempts,
+                    attempts=MAX_ATTEMPTS - 1
+                    if failure == '429_exhausted'
+                    else row.attempts,
                 ),
             )
 
@@ -382,7 +384,7 @@ async def _case(
                 'pending' if pending else 'sent' if recovered else 'failed'
             )
             assert initial.attempts == (
-                8 if failure == '429_exhausted' else 2 if recovered else 1
+                MAX_ATTEMPTS if failure == '429_exhausted' else 2 if recovered else 1
             )
             assert (
                 await session.scalar(
@@ -537,7 +539,7 @@ async def _case(
                 'pending' if pending else 'sent' if recovered else 'failed'
             )
             assert initial.attempts == (
-                8 if failure == '429_exhausted' else 2 if recovered else 1
+                MAX_ATTEMPTS if failure == '429_exhausted' else 2 if recovered else 1
             )
             assert fault.call_count == (
                 2 if failure == '429_exhausted' else initial.attempts

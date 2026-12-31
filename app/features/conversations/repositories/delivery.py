@@ -19,6 +19,7 @@ from app.core.localization import localization_defaults, resolve_locale
 from app.core.streaming import schedule_signal
 from app.exts.telegram.delivery import plan_text, upload_fits
 from app.features.conversations.delivery import (
+    MAX_ATTEMPTS,
     Delivery,
     DeliveryError,
     DeliveryPlan,
@@ -975,7 +976,7 @@ class DeliveryRepository:
                     await self.session.flush()
                     await self._permanent(row.event_id, row.part, 'RecoveryUncertain')
                     continue
-                if row.attempts >= 8:
+                if row.attempts >= MAX_ATTEMPTS:
                     await self._permanent(row.event_id, row.part, 'RecoveryExhausted')
                     continue
                 now = await self._now()
@@ -1167,7 +1168,7 @@ class DeliveryRepository:
         if error.ambiguous:
             row.ambiguous_replays = 1
             await self.session.flush()
-        if row.attempts >= 8 or error.ambiguous or not error.retryable:
+        if row.attempts >= MAX_ATTEMPTS or error.ambiguous or not error.retryable:
             await self._permanent(row.event_id, row.part, error.code)
             return True
         next_attempt = await self._now() + retry_delay(
