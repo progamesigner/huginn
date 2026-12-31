@@ -22,7 +22,7 @@ Async tests need no decorator: `asyncio_mode = "auto"` treats every `async def t
 When changing the README or example config, check these tests.
 
 - `tests/contract/test_api_inventory.py` requires `README.md` to name exactly the endpoint paths in `tests/contract/openapi.json`. Add or remove a route in the README's endpoint table together with the route.
-- `tests/unit/app/core/config/test_command.py` loads `huginn.example.yaml`, and `test_compression.py` reads its `# Default:` comments.
+- `tests/unit/app/core/config/test_command.py` loads `huginn.example.yaml` and checks its `# Default:` comments against the schema.
 
 ## Database integration tests
 
