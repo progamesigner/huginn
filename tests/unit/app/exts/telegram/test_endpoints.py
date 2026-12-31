@@ -474,6 +474,31 @@ def test_managing_a_topic_starts_no_turn(event: dict[str, object]) -> None:
     assert _inbound('support', update, logger=make_logger()) is None
 
 
+@pytest.mark.parametrize(
+    'event',
+    [
+        {'new_chat_members': [{'id': 5, 'is_bot': False, 'first_name': 'Ann'}]},
+        {'left_chat_member': {'id': 5, 'is_bot': False, 'first_name': 'Ann'}},
+        {'new_chat_title': 'Trips'},
+        {'new_chat_photo': []},
+        {'delete_chat_photo': True},
+        {'group_chat_created': True},
+        {'supergroup_chat_created': True},
+        {'message_auto_delete_timer_changed': {'message_auto_delete_time': 60}},
+        {'migrate_to_chat_id': -100},
+        {'migrate_from_chat_id': -5},
+        {'pinned_message': {'message_id': 3, 'date': 0, 'chat': _PRIVATE}},
+        {'video_chat_scheduled': {'start_date': 1}},
+        {'video_chat_started': {}},
+        {'video_chat_ended': {'duration': 1}},
+        {'video_chat_participants_invited': {'users': []}},
+        {'boost_added': {'boost_count': 1}},
+    ],
+)
+def test_a_service_message_starts_no_turn(event: dict[str, object]) -> None:
+    assert _inbound('support', body(**event), logger=make_logger()) is None
+
+
 def test_discard_bot_echo() -> None:
     sender = {'id': 41, 'is_bot': True, 'first_name': 'Bot'}
     assert (

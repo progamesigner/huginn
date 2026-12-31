@@ -155,6 +155,22 @@ class Message(TelegramValue):
     forum_topic_reopened: JsonValue = None
     general_forum_topic_hidden: JsonValue = None
     general_forum_topic_unhidden: JsonValue = None
+    new_chat_members: JsonValue = None
+    left_chat_member: JsonValue = None
+    new_chat_title: JsonValue = None
+    new_chat_photo: JsonValue = None
+    delete_chat_photo: JsonValue = None
+    group_chat_created: JsonValue = None
+    supergroup_chat_created: JsonValue = None
+    message_auto_delete_timer_changed: JsonValue = None
+    migrate_to_chat_id: JsonValue = None
+    migrate_from_chat_id: JsonValue = None
+    pinned_message: JsonValue = None
+    video_chat_scheduled: JsonValue = None
+    video_chat_started: JsonValue = None
+    video_chat_ended: JsonValue = None
+    video_chat_participants_invited: JsonValue = None
+    boost_added: JsonValue = None
 
     @property
     def thread_key(self) -> str:
@@ -164,7 +180,7 @@ class Message(TelegramValue):
         return ''
 
     @property
-    def manages_topic(self) -> bool:
+    def is_service(self) -> bool:
         return any(
             event is not None
             for event in (
@@ -174,6 +190,22 @@ class Message(TelegramValue):
                 self.forum_topic_reopened,
                 self.general_forum_topic_hidden,
                 self.general_forum_topic_unhidden,
+                self.new_chat_members,
+                self.left_chat_member,
+                self.new_chat_title,
+                self.new_chat_photo,
+                self.delete_chat_photo,
+                self.group_chat_created,
+                self.supergroup_chat_created,
+                self.message_auto_delete_timer_changed,
+                self.migrate_to_chat_id,
+                self.migrate_from_chat_id,
+                self.pinned_message,
+                self.video_chat_scheduled,
+                self.video_chat_started,
+                self.video_chat_ended,
+                self.video_chat_participants_invited,
+                self.boost_added,
             )
         )
 

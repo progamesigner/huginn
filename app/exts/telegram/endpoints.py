@@ -135,8 +135,8 @@ def _message(channel: str, update: Update, *, logger: Logger) -> InboundMessage 
     sender = message.from_ if message.sender_chat is None else None
     if sender is not None and sender.is_bot:
         return None
-    if message.manages_topic:
-        logger.info('Discarding telegram topic event %s', update.update_id)
+    if message.is_service:
+        logger.info('Discarding telegram service message %s', update.update_id)
         return None
 
     replied = message.reply_to_message
