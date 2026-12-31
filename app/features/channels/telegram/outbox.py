@@ -211,15 +211,16 @@ class TelegramOutbox:
             if stored is None:
                 raise ValueError('No matching unfinished input')
 
-    def worker(self, channel: str) -> DeliveryWorker:
-        if channel not in self.workers:
-            self.workers[channel] = DeliveryWorker(
+    def worker(self, channel: str, number: int = 1) -> DeliveryWorker:
+        name = f'{channel}#{number}'
+        if name not in self.workers:
+            self.workers[name] = DeliveryWorker(
                 self.database(),
                 self.guid,
                 channel,
                 self.send,
             )
-        return self.workers[channel]
+        return self.workers[name]
 
     async def start(self) -> None:
         try:
@@ -228,7 +229,10 @@ class TelegramOutbox:
             return
         for channel, config in channels.items():
             if isinstance(config, TelegramChannelConfig):
-                self.tasks.append(asyncio.create_task(self.worker(channel).run()))
+                # NOTE: two, so that one slow chat does not hold up the others
+                for number in (1, 2):
+                    worker = self.worker(channel, number)
+                    self.tasks.append(asyncio.create_task(worker.run()))
 
     async def dispose(self) -> None:
         for worker in self.workers.values():
