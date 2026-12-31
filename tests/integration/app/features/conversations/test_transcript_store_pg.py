@@ -1,4 +1,6 @@
+import asyncio
 from collections.abc import AsyncIterator, Sequence
+from datetime import UTC, datetime
 from typing import override
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -472,6 +474,43 @@ async def test_media_and_extracted_document_blobs_have_fk_references(
         assert _texts(await store.history('support_bot', _CHAT)) == [
             ('user', '[image: image/jpeg 8x8]'),
         ]
+    finally:
+        await database.dispose()
+
+
+async def test_a_routing_export_may_outlast_the_transaction_timeout(
+    database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr('lib.database.manager._TRANSACTION_TIMEOUT', '1s')
+    database = DatabaseManager({None: database_url})
+    channel = f'export-{uuid4().hex}'
+    try:
+        async with database.transaction() as session:
+            repository = ConversationRepository(session, GUIDManager(), ClockManager())
+            chat = await repository.get_or_create(channel, _CHAT)
+            assert chat.event_conversation_id is not None
+            rows = await repository.events.append(
+                chat.event_conversation_id,
+                [
+                    EventDraft(
+                        author='user',
+                        actor_external_id='1',
+                        body={'text': 'hi'},
+                    )
+                    for _ in range(101)
+                ],
+            )
+        exported = list[str]()
+        async for sample in _store(database).routing_samples(
+            channel,
+            datetime(2000, 1, 1, tzinfo=UTC),
+            1,
+        ):
+            if not exported:
+                await asyncio.sleep(1.2)
+            exported.append(sample.id)
+        assert exported == [str(row.id) for row in rows]
     finally:
         await database.dispose()
 
@@ -1264,7 +1303,7 @@ async def test_trigger_recovers_committed_output_and_anchors_delivery_without_re
     monkeypatch: pytest.MonkeyPatch,
     isolated: bool,
 ) -> None:
-    from datetime import datetime, timedelta
+    from datetime import timedelta
 
     from pydantic import SecretStr
 

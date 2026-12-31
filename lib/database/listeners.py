@@ -29,6 +29,9 @@ class Listener:
         with suppress(TimeoutError):
             async with asyncio.timeout(seconds):
                 await self.event.wait()
+        if not self.event.is_set():
+            # NOTE: a listener sends nothing, so only a query shows that it went silent
+            await self.connection.execute('SELECT 1')
         self.event.clear()
         payloads, self.payloads = self.payloads, []
         return payloads

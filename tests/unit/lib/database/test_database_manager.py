@@ -1,4 +1,4 @@
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -75,7 +75,7 @@ async def test_dispose_without_engine_is_a_noop() -> None:
 
 
 async def test_a_listener_hands_over_payloads_and_times_out_otherwise() -> None:
-    connection = MagicMock()
+    connection = MagicMock(execute=AsyncMock())
     connection.is_closed.return_value = False
     listener = Listener(connection)
 
@@ -83,5 +83,7 @@ async def test_a_listener_hands_over_payloads_and_times_out_otherwise() -> None:
     listener.wake(connection, 1, 'runs', 'finished')
 
     assert await listener.wait(1) == ['queued', 'finished']
+    connection.execute.assert_not_awaited()
     assert await listener.wait(0.01) == []
+    connection.execute.assert_awaited_once_with('SELECT 1')
     assert listener.closed is False

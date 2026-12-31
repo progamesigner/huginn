@@ -400,6 +400,8 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                             actor='',
                         ),
                     )
+                # NOTE: a slow reader must not hold the page's transaction open
+                await session.commit()
                 # NOTE: a summary is rewritten in place, so today's says nothing about
                 # what the router saw back then
                 yield RoutingHistory(

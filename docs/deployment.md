@@ -4,7 +4,7 @@ The service ships as a container image at `ghcr.io/progamesigner/huginn`, built 
 
 ## What a deployment needs
 
-- PostgreSQL, with the migrations applied before the server starts: `alembic upgrade default@head`, run with `HUGINN_DATABASE_URL` set. [Development](development.md#migrations) describes the layout.
+- PostgreSQL 17 or later, with the migrations applied before the server starts: `alembic upgrade default@head`, run with `HUGINN_DATABASE_URL` set. [Development](development.md#migrations) describes the layout.
 - Redis.
 - A config file, found through `HUGINN_CONFIG_FILE`, and the environment variables it names. See [Configuration](configuration.md).
 - `HUGINN_ENVIRONMENT` set to `staging` or `prod`. The default is `dev`, which must not serve real traffic (see [Logs and the environment setting](#logs-and-the-environment-setting)).

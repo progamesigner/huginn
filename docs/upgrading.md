@@ -9,6 +9,8 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 
 Upgrade to v0.24.0 first if you run anything older.
 
+Huginn needs PostgreSQL 17 or later. Older servers refuse its connections.
+
 Run `alembic upgrade default@head` before rolling out the new workers. It drops
 `message_push.outbox_migration`, which v0.22.0 and older still read. v0.23.0 and
 v0.24.0 workers can keep running. Before rolling back to v0.24.0 or earlier, run
