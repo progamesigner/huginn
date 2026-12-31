@@ -127,6 +127,27 @@ async def test_shutdown_before_network_releases_claim(
     repository.release.assert_awaited_once_with(claim())
 
 
+async def test_a_claim_whose_commit_answers_too_late_is_given_back(
+    infrastructure: tuple[MagicMock, MagicMock, AsyncMock],
+) -> None:
+    repository, database, sender = infrastructure
+    transaction = database.transaction.side_effect
+
+    @asynccontextmanager
+    async def late() -> AsyncGenerator[MagicMock]:
+        async with transaction() as session:
+            assert isinstance(session, MagicMock)
+            yield session
+        if not repository.release.await_count:
+            raise TimeoutError
+
+    database.transaction.side_effect = late
+    with pytest.raises(TimeoutError):
+        await DeliveryWorker(database, MagicMock(), 'tg', sender).deliver_once()
+    sender.assert_not_awaited()
+    repository.release.assert_awaited_once_with(claim())
+
+
 async def test_cancel_after_send_started_keeps_sending_state_for_recovery(
     infrastructure: tuple[MagicMock, MagicMock, AsyncMock],
 ) -> None:

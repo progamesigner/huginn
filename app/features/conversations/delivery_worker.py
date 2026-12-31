@@ -111,8 +111,16 @@ class DeliveryWorker:
                         wake_task.cancel()
 
     async def deliver_once(self) -> bool:
-        async with asyncio.timeout(10), self.database.transaction() as session:
-            delivery = await DeliveryRepository(session, self.guid).claim(self.channel)
+        delivery = None
+        try:
+            async with asyncio.timeout(10), self.database.transaction() as session:
+                repository = DeliveryRepository(session, self.guid)
+                delivery = await repository.claim(self.channel)
+        except BaseException:
+            # NOTE: the commit may have landed although its answer came too late
+            if delivery is not None:
+                await asyncio.shield(self._release(delivery))
+            raise
         if delivery is None:
             return False
         self.send_timeout_s = delivery.plan.timeout_s
