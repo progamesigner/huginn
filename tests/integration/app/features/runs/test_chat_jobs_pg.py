@@ -347,6 +347,26 @@ def _delegate_jobs(chat: test_tasks_pg.Chat) -> None:
     )
 
 
+async def test_a_job_whose_model_is_busy_fails(job_chat: test_tasks_pg.Chat) -> None:
+    class Busy(Exception):
+        status_code = 429
+
+    def busy() -> str:
+        raise Busy
+
+    chat = job_chat
+    await chat.say(('runs', {'action': 'create', 'kind': 'read', 'prompt': 'read'}))
+    chat.model.plan = [busy]
+    worker = chat.container.resolve(TurnWorker)
+    turn = await worker._claim(False, ('job:',))
+    assert turn is not None
+    await worker._process(turn)
+    async with chat.database.session() as session:
+        job = await session.get(AgentRunRecord, turn.claim.run)
+    assert job is not None
+    assert (job.status, job.error) == ('failed', 'runner_unavailable')
+
+
 @pytest.mark.parametrize('explicit', [True, False])
 @pytest.mark.parametrize('delegated', [True, False])
 async def test_a_chat_turn_hands_work_to_its_own_agent_and_task(

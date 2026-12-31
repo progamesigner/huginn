@@ -193,7 +193,8 @@ directly. Profiles and inline chains must be non-empty. Omitting `use` selects
 Consecutive executor entries share one delegated run. When no runner can take that
 run, Huginn tries the next entry. An API entry falls through only on a 429 or 5xx
 before streaming starts; an error after output or tool calls began ends the turn.
-An exhausted chain uses the unavailable reply. Subagent definitions take an API `model`, not a chain.
+An exhausted chain says that no runner can take the turn, or asks the person to try again
+when the chain names no runner. Subagent definitions take an API `model`, not a chain.
 
 Agent budgets apply to every entry. Compaction and subagents use the first API model
 in the chain, or `defaults.model` when the chain contains only executors. Router

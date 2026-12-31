@@ -144,10 +144,13 @@ async def test_executor_groups_keep_order_and_models_across_api_entries() -> Non
     assert sum(item.code == 'runner_handover' for item in reply.notices) == 2
 
 
-async def test_exhausted_api_chain_uses_unavailable_reply() -> None:
+@pytest.mark.parametrize('status', [429, 503])
+async def test_busy_models_without_a_runner_ask_the_person_to_try_again(
+    status: int,
+) -> None:
     reply = RecordingReply()
     await configured_handler(
-        FailingModel(429),
+        FailingModel(status),
         FakeStore(),
         use=('openai/first',),
     ).handle(
@@ -155,7 +158,7 @@ async def test_exhausted_api_chain_uses_unavailable_reply() -> None:
         reply,
     )
     assert reply.fragments == []
-    assert [item.code for item in reply.notices] == ['runner_unavailable']
+    assert [item.code for item in reply.notices] == ['message_processing_failed']
     assert reply.finished
 
 

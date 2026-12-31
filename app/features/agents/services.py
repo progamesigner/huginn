@@ -1425,7 +1425,9 @@ class TurnHandler(TurnServiceContract):
                     return
                 except _APIUnavailable as error:
                     unavailable = RunnerUnavailableError(str(error))
-        await self._unavailable(request, reply, agent, unavailable)
+        delegates = any(isinstance(entry, ExecutorSelection) for entry in entries)
+        code = 'runner_unavailable' if delegates else 'message_processing_failed'
+        await self._unavailable(request, reply, agent, unavailable, code)
 
     async def _watched(
         self,
@@ -1870,6 +1872,7 @@ class TurnHandler(TurnServiceContract):
         reply: ChannelReplyContract,
         agent: RoutedAgent,
         error: RunnerUnavailableError,
+        code: str,
     ) -> None:
         notice = (
             Notice(
@@ -1877,7 +1880,7 @@ class TurnHandler(TurnServiceContract):
                 params={'retry_at': isoformat(error.retry_at)},
             )
             if error.retry_at
-            else Notice(code='runner_unavailable')
+            else Notice(code=code)
         )
         await self._notice(request, reply, notice)
         await self._complete(
