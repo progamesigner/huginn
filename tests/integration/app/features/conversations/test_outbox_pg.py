@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -9,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.features.conversations.delivery import Delivery, DeliveryError, DeliveryPlan
 from app.features.conversations.events import Event, EventDraft
+from app.features.conversations.repositories import delivery
 from app.features.conversations.repositories.delivery import DeliveryRepository
 from app.features.conversations.sources.sqlalchemy import (
     ConversationRecord,
@@ -123,6 +125,24 @@ async def test_an_unreached_message_is_retried_until_the_twentieth_attempt(
         error = DeliveryError('ConnectError', retryable=True)
         await repository.fail(claimed, error, jitter=0)
         assert (await repository.for_event(event.id))[0].status == status
+
+
+async def test_a_permanent_failure_logs_the_event_and_the_code_only(
+    session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logger = MagicMock()
+    monkeypatch.setattr(delivery, 'logger', logger)
+    _, event, _, _ = await queued(session)
+    repository = outbox(session)
+    claimed = await repository.claim('event-test')
+    assert claimed
+    await repository.fail(claimed, DeliveryError('HTTP_403'), jitter=0)
+    logger.warning.assert_called_once_with(
+        'Delivery failed for good',
+        event_id=str(event.id),
+        error='HTTP_403',
+    )
 
 
 async def test_an_expired_message_lease_is_not_resent_and_a_late_receipt_still_maps(

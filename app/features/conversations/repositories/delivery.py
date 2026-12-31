@@ -45,6 +45,9 @@ from app.features.notices.providers import (
     render_notice_body,
 )
 from lib.guid import GUIDContract
+from lib.observability import create_logger
+
+logger = create_logger(__name__)
 
 
 def _has_interaction_button(markup: object) -> bool:
@@ -1184,6 +1187,7 @@ class DeliveryRepository:
         return True
 
     async def _permanent(self, event: UUID, part: int, error: str) -> None:
+        logger.warning('Delivery failed for good', event_id=str(event), error=error)
         rows = await self.for_event(event)
         artifact = next(
             (
