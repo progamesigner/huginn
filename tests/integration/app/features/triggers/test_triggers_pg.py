@@ -834,12 +834,6 @@ async def test_a_locked_or_stopping_callback_holds_its_topic(database_url: str) 
             second = await _called_run(h, database, chat)
             other = await _called_run(h, database, uuid4().hex)
             async with database.transaction() as session:
-                await session.execute(
-                    update(AgentRunRecord)
-                    .where(AgentRunRecord.id == first)
-                    .values(topic_key=None),
-                )
-            async with database.transaction() as session:
                 await session.get(AgentRunRecord, first, with_for_update=True)
                 assert await asyncio.wait_for(h.worker.process(), 3)
                 assert h.turns.requests[0].run_id == other

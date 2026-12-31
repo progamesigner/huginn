@@ -4,14 +4,10 @@ from functools import lru_cache
 from uuid import UUID
 
 from sqlalchemy import (
-    ColumnElement,
     DateTime,
     Select,
-    Text,
     and_,
     bindparam,
-    case,
-    cast,
     column,
     exists,
     func,
@@ -37,7 +33,6 @@ from app.core.channels import topic_key
 from app.features.conversations.providers import (
     DeliveryRepository,
     Event,
-    EventConversationRecord,
     EventRecord,
     EventRepository,
     bind_conversation,
@@ -70,53 +65,24 @@ _STEP = 2**32
 _ACCOUNT = table('identity_account', column('id', GUID()), schema='public')
 
 
-def _topic(run: type[AgentRunRecord]) -> ColumnElement[str]:
-    # Older shared deliveries have no key until their first claim by this worker.
-    thread = (
-        select(EventConversationRecord.thread_key)
-        .where(EventConversationRecord.id == run.conversation_id)
-        .correlate(run)
-        .scalar_subquery()
-    )
-    legacy = case(
-        (
-            and_(run.created_by.startswith('trigger:'), run.session_mode == 'shared'),
-            cast(run.chat_id, Text) + ':' + func.coalesce(thread, ''),
-        ),
-    )
-    return func.coalesce(run.topic_key, legacy)
-
-
 @lru_cache(maxsize=8)
 def _claimable(
     topic: bool | None,
     sources: tuple[str, ...],
-) -> Select[AgentRunRecord, str]:
+) -> Select[AgentRunRecord]:
     # Building this costs far more than running it, so only the time changes per claim.
     now = bindparam('now', type_=DateTime(timezone=True))
     run = AgentRunRecord
     other = aliased(AgentRunRecord)
-    key = _topic(run)
     earlier = tuple_(other.created_at, other.id) < tuple_(run.created_at, run.id)
     # SKIP LOCKED skips candidates only. A locked predecessor still holds its place.
     waiting = exists().where(
         other.runtime_kind == 'api',
         other.finished_at.is_(None),
         other.id != run.id,
-        _topic(other) == key,
+        other.topic_key == run.topic_key,
         or_(
-            other.status == 'cancelled',
-            # Old processes could lease several NULL-key deliveries in one topic.
-            # Drain the indexed holder first, then the oldest abandoned delivery.
-            and_(
-                other.status == 'running',
-                or_(
-                    run.status == 'queued',
-                    other.topic_key.is_not(None),
-                    ~lease_lapsed(other.not_before_at, DELIVERY_LEASE, now),
-                    and_(run.topic_key.is_(None), earlier),
-                ),
-            ),
+            other.status.in_(('running', 'cancelled')),
             and_(run.status == 'queued', earlier),
         ),
     )
@@ -138,7 +104,7 @@ def _claimable(
             lease_lapsed(run.not_before_at, TURN_LEASE, now),
         ),
     )
-    query = select(run, key).where(
+    query = select(run).where(
         run.runtime_kind == 'api',
         or_(
             and_(run.kind == TURN, ~job, or_(~chat, run.topic_key.is_not(None))),
@@ -162,9 +128,11 @@ def _claimable(
         ),
     )
     if topic is not None:
-        query = query.where(key.is_not(None) if topic else key.is_(None))
+        query = query.where(
+            run.topic_key.is_not(None) if topic else run.topic_key.is_(None),
+        )
     if topic is not False:
-        query = query.where(or_(key.is_(None), ~waiting))
+        query = query.where(or_(run.topic_key.is_(None), ~waiting))
     return (
         query.order_by(run.not_before_at, run.id)
         .limit(1)
@@ -315,18 +283,14 @@ class TurnRepository:
         topic: bool | None = None,
         sources: tuple[str, ...] = (SCHEDULED, 'trigger:'),
     ) -> QueuedTurn | None:
-        found = (
-            await self.session.execute(_claimable(topic, sources), {'now': now})
-        ).one_or_none()
-        if found is None:
+        row = await self.session.scalar(_claimable(topic, sources), {'now': now})
+        if row is None:
             return None
-        row, row_key = found
         source = row.created_by.partition(':')[0] + ':'
         abandoned = row.status == 'running'
         # v0.18 counts failed deliveries, but counts scheduled attempts on entry.
         failures = row.attempt_count + int(abandoned and source == 'trigger:')
         row.status = 'running'
-        row.topic_key = row_key
         row.attempt_count = failures + int(source != 'trigger:')
         row.updated_at = now
         saved = None
