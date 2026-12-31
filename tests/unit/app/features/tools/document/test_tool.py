@@ -51,7 +51,11 @@ class Blobs(BlobServiceContract):
         raise NotImplementedError
 
     @override
-    async def granted_to(self, owner: str) -> tuple[BlobGrant, ...]:
+    async def granted_to(
+        self,
+        owner: str,
+        transaction: AsyncSession | None = None,
+    ) -> tuple[BlobGrant, ...]:
         raise NotImplementedError
 
     @override
@@ -72,7 +76,11 @@ class Blobs(BlobServiceContract):
         raise NotImplementedError
 
     @override
-    async def head(self, id: UUID) -> Blob | None:
+    async def head(
+        self,
+        id: UUID,
+        transaction: AsyncSession | None = None,
+    ) -> Blob | None:
         return None
 
 

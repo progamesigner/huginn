@@ -1,5 +1,5 @@
 from collections.abc import Callable, Collection
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from datetime import datetime, time, timedelta
 from typing import override
 from uuid import UUID
@@ -423,9 +423,14 @@ class TaskService(TaskServiceContract):
             )
 
     @override
-    async def brief(self, run: UUID) -> str | None:
+    async def brief(
+        self,
+        run: UUID,
+        transaction: AsyncSession | None = None,
+    ) -> str | None:
         now = self.clock.now()
-        async with self.database.session() as session:
+        reading = nullcontext(transaction) if transaction else self.database.session()
+        async with reading as session:
             tasks = TaskRepository(session, self.guid)
             work = await tasks.assignment(run)
             if work is None:

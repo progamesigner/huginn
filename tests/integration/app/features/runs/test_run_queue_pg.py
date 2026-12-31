@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, override
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import httpx2
@@ -994,6 +994,24 @@ async def test_a_run_is_not_claimed_before_its_inputs_are_granted(
         claimed = (await h.claim(executor)).json()['run']
         assert claimed['id'] == created.json()['id']
         assert [item['blob'] for item in claimed['inputs']] == [blob]
+
+
+@pytest.mark.usefixtures('_migrated')
+async def test_a_claim_that_cannot_read_its_inputs_leaves_the_run_queued(
+    database_url: str,
+) -> None:
+    executor = _EXECUTORS[60]
+    async with _harness(database_url) as h:
+        run = await h.create(executor, max_attempts=1)
+        failure = AsyncMock(side_effect=ConnectionError('connection was closed'))
+        with (
+            patch.object(h.blobs, 'granted_to', failure),
+            pytest.raises(ConnectionError),
+        ):
+            await h.service.claim('workstation', [executor], 0)
+        claimed = await h.service.claim('workstation', [executor], 0)
+        assert claimed is not None
+        assert (claimed.run.id, claimed.attempt.number) == (run.id, 1)
 
 
 @pytest.mark.usefixtures('_migrated')

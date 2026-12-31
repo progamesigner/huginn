@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import timedelta
 from typing import override
 from uuid import UUID
@@ -70,8 +71,13 @@ class BlobService(BlobServiceContract):
             return await BlobRepository(session, self.guid, self.clock).load(id)
 
     @override
-    async def head(self, id: UUID) -> Blob | None:
-        async with self.database.session() as session:
+    async def head(
+        self,
+        id: UUID,
+        transaction: AsyncSession | None = None,
+    ) -> Blob | None:
+        reading = nullcontext(transaction) if transaction else self.database.session()
+        async with reading as session:
             return await BlobRepository(session, self.guid, self.clock).head(id)
 
     @override
@@ -98,8 +104,13 @@ class BlobService(BlobServiceContract):
             )
 
     @override
-    async def granted_to(self, owner: str) -> tuple[BlobGrant, ...]:
-        async with self.database.session() as session:
+    async def granted_to(
+        self,
+        owner: str,
+        transaction: AsyncSession | None = None,
+    ) -> tuple[BlobGrant, ...]:
+        reading = nullcontext(transaction) if transaction else self.database.session()
+        async with reading as session:
             return await BlobRepository(session, self.guid, self.clock).granted_to(
                 owner,
             )

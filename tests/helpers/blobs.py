@@ -73,7 +73,11 @@ class MemoryBlobs(BlobServiceContract):
         self.grants[id, owner] = filename or self.grants.get((id, owner))
 
     @override
-    async def granted_to(self, owner: str) -> tuple[BlobGrant, ...]:
+    async def granted_to(
+        self,
+        owner: str,
+        transaction: AsyncSession | None = None,
+    ) -> tuple[BlobGrant, ...]:
         return tuple(
             BlobGrant(blob_id=id, owner=holder, filename=name)
             for (id, holder), name in self.grants.items()
@@ -92,6 +96,10 @@ class MemoryBlobs(BlobServiceContract):
         return self.blobs.get(id)
 
     @override
-    async def head(self, id: UUID) -> Blob | None:
+    async def head(
+        self,
+        id: UUID,
+        transaction: AsyncSession | None = None,
+    ) -> Blob | None:
         blob = self.blobs.get(id)
         return None if blob is None else blob.model_copy(update={'data': None})

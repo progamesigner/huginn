@@ -39,7 +39,11 @@ class BlobServiceContract(ABC):
     async def load(self, id: UUID) -> Blob | None: ...
 
     @abstractmethod
-    async def head(self, id: UUID) -> Blob | None: ...
+    async def head(
+        self,
+        id: UUID,
+        transaction: AsyncSession | None = None,
+    ) -> Blob | None: ...
 
     # NOTE: a grant names who may fetch a blob back; it never keeps one from lapsing
     @abstractmethod
@@ -56,7 +60,11 @@ class BlobServiceContract(ABC):
     async def granted(self, id: UUID, owner: str) -> BlobGrant | None: ...
 
     @abstractmethod
-    async def granted_to(self, owner: str) -> tuple[BlobGrant, ...]:
+    async def granted_to(
+        self,
+        owner: str,
+        transaction: AsyncSession | None = None,
+    ) -> tuple[BlobGrant, ...]:
         """Every grant this owner holds, oldest first."""
 
 

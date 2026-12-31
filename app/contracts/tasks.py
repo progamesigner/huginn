@@ -21,7 +21,11 @@ class TaskLifecycleContract(ABC):
         """Apply a person's answer to a review card, in the answer's own transaction."""
 
     @abstractmethod
-    async def brief(self, run: UUID) -> str | None:
+    async def brief(
+        self,
+        run: UUID,
+        transaction: AsyncSession | None = None,
+    ) -> str | None:
         """What the agent of this run has to know about its task and the open ones."""
 
     @abstractmethod

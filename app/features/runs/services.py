@@ -508,18 +508,16 @@ class RunService(RunServiceContract):
                 if claimed is not None and hung_up is not None and await hung_up():
                     await transaction.rollback()
                     return None
+                if claimed is not None:
+                    # NOTE: read before the commit, so that a failure gives the claim back
+                    inputs = await self._inputs(claimed.run.id, transaction)
+                    payload = await self._briefed(claimed.run, transaction)
+                    run = claimed.run.model_copy(
+                        update={'inputs': inputs, 'payload': payload},
+                    )
+                    claimed = claimed.model_copy(update={'run': run})
             remaining = deadline - loop.time()
             if claimed is not None:
-                claimed = claimed.model_copy(
-                    update={
-                        'run': claimed.run.model_copy(
-                            update={
-                                'inputs': await self._inputs(claimed.run.id),
-                                'payload': await self._briefed(claimed.run),
-                            },
-                        ),
-                    },
-                )
                 attempt = claimed.attempt
                 await self._show(
                     claimed.run,
@@ -543,7 +541,7 @@ class RunService(RunServiceContract):
             with suppress(TimeoutError):
                 await asyncio.wait_for(woken.wait(), min(remaining, pause))
 
-    async def _briefed(self, run: Run) -> JsonValue:
+    async def _briefed(self, run: Run, transaction: AsyncSession) -> JsonValue:
         """The payload with what is true of its task now, which is never stored."""
         tasks, payload = self.tasks(), run.payload
         if (
@@ -551,7 +549,7 @@ class RunService(RunServiceContract):
             or tasks is None
             or not isinstance(payload, dict)
             or not isinstance(prompt := payload.get('prompt'), str)
-            or (brief := await tasks.brief(run.id)) is None
+            or (brief := await tasks.brief(run.id, transaction)) is None
         ):
             return payload
         return {**payload, 'prompt': f'{brief}\n\n{prompt}'}
@@ -595,13 +593,17 @@ class RunService(RunServiceContract):
             return Published(accepted=await self.sequence.last(attempt))
         return Published(accepted=fresh[shown - 1].seq)
 
-    async def _inputs(self, run: UUID) -> tuple[RunInput, ...]:
+    async def _inputs(
+        self,
+        run: UUID,
+        transaction: AsyncSession,
+    ) -> tuple[RunInput, ...]:
         blobs = self.blobs()
         if blobs is None:
             return ()
         inputs = list[RunInput]()
-        for grant in await blobs.granted_to(_owner(run)):
-            found = await blobs.head(grant.blob_id)
+        for grant in await blobs.granted_to(_owner(run), transaction):
+            found = await blobs.head(grant.blob_id, transaction)
             if found is not None:
                 inputs.append(
                     RunInput(
