@@ -37,6 +37,10 @@ A filesystem source without a `glob` read `**/SKILL.md`. Set `globs.skill` to th
 keep it, because the default in `assets` is `skills/**/SKILL.md`. Other source fields and
 `agents.<name>.skills` stay the same.
 
+An MCP source in `assets` also inherits `inject` and `bind` from its server, which `skills`
+did not. If both set the same parameter differently, point the source at a separate
+`mcp_servers` entry without that parameter.
+
 ## From v0.23.0 to v0.24.0
 
 If your `huginn.yaml` has no `version`, add `version: 2` at the top before upgrading. v0.23.0 already accepts it.
