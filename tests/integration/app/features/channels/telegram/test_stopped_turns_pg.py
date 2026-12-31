@@ -112,12 +112,17 @@ class Timed(Model):
     def __init__(self, *rounds: Sequence[CompletionChunk]) -> None:
         super().__init__(*rounds)
         self.asked, self.again = list[float](), asyncio.Event()
+        self.first_finished = asyncio.Event()
 
     @override
     def stream(self, request: CompletionRequest) -> AsyncIterator[CompletionChunk]:
         self.asked.append(asyncio.get_running_loop().time())
         if len(self.asked) > 1:
             self.again.set()
+        else:
+            task = asyncio.current_task()
+            assert task is not None
+            task.add_done_callback(lambda _: self.first_finished.set())
         return super().stream(request)
 
 
@@ -136,6 +141,7 @@ async def test_a_tool_that_never_returns_does_not_keep_the_chat(
             # NOTE: at most 2 s to notice the stop and 5 s to give up on the tool
             assert model.asked[1] - stopped < _LIMIT
             await eventually(lambda: _said(bot, 'Hello.'))
+            assert not model.first_finished.is_set()
             assert not lab.free.is_set()
             assert lab.refusals == 1
             ended = [('api', 'cancelled', True), ('api', 'succeeded', True)]
@@ -144,7 +150,7 @@ async def test_a_tool_that_never_returns_does_not_keep_the_chat(
             assert ('tool_call', 'agent') in before
         finally:
             lab.free.set()
-        await asyncio.sleep(1)
+        await ready(model.first_finished)
         assert await written(process) == before
         assert (len(bot.sent), len(model.requests)) == (told, 2)
 
