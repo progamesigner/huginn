@@ -5,7 +5,7 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
-## After v0.22.0
+## From v0.22.0 to v0.23.0
 
 Before upgrading, run this read-only query. Each count should be zero.
 
