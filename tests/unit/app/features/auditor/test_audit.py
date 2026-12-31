@@ -31,7 +31,6 @@ async def test_audit_classifies_every_key_and_lists_other() -> None:
     auditor = RedisAuditor(
         FakeRedis(
             (
-                b'agent:memory:channel:telegram:user:42:messages',
                 b'BifrostSemanticCachePlugin:abc',
                 b'registration:\xff',
             ),
@@ -40,7 +39,6 @@ async def test_audit_classifies_every_key_and_lists_other() -> None:
 
     report = await auditor.run()
 
-    assert report.total == 3
-    assert report.legacy_sessions == 1
+    assert report.total == 2
     assert report.bifrost_cache == 1
     assert report.other == (r'registration:\xff',)
