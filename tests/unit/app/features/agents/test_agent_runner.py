@@ -3,6 +3,7 @@ from base64 import b64decode, b64encode
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, override
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import Field, JsonValue
@@ -661,6 +662,22 @@ async def test_run_delivers_the_partial_answer_when_the_turn_budget_expires(
     assert output.completed is False
     assert sink.fragments == ['half an ']
     assert any('turn_timeout' in record.message for record in caplog.records)
+
+
+async def test_run_fails_when_a_timeout_arrives_before_the_turn_budget_expires() -> (
+    None
+):
+    runner = AgentRunner(
+        StallingLLM('half an '),
+        make_toolset(),
+        ClockManager(),
+        logger=make_logger(),
+    )
+    sink = RecordingReply()
+    sink.on_text = AsyncMock(side_effect=TimeoutError('stream write timed out'))
+
+    with pytest.raises(TimeoutError, match='stream write timed out'):
+        await runner.run(make_turn(), sink)
 
 
 async def test_run_keeps_the_streamed_text_when_the_budget_expires_in_a_tool() -> None:

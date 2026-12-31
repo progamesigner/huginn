@@ -708,8 +708,9 @@ class AgentRunner:
                 history.extend(_guidance_messages(await source.take()))
             draft = TurnDraft()
             late = list[RunSteer]()
+            limit = None
             try:
-                async with asyncio.timeout_at(deadline):
+                async with asyncio.timeout_at(deadline) as limit:
                     request = CompletionRequest(
                         model=turn.model,
                         messages=_rolling_breakpoint(history),
@@ -772,6 +773,9 @@ class AgentRunner:
                 self.logger.warning('Stopping: the shared budget is spent')
                 return TurnOutput(text=text, ending='exhausted', steps=tuple(steps))
             except TimeoutError:
+                if limit is None or not limit.expired():
+                    # NOTE: a dependency's own timeout is a failure, not the turn deadline
+                    raise
                 self.logger.warning(
                     'Turn exceeded turn_timeout=%.1fs; delivering what it had',
                     budget.turn_timeout,
