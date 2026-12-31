@@ -19,26 +19,18 @@ Tests run with `uv run pytest`.
 
 Async tests need no decorator: `asyncio_mode = "auto"` treats every `async def test_*` as an asyncio test.
 
-Two tests read documentation files, so a change there can fail them:
+When changing the README or example config, check these tests.
 
 - `tests/contract/test_api_inventory.py` requires `README.md` to name exactly the endpoint paths in `tests/contract/openapi.json`. Add or remove a route in the README's endpoint table together with the route.
 - `tests/unit/app/core/config/test_command.py` loads `huginn.example.yaml`, and `test_compression.py` reads its `# Default:` comments.
 
 ## Database integration tests
 
-The database integration tests apply the Alembic migrations to a scratch database once. They then wrap each test in a transaction that is rolled back on teardown, so no test leaves state behind.
+Run `uv run pytest -m integration` with Docker available. The shared fixtures use `HUGINN_DATABASE_URL` for PostgreSQL and `HUGINN_REDIS_URL` for Redis. For each missing URL, [testcontainers](https://testcontainers.com/) starts a disposable `postgres:18` or `redis:8` container as needed. If a service has no configured URL and Docker is unavailable, pytest skips tests that need it. The PostgreSQL crash tests always need Docker because they kill and restart their own server.
 
-The tests resolve their database three ways, in order:
+Use dedicated test instances for both services. The `session` fixture applies migrations once per test run and rolls back each test's transaction. Migration tests also create and drop databases, including templates named `huginn_tpl_<revision>`, so the PostgreSQL role needs permission to do both.
 
-1. An explicit `HUGINN_DATABASE_URL`.
-2. Otherwise, a throwaway `postgres:18` container started via [testcontainers](https://testcontainers.com/) when Docker is reachable. This is the CI path.
-3. Otherwise, they skip.
-
-Tests that need Redis resolve `HUGINN_REDIS_URL` the same way, with a `redis:8` container.
-
-So locally, with Docker available, `uv run pytest -m integration` just works: the containers are created and torn down automatically.
-
-To run them against your own PostgreSQL instead of a spun container, set the URL explicitly:
+This example uses a local PostgreSQL test database.
 
 ```sh
 HUGINN_DATABASE_URL=postgresql+asyncpg://huginn:huginn@localhost:5432/huginn_test uv run pytest -m integration
