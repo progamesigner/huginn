@@ -139,7 +139,7 @@ def test_telegram_provider_binds_the_channel_ports_without_a_router() -> None:
 
 def test_building_never_reads_the_config_file(tmp_path: Path) -> None:
     # NOTE: a broken config must still leave `huginn config validate` able to report it
-    (tmp_path / 'huginn.yaml').write_text('nonexistent_section: {}\n')
+    (tmp_path / 'huginn.yaml').write_text('version: 2\nnonexistent_section: {}\n')
 
     container = base()
 

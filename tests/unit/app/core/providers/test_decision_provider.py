@@ -16,7 +16,8 @@ from tests.helpers.settings import app_with, make_settings
 def test_decision_container(tmp_path: Path, configured: bool) -> None:
     path = tmp_path / 'huginn.yaml'
     path.write_text(
-        """providers:
+        """version: 2
+providers:
   direct:
     type: decision
     adapter: typesafe
@@ -24,7 +25,7 @@ def test_decision_container(tmp_path: Path, configured: bool) -> None:
     models: [jev]
 """
         if configured
-        else '{}',
+        else 'version: 2',
     )
     container = app_with(make_settings(config_file=path)).build(
         DecisionProvider(),

@@ -11,6 +11,7 @@ Use a separate agent for each set of resources that people may share. Keep its i
 This example assumes a model in `defaults.model`. The researcher can fetch public pages and search a shared catalog. The reviewer sends each contribution to a dedicated runner.
 
 ```yaml
+version: 2
 tools:
   public_page:
     kind: fetch

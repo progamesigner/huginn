@@ -69,6 +69,7 @@ async def jobs(
     path.write_text(
         json.dumps(
             {
+                'version': 2,
                 'providers': test_tasks_pg.CONFIG['providers'],
                 'defaults': test_tasks_pg.CONFIG['defaults'],
                 'agents': {

@@ -5,6 +5,10 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
+## From v0.23.0
+
+If your `huginn.yaml` has no `version`, add `version: 2` at the top before upgrading. v0.23.0 already accepts it.
+
 ## From v0.22.0 to v0.23.0
 
 Before upgrading, run this read-only query. Each count should be zero.
@@ -344,7 +348,7 @@ Configuration changes:
 - Replace agent `model`, `runtime` and `fallback` with an ordered `use` chain or a shared `profiles` name. API models and runner executors can share a chain. Subagent definitions still use an API `model`. Router candidates come from the owning channel/API key's `agents`; `router.allowed` is removed.
 - Name executors `runner/harness/account` and declare runner tokens once under `runners`. The old `runners.<name>.executors` list is removed. Executor/model selections belong to chain or allowlist entries. A runner must honor `attempt.model` to select a configured model; claims still send executor names.
 - Use MCP mappings keyed by server name, and `assets` lists instead of per-kind `enabled` flags. `mcp`, `use`, `tools` and `assets` overrides replace the inherited field. Review preset inheritance after conversion. The converter also consolidates repeated hook and asset settings with `vars`.
-- Convert a self-contained config with `huginn config upgrade` (see [Converting a v0.13 config](#converting-a-v013-config)); roots containing `includes` are refused. Do not set `version: 3`: the loader accepts only `1` or `2`, with the marker optional.
+- Convert a self-contained config with `huginn config upgrade` (see [Converting a v0.13 config](#converting-a-v013-config)); roots containing `includes` are refused. Do not set `version: 3`: the loader accepts only `1` or `2`.
 
 History and session changes:
 

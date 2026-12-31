@@ -59,6 +59,7 @@ _MIDWAY = (
     ' Please check before trying again.'
 )
 _CONFIG = """
+version: 2
 defaults: {{model: openai/gpt-5-mini}}
 providers:
   openai: {{adapter: openai, api_key: unused, models: [gpt-5-mini]}}

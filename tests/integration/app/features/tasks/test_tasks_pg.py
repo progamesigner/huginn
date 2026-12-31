@@ -366,7 +366,7 @@ async def open_chat(
     tmp_path: Path,
 ) -> AsyncGenerator[Chat]:
     path = tmp_path / 'huginn.yaml'
-    path.write_text(json.dumps(CONFIG))
+    path.write_text(json.dumps({'version': 2, **CONFIG}))
     clock = FakeClock()
     app = app_with(
         make_settings(

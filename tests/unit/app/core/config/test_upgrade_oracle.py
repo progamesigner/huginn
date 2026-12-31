@@ -308,7 +308,7 @@ def test_current_loader_removes_preset_mcp_with_an_explicit_override(
     tmp_path: Path,
     override: dict[str, Any],
 ) -> None:
-    data = document()
+    data = dict[str, Any](version=2, **document())
     data['defaults'] = {'model': 'p/chat'}
     data['mcp_servers'] = {
         name: {'transport': 'http', 'url': f'https://{name}.test'}
@@ -523,7 +523,7 @@ def test_v013_normalization_canonicalizes_version_aliases_providers_and_shorthan
     before = deepcopy(old)
     new = upgrade_config(old)
     assert old == before
-    assert 'version' not in new
+    assert new['version'] == 2
     assert 'mcp' not in new
     assert new['mcp_servers'] == {'notes': {**old['mcp']['notes'], 'allow': ['recall']}}
     assert new['providers']['p']['adapter'] == 'openai'

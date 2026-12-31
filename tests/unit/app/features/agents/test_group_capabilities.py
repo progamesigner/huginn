@@ -213,6 +213,7 @@ def test_load_only_configured_shared_capabilities(
 ) -> None:
     path = tmp_path / 'example.yaml'
     path.write_text(f"""
+version: 2
 providers:
   demo: {{adapter: openai, api_key: example}}
 defaults: {{model: demo/model}}

@@ -7,6 +7,7 @@ Assets are the skills, commands, subagents, workflows, and collaboration brief t
 Declare named libraries in `assets.sources`. Enable kinds with an agent's `assets` list; select a library and other settings in the corresponding per-kind block.
 
 ```yaml
+version: 2
 mcp_servers:
   memory:
     transport: http

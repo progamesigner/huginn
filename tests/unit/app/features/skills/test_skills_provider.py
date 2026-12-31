@@ -15,7 +15,8 @@ from app.providers.contributions import (
 )
 from tests.helpers.settings import app_with, make_settings
 
-_CONFIGURED = """providers:
+_CONFIGURED = """version: 2
+providers:
   openai:
     adapter: openai
     api_key: test
@@ -44,7 +45,8 @@ skills:
       agent: default
 """
 
-_UNCONFIGURED = """providers:
+_UNCONFIGURED = """version: 2
+providers:
   openai:
     adapter: openai
     api_key: test
@@ -192,6 +194,7 @@ async def test_agents_keep_inventory_load_and_cache_in_their_selected_source(
     path.write_text(
         json.dumps(
             {
+                'version': 2,
                 'defaults': {'model': 'test/test'},
                 'providers': {
                     'test': {

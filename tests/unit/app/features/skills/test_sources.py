@@ -140,6 +140,7 @@ async def test_filesystem_tool_enabled_allow_and_cached_inventory_without_mcp(
     write_skill(tmp_path)
     path = tmp_path / 'config.yaml'
     path.write_text(
+        'version: 2\n'
         f'providers: {{test: {{adapter: openai, api_key: test, models: [test]}}}}\nagents: {{scout: {{description: x, instructions: y, use: [test/test], assets: [skills]}}}}\nskills:\n  source:\n    kind: filesystem\n    root: {tmp_path}\n',
     )
     # No mcp_servers section is needed even when skills are enabled.
@@ -246,6 +247,7 @@ async def test_named_filesystem_sources_keep_same_named_skills_separate(
     path.write_text(
         json.dumps(
             {
+                'version': 2,
                 'defaults': {'model': 'test/test'},
                 'providers': {
                     'test': {

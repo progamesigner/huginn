@@ -200,6 +200,7 @@ in the chain, or `defaults.model` when the chain contains only executors. Router
 candidates come from the channel or API key's `agents` list.
 
 ```yaml
+version: 2
 profiles:
   fast: [openai/gpt-5-mini]
   development:

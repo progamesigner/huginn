@@ -21,7 +21,8 @@ from app.providers.contributions import (
 from lib.concurrency import TaskSupervisor
 from tests.helpers.settings import app_with, make_settings
 
-_VALID_OVERLAY = """providers:
+_VALID_OVERLAY = """version: 2
+providers:
   openai:
     adapter: openai
     api_key: test
@@ -43,7 +44,8 @@ agents:
         max_results: 3
 """
 
-_INVALID_OVERLAY = """providers:
+_INVALID_OVERLAY = """version: 2
+providers:
   openai:
     adapter: openai
     api_key: test
@@ -65,7 +67,8 @@ agents:
         bogus: 1
 """
 
-_ROUTER_PROMPT_OVERLAY = """providers:
+_ROUTER_PROMPT_OVERLAY = """version: 2
+providers:
   openai:
     adapter: openai
     api_key: test

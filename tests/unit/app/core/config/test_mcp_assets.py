@@ -44,6 +44,7 @@ def _load(
     path.write_text(
         json.dumps(
             {
+                'version': 2,
                 **_BASE,
                 'assets': {
                     'sources': {

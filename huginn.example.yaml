@@ -1,3 +1,4 @@
+version: 2
 defaults:
   # Default: discussion:
     # Default: autonomous: false

@@ -17,7 +17,8 @@ from tests.helpers.settings import app_with, make_settings
 
 runner = CliRunner()
 
-_VALID = """providers:
+_VALID = """version: 2
+providers:
   openai:
     adapter: openai
     api_key: test

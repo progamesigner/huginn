@@ -30,6 +30,7 @@ def load(
     path.write_text(
         json.dumps(
             {
+                'version': 2,
                 'providers': {'test': {'adapter': 'openai', 'api_key': 'test'}},
                 'agents': {
                     'scout': {
@@ -274,6 +275,7 @@ async def test_migrated_asset_sources_preserve_effective_role_bindings(
         'bind': {'user': 'handle'},
     }
     payload = {
+        'version': 2,
         'providers': {'test': {'adapter': 'openai', 'api_key': 'test'}},
         'agents': {
             'advisor': {

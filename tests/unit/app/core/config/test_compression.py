@@ -33,6 +33,7 @@ def test_compression_uses_model_defaults_and_preserves_loaded_sections(
 ) -> None:
     sections = registry()
     document = {
+        'version': 2,
         'defaults': {'model': 'p/chat', 'max_iterations': 10},
         'providers': {'p': {'adapter': 'openai', 'api_key': '${UNSET}'}},
         'agents': {
@@ -73,6 +74,7 @@ def test_defaults_come_from_supplied_schema() -> None:
 
 def test_conditional_media_defaults_preserve_explicit_base_url(tmp_path: Path) -> None:
     data = {
+        'version': 2,
         'providers': {'p': {'adapter': 'openai', 'api_key': 'key'}},
         'defaults': {'model': 'p/chat'},
         'agents': {'a': {'description': 'a', 'instructions': 'Help'}},
@@ -100,6 +102,7 @@ def test_executor_allowlists_keep_their_scope_when_a_runner_is_added(
     tmp_path: Path,
 ) -> None:
     data = {
+        'version': 2,
         'providers': {'p': {'adapter': 'openai', 'api_key': 'key'}},
         'defaults': {'model': 'p/chat'},
         'agents': {'a': {'description': 'a', 'instructions': 'Help'}},
@@ -132,6 +135,7 @@ def test_executor_allowlists_keep_their_scope_when_a_runner_is_added(
 
 def test_callable_provider_discriminator_is_not_removed(tmp_path: Path) -> None:
     data = {
+        'version': 2,
         'providers': {
             'p': {'adapter': 'openai', 'api_key': 'key'},
             'decision': {

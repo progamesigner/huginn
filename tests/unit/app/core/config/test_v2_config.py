@@ -194,3 +194,19 @@ agents:
     registry = SectionRegistry((PROVIDERS, RUNNERS, LIMITS, *agent_sections()))
     with pytest.raises(InvalidConfigError, match='presets cycle'):
         load_config(tmp_path / 'huginn.yaml', registry, environment={})
+
+
+@pytest.mark.parametrize(
+    ('header', 'expected'),
+    [('', '(none)'), ('version: 3\n', '3')],
+)
+def test_version_checked_before_includes(
+    tmp_path: Path,
+    header: str,
+    expected: str,
+) -> None:
+    path = tmp_path / 'huginn.yaml'
+    path.write_text(header + 'includes: [missing.yaml]\n')
+    with pytest.raises(InvalidConfigError) as error:
+        load_config(path, SectionRegistry(()))
+    assert str(error.value) == f'unsupported config version {expected}; expected 1 or 2'

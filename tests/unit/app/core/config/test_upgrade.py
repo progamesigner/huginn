@@ -274,7 +274,7 @@ def test_cli_preserves_environment_and_writes_counts(tmp_path: Path) -> None:
     result = invoke_cli(['config', 'upgrade', str(src)])
     assert result.exit_code == 0, result.output
     assert yaml.safe_load(result.stdout)['hooks']['x']['inject']['key'] == '${UNSET}'
-    assert 'setting values: 1 -> 1' in result.stderr
+    assert 'setting values: 1 -> 2' in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -408,8 +408,8 @@ def test_v013_example_with_explicit_compaction_choice_preserves_sections(
     compressed = compress_runtime_defaults(compressed, registry)
     verify_equivalence(legacy, compressed, rename_executors=True, registry=registry)
     counts = {section: leaf_count(value) for section, value in compressed.items()}
-    # 97 counts the fixture's old globs and the spelled-out MCP tools and brief path.
-    assert leaf_count(compressed) <= 97, counts
+    # 98 includes the version, old globs, explicit MCP tools and brief path.
+    assert leaf_count(compressed) <= 98, counts
 
 
 @pytest.mark.parametrize(
@@ -531,7 +531,7 @@ def test_pure_upgrade_preserves_input_and_existing_key_order() -> None:
     before = deepcopy(data)
     result = upgrade_config(data)
     assert data == before
-    assert list(result) == list(data)
+    assert list(result) == ['version', *data]
     assert list(result['defaults']) == ['model']
 
 

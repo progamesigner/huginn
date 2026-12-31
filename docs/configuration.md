@@ -15,13 +15,13 @@ One `huginn.yaml` declares agents, MCP server connections, tool wiring, channel 
 
 `huginn.example.yaml` at the repository root is a complete config with invented names. It is the only config file this repository holds: real agent names and instructions are treated as secrets, so `huginn.yaml` is gitignored. A unit test loads the example on every CI run, so the schema and the example cannot drift apart.
 
-Only the `agents` section is required. For every option and its default, print the JSON Schema with `huginn config schema`.
+Every config needs `version` and `agents`. For every option and its default, print the JSON Schema with `huginn config schema`.
 
 ## Where settings come from
 
 Huginn reads the config file named by `HUGINN_CONFIG_FILE`, by default `huginn.yaml` in the working directory. Unknown sections and unknown keys are rejected. A key that an earlier version accepted and this one removed fails with a message that names its replacement.
 
-The YAML `version` marker is optional and accepts only `1` or `2`; `version: 3` is not accepted. To convert a v0.13 file, see [Upgrading](upgrading.md#converting-a-v013-config).
+Set `version: 2` in the main file. Huginn also accepts `version: 1`. Included files do not need a version. To convert a v0.13 file, see [Upgrading](upgrading.md#converting-a-v013-config).
 
 There is no live reload. Restart the server to apply a change.
 
@@ -94,6 +94,7 @@ An agent can take shared settings from one or more `presets` with `extends`, whi
 Presets and agents accept `vars` with scalar JSON values, including `${ENV}` strings. Variables merge by key through `extends`; the agent's own values win. Reference them with `vars.<name>` in a server default, MCP reference, hook, asset source, or tool binding. An undefined variable stops config loading and names the agent and reference.
 
 ```yaml
+version: 2
 presets:
   research:
     vars: {agent: research}

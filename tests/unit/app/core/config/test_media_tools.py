@@ -30,6 +30,7 @@ from tests.helpers.realtime import FakeRealtime, reading
 from tests.helpers.settings import app_with, make_settings
 
 _CONFIG = """
+version: 2
 providers:
   media:
     adapter: openai

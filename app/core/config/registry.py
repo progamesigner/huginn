@@ -32,9 +32,10 @@ class SectionRegistry:
             'type': 'object',
             'additionalProperties': False,
             'properties': {
-                spec.key: spec.resolved.model_json_schema() for spec in self
+                'version': {'type': 'integer', 'enum': [1, 2]},
+                **{spec.key: spec.resolved.model_json_schema() for spec in self},
             },
-            'required': [spec.key for spec in self if spec.required],
+            'required': ['version', *(spec.key for spec in self if spec.required)],
         }
 
     def __contains__(self, key: str) -> bool:

@@ -178,6 +178,14 @@ def _load_with_includes(
     if not isinstance(raw, dict):
         raise InvalidConfigError('config root must be a mapping of sections')
 
+    if not stack:
+        version = raw.get('version')
+        if version not in (1, 2):
+            found = repr(version) if 'version' in raw else '(none)'
+            raise InvalidConfigError(
+                f'unsupported config version {found}; expected 1 or 2',
+            )
+
     includes = raw.get('includes')
     merged = dict[str, JsonValue]()
     if includes is not None:
@@ -380,11 +388,7 @@ def _normalize_agent_shorthands(body: dict[str, JsonValue]) -> dict[str, JsonVal
 
 def _normalize_v2(resolved: dict[str, JsonValue]) -> dict[str, JsonValue]:
     data = dict(resolved)
-    version = data.pop('version', 1)
-    if version not in (1, 2):
-        raise InvalidConfigError(
-            f'unsupported config version {version!r}; expected 1 or 2',
-        )
+    data.pop('version', None)
 
     if 'mcp' in data:
         if 'mcp_servers' in data:

@@ -238,6 +238,7 @@ TOOLS = (*WRITES, 'read_memory_note', 'check')
 
 def config(**sections: object) -> dict[str, object]:
     return {
+        'version': 2,
         'providers': {'p': {'adapter': 'openai', 'api_key': 'x', 'models': ['m']}},
         'defaults': {'model': 'p/m'},
         'mcp_servers': {

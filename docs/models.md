@@ -13,6 +13,7 @@ HTTP clients can [choose a model and effort for one reply](http-api.md#choosing-
 Omit `agents.<name>.effort` to keep the API default. Huginn then sends no effort or thinking setting. Setting `effort: none` explicitly sends `none` to an OpenAI-compatible API that accepts it.
 
 ```yaml
+version: 2
 agents:
   scout:
     description: Research assistant

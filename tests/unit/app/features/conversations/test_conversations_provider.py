@@ -16,7 +16,8 @@ from tests.helpers.settings import app_with, make_settings
 
 _URL = 'postgresql+asyncpg://user:pass@localhost/huginn'
 
-_COMPACTION_OVERLAY = """providers:
+_COMPACTION_OVERLAY = """version: 2
+providers:
   openai:
     adapter: openai
     api_key: test

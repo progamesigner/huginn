@@ -7,6 +7,7 @@ A task keeps a goal that outlasts one reply, such as "tell me when the parcel ar
 Give the agent a tool with `kind: tasks`. Add the `schedules` tool if it should check on tasks by itself, and `runs` if it should work on them in the background.
 
 ```yaml
+version: 2
 tools:
   tasks:
     kind: tasks

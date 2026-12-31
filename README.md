@@ -28,6 +28,7 @@ docker run -d --name huginn-redis -p 127.0.0.1:6379:6379 redis:8
 Create `huginn.yaml` in the checkout. Git ignores this file, because a real one holds your agents' instructions.
 
 ```yaml
+version: 2
 providers:
   openai:
     adapter: openai

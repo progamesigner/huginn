@@ -8,6 +8,7 @@ from lib.llm import LLMContract, LLMManager, ModelRef
 from tests.helpers.settings import app_with, make_settings
 
 _CONFIG = """
+version: 2
 providers:
   openai:
     adapter: openai

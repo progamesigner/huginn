@@ -1171,7 +1171,7 @@ def upgrade_config(
         verify_equivalence(document, data, rename_executors=rename_executors)
         if data == previous:
             break
-    return data
+    return {'version': 2, **data}
 
 
 def migration_notes(old: Document) -> tuple[str, ...]:

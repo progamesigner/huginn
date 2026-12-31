@@ -349,7 +349,7 @@ def test_load_config_raises_for_missing_file(tmp_path: Path) -> None:
 
 def test_load_config_requires_agents_section(tmp_path: Path) -> None:
     config_file = tmp_path / 'huginn.yaml'
-    config_file.write_text('defaults: {}\n')
+    config_file.write_text('version: 2\ndefaults: {}\n')
 
     with pytest.raises(MissingSectionError, match='agents'):
         load_config(config_file, build_section_registry())
@@ -358,6 +358,7 @@ def test_load_config_requires_agents_section(tmp_path: Path) -> None:
 def test_load_config_parses_read_document_tool(tmp_path: Path) -> None:
     config_file = tmp_path / 'huginn.yaml'
     config_file.write_text(
+        'version: 2\n'
         'providers:\n'
         '  openai:\n'
         '    adapter: openai\n'
@@ -382,7 +383,7 @@ def test_load_config_parses_read_document_tool(tmp_path: Path) -> None:
 
 def test_load_config_rejects_unknown_section(tmp_path: Path) -> None:
     config_file = tmp_path / 'huginn.yaml'
-    config_file.write_text('agents: {}\nbogus: {}\n')
+    config_file.write_text('version: 2\nagents: {}\nbogus: {}\n')
 
     with pytest.raises(UnknownSectionError, match='bogus'):
         load_config(config_file, build_section_registry())
@@ -391,6 +392,7 @@ def test_load_config_rejects_unknown_section(tmp_path: Path) -> None:
 def test_load_config_defaults_optional_sections(tmp_path: Path) -> None:
     config_file = tmp_path / 'huginn.yaml'
     config_file.write_text(
+        'version: 2\n'
         'providers:\n'
         '  openai:\n'
         '    adapter: openai\n'
@@ -417,6 +419,7 @@ def test_load_config_resolves_env_and_value_from_then_validates(
 ) -> None:
     config_file = tmp_path / 'huginn.yaml'
     config_file.write_text(
+        'version: 2\n'
         'defaults:\n'
         '  model: ${AGENT_MODEL}\n'
         'tools:\n'
@@ -494,6 +497,7 @@ def test_new_tool_kind_parses_and_schemas_without_touching_config_module(
 
     config_file = tmp_path / 'huginn.yaml'
     config_file.write_text(
+        'version: 2\n'
         'providers:\n'
         '  openai:\n'
         '    adapter: openai\n'
@@ -530,6 +534,7 @@ def test_configless_tool_kind_parses_as_base_tool_config(tmp_path: Path) -> None
 
     config_file = tmp_path / 'huginn.yaml'
     config_file.write_text(
+        'version: 2\n'
         'providers:\n'
         '  openai:\n'
         '    adapter: openai\n'
@@ -558,6 +563,7 @@ def test_unknown_tool_kind_fails_at_parse_listing_registered_tags(
 ) -> None:
     config_file = tmp_path / 'huginn.yaml'
     config_file.write_text(
+        'version: 2\n'
         'providers: {openai: {adapter: openai, api_key: test}}\n'
         'tools:\n'
         '  mystery:\n'
@@ -1015,7 +1021,7 @@ def test_removed_key_hints_apply_to_any_section(
         raising=False,
     )
     path = tmp_path / 'config.yaml'
-    path.write_text('custom: {legacy: old}\n')
+    path.write_text('version: 2\ncustom: {legacy: old}\n')
     with pytest.raises(
         InvalidConfigError,
         match=r'custom\.legacy: removed; write replacement: old',
@@ -1027,7 +1033,7 @@ def test_removed_key_hints_preserve_other_validation_errors(tmp_path: Path) -> N
     from app.core.config.schema import ConfigValue
 
     path = tmp_path / 'config.yaml'
-    path.write_text('custom: []\n')
+    path.write_text('version: 2\ncustom: []\n')
     with pytest.raises(ValidationError, match='ConfigValue'):
         load_config(path, SectionRegistry((SectionSpec('custom', ConfigValue),)))
 

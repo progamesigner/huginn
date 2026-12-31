@@ -10,7 +10,8 @@ from app.features.agents.config import AGENTS
 from app.providers.contributions import AgentContributions, CoreContributions
 from tests.helpers.settings import app_with, make_settings
 
-_MINIMAL = """providers:
+_MINIMAL = """version: 2
+providers:
   openai:
     adapter: openai
     api_key: test

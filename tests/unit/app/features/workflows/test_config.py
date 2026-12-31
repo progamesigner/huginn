@@ -24,6 +24,7 @@ def load(
     path.write_text(
         yaml.safe_dump(
             {
+                'version': 2,
                 'providers': {
                     'p': {'adapter': 'openai', 'api_key': 'k', 'models': ['chat']},
                 },

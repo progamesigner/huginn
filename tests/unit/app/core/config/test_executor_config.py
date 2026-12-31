@@ -22,6 +22,7 @@ def _load(tmp_path: Path, additions: Mapping[str, object]) -> HuginnConfig:
     path.write_text(
         json.dumps(
             {
+                'version': 2,
                 'providers': {'openai': {'adapter': 'openai', 'api_key': 'test'}},
                 'defaults': {'model': 'openai/gpt-5-mini'},
                 'agents': {'scout': {'description': 'Scout', 'instructions': 'Help'}},

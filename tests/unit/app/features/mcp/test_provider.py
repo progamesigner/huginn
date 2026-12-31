@@ -18,7 +18,8 @@ from app.providers.contributions import (
 from lib.mcp import MCPClientContract, MCPServer, MCPTransport, UnknownMCPServerError
 from tests.helpers.settings import app_with, make_settings
 
-_CONFIG = """providers:
+_CONFIG = """version: 2
+providers:
   openai:
     adapter: openai
     api_key: test

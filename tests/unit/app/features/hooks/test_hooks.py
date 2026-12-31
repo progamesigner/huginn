@@ -423,6 +423,7 @@ async def test_shell_missing_default_environment_is_omitted(
 def test_shell_environment_allowlist_loads_from_yaml(tmp_path: Path) -> None:
     path = tmp_path / 'config.yaml'
     path.write_text(
+        'version: 2\n'
         'agents: {}\n'
         'hooks:\n'
         '  minimal: {kind: shell, command: [uptime]}\n'
@@ -504,12 +505,14 @@ def test_mcp_invalid_payloads_fail(raw: str) -> None:
 def test_config_validates_references_and_disjoint_arguments(tmp_path: Path) -> None:
     path = tmp_path / 'config.yaml'
     path.write_text(
+        'version: 2\n'
         'providers: {test: {adapter: openai, api_key: test}}\n'
         'agents: {scout: {description: x, instructions: y, use: [test/test], hooks: [missing]}}',
     )
     with pytest.raises(ConfigError, match=r'agents\.scout\.hooks'):
         load_config(path, SectionRegistry((AGENTS, HOOKS, MCP_SERVERS, PROVIDERS)))
     path.write_text(
+        'version: 2\n'
         'agents: {}\nhooks: {context: {kind: mcp, server: absent, tool: load}}',
     )
     with pytest.raises(ConfigError, match=r'hooks\.context\.server'):
@@ -571,6 +574,7 @@ def test_root_wiring_reuses_hook_source_across_collections(tmp_path: Path) -> No
 
     path = tmp_path / 'config.yaml'
     path.write_text(
+        'version: 2\n'
         'providers: {test: {adapter: openai, api_key: test, models: [test]}}\nagents: {scout: {description: x, instructions: y, use: [test/test], hooks: [notice]}}\nhooks: {notice: {kind: shell, command: [uptime]}}',
     )
     app = app_with(make_settings(config_file=path)).build(

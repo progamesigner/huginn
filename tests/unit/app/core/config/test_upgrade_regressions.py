@@ -31,7 +31,7 @@ def current(
 
 
 def test_compression_preserves_preset_override_in_loader(tmp_path: Path) -> None:
-    data = document()
+    data = dict[str, Any](version=2, **document())
     data['defaults'] = {'model': 'p/chat'}
     data['presets'] = {'slow': {'claim_timeout': 90}}
     data['agents']['a'].update(extends='slow', claim_timeout=45)

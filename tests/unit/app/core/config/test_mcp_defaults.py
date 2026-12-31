@@ -15,7 +15,7 @@ from tests.unit.app.core.config.test_upgrade import document, upgrade_config
 
 
 def current_document() -> dict[str, Any]:
-    data = document()
+    data = dict[str, Any](version=2, **document())
     data['defaults'] = {'model': 'p/chat'}
     data['mcp_servers'] = {
         'notes': {

@@ -229,6 +229,7 @@ async def test_writes_use_the_configured_brief_path_and_never_the_pathless_wrapp
 
 def _config(source: Mapping[str, Any], *kinds: str) -> dict[str, Any]:
     return {
+        'version': 2,
         'providers': {'p': {'adapter': 'openai', 'api_key': 'key', 'models': ['chat']}},
         'defaults': {'model': 'p/chat'},
         'mcp_servers': {'memory': {'transport': 'http', 'url': 'https://m.test'}},
@@ -338,6 +339,7 @@ def test_oracle_rejects_a_value_the_conversion_failed_to_spell_out(field: str) -
 
 
 _ANCHORED = """
+version: 2
 providers: {p: {adapter: openai, api_key: key, models: [chat]}}
 defaults: {model: p/chat}
 mcp_servers: {memory: {transport: http, url: 'https://m.test'}}
