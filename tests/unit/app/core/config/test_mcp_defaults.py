@@ -1,22 +1,22 @@
-from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 import yaml
 
-from app.core.config.compression import compress_defaults
 from app.core.config.exceptions import ConfigError
-from app.core.config.loader import load_config
-from app.core.config.upgrade import verify_equivalence
+from app.core.config.loader import _merge_agent_dict, load_config
 from app.features.agents.config import AGENTS
-from tests.unit.app.core.config.test_compression import registry
-from tests.unit.app.core.config.test_upgrade import document, upgrade_config
+from tests.helpers.config import registry
 
 
 def current_document() -> dict[str, Any]:
-    data = dict[str, Any](version=2, **document())
-    data['defaults'] = {'model': 'p/chat'}
+    data = dict[str, Any](
+        version=2,
+        providers={'p': {'adapter': 'openai', 'api_key': 'key', 'models': ['chat']}},
+        defaults={'model': 'p/chat'},
+        agents={'a': {'description': 'Agent', 'instructions': 'Help'}},
+    )
     data['mcp_servers'] = {
         'notes': {
             'transport': 'http',
@@ -93,81 +93,21 @@ def test_shorthand_empty_allow_clears_the_server_allowlist(tmp_path: Path) -> No
     assert load(tmp_path, data)['a']['mcp']['notes']['allow'] == []
 
 
-def test_compression_preserves_explicit_empty_permission_overrides(
+@pytest.mark.parametrize('key', ['mcp', 'use', 'tools', 'assets'])
+def test_agent_collections_replace_the_preset_collection(key: str) -> None:
+    assert _merge_agent_dict({key: {'private': {'secret': True}}}, {key: {}}) == {
+        key: {},
+    }
+    assert _merge_agent_dict({key: ['private']}, {key: []}) == {key: []}
+
+
+@pytest.mark.parametrize('override', [{}, {'notes': {}}])
+def test_agent_mcp_removes_servers_inherited_from_the_preset(
     tmp_path: Path,
+    override: dict[str, Any],
 ) -> None:
     data = current_document()
-    data['agents']['a']['mcp']['notes'] = {'allow': [], 'delegate': []}
-    before = load(tmp_path, data)
-    compressed = cast(dict[str, Any], compress_defaults(data, registry()))
-    assert compressed['agents']['a']['mcp']['notes'] == {'allow': [], 'delegate': []}
-    assert load(tmp_path, compressed) == before
-
-
-def legacy_document() -> dict[str, Any]:
-    data = document()
-    data['mcp_servers'] = {'notes': {'transport': 'http', 'url': 'https://notes.test'}}
-    data['presets'] = {
-        'common': {
-            'mcp': [
-                {
-                    'server': 'notes',
-                    'allow': ['recall', 'search'],
-                    'delegate': ['recall'],
-                },
-            ],
-        },
-    }
-    data['agents']['a']['extends'] = 'common'
-    data['agents']['b'] = {
-        'description': 'b',
-        'instructions': 'Help',
-        'extends': 'common',
-    }
-    data['agents']['c'] = {'description': 'c', 'instructions': 'Help'}
-    data['assets'] = {'sources': {'library': {'kind': 'mcp', 'server': 'notes'}}}
-    return data
-
-
-def test_upgrade_hoists_shared_permissions_and_keeps_agent_opt_in(
-    tmp_path: Path,
-) -> None:
-    old = legacy_document()
-    new = upgrade_config(old)
-    server = new['mcp_servers']['notes']
-    assert server['allow'] == ['recall', 'search']
-    assert server['delegate'] == ['recall']
-    assert new['presets']['common']['mcp']['notes'] == {}
-    agents = load(tmp_path, new)
-    assert agents['a']['mcp']['notes']['allow'] == ['recall', 'search']
-    assert agents['b']['mcp']['notes']['delegate'] == ['recall']
-    assert agents['c']['mcp'] == {}
-    verify_equivalence(old, new, registry=registry())
-    bad = deepcopy(new)
-    bad['mcp_servers']['notes']['allow'] = ['recall']
-    with pytest.raises(ConfigError, match=r'agents.a.mcp.notes.allow'):
-        verify_equivalence(old, bad)
-
-
-def test_hoisting_treats_allow_and_delegate_independently(tmp_path: Path) -> None:
-    old = legacy_document()
-    old['agents']['b']['mcp'] = [
-        {'server': 'notes', 'allow': ['recall'], 'delegate': ['recall']},
-    ]
-    new = upgrade_config(old)
-    assert 'allow' not in new['mcp_servers']['notes']
-    assert new['mcp_servers']['notes']['delegate'] == ['recall']
-    agents = load(tmp_path, new)
-    assert agents['a']['mcp']['notes']['allow'] == ['recall', 'search']
-    assert agents['b']['mcp']['notes']['allow'] == ['recall']
-    assert agents['a']['mcp']['notes']['delegate'] == ['recall']
-    verify_equivalence(old, new, registry=registry())
-
-
-def test_one_consumer_with_no_permissions_blocks_hoisting() -> None:
-    old = legacy_document()
-    old['agents']['b']['mcp'] = [{'server': 'notes'}]
-    new = upgrade_config(old)
-    assert 'allow' not in new['mcp_servers']['notes']
-    assert 'delegate' not in new['mcp_servers']['notes']
-    verify_equivalence(old, new)
+    data['mcp_servers']['private'] = {'transport': 'http', 'url': 'https://p.test'}
+    data['presets'] = {'base': {'mcp': {'private': ['secret']}}}
+    data['agents']['a'].update(extends='base', mcp=override)
+    assert set(load(tmp_path, data)['a']['mcp']) == set(override)

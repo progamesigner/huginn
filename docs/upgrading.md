@@ -19,6 +19,9 @@ Huginn no longer takes over work that v0.19.0 or older left unfinished: messages
 Redis, turns still being answered and queued trigger turns. Let v0.24.0 finish it before
 you upgrade.
 
+`huginn config upgrade` is gone. [Convert a v0.13 config](#converting-a-v013-config) with
+v0.24.0.
+
 ## From v0.23.0 to v0.24.0
 
 If your `huginn.yaml` has no `version`, add `version: 2` at the top before upgrading. v0.23.0 already accepts it.
@@ -402,37 +405,17 @@ An operator may deliberately clear the dirty marker only after reviewing the cha
 
 ## Converting a v0.13 config
 
-`huginn config upgrade OLD.yaml -o NEW.yaml` converts a v0.13 config to the current format. Without `-o`, YAML goes to stdout. PyYAML preserves key order but drops
-comments. Environment variables stay unexpanded. A setting that cannot be converted
-exits 1 and names its field path.
+v0.24.0 is the last version with `huginn config upgrade`. Run it with that version, on one
+file without `includes`:
 
-Upgrade accepts one self-contained file. A root containing `includes` is refused
-before any included file is read or any output is written. `-o` names a file.
-Every upgrade compares runtime behavior before and after conversion, including
-preset inheritance, answer chains and budgets, tool and MCP permissions, assets,
-model capabilities, routing, runner permissions, and media credentials. Differences
-are listed by projection path with old and new values; no output is written.
-The old projection uses the preset merge rules frozen from v0.13, while the new
-projection uses the current loader's normalization and schema defaults.
+```sh
+uv run huginn config upgrade OLD.yaml -o NEW.yaml --check
+```
 
-Use `--rename-executors` to rename legacy executors to
-`<owning-runner>/<old-name>/default`. Update the runner machines to the same names
-before using the new config. Without this flag, legacy names are listed as errors.
-Values equal to Pydantic defaults are omitted when their removal preserves behavior.
-Executor allowlists and required union discriminators are retained.
-Repeated agent execution chains become `p1`, `p2`, ... profiles; `--no-profiles`
-keeps chains inline. Redundant default budgets and router models are also omitted
-when the runtime projection proves that inheritance gives the same result.
-
-`--check` validates the result with the production loader and the process environment.
-The summary goes to stderr, alongside the before/after count of setting values
-(YAML scalars and empty collections), so stdout stays valid YAML. Validation runs before writing the destination.
-
-Further conversion rules:
-
-- Upgrade consolidates MCP hooks and asset sources that differ only in scalar arguments or injected values, and moves those values into [variables](configuration.md#agent-variables) on their consuming presets or agents. It also moves common child values into their parent preset. For majority values, differing children keep explicit overrides, and the change must reduce the leaf count. Consolidated asset sources receive a shared name. Hoisting repeats until the document stops changing; the equivalence check runs on each pass.
-- Upgrade hoists each MCP permission list to the server declaration only when every agent consumer of that server has the same effective value. Agents without a reference gain no tools.
-- The old MCP list of `{server: ...}` references and the per-kind asset `enabled` key are removed. The loader names the replacement when it meets one.
+It drops comments and leaves environment variables unexpanded. If it cannot convert a
+setting, it names the field and writes nothing. Add `--rename-executors` to rename legacy
+executors to `<owning-runner>/<old-name>/default`, and use the same names on the runner
+machines.
 
 The executor migration backfills each existing attempt's position. Downgrading removes model selections. It refuses while any run lists the same executor twice, because the old schema allows each executor once per run; resolve those runs first.
 

@@ -78,7 +78,7 @@ The `huginn` command is the project's CLI. Run it as `uv run huginn ...` in a ch
 
 ## Splitting the file
 
-A config file can list other files under `includes`, as paths or globs relative to the including file. Huginn merges their sections. Two files may add different entries to the same section, such as two agents, but defining the same entry or the same scalar section twice is an error. `huginn config upgrade` does not follow includes.
+A config file can list other files under `includes`, as paths or globs relative to the including file. Huginn merges their sections. Two files may add different entries to the same section, such as two agents, but defining the same entry or the same scalar section twice is an error.
 
 ## Presets
 

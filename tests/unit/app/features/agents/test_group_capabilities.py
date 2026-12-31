@@ -18,9 +18,9 @@ from app.features.tools.config import ToolConfig, ToolConfigList
 from app.features.tools.registry import ToolKind, ToolRegistry
 from app.features.tools.sources import ConfiguredToolSource
 from lib.llm import FinishChunk, ToolCallChunk
+from tests.helpers.config import registry
 from tests.helpers.logging import make_logger
 from tests.helpers.replies import RecordingReply
-from tests.unit.app.core.config.test_compression import registry
 from tests.unit.app.features.mcp.test_sources import FakeClient, _info
 
 from .test_agent_runner import EchoTool

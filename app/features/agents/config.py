@@ -21,7 +21,7 @@ from app.core.config.exceptions import InvalidConfigError
 from app.core.config.llm import parse_model_ref
 from app.core.config.providers import decision_providers, llm_providers
 from app.core.config.registry import HuginnConfig, SectionSpec
-from app.core.config.schema import ConfigValue, InheritedDefault
+from app.core.config.schema import ConfigValue
 from app.core.config.types import BindingExpr, DurationSeconds, ScalarValue
 from app.core.executors import unique_executor_targets
 from app.core.localization import LocaleSetting, TimeZoneSetting
@@ -123,8 +123,8 @@ type ToolRefValue = Annotated[
 
 
 class MCPRef(InjectionConfig):
-    allow: Annotated[tuple[str, ...], Field(), InheritedDefault()] = ()
-    delegate: Annotated[tuple[str, ...], Field(), InheritedDefault()] = ()
+    allow: Annotated[tuple[str, ...], Field()] = ()
+    delegate: Annotated[tuple[str, ...], Field()] = ()
 
     @model_validator(mode='after')
     def delegates_allowed(self) -> Self:

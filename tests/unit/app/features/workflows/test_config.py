@@ -8,7 +8,7 @@ from app.core.config.exceptions import ConfigError
 from app.core.config.loader import load_config
 from app.core.config.registry import HuginnConfig
 from app.features.workflows.config import WORKFLOWS, WorkflowsConfig
-from tests.unit.app.core.config.test_compression import registry
+from tests.helpers.config import registry
 
 LIBRARY = dict[str, JsonValue]({'default': {'kind': 'filesystem', 'root': 'assets'}})
 

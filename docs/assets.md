@@ -192,13 +192,6 @@ where it is missing. Delete old `Agents/skills`, `Agents/commands` or
 `Agents/agents` globs. A filesystem source that still uses that layout under its
 `root` must now set those globs and `brief_path: Agents/AGENTS.md` explicitly.
 
-When it converts a v0.13 file, `huginn config upgrade` keeps every explicit value.
-A filesystem source gets the v0.13 paths spelled out, so it behaves as before. An
-MCP source gets Muninn's tools and the private-channel paths where it said nothing.
-Those paths differ from v0.13 on purpose, because current Muninn cannot serve the
-old ones, and the command prints each moved setting. It also warns about an explicit
-setting that still names an old path. It does not rewrite current-format files.
-
 Existing `skills.sources` and legacy `skills.source` remain supported. Migrate one source at a time, preserving each name, role selector, injection, binding, and allowlist:
 
 | Existing configuration | Asset configuration |

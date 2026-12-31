@@ -12,7 +12,6 @@ from pydantic import HttpUrl, JsonValue, ValidationError
 from app.core.config.exceptions import ConfigError
 from app.core.config.loader import load_config
 from app.core.config.registry import HuginnConfig
-from app.core.config.upgrade import verify_equivalence
 from app.features.agents.config import AgentConfig, BriefConfig
 from app.features.agents.contracts import ExecutionContext
 from app.features.agents.entities import TurnBudget, TurnPrompt, TurnScope
@@ -31,11 +30,10 @@ from app.providers.contributions import brief_guards
 from lib.llm import ModelRef
 from lib.mcp import MCPToolInfo
 from tests.helpers.clock import FakeClock
+from tests.helpers.config import registry
 from tests.helpers.logging import make_logger
-from tests.helpers.muninn import GLOBS, SKILL_SOURCE
+from tests.helpers.muninn import SKILL_SOURCE
 from tests.helpers.muninn import SOURCE as MUNINN
-from tests.unit.app.core.config.test_compression import registry
-from tests.unit.app.core.config.test_upgrade import upgrade_config
 from tests.unit.app.features.assets.test_default_paths import _matching
 from tests.unit.app.features.mcp.test_bridge import FakeClient
 
@@ -293,49 +291,6 @@ def test_legacy_skill_sources_need_the_same_settings(
     entry.update(SKILL_SOURCE)
     loaded = _load(tmp_path, data).section(SKILLS).resolve_source('default')
     assert loaded.glob == 'Agents/@/skills/**/SKILL.md'
-
-
-def _v013(source: Mapping[str, Any], *kinds: str) -> dict[str, Any]:
-    data = _config(source)
-    del data['agents']['a']['assets']
-    data['agents']['a'].update({kind: {'enabled': True} for kind in kinds})
-    return data
-
-
-@pytest.mark.parametrize('kind', [{}, {'kind': 'mcp'}])
-@pytest.mark.parametrize('uses', [(), ('skills', 'commands', 'subagents', 'brief')])
-def test_upgrade_spells_out_what_a_v013_source_left_implicit(
-    tmp_path: Path,
-    kind: dict[str, str],
-    uses: tuple[str, ...],
-) -> None:
-    old = _v013({**kind, 'globs': {'command': 'mine/*.md'}}, *uses)
-    old['skills'] = {'sources': {'legacy': {**kind, 'server': 'memory'}}}
-    new = upgrade_config(old)
-    source = new['assets']['sources']['default']
-    assert source == {
-        **MUNINN,
-        'globs': {**GLOBS, 'command': 'mine/*.md'},
-    }
-    assert new['skills']['sources']['legacy'] == SKILL_SOURCE
-    assert _load(tmp_path, new).section(ASSETS).sources['default'].kind == 'mcp'
-
-
-def test_upgrade_keeps_every_explicit_value() -> None:
-    old = _v013(_OTHER, 'skills', 'commands', 'subagents', 'brief')
-    old['assets']['sources']['default']['server'] = 'memory'
-    source = upgrade_config(old)['assets']['sources']['default']
-    assert source == {**_OTHER, 'server': 'memory'}
-
-
-@pytest.mark.parametrize('field', ['list_tool', 'read_tool', 'globs', 'brief_path'])
-def test_oracle_rejects_a_value_the_conversion_failed_to_spell_out(field: str) -> None:
-    old = _v013({}, 'commands')
-    new = upgrade_config(old)
-    verify_equivalence(old, new)
-    del new['assets']['sources']['default'][field]
-    with pytest.raises(ConfigError, match='runtime behavior'):
-        verify_equivalence(old, new)
 
 
 _ANCHORED = """

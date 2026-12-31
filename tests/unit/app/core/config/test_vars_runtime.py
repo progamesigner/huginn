@@ -14,8 +14,10 @@ from app.features.mcp.sources import MCPToolSource
 from app.features.mcp.worker import WorkerTools
 from tests.helpers.clock import FakeClock
 from tests.helpers.logging import make_logger
+from tests.helpers.muninn import SOURCE
 from tests.helpers.replies import RecordingReply
-from tests.unit.app.core.config.test_vars import legacy_roles, load, upgrade_config
+from tests.unit.app.core.config.test_mcp_defaults import current_document
+from tests.unit.app.core.config.test_vars import load
 from tests.unit.app.features.agents.test_agent_runner import FakeLLM
 from tests.unit.app.features.agents.test_turn_handler import (
     FakeStore,
@@ -59,7 +61,25 @@ async def test_hook_cache_isolates_vars_even_for_the_same_identity() -> None:
 async def test_loaded_asset_and_hook_bindings_are_isolated_per_agent(
     tmp_path: Path,
 ) -> None:
-    config = load(tmp_path, upgrade_config(legacy_roles()))
+    data = current_document()
+    data['mcp_servers']['notes']['bind'] = {'agent': 'vars.agent'}
+    data['hooks'] = {
+        'context': {
+            'kind': 'mcp',
+            'server': 'notes',
+            'tool': 'recall',
+            'bind': {'agent': 'vars.agent'},
+        },
+    }
+    data['assets'] = {'sources': {'default': {**SOURCE, 'server': 'notes'}}}
+    for name in ('a', 'b'):
+        data['agents'][name].update(
+            vars={'agent': name},
+            hooks=['context'],
+            mcp={'notes': {}},
+            assets=['skills'],
+        )
+    config = load(tmp_path, data)
     settings = config.section(ASSETS)
     memory = AssetMemory()
     assets = AssetsService(settings, memory, FakeClock(), logger=make_logger())
@@ -230,27 +250,15 @@ async def test_subagent_retains_originating_vars() -> None:
         (1e3, 1000.0),
         (2**100 + 1, 2**100),
         (2**100 + 1, float(2**100 + 1)),
-        (float('nan'), float('nan')),
-        (float('inf'), float('inf')),
-        (float('-inf'), float('-inf')),
     ],
 )
-async def test_multi_inheritance_hoisting_keeps_http_binding_serialization(
+async def test_an_inherited_number_does_not_change_the_agents_own_in_a_hook_url(
     tmp_path: Path,
-    original: object,
-    inherited: object,
+    original: float,
+    inherited: float,
 ) -> None:
-    import math
-    from copy import deepcopy
-
-    from app.core.config.exceptions import ConfigError
-    from app.core.config.upgrade_oracle import compare_projections, project_current
-    from app.core.config.variables import consolidate_variables
-    from tests.unit.app.core.config.test_compression import registry
-    from tests.unit.app.core.config.test_mcp_defaults import current_document
-
     data = current_document()
-    data['presets'] = {'base': {}, 'other': {'vars': {'count': inherited}}}
+    data['presets'] = {'base': {'vars': {'count': inherited}}}
     data['hooks'] = {
         'context': {
             'kind': 'http',
@@ -258,55 +266,24 @@ async def test_multi_inheritance_hoisting_keeps_http_binding_serialization(
             'bind': {'count': 'vars.count'},
         },
     }
-    for name in ('a', 'b'):
-        data['agents'][name].update(
-            extends=['base', 'other'] if name == 'a' else 'base',
-            vars={'count': original},
-            hooks=['context'],
-        )
-    if any(
-        isinstance(value, float) and not math.isfinite(value)
-        for value in (original, inherited)
-    ):
-        with pytest.raises(ConfigError, match='non-finite'):
-            load(tmp_path, data)
-        return
-    consolidated = consolidate_variables(data)
-    http = HTTP()
-    for document in (data, consolidated):
-        config = load(tmp_path, document)
-        agent = config.section(AGENTS).root['a']
-        hooks = ConfiguredHookSource(
-            config.section(HOOKS).root,
-            Memory(),
-            http,
-            FakeClock(),
-            logger=make_logger(),
-        )
-        await hooks.collect(
-            agent,
-            scope(agent='a').model_copy(update={'vars': agent.vars}),
-        )
-    assert [request.url.params['count'] for request in http.requests] == [
-        str(original),
-        str(original),
-    ]
-    compare_projections(
-        project_current(data, registry=registry()),
-        project_current(consolidated, registry=registry()),
+    data['agents']['a'].update(
+        extends='base',
+        vars={'count': original},
+        hooks=['context'],
     )
-    bad = deepcopy(data)
-    bad['presets']['base']['vars'] = {'count': original}
-    for agent in bad['agents'].values():
-        del agent['vars']
-    if type(original) is type(inherited) and str(original) == str(inherited):
-        compare_projections(
-            project_current(data, registry=registry()),
-            project_current(bad, registry=registry()),
-        )
-    else:
-        with pytest.raises(ConfigError, match=r'agents.a.hooks.*count'):
-            compare_projections(
-                project_current(data, registry=registry()),
-                project_current(bad, registry=registry()),
-            )
+    config = load(tmp_path, data)
+    agent = config.section(AGENTS).root['a']
+    http = HTTP()
+    hooks = ConfiguredHookSource(
+        config.section(HOOKS).root,
+        Memory(),
+        http,
+        FakeClock(),
+        logger=make_logger(),
+    )
+    await hooks.collect(
+        agent,
+        scope(agent='a').model_copy(update={'vars': agent.vars}),
+    )
+    [request] = http.requests
+    assert request.url.params['count'] == str(original)

@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import override
@@ -13,6 +14,7 @@ from app.core.providers.bootstrap import BootstrapProvider
 from app.core.settings import HuginnSettings
 from app.providers import HuginnCommandProvider, HuginnProvider
 from lib.command import CommandContract
+from tests.helpers.config import registry
 from tests.helpers.settings import app_with, make_settings
 
 runner = CliRunner()
@@ -159,3 +161,16 @@ def test_the_example_config_is_valid() -> None:
     config = load_config(example, container.resolve(SectionRegistry), _AnyEnvironment())
 
     assert 'agents' in config.sections
+
+
+def test_the_default_comments_in_the_example_match_the_schema(tmp_path: Path) -> None:
+    example = Path(__file__).resolve().parents[5] / 'huginn.example.yaml'
+    restored = tmp_path / 'restored.yaml'
+    restored.write_text(
+        re.sub(r'^(\s*)# Default: ', r'\1', example.read_text(), flags=re.MULTILINE),
+    )
+    sections = registry()
+    assert (
+        load_config(restored, sections, _AnyEnvironment()).sections
+        == load_config(example, sections, _AnyEnvironment()).sections
+    )
