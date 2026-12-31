@@ -159,10 +159,6 @@ class InteractionServiceContract(ABC):
     async def cancel(self, channel: str, chat: str, thread_key: str = '') -> None: ...
 
     @abstractmethod
-    async def retries(self, interaction: UUID) -> bool:
-        """Whether the turn of an answer needs no new request, or give the answer up."""
-
-    @abstractmethod
     async def give_up(
         self,
         interaction: UUID,

@@ -879,16 +879,6 @@ class InteractionService(InteractionServiceContract):
                 await self.lock(interaction, '', label_code='label.cancelled')
 
     @override
-    async def retries(self, interaction: UUID) -> bool:
-        now = self.clock.now()
-        async with self.database().transaction() as session:
-            return await InteractionRepository(
-                session,
-                self.guid,
-                self.anchors,
-            ).retries(interaction, now)
-
-    @override
     async def give_up(
         self,
         interaction: UUID,

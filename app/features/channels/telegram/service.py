@@ -268,7 +268,7 @@ class TelegramMessageHandler(ChannelMessageHandlerContract):
                 await self._interaction_press(channel, message)
             else:
                 await self.actor.handle(channel, message)
-            await self.inbox.settle((message,))
+            await self.inbox.settle(message)
 
     async def _answer_press(
         self,

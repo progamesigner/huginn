@@ -2,27 +2,22 @@ import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Collection
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
 from sqlalchemy import select, text, update
 
-from app.contracts.channels import InboundAttachment, InboundMessage
+from app.contracts.channels import InboundAttachment
 from app.contracts.notices import Notice
 from app.contracts.runs import RunClaim
-from app.core.channels import conversation_lock_key
 from app.features.channels.services import TranscriptionService
 from app.features.channels.telegram.gateways import OutboxGateway
-from app.features.channels.telegram.inbox import TelegramInbox
 from app.features.channels.telegram.outbox import TelegramOutbox
 from app.features.runs.background import TurnWorker
-from app.features.runs.inputs import TurnInputs
 from app.features.runs.sources.sqlalchemy import AgentRunRecord, TurnInputRecord
 from lib.database import DatabaseManager
 from lib.llm import TextSegment
-from lib.redis import RedisManager
-from tests.helpers.logging import make_logger
 
 from .test_crash_recovery_pg import Bot, Model, Process, eventually, says
 
@@ -127,81 +122,6 @@ async def test_cancel_counts_waiting_messages_once_and_clears_them(bot: Bot) -> 
             assert item.message is None
             assert item.event_id is None
         assert len(model.requests) == 1
-
-
-async def test_failed_marker_write_preserves_both_recovery_payloads(bot: Bot) -> None:
-    message = InboundMessage(
-        channel=bot.name,
-        chat=str(bot.chat),
-        event='1',
-        id='1',
-        kind='telegram',
-        text='waiting',
-    )
-    field = f'{bot.name}:1'
-    key = f'telegram:{field}'
-    payload = message.model_dump_json().encode()
-    redis = RedisManager({None: bot.redis_url})
-    inbox = TelegramInbox(redis, logger=make_logger())
-    try:
-        async with redis.connect() as client:
-            await client.set(key, 'waiting', ex=60)
-            for name in ('telegram:open', 'telegram:importing'):
-                await client.hset(name, field, payload)
-            with patch('app.features.channels.telegram.inbox._DEDUPE_TTL', 0):
-                await inbox.settle((message,))
-            assert await client.get(key) == b'waiting'
-            for name in ('telegram:open', 'telegram:importing'):
-                assert await client.hget(name, field) == payload
-            await inbox.settle((message,))
-            assert await client.get(key) == b'started'
-            assert 21590 <= await client.ttl(key) <= 21600
-            for name in ('telegram:open', 'telegram:importing'):
-                assert not await client.hexists(name, field)
-    finally:
-        await redis.dispose()
-
-
-async def test_import_respects_old_lock_and_keeps_dedupe_after_settlement(
-    bot: Bot,
-) -> None:
-    message = InboundMessage(
-        channel=bot.name,
-        chat=str(bot.chat),
-        event='71',
-        id='71',
-        kind='telegram',
-        text='waiting',
-    )
-    field = f'{bot.name}:71'
-    lock = conversation_lock_key(bot.name, str(bot.chat))
-    redis = RedisManager({None: bot.redis_url})
-    try:
-        async with redis.connect() as client:
-            await client.set(lock, 'old-worker', ex=60)
-            await client.set(f'telegram:{field}', 'waiting', ex=60)
-            await client.hset('telegram:open', field, message.model_dump_json())
-            async with bot.running(model := Model(says('done'))) as process:
-                await process.recovery.recover()
-                await process.recovery.recover()
-                assert await client.hexists('telegram:open', field)
-                assert not await inputs(process)
-                await client.delete(lock)
-                await process.recovery.recover()
-                await bot.heard(1)
-                await eventually(process.settled)
-                await process.receive(71, 'waiting')
-                rows = await inputs(process)
-                assert len(rows) == 1
-                item, run = rows[0]
-                assert item.update_id == 71
-                assert item.event_id is not None
-                assert item.message is None
-                assert run.finished_at is not None
-                assert len(model.requests) == 1
-                assert await client.get(f'telegram:{field}') == b'started'
-    finally:
-        await redis.dispose()
 
 
 @pytest.mark.parametrize('command', ['/new', '/compact'])
@@ -322,7 +242,7 @@ async def test_an_unrelated_notice_does_not_replace_the_failure(bot: Bot) -> Non
         await process.receive(1, 'fixture')
         await asyncio.wait_for(model.stuck.wait(), 8)
         [(_, run)] = await inputs(process)
-        await process.recovery.outbox.service().publish(
+        await process.outbox.service().publish(
             bot.name,
             str(bot.chat),
             Notice(code='command.steered'),
@@ -336,75 +256,6 @@ async def test_an_unrelated_notice_does_not_replace_the_failure(bot: Bot) -> Non
         [(_, ended)] = await inputs(process)
         assert ended.status == 'failed'
         assert not ended.output
-
-
-async def test_import_replays_after_commit_before_redis_cleanup(bot: Bot) -> None:
-    message = InboundMessage(
-        channel=bot.name,
-        chat=str(bot.chat),
-        event='77',
-        id='77',
-        kind='telegram',
-        text='fixture',
-    )
-    field = f'{bot.name}:77'
-    async with bot.running(model := Model(says('done'))) as process:
-        await process.recovery.dispose()
-        async with process.redis.connect() as client:
-            await client.set(f'telegram:{field}', 'waiting', ex=60)
-            await client.hset('telegram:open', field, message.model_dump_json())
-            mailbox = f'telegram:{bot.name}:mailbox:{bot.chat}'
-            await client.rpush(mailbox, message.model_dump_json())
-            with patch.object(TelegramInbox, 'settle', AsyncMock()):
-                await process.recovery.recover()
-                await bot.heard(1)
-                assert not await client.hexists('telegram:open', field)
-                assert await client.hexists('telegram:importing', field)
-                assert not await client.llen(mailbox)
-                assert await client.get(f'telegram:{field}') == b'started'
-            await process.recovery.recover()
-            await eventually(process.settled)
-            assert not await client.hexists('telegram:open', field)
-            assert not await client.hexists('telegram:importing', field)
-            assert len(await inputs(process)) == 1
-            assert len(model.requests) == 1
-
-
-async def test_started_legacy_message_gets_one_resend_notice(bot: Bot) -> None:
-    message = InboundMessage(
-        channel=bot.name,
-        chat=str(bot.chat),
-        event='78',
-        id='78',
-        kind='telegram',
-        text='fixture',
-    )
-    field = f'{bot.name}:78'
-    async with bot.running(model := Model()) as process:
-        await process.recovery.dispose()
-        async with process.redis.connect() as client:
-            await client.set(f'telegram:{field}', 'started', ex=60)
-            await client.hset('telegram:open', field, message.model_dump_json())
-            await process.recovery.recover()
-            await bot.heard(1)
-            await eventually(process.settled)
-            await process.receive(78, 'fixture')
-            assert not await inputs(process)
-            assert not model.requests
-            assert len(bot.sent) == 1
-            assert 'send it again' in bot.sent[0][0]
-
-
-async def test_retry_after_old_reservation_without_payload_is_accepted(
-    bot: Bot,
-) -> None:
-    async with bot.running(Model(says('done'))) as process:
-        async with process.redis.connect() as client:
-            await client.set(f'telegram:{bot.name}:5', 'waiting', ex=60)
-        await process.receive(5, 'retry')
-        [(item, _)] = await inputs(process)
-        assert item.update_id == 5
-        assert await bot.heard(1) == [('done', None)]
 
 
 async def test_arrival_during_stop_commits_after_the_drop_count(bot: Bot) -> None:
@@ -566,50 +417,6 @@ async def test_stop_between_command_start_and_reset_preserves_history(bot: Bot) 
                 )
                 == 1
             )
-
-
-async def test_import_survives_death_before_sql_commit(bot: Bot) -> None:
-    message = InboundMessage(
-        channel=bot.name,
-        chat=str(bot.chat),
-        event='89',
-        id='89',
-        kind='telegram',
-        text='legacy',
-        thread_key='8',
-    )
-    field = f'{bot.name}:89'
-    async with bot.running(model := Model(says('done'))) as process:
-        await process.recovery.dispose()
-        async with process.redis.connect() as client:
-            await client.set(f'telegram:{field}', 'waiting', ex=60)
-            await client.hset('telegram:open', field, message.model_dump_json())
-            mailbox = f'telegram:{bot.name}:mailbox:{bot.chat}:t:8'
-            await client.rpush(mailbox, message.model_dump_json())
-            actor = process.recovery.actor()
-
-            async def recover() -> bool:
-                return await actor.take_up(
-                    bot.name,
-                    str(bot.chat),
-                    frozenset({'89'}),
-                    AsyncMock(),
-                    thread_key='8',
-                )
-
-            with (
-                patch.object(TurnInputs, 'enqueue', side_effect=ConnectionError),
-                pytest.raises(ConnectionError),
-            ):
-                await recover()
-            assert not await inputs(process)
-            assert not await client.llen(mailbox)
-            assert not await client.hexists('telegram:open', field)
-            assert await client.hexists('telegram:importing', field)
-            assert await recover()
-            await eventually(process.settled)
-            assert len(model.requests) == 1
-            assert not await client.hexists('telegram:importing', field)
 
 
 async def test_bound_image_is_read_from_the_event_after_a_crash(bot: Bot) -> None:

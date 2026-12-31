@@ -15,7 +15,6 @@ from app.contracts.runs import (
     DelegatedTurnError,
     ExecutorSelection,
     ExecutorTarget,
-    Interruption,
     LocalOutcome,
     LocalRunsContract,
     RunClaim,
@@ -1441,16 +1440,6 @@ async def test_a_runner_runtime_agent_reads_attachments_as_their_text() -> None:
 
 
 class FakeLocalRuns(LocalRunsContract):
-    @override
-    async def interrupted(
-        self,
-        channel: str,
-        chat: str,
-        message: str,
-        interaction: UUID | None = None,
-    ) -> Interruption:
-        raise NotImplementedError
-
     def __init__(self, *steers: str, cancel: bool = False) -> None:
         self.claim = RunClaim(run=UUID(int=7), number=1)
         self.started = list[tuple[RunOrigin, str, str]]()

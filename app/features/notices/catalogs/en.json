@@ -110,8 +110,6 @@
   "menu.timezone": "Show or change your time zone.",
   "menu.waiting": "Show what waits for you in this chat.",
   "message_failed_midway": "I could not finish this request. Some actions may have completed. Please check before trying again.",
-  "message_interrupted": "I was restarted before I could answer this message. Please send it again.",
-  "message_interrupted_midway": "I was restarted while working on this message. Some actions may already be done, so please check before you send it again.",
   "message_processing_failed": "I could not finish processing this message. Please try again.",
   "remote_agent_failed": "The remote agent failed.",
   "run_failed": "Run {kind} failed.",

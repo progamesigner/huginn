@@ -7,7 +7,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.runs import (
     TURN_LEASE,
-    Interruption,
     LocalOutcome,
     LocalRunsContract,
     RunClaim,
@@ -121,26 +120,5 @@ class LocalRuns(LocalRunsContract):
                 claim,
                 outcome,
                 error,
-                self.clock.now(),
-            )
-
-    @override
-    async def interrupted(
-        self,
-        channel: str,
-        chat: str,
-        message: str,
-        interaction: UUID | None = None,
-    ) -> Interruption:
-        async with self.database.transaction() as session:
-            return await RunRepository(
-                session,
-                self.guid,
-                self.interactions(),
-            ).interrupted(
-                channel,
-                chat,
-                message,
-                interaction,
                 self.clock.now(),
             )

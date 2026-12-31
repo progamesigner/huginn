@@ -19,7 +19,6 @@ from lib.observability import Logger
 from lib.redis import RedisContract, RedisLock
 
 from .config import TelegramChannelConfig
-from .inbox import TelegramInbox
 from .turns import TelegramTurnProcessor
 
 _LOCK_TTL = timedelta(seconds=30)
@@ -41,7 +40,7 @@ def _reaches_outside(
 
 
 class TelegramChatActor(ChatExclusiveContract):
-    """Serialize claimed turns with older workers while Redis still holds legacy input."""
+    """Run one claimed turn at a time in each topic, across workers."""
 
     def __init__(
         self,
@@ -56,7 +55,6 @@ class TelegramChatActor(ChatExclusiveContract):
     ) -> None:
         self.config = config
         self.logger = logger.bind(component='telegram')
-        self.inbox = TelegramInbox(redis, logger=self.logger)
         self.redis = redis
         self.processor = processor
         self.inputs = inputs
@@ -95,7 +93,7 @@ class TelegramChatActor(ChatExclusiveContract):
 
         processing = list[asyncio.Task[None]]()
 
-        async def work(_: RedisLock) -> None:
+        async def work() -> None:
             if not await self.runs().hold(
                 turn.claim,
                 durable=_reaches_outside(configured, tuple(item for item, _ in items)),
@@ -155,49 +153,16 @@ class TelegramChatActor(ChatExclusiveContract):
         return await self._hold(
             channel,
             chat,
-            lambda _: work(),
+            work,
             _LOCK_WAIT_ATTEMPTS,
             thread_key,
         )
-
-    async def take_up(
-        self,
-        channel: str,
-        chat: str,
-        events: frozenset[str],
-        interrupted: Callable[[InboundMessage], Awaitable[None]],
-        *,
-        thread_key: str = '',
-    ) -> bool:
-        """Finish what a stopped owner left; False while the topic still has an owner."""
-        configured = self._channel(channel)
-        if configured is None:
-            return False
-
-        async def work(lock: RedisLock) -> None:
-            for message in await self.inbox.unfinished():
-                if (message.channel, message.chat, message.thread_key) != (
-                    channel,
-                    chat,
-                    thread_key,
-                ) or message.event not in events:
-                    continue
-                before = await self.inbox.transfer(message, lock)
-                if before == 'unknown':
-                    continue
-                if before == 'waiting' and message.interaction_id is None:
-                    await self.handle(configured, message)
-                else:
-                    await interrupted(message)
-                await self.inbox.settle((message,))
-
-        return await self._hold(channel, chat, work, 1, thread_key)
 
     async def _hold(
         self,
         channel: str,
         chat: str,
-        work: Callable[[RedisLock], Awaitable[None]],
+        work: Callable[[], Awaitable[None]],
         attempts: int | None,
         thread_key: str,
     ) -> bool:
@@ -224,7 +189,7 @@ class TelegramChatActor(ChatExclusiveContract):
             return False
         try:
             async with lock.renew():
-                await work(lock)
+                await work()
         finally:
             try:
                 await lock.release()

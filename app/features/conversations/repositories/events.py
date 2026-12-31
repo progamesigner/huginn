@@ -118,33 +118,6 @@ class EventRepository:
         )
         return Event.model_validate(record) if record is not None else None
 
-    async def told(self, event: UUID) -> bool:
-        """Whether a notice or a whole message already replies to the event."""
-        return bool(
-            await self.session.scalar(
-                select(
-                    exists().where(
-                        EventRecord.reply_to_id == event,
-                        EventRecord.author != 'user',
-                        EventRecord.kind.in_(('message', 'notice')),
-                        EventRecord.body['complete'].as_boolean().is_not(False),
-                    ),
-                ),
-            ),
-        )
-
-    async def acted(self, run: UUID) -> bool:
-        return bool(
-            await self.session.scalar(
-                select(
-                    exists().where(
-                        EventRecord.agent_run_id == run,
-                        EventRecord.kind == 'tool_call',
-                    ),
-                ),
-            ),
-        )
-
     async def unfinished(self, run: UUID) -> tuple[str, ...]:
         """The tools the run called without learning what came of it."""
         rows = await self.session.execute(

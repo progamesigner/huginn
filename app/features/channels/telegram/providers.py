@@ -55,7 +55,6 @@ from .actor import TelegramChatActor
 from .menus import TelegramMenuService
 from .notifier import OutboxNotifier, TelegramCapabilities
 from .outbox import TelegramOutbox
-from .recovery import TelegramRecovery
 from .repositories import TelegramDeliveryRepository
 from .rooms import TelegramRooms
 from .service import TelegramMessageHandler
@@ -111,31 +110,6 @@ def _turns(container: ContainerContract) -> TelegramTurnProcessor:
         work=lambda: (
             container.resolve(WorkControlContract)
             if container.bound(WorkControlContract)
-            else None
-        ),
-    )
-
-
-def _recovery(container: ContainerContract) -> TelegramRecovery:
-    return TelegramRecovery(
-        lambda: container.resolve(HuginnConfig),
-        lambda: container.resolve(TelegramChatActor),
-        container.resolve(TelegramOutbox),
-        container.resolve(TaskSupervisorContract),
-        logger=container.resolve(Logger),
-        local=lambda: (
-            container.resolve(LocalRunsContract)
-            if container.bound(LocalRunsContract)
-            else None
-        ),
-        runs=lambda: (
-            container.resolve(RunControlContract)
-            if container.bound(RunControlContract)
-            else None
-        ),
-        interactions=lambda: (
-            container.resolve(InteractionServiceContract)
-            if container.bound(InteractionServiceContract)
             else None
         ),
     )
@@ -236,7 +210,6 @@ class TelegramProvider(ProviderContract):
             shared=True,
             eager=True,
         )
-        container.bind(TelegramRecovery, factory=_recovery, shared=True, eager=True)
         container.bind(
             ChannelNotifierContract,
             factory=lambda c: OutboxNotifier(

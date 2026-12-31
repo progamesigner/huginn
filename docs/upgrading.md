@@ -15,6 +15,10 @@ v0.24.0 workers can keep running. To go back to v0.22.0, first run
 `alembic downgrade 5e6f7a8b9c24` with the new version, which adds the empty column
 again.
 
+Huginn no longer takes over work that v0.19.0 or older left unfinished: messages waiting in
+Redis, turns still being answered and queued trigger turns. Let v0.24.0 finish it before
+you upgrade.
+
 ## From v0.23.0 to v0.24.0
 
 If your `huginn.yaml` has no `version`, add `version: 2` at the top before upgrading. v0.23.0 already accepts it.

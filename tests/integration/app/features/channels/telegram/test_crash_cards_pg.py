@@ -2,9 +2,8 @@
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Mapping
 from typing import override
-from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -34,13 +33,6 @@ _AGED = """
 UPDATE interaction SET resolved_at = resolved_at - interval '6 minutes'
 WHERE chat_id = (SELECT id FROM chat WHERE channel = :channel)
 """
-
-
-@pytest.fixture(autouse=True)
-def soon() -> Iterator[None]:
-    # NOTE: longer than a press takes to reach its turn, as in production
-    with patch('app.features.channels.telegram.recovery.SWEEP', 1):
-        yield
 
 
 class Mail(FakeClient):
@@ -153,8 +145,6 @@ async def age(process: Process) -> None:
 
 
 async def opened(bot: Bot, process: Process, *, hung: Model | None = None) -> None:
-    # NOTE: at this test's pace it would take up a press that is still on its way
-    await process.recovery.dispose()
     await process.receive(1, 'Mail Ann')
     await bot.heard(1)
     assert bot.buttons
@@ -275,28 +265,27 @@ async def test_a_runners_card_dies_with_the_turn_around_it(
         if pressed:
             await first.press(2, 9001)
         await first.die()
-        with patch('app.features.channels.telegram.recovery.SWEEP', 1):
-            async with bot.running(Model()) as second:
-                done = await second.client.put(
-                    f'/v1/attempts/{held["attempt"]["id"]}/result',
-                    headers=token,
-                    json={'status': 'succeeded', 'output': {'text': 'Please approve.'}},
+        async with bot.running(Model()) as second:
+            done = await second.client.put(
+                f'/v1/attempts/{held["attempt"]["id"]}/result',
+                headers=token,
+                json={'status': 'succeeded', 'output': {'text': 'Please approve.'}},
+            )
+            assert done.status_code == 200
+            await bot.heard(2)
+            if not pressed:
+                await second.press(2, 9001)
+            await eventually(second.settled)
+            await swept(second)
+            await asyncio.sleep(1)
+            assert await statuses(second) == ['cancelled']
+            assert len(await second.runs()) == 2 + int(pressed)
+            async with second.database.session() as session:
+                planned = 'SELECT count(*) FROM trigger_schedule WHERE chat_id = (SELECT id FROM chat WHERE channel = :channel)'
+                assert not await session.scalar(
+                    text(planned),
+                    {'channel': bot.name},
                 )
-                assert done.status_code == 200
-                await bot.heard(2)
-                if not pressed:
-                    await second.press(2, 9001)
-                await eventually(second.settled)
-                await swept(second)
-                await asyncio.sleep(1)
-                assert await statuses(second) == ['cancelled']
-                assert len(await second.runs()) == 2 + int(pressed)
-                async with second.database.session() as session:
-                    planned = 'SELECT count(*) FROM trigger_schedule WHERE chat_id = (SELECT id FROM chat WHERE channel = :channel)'
-                    assert not await session.scalar(
-                        text(planned),
-                        {'channel': bot.name},
-                    )
     assert (warnings_sent(bot), mailed(bot)) == (['1'], 0)
 
 
@@ -375,8 +364,6 @@ async def test_the_button_of_a_delivered_question_is_answered_at_once(
     async with bot.running(
         model := Model((ask,), says('Tell me.'), says('Booked.')),
     ) as process:
-        # NOTE: at this test's pace it would take up a press that is still on its way
-        await process.recovery.dispose()
         await process.receive(1, 'Book a table')
         await bot.heard(2)
         await eventually(process.settled)

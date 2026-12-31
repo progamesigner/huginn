@@ -110,8 +110,6 @@
   "menu.timezone": "시간대를 확인하거나 변경합니다.",
   "menu.waiting": "이 채팅에서 처리를 기다리는 항목을 보여 줍니다.",
   "message_failed_midway": "요청을 완료하지 못했습니다. 일부 작업이 이미 완료되었을 수 있으니 확인 후 다시 시도해 주세요.",
-  "message_interrupted": "이 메시지에 답하기 전에 다시 시작되었습니다. 다시 보내 주세요.",
-  "message_interrupted_midway": "이 메시지를 처리하던 중에 다시 시작되었습니다. 일부 작업이 이미 완료되었을 수 있으니, 확인한 후 다시 보내 주세요.",
   "message_processing_failed": "메시지를 처리하지 못했습니다. 다시 시도해 주세요.",
   "remote_agent_failed": "원격 agent 실행에 실패했습니다.",
   "run_failed": "{kind} 실행에 실패했습니다.",

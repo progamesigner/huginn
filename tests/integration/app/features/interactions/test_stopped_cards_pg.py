@@ -2,7 +2,7 @@
 
 import asyncio
 from datetime import timedelta
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import pytest
 from pydantic import JsonValue
@@ -197,13 +197,6 @@ async def test_the_end_of_a_turn_and_a_press_do_not_deadlock(
     assert await _status(ask, card) == 'cancelled'
 
 
-async def test_a_question_nobody_answered_is_not_retried(ask: _Ask) -> None:
-    _, card = await _opened(ask)
-    assert not await ask.interactions.retries(card)
-    assert await _status(ask, card) == 'pending'
-    assert not await ask.interactions.retries(uuid4())
-
-
 async def _notices(ask: _Ask) -> list[JsonValue]:
     async with ask.database.session() as session:
         found = await session.scalars(
@@ -246,7 +239,6 @@ async def test_sweeps_leave_a_waiting_answer_in_its_original_turn(
     queued = await _latest(ask, card)
     ask.clock.advance(timedelta(minutes=minutes))
     await asyncio.gather(ask.interactions.sweep(), ask.interactions.sweep())
-    assert await ask.interactions.retries(card)
     assert await _status(ask, card) == 'resolved'
     assert await _notices(ask) == []
     async with ask.database.session() as session:

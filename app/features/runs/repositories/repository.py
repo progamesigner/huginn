@@ -44,7 +44,6 @@ from app.contracts.runs import (
     TURN_LEASE,
     ExecutorSelection,
     ExecutorTarget,
-    Interruption,
     LocalOutcome,
     RunClaim,
     RunOrigin,
@@ -59,7 +58,6 @@ from app.core.streaming import schedule_signal
 from app.features.conversations.providers import (
     ConversationRecord,
     ConversationRepository,
-    DeliveryRepository,
     EventConversationRecord,
     EventDraft,
     EventRecord,
@@ -2608,83 +2606,6 @@ class RunRepository:
         return await self.interactions.release(
             self.session,
             tuple(await self.session.scalars(select(turns.c.id))),
-        )
-
-    async def interrupted(
-        self,
-        channel: str,
-        chat: str,
-        message: str,
-        interaction: UUID | None,
-        now: datetime,
-    ) -> Interruption:
-        """End the turn a stopped process left for the message, and say how far it got."""
-        events = EventRepository(self.session, self.guid, now)
-        asked = None
-        if interaction is None:
-            mapping = await DeliveryRepository(self.session, self.guid).lookup(
-                channel,
-                chat,
-                message,
-            )
-            if mapping is not None:
-                asked = await self.session.get(EventRecord, mapping.event_id)
-            if asked is None:
-                return Interruption(progress='untouched')
-        found = await self.session.scalar(
-            select(AgentRunRecord.id)
-            .where(
-                AgentRunRecord.interaction_id == interaction
-                if asked is None
-                else AgentRunRecord.id == asked.agent_run_id,
-            )
-            .order_by(AgentRunRecord.created_at.desc(), AgentRunRecord.id.desc())
-            .limit(1),
-        )
-        run = None if found is None else await self._ending(found, now)
-        told = asked is not None and await events.told(asked.id)
-        if run is None:
-            return Interruption(progress='answered' if told else 'untouched')
-        done = run.status in {'succeeded', 'cancelled'} or (
-            await events.completed_output([run.id]) is not None
-        )
-        if run.finished_at is None:
-            if run.status == 'running':
-                run.status = 'succeeded' if done else 'failed'
-                run.error = None if done else STOPPED
-            else:
-                await self._tell_unfinished(run, now)
-            run.finished_at = now
-            run.updated_at = now
-            await self._terminal(run)
-            await self.wake('finished')
-        # NOTE: an approval already being carried out is answered by the turn that does it
-        carried = run.status != 'succeeded' and await self._release(run.id)
-        if told or done:
-            return Interruption(progress='answered')
-        delegated = (
-            await self.session.execute(
-                select(
-                    AgentRunRecord.id,
-                    AgentRunRecord.attempt_count,
-                    AgentRunRecord.finished_at,
-                ).where(
-                    AgentRunRecord.parent_run_id == run.id,
-                    AgentRunRecord.kind == TURN,
-                    AgentRunRecord.runtime_kind == 'runner',
-                ),
-            )
-        ).all()
-        claimed = any(row.attempt_count for row in delegated)
-        return Interruption(
-            progress='answered'
-            if carried
-            else 'acted'
-            if claimed or await events.acted(run.id) or await self._spent(run)
-            else 'untouched',
-            interaction=run.interaction_id,
-            unfinished=await events.unfinished(run.id),
-            delegated=tuple(row.id for row in delegated if row.finished_at is None),
         )
 
     @staticmethod

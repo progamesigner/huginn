@@ -303,19 +303,6 @@ STOPPED = 'Huginn stopped before the turn ended'
 type LocalOutcome = Literal['succeeded', 'failed', 'cancelled']
 
 
-class Interruption(BaseModel):
-    """How far a turn got before its process stopped, and the runs still working for it."""
-
-    model_config = ConfigDict(strict=True, frozen=True, extra='forbid')
-
-    progress: Literal['untouched', 'acted', 'answered']
-    delegated: tuple[UUID, ...] = ()
-    # NOTE: tools it had called without learning what came of them
-    unfinished: tuple[str, ...] = ()
-    # NOTE: the question whose answer the turn was working on
-    interaction: UUID | None = None
-
-
 class LocalRunsContract(ABC):
     """The runs Huginn answers in its own process, such as a turn a person asked for."""
 
@@ -365,16 +352,6 @@ class LocalRunsContract(ABC):
         error: str | None = None,
     ) -> None:
         """End the run, unless another worker has it; one cancelled stays cancelled."""
-
-    @abstractmethod
-    async def interrupted(
-        self,
-        channel: str,
-        chat: str,
-        message: str,
-        interaction: UUID | None = None,
-    ) -> Interruption:
-        """End the turn a stopped process left for the message, and say how far it got."""
 
 
 class CardQueueContract(ABC):

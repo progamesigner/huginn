@@ -2,9 +2,8 @@
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from typing import override
-from unittest.mock import patch
 
 import pytest
 from sqlalchemy import text
@@ -46,12 +45,6 @@ class Echo(Model):
             self.stuck.set()
             await self.free.wait()
         yield TextChunk(text='slowly' if 'slow' in said else 'at once')
-
-
-@pytest.fixture
-def soon() -> Iterator[None]:
-    with patch('app.features.channels.telegram.recovery.SWEEP', 0.1):
-        yield
 
 
 @pytest.fixture
@@ -160,7 +153,6 @@ async def test_a_card_is_answered_only_in_its_own_topic(bot: Bot) -> None:
     ask = ToolCallChunk(index=0, id='1', name='ask', arguments=question)
     said = [(TextChunk(text=word),) for word in ('Tell me.', 'Water them.', 'Booked.')]
     async with bot.running(model := Model((ask,), *said)) as process:
-        await process.recovery.dispose()
         await process.receive(1, 'Book a table', topic=_TRIPS)
         await bot.heard(2)
         await eventually(process.settled)
@@ -183,7 +175,6 @@ async def test_a_card_is_answered_only_in_its_own_topic(bot: Bot) -> None:
         assert 'Water them.' not in seen(model)
 
 
-@pytest.mark.usefixtures('soon')
 async def test_a_restart_resumes_only_the_topic_it_interrupted(bot: Bot) -> None:
     async with bot.running(crashed := Echo()) as first:
         await first.receive(1, 'slow question', topic=_PLANTS)
@@ -315,7 +306,6 @@ async def test_an_approved_turn_waits_only_for_its_own_topic(
     await linked(bot)
     rounds = [sends(), says('Please approve.'), sends(), says('This one too.')]
     async with bot.running(model := Model(*rounds)) as process:
-        await process.recovery.dispose()
         for number, topic in ((1, _PLANTS), (2, _TRIPS)):
             await process.receive(number, 'Mail Ann', topic=topic)
             await bot.heard(number * 2)

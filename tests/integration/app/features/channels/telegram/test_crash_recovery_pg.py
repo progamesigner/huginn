@@ -5,7 +5,6 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
-    Iterator,
     Sequence,
 )
 from contextlib import asynccontextmanager
@@ -28,7 +27,7 @@ from app.core.channels import conversation_lock_key
 from app.core.config.loader import load_config
 from app.core.config.registry import HuginnConfig, SectionRegistry
 from app.features.channels.telegram.inbox import TelegramInbox
-from app.features.channels.telegram.recovery import TelegramRecovery
+from app.features.channels.telegram.outbox import TelegramOutbox
 from app.features.interactions.contracts import InteractionServiceContract
 from app.features.runs.contracts import ScheduleServiceContract
 from app.features.runs.sources.sqlalchemy import AgentRunRecord
@@ -264,7 +263,7 @@ class Bot:
                         outside,
                         redis,
                         supervisor,
-                        application.resolve(TelegramRecovery),
+                        application.resolve(TelegramOutbox),
                         application.resolve(InteractionServiceContract),
                         application.resolve(ScheduleServiceContract),
                     )
@@ -284,7 +283,7 @@ class Process:
     database: DatabaseManager
     redis: RedisManager
     supervisor: TaskSupervisor
-    recovery: TelegramRecovery
+    outbox: TelegramOutbox
     interactions: InteractionServiceContract
     schedules: ScheduleServiceContract
 
@@ -336,7 +335,6 @@ class Process:
 
     async def die(self) -> None:
         """Do no more than a dead process, until its lease on the chat has run out."""
-        await self.recovery.dispose()
         # NOTE: a message that waits for the chat would otherwise take it once it is free
         self.life.dead = True
         await self.lapse()
@@ -359,12 +357,7 @@ class Process:
         await redis.dispose()
 
     async def settled(self) -> bool:
-        return all(
-            ended for kind, _, ended in await self.runs() if kind == 'api'
-        ) and not any(
-            message.channel == self.bot.name
-            for message in await self.recovery.actor().inbox.unfinished()
-        )
+        return all(ended for kind, _, ended in await self.runs() if kind == 'api')
 
     async def queued(self) -> bool:
         return ('api', 'queued', False) in await self.runs()
@@ -403,12 +396,6 @@ def says(text: str) -> tuple[CompletionChunk, ...]:
 def asks(question: str) -> tuple[CompletionChunk, ...]:
     arguments = json.dumps({'question': question})
     return (ToolCallChunk(index=0, id='call-1', name='ask', arguments=arguments),)
-
-
-@pytest.fixture(autouse=True)
-def soon() -> Iterator[None]:
-    with patch('app.features.channels.telegram.recovery.SWEEP', 0.1):
-        yield
 
 
 @pytest.fixture

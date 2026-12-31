@@ -1,7 +1,6 @@
 """A webhook answers for a stored message, and its worker waits until it has."""
 
 import asyncio
-from collections.abc import Sequence
 from unittest.mock import patch
 
 import pytest
@@ -29,7 +28,7 @@ async def test_a_webhook_stores_then_settles_then_lets_the_worker_claim(
 
         async def settling(
             inbox: TelegramInbox,
-            messages: Sequence[InboundMessage],
+            message: InboundMessage,
         ) -> None:
             async with process.database.session() as session:
                 stored = await session.scalar(
@@ -40,7 +39,7 @@ async def test_a_webhook_stores_then_settles_then_lets_the_worker_claim(
             order.append('stored' if stored is not None else 'missing')
             # Long enough for a worker that does not wait to win.
             await asyncio.sleep(0.2)
-            await settle(inbox, tuple(messages))
+            await settle(inbox, message)
             order.append('settled')
 
         async def claiming(

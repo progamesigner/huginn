@@ -558,26 +558,6 @@ class InteractionRepository:
         await self.changed()
         return await self.get(identifier)
 
-    async def retries(self, identifier: UUID, now: datetime) -> bool:
-        """Legacy recovery may stand down only when another turn owns the answer."""
-        try:
-            card = await self.get(identifier, for_update=True)
-        except InteractionNotFoundError:
-            return False
-        if card.status == 'cancelled' and await self._lets_a_tool_run(identifier):
-            return True
-        if await self.session.scalar(
-            select(
-                exists().where(
-                    _RUN.c.interaction_id == identifier,
-                    _RUN.c.status.in_(('queued', 'running')),
-                ),
-            ),
-        ):
-            return True
-        await self._expire_unspent(identifier, now)
-        return False
-
     async def give_up(self, identifier: UUID, now: datetime) -> None:
         """Close an unspent approval when its turn ends unsuccessfully."""
         try:

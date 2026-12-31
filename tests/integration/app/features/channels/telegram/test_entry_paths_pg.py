@@ -390,10 +390,7 @@ def first(entry: Entry) -> list[Round]:
 
 @pytest.fixture(autouse=True)
 def soon() -> Iterator[None]:
-    with (
-        patch('app.features.runs.background.POLL', 0.1),
-        patch('app.features.channels.telegram.recovery.SWEEP', 60),
-    ):
+    with patch('app.features.runs.background.POLL', 0.1):
         yield
 
 

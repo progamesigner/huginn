@@ -110,8 +110,6 @@
   "menu.timezone": "查看或更改时区。",
   "menu.waiting": "查看此聊天中等你处理的事项。",
   "message_failed_midway": "我没能完成这项请求。部分操作可能已经完成，请先确认再重试。",
-  "message_interrupted": "我还没回复这条消息就重新启动了，请再发一次。",
-  "message_interrupted_midway": "我在处理这条消息时重新启动了。有些操作可能已经完成，请先确认再重新发送。",
   "message_processing_failed": "无法完成这条消息的处理，请重试。",
   "remote_agent_failed": "远程 agent 执行失败。",
   "run_failed": "{kind} 执行失败。",

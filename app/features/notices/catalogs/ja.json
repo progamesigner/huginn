@@ -110,8 +110,6 @@
   "menu.timezone": "タイムゾーンを確認・変更します。",
   "menu.waiting": "このチャットで対応待ちの項目を表示します。",
   "message_failed_midway": "処理を完了できませんでした。一部の操作はすでに完了している可能性があります。確認してからもう一度お試しください。",
-  "message_interrupted": "このメッセージに返信する前に再起動しました。もう一度送信してください。",
-  "message_interrupted_midway": "このメッセージの処理中に再起動しました。一部の操作はすでに完了している可能性があります。確認してから、もう一度送信してください。",
   "message_processing_failed": "このメッセージを処理できませんでした。もう一度お試しください。",
   "remote_agent_failed": "リモート agent の実行に失敗しました。",
   "run_failed": "{kind} の実行に失敗しました。",
