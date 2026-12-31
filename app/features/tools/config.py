@@ -1,25 +1,19 @@
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
-from functools import reduce
-from operator import getitem, or_
-from types import GenericAlias
-from typing import Annotated, Any, TypeForm, cast
+from typing import Annotated, TypeForm, cast
 
 from pydantic import (
     BaseModel,
-    Discriminator,
     Field,
     JsonValue,
     PrivateAttr,
     RootModel,
-    Tag,
     TypeAdapter,
     ValidationError,
-    create_model,
 )
 
 from app.core.config.registry import HuginnConfig, SectionSpec
-from app.core.config.schema import ConfigValue
+from app.core.config.schema import ConfigValue, registry_config
 from app.features.agents.config import AGENTS, BindingSource
 
 from .exceptions import (
@@ -38,17 +32,6 @@ class ToolConfig(ConfigValue):
 
 class ToolConfigList(RootModel[dict[str, ToolConfig]]):
     _implicit: set[str] = PrivateAttr(default_factory=set)
-
-
-def _build_tools_config(registry: ToolRegistry) -> type[BaseModel]:
-    element = _tool_config_element(registry.config_models)
-    # ty reads create_model keywords as type expressions; this field type exists only at runtime
-    fields = dict[str, Any]({'root': (GenericAlias(dict, (str, element)), ...)})
-    return create_model(
-        'ToolConfigList',
-        __base__=ToolConfigList,
-        **fields,
-    )
 
 
 def _check_overlay(
@@ -107,35 +90,12 @@ def _describe_tools(config: HuginnConfig) -> list[str]:
     return [f'tools: {entries or "none"}']
 
 
-def _tagged(kind: str, model: type[BaseModel]) -> TypeForm[BaseModel]:
-    return cast(TypeForm[BaseModel], getitem(Annotated, (model, Tag(kind))))
-
-
-def _tool_config_element(
-    configs: dict[str, type[BaseModel] | None],
-) -> TypeForm[BaseModel]:
-    # NOTE: the parse model is built from the registry
-    if not configs:
-        return ToolConfig
-
-    models = tuple(
-        _tagged(kind, model or ToolConfig) for kind, model in configs.items()
-    )
-    return _discriminated(models)
-
-
-def _discriminated(models: tuple[TypeForm[BaseModel], ...]) -> TypeForm[BaseModel]:
-    # NOTE: ty rejects variables in Annotated type expressions, so subscribe through getitem.
-    union = reduce(
-        cast(
-            Callable[[TypeForm[BaseModel], TypeForm[BaseModel]], TypeForm[BaseModel]],
-            or_,
-        ),
-        models,
-    )
-    return cast(
-        TypeForm[BaseModel],
-        getitem(Annotated, (union, Discriminator(_tool_kind))),
+def _build_tools_config(registry: ToolRegistry) -> type[BaseModel]:
+    return registry_config(
+        ToolConfigList,
+        ToolConfig,
+        registry.config_models,
+        _tool_kind,
     )
 
 

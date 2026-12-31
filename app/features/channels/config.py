@@ -1,23 +1,17 @@
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
-from functools import reduce
-from operator import getitem, or_
-from types import GenericAlias
-from typing import Annotated, Any, Literal, TypeForm, cast
+from typing import Annotated, Literal, cast
 
 from pydantic import (
     BaseModel,
-    Discriminator,
     Field,
     HttpUrl,
     RootModel,
     SecretStr,
-    Tag,
-    create_model,
 )
 
 from app.core.config.registry import HuginnConfig, SectionSpec
-from app.core.config.schema import ConfigValue
+from app.core.config.schema import ConfigValue, registry_config
 from app.features.agents.config import (
     AGENTS,
     DEFAULTS,
@@ -78,28 +72,12 @@ class ChannelConfigList(RootModel[dict[str, ChannelConfig]]):
     pass
 
 
-def _channel_config_element(
-    configs: dict[str, type[BaseModel]],
-) -> TypeForm[BaseModel]:
-    if not configs:
-        return ChannelConfig
-
-    models = tuple(_tagged(kind, model) for kind, model in configs.items())
-    return _discriminated(models)
-
-
-def _discriminated(models: tuple[TypeForm[BaseModel], ...]) -> TypeForm[BaseModel]:
-    # NOTE: ty rejects variables in Annotated type expressions, so subscribe through getitem.
-    union = reduce(
-        cast(
-            Callable[[TypeForm[BaseModel], TypeForm[BaseModel]], TypeForm[BaseModel]],
-            or_,
-        ),
-        models,
-    )
-    return cast(
-        TypeForm[BaseModel],
-        getitem(Annotated, (union, Discriminator(_channel_kind))),
+def _build_channels_config(registry: ChannelRegistry) -> type[BaseModel]:
+    return registry_config(
+        ChannelConfigList,
+        ChannelConfig,
+        registry.config_models,
+        _channel_kind,
     )
 
 
@@ -109,17 +87,6 @@ def _channel_kind(value: object) -> str | None:
             return kind
         case _:
             return None
-
-
-def _build_channels_config(registry: ChannelRegistry) -> type[BaseModel]:
-    element = _channel_config_element(registry.config_models)
-    # ty reads create_model keywords as type expressions; this field type exists only at runtime
-    fields = dict[str, Any]({'root': (GenericAlias(dict, (str, element)), ...)})
-    return create_model(
-        'ChannelConfigList',
-        __base__=ChannelConfigList,
-        **fields,
-    )
 
 
 def _describe_channels(config: HuginnConfig) -> list[str]:
@@ -170,10 +137,6 @@ def routing_policy(channel: ChannelConfig) -> RoutingPolicy:
         else selection_policy(channel.router, channel.agents),
         allowed=frozenset(channel.agents),
     )
-
-
-def _tagged(kind: str, model: type[BaseModel]) -> TypeForm[BaseModel]:
-    return cast(TypeForm[BaseModel], getitem(Annotated, (model, Tag(kind))))
 
 
 def _validate_channels(config: HuginnConfig, registry: ChannelRegistry) -> None:
