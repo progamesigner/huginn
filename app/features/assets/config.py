@@ -230,9 +230,14 @@ class AssetsConfig(ConfigValue):
             raise ValueError('asset source names must not be empty')
         return self
 
-    def resolve_source(self, name: str) -> AssetSourceConfig:
+    def resolve_source(
+        self,
+        name: str,
+        *,
+        field: str = 'assets.sources',
+    ) -> AssetSourceConfig:
         if name not in self.sources:
-            raise ConfigError(f'assets.sources: unknown source {name!r}')
+            raise ConfigError(f'{field}: unknown source {name!r}')
         return self.sources[name]
 
     def binding(self, name: str, scope: TurnScope) -> dict[str, JsonValue] | None:
@@ -258,7 +263,12 @@ def _validate(config: HuginnConfig) -> None:
                 f'assets.sources.{name}',
             )
     for name, agent in config.section(AGENTS).root.items():
-        for kind in ('skills', 'commands', 'subagents', 'brief'):
+        for kind, asset_kind in (
+            ('skills', 'skill'),
+            ('commands', 'command'),
+            ('subagents', 'subagent'),
+            ('brief', 'brief'),
+        ):
             setting = getattr(agent, kind, None)
             if setting is not None and (
                 kind in agent.assets or setting.source is not None
@@ -271,17 +281,11 @@ def _validate(config: HuginnConfig) -> None:
                 ):
                     continue
                 source_name = setting.source or 'default'
-                source = assets.resolve_source(source_name)
+                source = assets.resolve_source(
+                    source_name,
+                    field=f'agents.{name}.{kind}.source',
+                )
                 if kind in agent.assets and isinstance(source, MCPAssetSourceConfig):
-                    asset_kind = (
-                        'skill'
-                        if kind == 'skills'
-                        else 'command'
-                        if kind == 'commands'
-                        else 'subagent'
-                        if kind == 'subagents'
-                        else 'brief'
-                    )
                     require_settings(
                         name,
                         kind,

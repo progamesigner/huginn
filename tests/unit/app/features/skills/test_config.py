@@ -73,7 +73,10 @@ def test_unknown_source_reference_fails_even_when_disabled(
     tmp_path: Path,
     enabled: bool,
 ) -> None:
-    with pytest.raises(ConfigError, match=r'unknown source .missing'):
+    with pytest.raises(
+        ConfigError,
+        match=r'agents\.scout\.skills\.source: unknown source .missing',
+    ):
         load(
             tmp_path,
             {'default': SOURCE},
@@ -86,7 +89,10 @@ def test_enabled_skills_require_the_selected_default(
     tmp_path: Path,
     sources: Mapping[str, object],
 ) -> None:
-    with pytest.raises(ConfigError, match=r'unknown source .default'):
+    with pytest.raises(
+        ConfigError,
+        match=r'agents\.scout\.skills\.source: unknown source .default',
+    ):
         load(tmp_path, sources, {'enabled': True})
 
 
