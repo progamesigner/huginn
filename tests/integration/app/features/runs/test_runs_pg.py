@@ -1569,30 +1569,6 @@ async def test_the_sweep_ends_a_chat_turn_its_process_left_open(
 
 
 @pytest.mark.usefixtures('_migrated')
-async def test_the_sweep_leaves_a_turn_of_the_previous_release_its_whole_timeout(
-    database_url: str,
-    redis_url: str,
-) -> None:
-    async with _live(database_url, redis_url) as live:
-        h = live.h
-        local = LocalRuns(h.database, GUIDManager(), live.clock)
-        origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='l3')
-        old = await local.start(origin, 'hello', source='chat', timeout_s=300)
-        async with h.database.transaction() as session:
-            await session.execute(
-                update(AgentRunRecord)
-                .where(AgentRunRecord.id == old.run)
-                .values(not_before_at=AgentRunRecord.created_at),
-            )
-        live.clock.instant += timedelta(seconds=350)
-        await h.service.sweep()
-        assert await h.state(old.run) == ('running', None, False)
-        live.clock.instant += timedelta(seconds=20)
-        await h.service.sweep()
-        assert (await h.state(old.run))[0] == 'failed'
-
-
-@pytest.mark.usefixtures('_migrated')
 async def test_a_cancelled_run_frees_its_workspace_while_its_runner_still_renews(
     database_url: str,
     redis_url: str,

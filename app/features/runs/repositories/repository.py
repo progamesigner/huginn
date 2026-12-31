@@ -120,8 +120,6 @@ from lib.guid import GUIDContract, parse_guid
 from lib.temporal import ClockContract
 
 type Signal = Literal['queued', 'finished', 'cancelled']
-# NOTE: past its timeout a turn still records and tidies its chat before it ends its run
-LOCAL_GRACE_S = 60
 _SESSION_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}')
 _NO_SESSION = 'cannot resume worker input without a valid session'
 # NOTE: a finished chat turn is only worth listing for a while; its words live in the chat
@@ -1884,21 +1882,6 @@ class RunRepository:
         )
         resumed = or_(deliveries, scheduled, job, chat)
         held = AgentRunRecord.not_before_at
-        # NOTE: v0.18 leaves the start time here, so only the timeout tells it was cut off
-        unleased = AgentRunRecord.not_before_at == AgentRunRecord.created_at
-        overdue = (
-            AgentRunRecord.created_at
-            + func.make_interval(
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                AgentRunRecord.timeout_s + LOCAL_GRACE_S,
-            )
-            <= now
-        )
         records = list(
             await self.session.scalars(
                 select(AgentRunRecord)
@@ -1930,7 +1913,6 @@ class RunRepository:
                             ~resumed,
                             AgentRunRecord.status.in_(('running', 'cancelled')),
                             lease_lapsed(held, TURN_LEASE, now),
-                            or_(~unleased, overdue),
                         ),
                     ),
                 )
@@ -2503,9 +2485,6 @@ class RunRepository:
         # NOTE: read once the row is held, so that waiting for it takes nothing off the lease
         now = clock.now()
         record.not_before_at = now + lease
-        # NOTE: after a clock rollback, avoid the start time reserved for unleased v0.18 turns
-        if record.not_before_at == record.created_at:
-            record.not_before_at -= timedelta.resolution
         record.updated_at = now
         return True
 

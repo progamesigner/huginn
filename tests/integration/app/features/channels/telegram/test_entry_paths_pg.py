@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from pydantic import JsonValue, SecretStr
-from sqlalchemy import Interval, delete, func, literal, select, update
+from sqlalchemy import delete, func, select, update
 
 from app.contracts.channels import ReplyArtifact
 from app.features.agents.entities import TranscriptExecution
@@ -242,11 +242,7 @@ class Scene:
             changed = await session.execute(
                 update(AgentRunRecord)
                 .where(AgentRunRecord.id == run)
-                # NOTE: a lease from before the start would mark a row of v0.18
-                .values(
-                    not_before_at=AgentRunRecord.created_at
-                    + literal(timedelta(milliseconds=1), Interval),
-                )
+                .values(not_before_at=AgentRunRecord.created_at)
                 .returning(AgentRunRecord.created_by, AgentRunRecord.topic_key),
             )
             maker, key = changed.one()
