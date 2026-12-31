@@ -1,10 +1,15 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 import pytest
+from pydantic import SecretStr
+from sqlalchemy.exc import InterfaceError
 
+from app.features.channels.telegram.config import TelegramChannelConfig
 from app.features.channels.telegram.outbox import TelegramOutbox
+from app.features.conversations.delivery import DeliveryError
 from tests.helpers.clock import FakeClock
 from tests.unit.app.features.conversations.test_delivery_worker import claim
 
@@ -366,3 +371,69 @@ async def test_dispose_cancels_only_workers_still_running_after_grace(
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    'error',
+    [TimeoutError(), InterfaceError(None, None, Exception('connection is closed'))],
+)
+@pytest.mark.parametrize('failing', ['prepare', 'load', 'send'])
+async def test_only_a_failure_before_telegram_is_called_may_be_sent_again(
+    failing: str,
+    error: Exception,
+) -> None:
+    config, database, blobs, repository, transport = (MagicMock() for _ in range(5))
+    config.section.return_value.root = {
+        'tg': TelegramChannelConfig(
+            kind='telegram',
+            token=SecretStr('token'),
+            secret_token=SecretStr('secret'),
+            agent='helper',
+        ),
+    }
+
+    @asynccontextmanager
+    async def session() -> AsyncGenerator[MagicMock]:
+        yield MagicMock()
+
+    database.session = session
+    repository.prepare = AsyncMock(return_value={'blob': str(uuid4())})
+    blobs.load = AsyncMock(
+        return_value=MagicMock(kind='document', mime='text/plain', size=1, data=b'x'),
+    )
+    transport.send = AsyncMock(return_value='7')
+    step = {
+        'prepare': repository.prepare,
+        'load': blobs.load,
+        'send': transport.send,
+    }[failing]
+    step.side_effect = error
+    outbox = TelegramOutbox(
+        lambda: config,
+        lambda: database,
+        MagicMock(),
+        lambda: blobs,
+        MagicMock(),
+        transport,
+        clock=FakeClock(),
+    )
+    delivery = claim().model_copy(
+        update={'delivery': {'operation': 'artifact', 'payload': {}}},
+    )
+
+    with (
+        patch(
+            'app.features.channels.telegram.outbox.DeliveryRepository',
+            return_value=repository,
+        ),
+        pytest.raises((DeliveryError, TimeoutError, InterfaceError)) as failure,
+    ):
+        await outbox.send(delivery)
+
+    if failing == 'send':
+        assert failure.value is error
+    else:
+        assert isinstance(failure.value, DeliveryError)
+        assert failure.value.retryable
+        assert not failure.value.ambiguous
+        transport.send.assert_not_awaited()

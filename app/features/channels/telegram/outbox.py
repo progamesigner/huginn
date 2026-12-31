@@ -1,9 +1,12 @@
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from uuid import UUID
 
 from pydantic import JsonValue, SecretStr
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.channels import (
@@ -64,6 +67,15 @@ def prepare_group_payload(
         else:
             result['reply_parameters'] = {**reply, 'message_id': int(quoted)}
     return result
+
+
+@asynccontextmanager
+async def _before_telegram() -> AsyncGenerator[None]:
+    try:
+        yield
+    except (TimeoutError, PoolTimeoutError, DBAPIError, OSError) as error:
+        # NOTE: Telegram was not called yet, so another attempt cannot send twice
+        raise DeliveryError(type(error).__name__, retryable=True) from error
 
 
 class TelegramOutbox:
@@ -241,7 +253,7 @@ class TelegramOutbox:
         configured = channels.get(delivery.channel)
         if not isinstance(configured, TelegramChannelConfig):
             raise DeliveryError('ChannelUnavailable')
-        async with self.database().session() as session:
+        async with _before_telegram(), self.database().session() as session:
             repository = DeliveryRepository(session, self.guid)
             peers = shared_channels(channels, delivery.external_chat_id)
             dynamic = (
@@ -298,7 +310,8 @@ class TelegramOutbox:
             blob_id = payload.get('blob')
             if not isinstance(blob_id, str):
                 raise DeliveryError('BlobMissing')
-            blob = await self.blobs().load(UUID(blob_id))
+            async with _before_telegram():
+                blob = await self.blobs().load(UUID(blob_id))
             if blob is None or blob.data is None:
                 raise DeliveryError('BlobMissing')
             artifact = ReplyArtifact.model_validate(
