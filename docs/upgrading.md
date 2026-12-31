@@ -11,9 +11,9 @@ Upgrade to v0.24.0 first if you run anything older.
 
 Run `alembic upgrade default@head` before rolling out the new workers. It drops
 `message_push.outbox_migration`, which v0.22.0 and older still read. v0.23.0 and
-v0.24.0 workers can keep running. To go back to v0.22.0, first run
-`alembic downgrade 5e6f7a8b9c24` with the new version, which adds the empty column
-again.
+v0.24.0 workers can keep running. Before rolling back to v0.24.0 or earlier, run
+`alembic downgrade 5e6f7a8b9c24` with the new version. This restores the empty column
+and returns the database to a revision that v0.24.0 recognizes.
 
 Huginn no longer takes over work that v0.19.0 or older left unfinished: messages waiting in
 Redis, turns still being answered and queued trigger turns. Let v0.24.0 finish it before
@@ -33,13 +33,17 @@ v0.24.0 already reads:
 | `skills.sources.<name>` | `assets.sources.<name>` |
 | `glob` in a source | `globs.skill`, with the same value |
 
+If an agent uses `subagents` without setting `subagents.source`, moving `skills.source`
+to `default` also makes it a source of subagents. Give it a different name and set
+`agents.<name>.skills.source` to that name for each agent that uses it.
+
 A filesystem source without a `glob` read `**/SKILL.md`. Set `globs.skill` to that value to
-keep it, because the default in `assets` is `skills/**/SKILL.md`. Other source fields and
-`agents.<name>.skills` stay the same.
+keep it, because the default in `assets` is `skills/**/SKILL.md`. Keep the other source fields.
 
 An MCP source in `assets` also inherits `inject` and `bind` from its server, which `skills`
 did not. If both set the same parameter differently, point the source at a separate
-`mcp_servers` entry without that parameter.
+`mcp_servers` entry without that parameter. To keep read access to protected paths,
+include the same `read_only_tools` on every source that shares the MCP server.
 
 ## From v0.23.0 to v0.24.0
 
