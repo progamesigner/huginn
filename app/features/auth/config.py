@@ -11,6 +11,7 @@ from app.features.agents.config import (
     AGENTS,
     RouterConfig,
     parse_model_ref,
+    validate_agent_names,
     validate_router_selection,
     validate_selection,
 )
@@ -75,31 +76,6 @@ def _describe_api_keys(config: HuginnConfig) -> list[str]:
     return [f'api_keys: {entries}']
 
 
-def _validate_agent_reference(config: HuginnConfig, path: str, agent: str) -> None:
-    if agent not in config.section(AGENTS).root:
-        raise UnknownAgentReferenceError(f'{path}: unknown agent {agent!r}')
-
-
-def _duplicate_name(values: tuple[str, ...]) -> str | None:
-    seen = set()
-    for value in values:
-        if value in seen:
-            return value
-        seen.add(value)
-    return None
-
-
-def _validate_agent_names(
-    config: HuginnConfig,
-    values: tuple[str, ...],
-    path: str,
-) -> None:
-    if (duplicate := _duplicate_name(values)) is not None:
-        raise DuplicateApiKeyAgentError(f'{path}: duplicate agent {duplicate!r}')
-    for index, agent_name in enumerate(values):
-        _validate_agent_reference(config, f'{path}[{index}]', agent_name)
-
-
 def _validate_api_keys(config: HuginnConfig) -> None:
     tokens = {}
 
@@ -142,7 +118,12 @@ def _validate_api_keys(config: HuginnConfig) -> None:
             raise MissingApiKeyAgentsError(
                 f'{base}.agents: at least one agent is required',
             )
-        _validate_agent_names(config, key.agents, f'{base}.agents')
+        validate_agent_names(
+            config.section(AGENTS).root,
+            key.agents,
+            f'{base}.agents',
+            DuplicateApiKeyAgentError,
+        )
 
         for index, model in enumerate(key.models):
             path = f'{base}.models[{index}]'

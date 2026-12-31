@@ -1,5 +1,5 @@
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Literal, Self, override
@@ -17,7 +17,7 @@ from pydantic import (
 
 from app.contracts.auth import RouterEngine
 from app.contracts.runs import ExecutorSelection
-from app.core.config.exceptions import InvalidConfigError
+from app.core.config.exceptions import ConfigError, InvalidConfigError
 from app.core.config.llm import parse_model_ref
 from app.core.config.providers import decision_providers, llm_providers
 from app.core.config.registry import HuginnConfig, SectionSpec
@@ -38,6 +38,7 @@ from .exceptions import (
     RouterShadowError,
     RouterThresholdError,
     TooManyRouterCandidatesError,
+    UnknownAgentReferenceError,
     UnknownProviderReferenceError,
 )
 
@@ -431,6 +432,30 @@ def validate_selection(
             raise InvalidConfigError(
                 f'{path}: {provider.adapter} effort must be one of {", ".join(levels)}',
             )
+
+
+def validate_agent_reference(
+    agents: Mapping[str, object],
+    path: str,
+    agent: str,
+) -> None:
+    if agent not in agents:
+        raise UnknownAgentReferenceError(f'{path}: unknown agent {agent!r}')
+
+
+def validate_agent_names(
+    agents: Mapping[str, object],
+    values: tuple[str, ...],
+    path: str,
+    duplicate_error: type[ConfigError],
+) -> None:
+    seen = set()
+    for agent in values:
+        if agent in seen:
+            raise duplicate_error(f'{path}: duplicate agent {agent!r}')
+        seen.add(agent)
+    for index, agent in enumerate(values):
+        validate_agent_reference(agents, f'{path}[{index}]', agent)
 
 
 def validate_router_selection(

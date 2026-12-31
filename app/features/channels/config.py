@@ -23,6 +23,8 @@ from app.features.agents.config import (
     DEFAULTS,
     DiscussionLimits,
     RouterConfig,
+    validate_agent_names,
+    validate_agent_reference,
     validate_router_selection,
 )
 from app.features.agents.entities import RoutingPolicy, selection_policy
@@ -174,35 +176,6 @@ def _tagged(kind: str, model: type[BaseModel]) -> TypeForm[BaseModel]:
     return cast(TypeForm[BaseModel], getitem(Annotated, (model, Tag(kind))))
 
 
-def _validate_agent_reference(
-    agents: Mapping[str, object],
-    path: str,
-    agent_name: str,
-) -> None:
-    if agent_name not in agents:
-        raise UnknownAgentReferenceError(f'{path}: unknown agent {agent_name!r}')
-
-
-def _duplicate_name(values: tuple[str, ...]) -> str | None:
-    seen = set()
-    for value in values:
-        if value in seen:
-            return value
-        seen.add(value)
-    return None
-
-
-def _validate_agent_names(
-    agents: Mapping[str, object],
-    values: tuple[str, ...],
-    path: str,
-) -> None:
-    if (duplicate := _duplicate_name(values)) is not None:
-        raise DuplicateChannelAgentError(f'{path}: duplicate agent {duplicate!r}')
-    for index, agent_name in enumerate(values):
-        _validate_agent_reference(agents, f'{path}[{index}]', agent_name)
-
-
 def _validate_channels(config: HuginnConfig, registry: ChannelRegistry) -> None:
     agents = config.section(AGENTS).root
     secrets = {}
@@ -236,9 +209,14 @@ def _validate_channels(config: HuginnConfig, registry: ChannelRegistry) -> None:
                 f'{base}: exactly one of agent or router is required',
             )
 
-        _validate_agent_names(agents, channel.agents, f'{base}.agents')
+        validate_agent_names(
+            agents,
+            channel.agents,
+            f'{base}.agents',
+            DuplicateChannelAgentError,
+        )
         if channel.agent is not None:
-            _validate_agent_reference(agents, f'{base}.agent', channel.agent)
+            validate_agent_reference(agents, f'{base}.agent', channel.agent)
             if channel.agents and channel.agent not in channel.agents:
                 raise UnknownAgentReferenceError(
                     f'{base}.agent: {channel.agent!r} is not in {base}.agents',
@@ -250,7 +228,7 @@ def _validate_channels(config: HuginnConfig, registry: ChannelRegistry) -> None:
                 raise IncompleteChannelRoutingError(
                     f'{base}.agents: at least one candidate is required',
                 )
-            _validate_agent_reference(
+            validate_agent_reference(
                 agents,
                 f'{router}.fallback',
                 channel.router.fallback,
