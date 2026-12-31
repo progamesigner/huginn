@@ -11,7 +11,7 @@ The complete method-and-path inventory is [routes.json](../tests/contract/routes
 | `/v1/tasks`, `/v1/tasks/{id}/cancellation` | [Tasks](tasks.md#tasks-over-http) |
 | `/v1/identity` | [Identities](identities.md#registering-over-http) |
 
-Clients moving from the v0.13 routes should read [Upgrading](upgrading.md#breaking-changes).
+Clients moving from the v0.13 routes should read [Upgrading to v0.24.0](https://github.com/progamesigner/huginn/blob/v0.24.0/docs/upgrading.md#from-v013-to-v014).
 
 ## API keys
 

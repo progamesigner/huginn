@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.features.blobs.repositories import BlobRepository
 from app.features.conversations.events import EventDraft
+from app.features.conversations.projection import event_turn
 from app.features.conversations.repositories import ConversationRepository
 from app.features.conversations.sources.sqlalchemy import (
     EventRecord,
@@ -34,10 +35,9 @@ async def test_event_history_cutoff_summary_and_reset(session: AsyncSession) -> 
         ],
     )
     snapshot = chat.model_copy(update={'cutoff_seq': 3})
-    assert [turn.id for turn in await repo.load_turns_since_summary(snapshot)] == [
-        item.id for item in rows[:2]
-    ]
-    folded = await repo.load_turns_since_summary(snapshot)
+    before = await repo.read_events(snapshot)
+    assert [event.id for event in before] == [item.id for item in rows[:2]]
+    folded = tuple(event_turn(event) for event in before)
     compacted = await repo.append_summary(
         chat,
         {'summary': 'old conversation'},
@@ -45,9 +45,8 @@ async def test_event_history_cutoff_summary_and_reset(session: AsyncSession) -> 
         chat.compact_version,
     )
     assert compacted is not None
-    assert [turn.id for turn in await repo.load_turns_since_summary(compacted)] == [
-        rows[2].id,
-    ]
+    recent, summary = await repo.read_events(compacted)
+    assert (recent.id, summary.kind) == (rows[2].id, 'summary')
     assert await repo.load_current_summary(snapshot) is None
     assert await repo.load_current_summary(compacted) == {'summary': 'old conversation'}
     assert (
@@ -62,7 +61,7 @@ async def test_event_history_cutoff_summary_and_reset(session: AsyncSession) -> 
     reset = await repo.reset(compacted, compacted.compact_version)
     assert reset is not None
     assert reset.event_conversation_id != chat.event_conversation_id
-    assert await repo.load_turns_since_summary(reset) == ()
+    assert await repo.read_events(reset) == ()
     assert await repo.load_current_summary(reset) is None
     assert await repo.reset(compacted, compacted.compact_version) is None
 
@@ -148,7 +147,8 @@ async def test_legacy_summary_without_coverage_is_not_a_cursor(
         ],
     )
     assert await repo.load_current_summary(chat) is None
-    assert len(await repo.load_turns_since_summary(chat)) == 1
+    first, *_ = await repo.read_events(chat)
+    assert first.kind == 'message'
     assert (
         await session.scalar(
             select(func.count())
@@ -197,7 +197,7 @@ async def test_worker_card_answers_are_stored_without_entering_chat_replay(
             ),
         ],
     )
-    assert await repo.load_turns_since_summary(chat) == ()
+    assert await repo.read_events(chat) == ()
     assert await repo.load_routing_turns(chat, 10) == ()
     assert (
         await session.scalar(

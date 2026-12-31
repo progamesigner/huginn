@@ -6,15 +6,10 @@ import pytest
 
 from app.core.config.registry import HuginnConfig
 from app.features.agents.config import AgentConfig, AgentConfigList, DefaultsConfig
-from app.features.blobs.config import RetentionConfig
-from app.features.blobs.services import BlobService
 from app.features.conversations.config import CompactionConfig
 from app.features.conversations.entities import Part
 from app.features.conversations.repositories import ConversationRepository
-from app.features.conversations.services import (
-    ConversationControl,
-    ConversationTranscript,
-)
+from app.features.conversations.services import ConversationControl
 from lib.database import DatabaseContract, DatabaseManager
 from lib.guid import GUIDManager
 from lib.llm import (
@@ -30,7 +25,7 @@ from lib.llm import (
 )
 from lib.temporal import ClockManager
 from tests.helpers.clock import FakeClock
-from tests.helpers.conversation_events import seed_events
+from tests.helpers.conversation_events import read_history, seed_events
 from tests.helpers.logging import make_logger
 
 pytestmark = pytest.mark.integration
@@ -119,25 +114,14 @@ async def _said(database: DatabaseContract, chat: str, agent: str) -> None:
 
 
 async def _history(database: DatabaseContract, chat: str, agent: str) -> list[str]:
-    async with database.transaction() as session:
-        repository = ConversationRepository(session, GUIDManager(), ClockManager())
-        conversation = await repository.get_or_create('support_bot', chat)
-        transcript = ConversationTranscript(
-            session,
-            repository,
-            BlobService(database, GUIDManager(), ClockManager()),
-            conversation,
-            RetentionConfig(),
-        )
-
-        return [
-            segment.text.split('\n', 1)[1]
-            if segment.text.startswith('<message ') and '\n' in segment.text
-            else segment.text
-            for message in await transcript.history()
-            for segment in message.segments
-            if isinstance(segment, TextSegment)
-        ]
+    return [
+        segment.text.split('\n', 1)[1]
+        if segment.text.startswith('<message ') and '\n' in segment.text
+        else segment.text
+        for message in await read_history(database, 'support_bot', chat)
+        for segment in message.segments
+        if isinstance(segment, TextSegment)
+    ]
 
 
 @pytest.mark.usefixtures('_migrated')

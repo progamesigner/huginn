@@ -21,7 +21,7 @@ Every config needs `version` and `agents`. For every option and its default, pri
 
 Huginn reads the config file named by `HUGINN_CONFIG_FILE`, by default `huginn.yaml` in the working directory. Unknown sections and unknown keys are rejected. A key that an earlier version accepted and this one removed fails with a message that names its replacement.
 
-Set `version: 2` in the main file. Included files do not need a version. To convert a v0.13 file, see [Upgrading](upgrading.md#converting-a-v013-config).
+Set `version: 2` in the main file. Included files do not need a version. To convert a v0.13 file, see [Upgrading to v0.24.0](https://github.com/progamesigner/huginn/blob/v0.24.0/docs/upgrading.md#converting-a-v013-config).
 
 There is no live reload. Restart the server to apply a change.
 

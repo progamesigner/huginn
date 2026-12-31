@@ -1,4 +1,3 @@
-import json
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -52,16 +51,6 @@ def iso_timestamp(
     if zone.key == 'UTC':
         return formatted.replace('+00:00', 'Z')
     return formatted
-
-
-def inline_label(text: str) -> str:
-    escaped = json.dumps(text, ensure_ascii=False)[1:-1]
-    return ''.join(
-        json.dumps(character, ensure_ascii=True)[1:-1]
-        if category(character) in ('Cc', 'Cf', 'Cs', 'Zl', 'Zp')
-        else character
-        for character in escaped
-    )
 
 
 def xml_attr(value: object) -> str:

@@ -23,7 +23,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from app.features.conversations.entities import Conversation, Turn
 from app.features.conversations.events import Event, EventDraft
 from app.features.conversations.exceptions import NoTurnsToCompactError
-from app.features.conversations.projection import event_turn, routing_turns
+from app.features.conversations.projection import routing_turns
 from app.features.conversations.rendering import RenderContext, render_events
 from app.features.conversations.sources.sqlalchemy import (
     ConversationRecord,
@@ -582,25 +582,6 @@ class ConversationRepository:
             for key, value in summary.body.items()
             if key not in ('through_seq', 'covered')
         }
-
-    async def load_turns_since_summary(
-        self,
-        conversation: Conversation,
-    ) -> tuple[Turn, ...]:
-        summary = await self._summary(conversation)
-        through = (
-            summary.body.get('through_seq', 0)
-            if summary and isinstance(summary.body, dict)
-            else 0
-        )
-        return tuple(
-            event_turn(item)
-            for item in await self.read_events(
-                conversation,
-                after_seq=through if isinstance(through, int) else 0,
-            )
-            if item.kind != 'summary'
-        )
 
     async def referenced(self, ids: Collection[UUID]) -> frozenset[UUID]:
         if not ids:

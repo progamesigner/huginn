@@ -50,6 +50,7 @@ from lib.llm import (
     TextSegment,
 )
 from lib.temporal import ClockManager
+from tests.helpers.conversation_events import read_history
 from tests.helpers.logging import make_logger
 from tests.unit.app.features.agents.test_agent_runner import FakeLLM
 from tests.unit.app.features.subagents.test_subagents import Models
@@ -470,8 +471,12 @@ async def test_media_and_extracted_document_blobs_have_fk_references(
                 and 'extracted_blob' not in event.body
                 for event in events
             )
-        assert len(await store.document_blobs('support_bot', _CHAT)) == 1
-        assert _texts(await store.history('support_bot', _CHAT)) == [
+        async with database.session() as session:
+            repository = ConversationRepository(session, GUIDManager(), ClockManager())
+            chat = await repository.find_by_chat('support_bot', _CHAT)
+            assert chat is not None
+            assert len(await repository.load_document_blob_ids(chat)) == 1
+        assert _texts(await read_history(database, 'support_bot', _CHAT)) == [
             ('user', '[image: image/jpeg 8x8]'),
         ]
     finally:
@@ -539,7 +544,7 @@ async def test_late_output_stays_in_the_segment_where_execution_started(
             chat = await repository.get_or_create('support_bot', _CHAT)
             assert await repository.reset(chat, chat.compact_version) is not None
         await store.output(started, 'scout', 'late')
-        assert await store.history('support_bot', _CHAT) == ()
+        assert await read_history(database, 'support_bot', _CHAT) == ()
         async with database.session() as session:
             rows = list(
                 await session.scalars(
@@ -1113,7 +1118,7 @@ async def test_proposal_approve_and_reject_are_agent_card_and_nonreplayed_answer
             assert rows[0].author == 'agent'
             assert rows[0].agent == 'worker'
             assert rows[1].reply_to_id == rows[0].id
-        assert await _store(database).history('support_bot', _CHAT) == ()
+        assert await read_history(database, 'support_bot', _CHAT) == ()
     finally:
         await service.dispose()
         await database.dispose()

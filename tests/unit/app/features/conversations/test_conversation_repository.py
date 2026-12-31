@@ -64,21 +64,6 @@ class FakeConversationRepository:
     ) -> tuple[Turn, ...]:
         return tuple(self.turns[conversation.id][-limit:])
 
-    async def load_turns_since_summary(
-        self,
-        conversation: Conversation,
-    ) -> tuple[Turn, ...]:
-        real_turns = [
-            turn
-            for turn in self.turns[conversation.id]
-            if not (turn.parts and turn.parts[0].kind == 'summary')
-        ]
-        boundary_id = conversation.summarized_through_turn_id
-        if boundary_id is not None:
-            real_turns = [turn for turn in real_turns if turn.id > boundary_id]
-
-        return tuple(sorted(real_turns, key=lambda turn: turn.id))
-
     async def load_document_blob_ids(
         self,
         conversation: Conversation,

@@ -15,6 +15,7 @@ from app.features.runs.locals import LocalRuns
 from lib.guid import GUIDManager
 from lib.llm import TextSegment, ToolCallSegment, ToolResultSegment
 from lib.temporal import ClockManager
+from tests.helpers.conversation_events import read_history
 from tests.helpers.records import mapped_tables
 from tests.integration.app.features.conversations.test_transcript_store_pg import _store
 from tests.integration.app.features.runs.test_event_writers_pg import database_for
@@ -183,14 +184,15 @@ async def test_run_result_eligibility_is_static_before_later_agent_messages(
             EventDraft(author='agent', agent='scout', body={'text': 'other reply'}),
         ],
     )
-    store = _store(database_for(session))
-    before = await store.history(chat.channel, chat.chat_id)
+    database = database_for(session)
+    before = await read_history(database, chat.channel, chat.chat_id)
     assert len(before) == 2
     await repository.events.append(
         chat.event_conversation_id,
         [EventDraft(author='agent', agent='scout', body={'text': 'later reply'})],
     )
-    assert (await store.history(chat.channel, chat.chat_id))[:2] == before
+    after = await read_history(database, chat.channel, chat.chat_id)
+    assert after[:2] == before
 
 
 async def test_identical_inputs_keep_each_accounts_display_name(

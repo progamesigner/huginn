@@ -190,26 +190,13 @@ class FakeStore(TranscriptServiceContract):
                 source='chat',
                 timeout_s=timeout_s,
             )
-        history = await self.history(request.channel, request.chat)
+        self.opened.append((request.channel, request.chat))
         return TranscriptExecution(
             conversation_id=identifier,
             first_seq=1,
             claim=claim,
-            history=history,
+            history=self.transcript.prior,
         )
-
-    @override
-    async def history(
-        self,
-        channel: str,
-        chat: str,
-    ) -> tuple[Message, ...]:
-        self.opened.append((channel, chat))
-        return self.transcript.prior
-
-    @override
-    async def document_blobs(self, channel: str, chat: str) -> frozenset[str]:
-        return frozenset()
 
     @override
     async def output(

@@ -23,7 +23,7 @@ from app.contracts.channels import ChannelReplyContract, ReplyArtifact, ToolPhas
 from app.contracts.notices import Notice
 from app.contracts.runs import LocalRunsContract, RunClaim, RunOrigin, RunSteer
 from app.contracts.workflows import WorkflowBudget, WorkflowStart
-from lib.llm import Message, ModelRef, ToolCallSegment, ToolResultSegment
+from lib.llm import ModelRef, ToolCallSegment, ToolResultSegment
 
 from .config import AgentConfig
 from .entities import (
@@ -272,16 +272,6 @@ class TranscriptServiceContract(ABC):
         thread_key: str = '',
     ) -> tuple[tuple[RoutingTurn, ...], str | None]:
         return (), None
-
-    @abstractmethod
-    async def history(
-        self,
-        channel: str,
-        chat: str,
-    ) -> tuple[Message, ...]: ...
-
-    @abstractmethod
-    async def document_blobs(self, channel: str, chat: str) -> frozenset[str]: ...
 
     @abstractmethod
     async def start(

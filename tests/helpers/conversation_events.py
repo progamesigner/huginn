@@ -15,15 +15,29 @@ from app.features.agents.entities import (
 from app.features.blobs.config import BlobsConfig
 from app.features.blobs.services import BlobService
 from app.features.conversations.entities import Conversation, Part, Turn
+from app.features.conversations.rendering import render_events
 from app.features.conversations.repositories import ConversationRepository
 from app.features.conversations.services import ConversationTranscriptStore, _draft
 from app.features.interactions.entities import Interaction
 from app.features.runs.locals import LocalRuns
 from lib.database import DatabaseContract
 from lib.guid import GUIDManager
-from lib.llm import LLMContract
+from lib.llm import LLMContract, Message
 from lib.temporal import ClockManager
 from tests.helpers.logging import make_logger
+
+
+async def read_history(
+    database: DatabaseContract,
+    channel: str,
+    chat: str,
+) -> tuple[Message, ...]:
+    async with database.transaction() as session:
+        repository = ConversationRepository(session, GUIDManager(), ClockManager())
+        conversation = await repository.get_or_create(channel, chat)
+        events = await repository.read_events(conversation)
+        context = await repository.render_context(events)
+        return tuple(item.message() for item in render_events(events, context))
 
 
 async def seed_events(

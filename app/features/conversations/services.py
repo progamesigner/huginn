@@ -1,5 +1,4 @@
 from collections.abc import (
-    AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -7,7 +6,6 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from typing import override
@@ -187,11 +185,6 @@ class ConversationTranscript:
         self.retention = retention
         self.transaction = transaction
 
-    async def history(self) -> tuple[Message, ...]:
-        events = await self.repository.read_events(self.conversation)
-        context = await self.repository.render_context(events)
-        return tuple(item.message() for item in render_events(events, context))
-
     async def _media(self, attachment: PromptAttachment, actor: str) -> Part:
         blob = await self.blobs.store(
             self.transaction,
@@ -365,15 +358,6 @@ class ConversationTranscriptStore(TranscriptServiceContract):
         self.llm = llm
 
     @override
-    async def history(
-        self,
-        channel: str,
-        chat: str,
-    ) -> tuple[Message, ...]:
-        async with self._open(channel, chat) as transcript:
-            return await transcript.history()
-
-    @override
     async def routing_samples(
         self,
         channel: str,
@@ -442,15 +426,6 @@ class ConversationTranscriptStore(TranscriptServiceContract):
         return tuple(routing_turn(turn) for turn in turns), (
             summary if isinstance(summary, str) else None
         )
-
-    @override
-    async def document_blobs(self, channel: str, chat: str) -> frozenset[str]:
-        async with self.database.transaction() as session:
-            repository = self._repository(session)
-            conversation = await repository.find_by_chat(channel, chat)
-            if conversation is None:
-                return frozenset()
-            return await repository.load_document_blob_ids(conversation)
 
     async def _prepare_start(
         self,
@@ -1273,23 +1248,6 @@ class ConversationTranscriptStore(TranscriptServiceContract):
                 'summary_seq': prepared.conversation.summary_seq,
             },
         )
-
-    @asynccontextmanager
-    async def _open(
-        self,
-        channel: str,
-        chat: str,
-    ) -> AsyncGenerator[ConversationTranscript]:
-        async with self.database.transaction() as transaction:
-            repository = self._repository(transaction)
-            conversation = await repository.get_or_create(channel, chat)
-            yield ConversationTranscript(
-                transaction,
-                repository,
-                self.blobs,
-                conversation,
-                self.config.section(BLOBS).retention,
-            )
 
     def _repository(self, session: AsyncSession) -> ConversationRepository:
         return ConversationRepository(session, self.guid, self.clock)

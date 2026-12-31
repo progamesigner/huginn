@@ -112,8 +112,6 @@ class TelegramClient:
             bool,
         )
 
-    # NOTE: a draft is an ephemeral preview that only private chats show; the reply
-
     async def set_my_commands(
         self,
         commands: Sequence[tuple[str, str]],
