@@ -113,6 +113,20 @@ async def broadcast(process: Process, number: int, body: str, user: int = 41) ->
     )
 
 
+async def wait_for_deliveries(process: Process, count: int) -> None:
+    async def delivered() -> bool:
+        async with process.database.session() as session:
+            statuses = await session.scalars(
+                select(EventMessageRecord.status).where(
+                    EventMessageRecord.channel == process.bot.name,
+                    EventMessageRecord.direction == 'out',
+                ),
+            )
+            return list(statuses) == ['sent'] * count
+
+    await eventually(delivered)
+
+
 async def test_shared_topic(database_url: str, redis_url: str) -> None:
     bot = Trio(database_url, redis_url, chat=-4321)
     async with bot.running(model := Model(says('first'), says('second'))) as process:
@@ -250,6 +264,7 @@ async def test_takeover_after_a_proposal_fails_without_repeating_the_discussion(
         await broadcast(first, 11, 'topic')
         await asyncio.wait_for(model.stuck.wait(), 8)
         await bot.heard(1)
+        await wait_for_deliveries(first, 1)
         await first.die()
         async with bot.running(resumed := Model()) as second:
             await bot.heard(2)
@@ -363,14 +378,4 @@ async def test_basic_group_message_numbers_are_local_to_each_bot(
             assert [text for text, _ in bot.sent] == ['first', 'second']
             assert await process.runs() == [('api', 'succeeded', True)] * 2
 
-            async def delivered() -> bool:
-                async with process.database.session() as session:
-                    statuses = await session.scalars(
-                        select(EventMessageRecord.status).where(
-                            EventMessageRecord.channel == bot.name,
-                            EventMessageRecord.direction == 'out',
-                        ),
-                    )
-                    return list(statuses) == ['sent', 'sent']
-
-            await eventually(delivered)
+            await wait_for_deliveries(process, 2)
