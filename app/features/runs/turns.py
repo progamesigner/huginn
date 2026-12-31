@@ -9,6 +9,7 @@ from app.contracts.runs import (
     DelegatedTurn,
     DelegatedTurnError,
     ExecutorTarget,
+    RunClaim,
     RunFile,
     RunnerUnavailableError,
     RunOrigin,
@@ -26,7 +27,9 @@ from .contracts import RunServiceContract
 from .cooldowns import ExecutorCooldowns
 from .entities import TURN, RunDetail, RunScope, RunSpec
 from .exceptions import RunConflictError
+from .repositories.background import CHATS
 from .services import blob_kind
+from .sources.sqlalchemy import AgentRunRecord
 
 # NOTE: after the last executor's claim window, how long an unclaimed turn still waits
 CLAIM_GRACE = timedelta(seconds=15)
@@ -52,6 +55,7 @@ class TurnDelegate(TurnDelegateContract):
     logger: Logger
     blobs: Callable[[], BlobServiceContract | None]
     retention: timedelta | None
+    joined: set[RunClaim]
 
     def __init__(
         self,
@@ -73,6 +77,8 @@ class TurnDelegate(TurnDelegateContract):
         self.logger = logger.bind(component='runs')
         self.blobs = blobs
         self.retention = retention
+        # NOTE: a later executor in the chain must not be handed the run that just failed
+        self.joined = set[RunClaim]()
 
     @override
     async def run(
@@ -94,8 +100,6 @@ class TurnDelegate(TurnDelegateContract):
         isolated: bool = False,
         group: bool = False,
     ) -> DelegatedTurn:
-        await self._usable(executors)
-        inputs = await self._keep(origin, files)
         creator = f'agent:{origin.agent}'
 
         # NOTE: the executor comes from the agent's config, not from a model
@@ -105,48 +109,60 @@ class TurnDelegate(TurnDelegateContract):
             channel=origin.channel,
             chat=origin.chat,
         )
-        window = timedelta(seconds=claim_timeout_s) * len(executors) + CLAIM_GRACE
         service = self.service()
-        run, _ = await service.create(
-            scope,
-            RunSpec(
-                kind=TURN,
-                executors=tuple(executors),
-                payload={
-                    'prompt': '\n\n'.join(filter(None, (history, prompt))),
-                    'input': prompt,
-                    'history': history,
-                    'first_seq': first_seq,
-                    'summary_seq': summary_seq,
-                    **({'group': True} if group else {}),
-                    'instructions': instructions,
-                    'session': None,
-                    'sessions': dict.fromkeys(
-                        executor_selection(value).executor for value in executors
-                    ),
-                },
-                timeout_s=timeout_s,
-                claim_timeout_s=claim_timeout_s,
-                inputs=inputs,
-                session_mode='isolated' if isolated else 'shared',
-                resumes=resume and not isolated,
-                # NOTE: one try per executor, so a rate-limited one hands on to the next
-                max_attempts=len(executors),
-                expires_after=min(timedelta(seconds=timeout_s), window),
-                origin=(origin.channel, origin.chat),
-                origin_scope=origin,
-                # NOTE: the answer is the reply itself; a second message would repeat it
-                notify='none',
-            ),
-        )
+        run = None
+        claim = origin.run_claim
+        if claim is not None and claim.begun and claim not in self.joined:
+            self.joined.add(claim)
+            async with self.database.session() as session:
+                run = await session.get(AgentRunRecord, claim.begun)
+        if run is not None:
+            timeout_s -= int((self.clock.now() - run.created_at).total_seconds())
+        else:
+            await self._usable(executors)
+            inputs = await self._keep(origin, files)
+            window = timedelta(seconds=claim_timeout_s) * len(executors) + CLAIM_GRACE
+            run, _ = await service.create(
+                scope,
+                RunSpec(
+                    kind=TURN,
+                    executors=tuple(executors),
+                    payload={
+                        'prompt': '\n\n'.join(filter(None, (history, prompt))),
+                        'input': prompt,
+                        'history': history,
+                        'first_seq': first_seq,
+                        'summary_seq': summary_seq,
+                        **({'group': True} if group else {}),
+                        'instructions': instructions,
+                        'session': None,
+                        'sessions': dict.fromkeys(
+                            executor_selection(value).executor for value in executors
+                        ),
+                    },
+                    timeout_s=timeout_s,
+                    claim_timeout_s=claim_timeout_s,
+                    inputs=inputs,
+                    session_mode='isolated' if isolated else 'shared',
+                    resumes=resume and not isolated,
+                    # NOTE: one try per executor, so a rate-limited one hands on to the next
+                    max_attempts=len(executors),
+                    expires_after=min(timedelta(seconds=timeout_s), window),
+                    origin=(origin.channel, origin.chat),
+                    origin_scope=origin,
+                    # NOTE: the answer is the reply itself; a second message would repeat it
+                    notify='none',
+                ),
+            )
         if on_run is not None:
             await on_run(run.id)
         try:
             detail = await self._finished(scope, run.id, timeout_s, guidance)
         except asyncio.CancelledError:
-            # NOTE: nobody waits for the answer any more, so the runner stops as well
-            self.logger.info('Cancelling run %s; its turn was stopped', run.id)
-            await asyncio.shield(self._cancel(scope, run.id))
+            # NOTE: another worker takes over a chat turn that still runs, and waits instead
+            if not await asyncio.shield(self._continues(origin)):
+                self.logger.info('Cancelling run %s; its turn was stopped', run.id)
+                await asyncio.shield(self._cancel(scope, run.id))
             raise
         gave_up = detail.run.finished_at is None
         if gave_up:
@@ -188,7 +204,7 @@ class TurnDelegate(TurnDelegateContract):
             return DelegatedTurn(text='', ending='cancelled', executor=executor)
         if not detail.attempts:
             raise RunnerUnavailableError(done.error or 'no runner claimed the turn')
-        await self._usable(executors)
+        await self._usable(done.executors)
         raise DelegatedTurnError(done.error or f'the run ended {done.status}')
 
     async def _finished(
@@ -219,6 +235,17 @@ class TurnDelegate(TurnDelegateContract):
                     )
                 except RunConflictError:
                     return await service.get(scope, run)
+
+    async def _continues(self, origin: RunOrigin) -> bool:
+        if origin.run_claim is None or origin.discussion:
+            return False
+        async with self.database.session() as session:
+            turn = await session.get(AgentRunRecord, origin.run_claim.run)
+        return (
+            turn is not None
+            and turn.status == 'running'
+            and turn.created_by.startswith(CHATS)
+        )
 
     async def _cancel(self, scope: RunScope, run: UUID) -> None:
         try:

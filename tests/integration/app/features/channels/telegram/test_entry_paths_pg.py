@@ -269,6 +269,10 @@ class Scene:
             await self.answered_elsewhere(run, now)
         self.lost = (run, await self.row(run), await self.written())
 
+    async def take_over_and_stop(self) -> None:
+        await self.take_over()
+        await self.stop()
+
     async def answered_elsewhere(self, run: UUID, now: datetime) -> None:
         async with self.process.database.transaction() as session:
             await session.execute(
@@ -568,9 +572,22 @@ async def test_a_runner_works_and_answers_for_a_turn_that_holds_its_run(
 
 
 @pytest.mark.parametrize('call', [_JOBS, _SCHEDULES], ids=lambda call: call[0])
+async def test_a_runner_goes_on_for_the_worker_that_took_its_turn_over(
+    scene: Scene,
+    call: tuple[str, dict[str, JsonValue]],
+) -> None:
+    told = await works(scene, call, before=scene.take_over)
+    assert ('Queued run' if call is _JOBS else 'FREQ=DAILY') in told
+    said, queued = await scene.written()
+    assert ('run_result', 'Fine.') in said
+    assert ('message', 'Fine.') not in said
+    assert queued == (call is _JOBS)
+
+
+@pytest.mark.parametrize('call', [_JOBS, _SCHEDULES], ids=lambda call: call[0])
 @pytest.mark.parametrize(
     'lose',
-    [Scene.stop, Scene.take_over],
+    [Scene.stop, Scene.take_over_and_stop],
     ids=lambda f: f.__name__,
 )
 async def test_a_runner_writes_nothing_for_a_turn_that_lost_its_run(

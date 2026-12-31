@@ -47,6 +47,8 @@ class RunClaim:
     run: UUID
     # NOTE: random steps keep a claim that a PostgreSQL crash undid from sharing its number
     number: int
+    # NOTE: the runner run a takeover found at work; the turn waits for it, once
+    begun: UUID | None = None
 
 
 class RunOrigin(BaseModel):

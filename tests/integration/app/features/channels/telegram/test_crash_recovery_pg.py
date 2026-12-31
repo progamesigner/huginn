@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import override
+from typing import Any, override
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -500,11 +500,12 @@ async def test_a_turn_that_ran_a_tool_warns_before_a_second_try(bot: Bot) -> Non
 
 
 @pytest.mark.parametrize('claimed', [False, True])
-async def test_a_runner_stops_working_for_an_interrupted_turn(
+async def test_a_runner_that_began_answers_an_interrupted_turn(
     bot: Bot,
     claimed: bool,
 ) -> None:
     bot.agent = 'hands'
+    held = dict[str, Any]()
     async with bot.running(Model()) as first:
         await first.receive(1, 'Tidy up')
         await eventually(first.delegated)
@@ -515,14 +516,22 @@ async def test_a_runner_stops_working_for_an_interrupted_turn(
                 json={'executors': [_EXECUTOR], 'wait': 30},
             )
             assert taken.status_code == 201
+            held = taken.json()
         await first.die()
 
         async with bot.running(Model()) as second:
             if claimed:
-                assert await bot.heard(1) == [(_MIDWAY, '1')]
+                done = await second.client.put(
+                    f'/v1/attempts/{held["attempt"]["id"]}/result',
+                    headers={'Authorization': f'Bearer {held["token"]}'},
+                    json={'status': 'succeeded', 'output': {'text': 'Tidy.'}},
+                )
+                assert done.json()['run'] == 'succeeded'
+                await eventually(second.settled)
+                assert await bot.heard(1) == [('Tidy.', None)]
                 assert await second.runs() == [
-                    ('api', 'failed', True),
-                    ('runner', 'cancelled', False),
+                    ('api', 'succeeded', True),
+                    ('runner', 'succeeded', True),
                 ]
             else:
 

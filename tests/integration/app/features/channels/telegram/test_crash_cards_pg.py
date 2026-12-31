@@ -3,7 +3,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping
-from typing import override
+from typing import Any, override
 from uuid import uuid4
 
 import pytest
@@ -239,54 +239,69 @@ async def test_a_sweep_cannot_revive_an_unspent_approval_after_takeover(
 
 
 @pytest.mark.parametrize('pressed', [False, True])
-async def test_a_runners_card_dies_with_the_turn_around_it(
+async def test_a_runners_card_outlives_a_crash_and_runs_once(
     bot: Bot,
     pressed: bool,
 ) -> None:
     bot.agent = 'hands'
-    async with bot.running(Model()) as first:
-        await first.receive(1, 'Mail Ann')
-        taken = await first.client.post(
+    plan = {'action': 'create', 'cron': '0 9 * * *', 'prompt': 'Drink water'}
+    call = {'name': 'planner', 'arguments': {**plan, 'timezone': 'Asia/Taipei'}}
+
+    async def works(process: Process) -> dict[str, Any]:
+        taken = await process.client.post(
             '/v1/attempts',
             headers={'Authorization': 'Bearer runner-key'},
             json={'executors': [_EXECUTOR], 'wait': 30},
         )
-        held = taken.json()
-        token = {'Authorization': f'Bearer {held["token"]}'}
-        plan = {'action': 'create', 'cron': '0 9 * * *', 'prompt': 'Drink water'}
-        call = {'name': 'planner', 'arguments': {**plan, 'timezone': 'Asia/Taipei'}}
-        told = await first.client.post(
+        assert taken.status_code == 201
+        return taken.json()
+
+    async def plans(process: Process, held: dict[str, Any]) -> str:
+        told = await process.client.post(
             '/v1/worker/mcp',
-            headers={**token, 'Accept': 'application/json, text/event-stream'},
+            headers={
+                'Authorization': f'Bearer {held["token"]}',
+                'Accept': 'application/json, text/event-stream',
+            },
             json={'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': call},
         )
-        assert 'has not run' in told.text, told.text
+        return told.text
+
+    async def answers(process: Process, held: dict[str, Any], said: str) -> None:
+        done = await process.client.put(
+            f'/v1/attempts/{held["attempt"]["id"]}/result',
+            headers={'Authorization': f'Bearer {held["token"]}'},
+            json={'status': 'succeeded', 'output': {'text': said}},
+        )
+        assert done.status_code == 200
+
+    async with bot.running(Model()) as first:
+        await first.receive(1, 'Mail Ann')
+        held = await works(first)
+        assert 'has not run' in await plans(first, held)
         await bot.heard(1)
         if pressed:
             await first.press(2, 9001)
         await first.die()
         async with bot.running(Model()) as second:
-            done = await second.client.put(
-                f'/v1/attempts/{held["attempt"]["id"]}/result',
-                headers=token,
-                json={'status': 'succeeded', 'output': {'text': 'Please approve.'}},
-            )
-            assert done.status_code == 200
-            await bot.heard(2)
+            await answers(second, held, 'Please approve.')
+            assert 'Please approve.' in [said for said, _ in await bot.heard(2)]
             if not pressed:
                 await second.press(2, 9001)
+            await second.press(3, 9001)
+            carried = await works(second)
+            assert 'has not run' not in await plans(second, carried)
+            assert 'has not run' in await plans(second, carried)
+            await answers(second, carried, 'Planned.')
             await eventually(second.settled)
             await swept(second)
             await asyncio.sleep(1)
-            assert await statuses(second) == ['cancelled']
-            assert len(await second.runs()) == 2 + int(pressed)
+            assert await statuses(second) == ['consumed', 'pending']
             async with second.database.session() as session:
                 planned = 'SELECT count(*) FROM trigger_schedule WHERE chat_id = (SELECT id FROM chat WHERE channel = :channel)'
-                assert not await session.scalar(
-                    text(planned),
-                    {'channel': bot.name},
-                )
-    assert (warnings_sent(bot), mailed(bot)) == (['1'], 0)
+                count = await session.scalar(text(planned), {'channel': bot.name})
+            assert count == 1
+    assert (warnings_sent(bot), mailed(bot)) == ([], 0)
 
 
 @pytest.mark.parametrize('pressed', [False, True])

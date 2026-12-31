@@ -52,6 +52,7 @@ from lib.temporal import ClockContract
 from .jobs import JOB_FAILURES, settle_job
 from .repository import (
     RunRepository,
+    _discussion_speaker,
     _workspace,
     lease_lapsed,
     tell_chat,
@@ -61,6 +62,8 @@ from .repository import (
 MAX_ATTEMPTS = 3
 RETRY = timedelta(seconds=30)
 _STEP = 2**32
+# NOTE: the turns whose answer another worker can still deliver after a takeover
+CHATS = ('http:', 'telegram:', 'continuation:')
 
 _ACCOUNT = table('identity_account', column('id', GUID()), schema='public')
 
@@ -295,6 +298,7 @@ class TurnRepository:
         row.updated_at = now
         saved = None
         blocked = False
+        begun = None
         if (
             not abandoned
             and row.interaction_id is not None
@@ -348,15 +352,27 @@ class TurnRepository:
                     else ''
                 )
             else:
+                if source in CHATS:
+                    begun = await self._begun(row.id)
+                # NOTE: waiting for a runner's run repeats none of what the runners did
+                acted_in = [row.id] if begun else family
                 blocked = (
                     failures >= row.max_attempts
                     or await self._failure_recorded(row)
-                    or await self._acted(row, family)
+                    or await self._acted(row, acted_in)
                 )
                 if not blocked:
+                    passed = aliased(AgentRunSteerRecord)
                     await self.session.execute(
                         update(AgentRunSteerRecord)
-                        .where(AgentRunSteerRecord.agent_run_id == row.id)
+                        .where(
+                            AgentRunSteerRecord.agent_run_id == row.id,
+                            ~exists().where(
+                                passed.agent_run_id == (begun.id if begun else None),
+                                passed.text == AgentRunSteerRecord.text,
+                                passed.created_at >= AgentRunSteerRecord.consumed_at,
+                            ),
+                        )
                         .values(consumed_at=None),
                     )
         lease = (
@@ -378,8 +394,13 @@ class TurnRepository:
         )
         if number is None:
             raise LookupError('Missing claimed turn')
+        if blocked:
+            begun = None
+        if begun is not None:
+            begun.parent_claim = number
+            await self.session.flush()
         return QueuedTurn(
-            claim=RunClaim(run=row.id, number=number),
+            claim=RunClaim(row.id, number, begun.id if begun else None),
             source=source,
             prompt=row.prompt,
             origin=row.origin_scope,
@@ -459,11 +480,7 @@ class TurnRepository:
                 return ()
             acted = await self._acted(run, family)
             tries = turn.failures + int(not turn.blocked)
-            if (
-                turn.source not in ('http:', 'telegram:', 'continuation:')
-                and not acted
-                and tries < run.max_attempts
-            ):
+            if turn.source not in CHATS and not acted and tries < run.max_attempts:
                 run.attempt_count = tries
                 run.status = 'queued'
                 run.error = error
@@ -569,6 +586,22 @@ class TurnRepository:
                 ),
             ),
         )
+
+    async def _begun(self, turn: UUID) -> AgentRunRecord | None:
+        """The turn's last runner run, if it still works on the answer or already has it."""
+        run = await self.session.scalar(
+            select(AgentRunRecord)
+            .where(
+                AgentRunRecord.parent_run_id == turn,
+                AgentRunRecord.runtime_kind == 'runner',
+                AgentRunRecord.kind == TURN,
+            )
+            .order_by(AgentRunRecord.created_at.desc())
+            .limit(1),
+        )
+        if run is None or _discussion_speaker(run):
+            return None
+        return run if run.status in ('queued', 'running', 'succeeded') else None
 
     async def _family(self, run: UUID) -> list[UUID]:
         turns = (

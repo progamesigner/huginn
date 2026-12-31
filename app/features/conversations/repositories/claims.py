@@ -92,15 +92,19 @@ async def _held(
     if purpose != 'read':
         # NOTE: oldest first, as a stop and a takeover lock them; shared locks starve writers
         query = query.with_for_update(key_share=True, of=_RUN)
-    rows = (await session.execute(query)).all()
-    if not rows:
-        return above > 0
-    # NOTE: a parent that is gone ended long ago
-    return rows[0].parent_claim is None and all(
-        row.claim == row.expected
-        and _writes(row.runtime_kind, row.status, row.finished_at is None, purpose)
-        for row in rows
-    )
+    # NOTE: a takeover can rebind the run while this waits for the lock, so it looks again
+    for _ in range(1 if purpose == 'read' else 2):
+        rows = (await session.execute(query)).all()
+        if not rows:
+            return above > 0
+        # NOTE: a parent that is gone ended long ago
+        if rows[0].parent_claim is None and all(
+            row.claim == row.expected
+            and _writes(row.runtime_kind, row.status, row.finished_at is None, purpose)
+            for row in rows
+        ):
+            return True
+    return False
 
 
 def _writes(kind: str, status: str, unfinished: bool, purpose: Purpose) -> bool:

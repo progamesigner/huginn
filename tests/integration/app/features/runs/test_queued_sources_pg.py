@@ -1,19 +1,29 @@
 """Each source keeps its own lease, retry and delivery rules in the shared queue."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import delete, func, insert, select
 
 from app.contracts.channels import InboundMessage
-from app.contracts.runs import RUN_LEASE, TURN_LEASE, QueuedTurn, RunOrigin
+from app.contracts.runs import (
+    RUN_LEASE,
+    TURN_LEASE,
+    DelegatedTurn,
+    DelegatedTurnError,
+    QueuedTurn,
+    RunOrigin,
+)
 from app.core.channels import topic_key
+from app.core.config.registry import HuginnConfig
 from app.core.exceptions import RunCancelledError
 from app.core.streaming import SIGNALS
+from app.features.agents.contracts import RunGuidance
 from app.features.agents.entities import (
     RoutingContext,
     RoutingPolicy,
@@ -28,12 +38,25 @@ from app.features.conversations.sources.sqlalchemy import (
     EventRecord,
 )
 from app.features.runs.background import TurnWorker
-from app.features.runs.entities import ADMIN, Run, RunSpec
+from app.features.runs.config import RUNNERS, RunnerConfig, RunnerConfigList
+from app.features.runs.entities import (
+    ADMIN,
+    AttemptStatus,
+    ClaimedAttempt,
+    Lease,
+    Run,
+    RunSpec,
+)
 from app.features.runs.inputs import TurnInputs
 from app.features.runs.repositories import RunRepository
 from app.features.runs.repositories.background import TurnRepository
 from app.features.runs.services import RunService, Signals
-from app.features.runs.sources.sqlalchemy import AgentRunRecord, TurnInputRecord
+from app.features.runs.sources.sqlalchemy import (
+    AgentRunRecord,
+    AgentRunSteerRecord,
+    TurnInputRecord,
+)
+from app.features.runs.turns import TurnDelegate
 from lib.database import DatabaseManager
 from tests.helpers.logging import make_logger
 from tests.integration.app.features.runs.test_turn_claims_pg import Turn
@@ -684,6 +707,423 @@ async def test_takeover_stops_only_the_abandoned_delegation(queue: Queue) -> Non
         assert abandoned.finished_at is not None
         assert independent is not None
         assert independent.status == 'queued'
+
+
+async def _works(queue: Queue) -> tuple[QueuedTurn, ClaimedAttempt]:
+    """A chat turn whose runner has begun."""
+    turn, (_, independent) = await _delegations(queue)
+    async with queue.database.transaction() as session:
+        await session.execute(
+            delete(AgentRunRecord).where(AgentRunRecord.id == independent),
+        )
+    return turn, await _runner_takes(queue)
+
+
+async def _reports(
+    queue: Queue,
+    held: ClaimedAttempt,
+    status: AttemptStatus,
+    text: str = 'Fine.',
+) -> None:
+    async with queue.database.transaction() as session:
+        await RunRepository(session, queue.guid).report(
+            held.attempt.id,
+            held.token,
+            status,
+            queue.clock.now(),
+            output={'text': text},
+        )
+
+
+async def _taken_over(queue: Queue, turn: QueuedTurn) -> QueuedTurn:
+    async with queue.database.transaction() as session:
+        await TurnRepository(session, queue.guid).hand_over(turn, queue.clock.now())
+    taken = await queue.take('telegram:')
+    assert taken is not None
+    assert taken.claim.number != turn.claim.number
+    return taken
+
+
+def _delegate(queue: Queue) -> TurnDelegate:
+    cooldowns = MagicMock()
+    cooldowns.cooled = AsyncMock(return_value={})
+    service = queue.service()
+    service.config = HuginnConfig(
+        sections={
+            RUNNERS.key: RunnerConfigList(
+                {'claims': RunnerConfig(token=SecretStr('t'))},
+            ),
+        },
+    )
+    return TurnDelegate(
+        lambda: service,
+        queue.database,
+        queue.guid,
+        queue.clock,
+        cooldowns,
+        logger=make_logger(),
+    )
+
+
+def _delegated(
+    queue: Queue,
+    turn: QueuedTurn,
+    delegate: TurnDelegate | None = None,
+    harnesses: tuple[str, ...] = ('codex',),
+) -> asyncio.Task[DelegatedTurn]:
+    return asyncio.create_task(
+        (delegate or _delegate(queue)).run(
+            queue.origin.model_copy(
+                update={'run_id': turn.claim.run, 'run_claim': turn.claim},
+            ),
+            tuple(f'claims/{harness}/{queue.chat}' for harness in harnesses),
+            'help',
+            instructions=None,
+            resume=False,
+            timeout_s=60,
+            claim_timeout_s=1,
+            guidance=RunGuidance(queue.runs, turn.claim).take,
+        ),
+    )
+
+
+async def _runner_takes(queue: Queue) -> ClaimedAttempt:
+    async with asyncio.timeout(10):
+        while True:
+            async with queue.database.transaction() as session:
+                held = await RunRepository(session, queue.guid).claim(
+                    'claims',
+                    [f'claims/codex/{queue.chat}'],
+                    queue.clock.now(),
+                    RUN_LEASE,
+                )
+            if held is not None:
+                return held
+            await asyncio.sleep(0.05)
+
+
+async def _children(queue: Queue) -> list[str]:
+    async with queue.database.session() as session:
+        return list(
+            await session.scalars(
+                select(AgentRunRecord.status).where(
+                    AgentRunRecord.parent_run_id == queue.run,
+                    AgentRunRecord.kind == 'turn',
+                ),
+            ),
+        )
+
+
+@pytest.mark.parametrize('before', [False, True])
+async def test_takeover_uses_the_answer_of_the_run_that_began(
+    queue: Queue,
+    *,
+    before: bool,
+) -> None:
+    turn, held = await _works(queue)
+    if before:
+        await _reports(queue, held, 'succeeded')
+    taken = await _taken_over(queue, turn)
+    assert not taken.blocked
+    answering = _delegated(queue, taken)
+    if not before:
+        await asyncio.sleep(0.5)
+        assert not answering.done()
+        await _reports(queue, held, 'succeeded')
+    async with asyncio.timeout(10):
+        assert (await answering).text == 'Fine.'
+    assert await _children(queue) == ['succeeded']
+
+
+async def test_takeover_fails_the_turn_of_a_run_that_failed(queue: Queue) -> None:
+    turn, held = await _works(queue)
+    await _reports(queue, held, 'failed')
+    assert (await _taken_over(queue, turn)).blocked
+
+
+@pytest.mark.parametrize('harnesses', [('codex',), ('claude', 'codex')])
+@pytest.mark.parametrize('ending', ['succeeded', 'failed'])
+@pytest.mark.parametrize('taken_over', [False, True])
+async def test_a_turn_that_delegates_again_gets_a_new_run(
+    queue: Queue,
+    harnesses: tuple[str, ...],
+    ending: AttemptStatus,
+    *,
+    taken_over: bool,
+) -> None:
+    delegate = _delegate(queue)
+    if taken_over:
+        turn, held = await _works(queue)
+        turn = await _taken_over(queue, turn)
+        first = _delegated(queue, turn, delegate)
+    else:
+        await queue.queue_source('telegram:')
+        claimed = await queue.take('telegram:')
+        assert claimed is not None
+        turn = claimed
+        first = _delegated(queue, turn, delegate)
+        held = await _runner_takes(queue)
+    await _reports(queue, held, ending, 'Old.')
+    await asyncio.wait({first}, timeout=10)
+    assert first.done()
+    assert (first.exception() is None) == (ending == 'succeeded')
+    second = _delegated(queue, turn, delegate, harnesses)
+    fresh = await _runner_takes(queue)
+    assert fresh.run.id != held.run.id
+    await _reports(queue, fresh, 'succeeded', 'New.')
+    async with asyncio.timeout(10):
+        assert (await second).text == 'New.'
+
+
+async def _next_executor_works(queue: Queue) -> tuple[QueuedTurn, ClaimedAttempt]:
+    """A chat turn whose first executor failed and whose second has begun."""
+    turn, held = await _works(queue)
+    await _reports(queue, held, 'failed')
+    async with queue.database.transaction() as session:
+        await RunRepository(session, queue.guid).create(
+            RunSpec(
+                kind='turn',
+                executors=(f'claims/codex/{queue.chat}',),
+                payload={'prompt': 'help'},
+                origin=('claims', queue.chat),
+                origin_scope=queue.origin,
+            ),
+            'agent:scout',
+            None,
+            queue.clock.now(),
+        )
+    return turn, await _runner_takes(queue)
+
+
+async def test_takeover_waits_for_the_next_executor_of_the_chain(queue: Queue) -> None:
+    turn, held = await _next_executor_works(queue)
+    taken = await _taken_over(queue, turn)
+    assert not taken.blocked
+    answering = _delegated(queue, taken)
+    await _reports(queue, held, 'succeeded')
+    async with asyncio.timeout(10):
+        assert (await answering).text == 'Fine.'
+
+
+async def test_a_run_that_failed_after_takeover_leaves_no_executor_to_try(
+    queue: Queue,
+) -> None:
+    turn, held = await _next_executor_works(queue)
+    delegate = _delegate(queue)
+    limited = f'claims/claude/{queue.chat}'
+
+    async def cooled(names: Iterable[str], _: datetime) -> dict[str, datetime]:
+        later = queue.clock.now() + timedelta(hours=1)
+        return {name: later for name in names if name == limited}
+
+    with patch.object(delegate.cooldowns, 'cooled', cooled):
+        taken = await _taken_over(queue, turn)
+        answering = _delegated(queue, taken, delegate, ('claude',))
+        await asyncio.sleep(0.5)
+        await _reports(queue, held, 'failed')
+        async with asyncio.timeout(10):
+            with pytest.raises(DelegatedTurnError):
+                await answering
+
+
+async def test_takeover_never_goes_back_to_an_answer_before_the_last_run(
+    queue: Queue,
+) -> None:
+    turn, held = await _works(queue)
+    await _reports(queue, held, 'succeeded', 'Old.')
+    second = _delegated(queue, turn)
+    fresh = await _runner_takes(queue)
+    await _reports(queue, fresh, 'failed')
+    await asyncio.wait({second}, timeout=10)
+    assert isinstance(second.exception(), DelegatedTurnError)
+    taken = await _taken_over(queue, turn)
+    assert taken.blocked
+    assert taken.claim.begun is None
+
+
+async def test_takeover_never_waits_for_a_speaker_of_a_discussion(
+    queue: Queue,
+) -> None:
+    turn, held = await _works(queue)
+    async with queue.database.transaction() as session:
+        row = await session.get(AgentRunRecord, held.run.id)
+        assert row is not None
+        assert isinstance(row.origin_scope, dict)
+        row.origin_scope = {**row.origin_scope, 'discussion': True}
+    taken = await _taken_over(queue, turn)
+    assert taken.blocked
+    assert taken.claim.begun is None
+
+
+async def test_takeover_waits_for_the_new_session_of_the_run(queue: Queue) -> None:
+    turn, held = await _works(queue)
+    async with queue.database.transaction() as session:
+        row = await session.get(AgentRunRecord, held.run.id)
+        assert row is not None
+        row.resumes = True
+        row.payload = {'prompt': 'help', 'session': 'gone'}
+    answering = _delegated(queue, await _taken_over(queue, turn))
+    async with queue.database.transaction() as session:
+        await RunRepository(session, queue.guid).report(
+            held.attempt.id,
+            held.token,
+            'failed',
+            queue.clock.now(),
+            error='no conversation found',
+            lost='untouched',
+        )
+    again = await _runner_takes(queue)
+    assert (again.run.id, again.attempt.number) == (held.run.id, 2)
+    await _reports(queue, again, 'succeeded')
+    async with asyncio.timeout(10):
+        assert (await answering).text == 'Fine.'
+    assert await _children(queue) == ['succeeded']
+
+
+async def test_a_continuation_never_gets_the_answer_before_its_card(
+    queue: Queue,
+) -> None:
+    turn, held = await _works(queue)
+    await _reports(queue, held, 'succeeded', 'Before.')
+    async with queue.database.transaction() as session:
+        turns = TurnRepository(session, queue.guid)
+        await turns.end(turn, None, queue.clock.now())
+        chat = (await queue.row()).chat_id
+        assert chat is not None
+        await turns.continuation(
+            chat,
+            queue.origin.model_copy(update={'run_id': queue.run}),
+            'Yes',
+            None,
+            queue.clock.now(),
+        )
+    source = f'continuation:{queue.origin.channel}'
+    for taken_over in (False, True):
+        async with queue.database.transaction() as session:
+            turns = TurnRepository(session, queue.guid)
+            taken = await turns.claim(queue.clock.now(), topic=True, sources=(source,))
+            assert taken is not None
+            assert taken.abandoned == taken_over
+            assert taken.claim.run != queue.run
+            assert taken.claim.begun is None
+            await turns.hand_over(taken, queue.clock.now())
+    answering = _delegated(queue, taken)
+    fresh = await _runner_takes(queue)
+    await _reports(queue, fresh, 'succeeded', 'After.')
+    async with asyncio.timeout(10):
+        assert (await answering).text == 'After.'
+
+
+@pytest.mark.parametrize('ending', ['failed', 'cancelled'])
+async def test_a_run_that_ends_right_after_takeover_is_not_repeated(
+    queue: Queue,
+    ending: str,
+) -> None:
+    turn, held = await _works(queue)
+    taken = await _taken_over(queue, turn)
+    if ending == 'cancelled':
+        await queue.service().cancel(ADMIN, held.run.id)
+    await _reports(queue, held, 'failed')
+    answering = _delegated(queue, taken)
+    async with asyncio.timeout(10):
+        if ending == 'failed':
+            with pytest.raises(DelegatedTurnError):
+                await answering
+        else:
+            assert (await answering).ending == 'cancelled'
+    assert await _children(queue) == [ending]
+
+
+async def test_a_renewal_that_waited_for_the_takeover_goes_on(queue: Queue) -> None:
+    turn, held = await _works(queue)
+    async with queue.database.transaction() as session:
+        await TurnRepository(session, queue.guid).hand_over(turn, queue.clock.now())
+
+    async def renews() -> Lease:
+        async with queue.database.transaction() as session:
+            renewed = await RunRepository(session, queue.guid).renew(
+                held.attempt.id,
+                held.token,
+                queue.clock,
+                RUN_LEASE,
+            )
+        assert renewed is not None
+        return renewed[0]
+
+    async with queue.database.transaction() as session:
+        taken = await TurnRepository(session, queue.guid).claim(
+            queue.clock.now(),
+            topic=True,
+            sources=(f'telegram:{queue.chat}',),
+        )
+        assert taken is not None
+        renewing = asyncio.create_task(renews())
+        await asyncio.sleep(1)
+        assert not renewing.done()
+    assert not (await renewing).cancelled
+
+
+@pytest.mark.parametrize('stopped', [False, True])
+async def test_only_a_stop_cancels_the_run_of_an_interrupted_turn(
+    queue: Queue,
+    *,
+    stopped: bool,
+) -> None:
+    turn, held = await _works(queue)
+    taken = await _taken_over(queue, turn)
+    answering = _delegated(queue, taken)
+    await asyncio.sleep(0.5)
+    if stopped:
+        await queue.cancel()
+    answering.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await answering
+    assert await _children(queue) == ['cancelled' if stopped else 'running']
+    await _reports(queue, held, 'succeeded')
+
+
+async def test_takeover_keeps_the_time_limit_of_the_run(queue: Queue) -> None:
+    turn, held = await _works(queue)
+    async with queue.database.transaction() as session:
+        row = await session.get(AgentRunRecord, held.run.id)
+        assert row is not None
+        row.created_at -= timedelta(minutes=2)
+    answering = _delegated(queue, await _taken_over(queue, turn))
+    async with asyncio.timeout(10):
+        assert (await answering).ending == 'timeout'
+    assert await _children(queue) == ['cancelled']
+
+
+async def test_takeover_passes_on_only_the_steers_the_run_lacks(queue: Queue) -> None:
+    turn, held = await _works(queue)
+    now = queue.clock.now()
+    async with queue.database.transaction() as session:
+        session.add_all(
+            AgentRunSteerRecord(
+                id=uuid4(),
+                agent_run_id=run,
+                text=text,
+                created_at=now,
+                consumed_at=consumed,
+            )
+            for run, text, consumed in (
+                (queue.run, 'passed on', now),
+                (held.run.id, 'passed on', None),
+                (queue.run, 'taken', now),
+                (queue.run, 'waiting', None),
+            )
+        )
+    answering = _delegated(queue, await _taken_over(queue, turn))
+    await asyncio.sleep(3)
+    await _reports(queue, held, 'succeeded')
+    await answering
+    async with queue.database.session() as session:
+        texts = await session.scalars(
+            select(AgentRunSteerRecord.text)
+            .where(AgentRunSteerRecord.agent_run_id == held.run.id)
+            .order_by(AgentRunSteerRecord.text),
+        )
+        assert list(texts) == ['passed on', 'taken', 'waiting']
 
 
 @pytest.mark.parametrize('count', [499, 500])

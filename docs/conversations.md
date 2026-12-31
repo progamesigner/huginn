@@ -42,7 +42,7 @@ Huginn saves a queued Telegram message and its turn together in PostgreSQL. A re
 
 One chat turn runs at a time in a chat or in each [topic](telegram.md#topics). Huginn can group consecutive waiting messages into one turn. Commands such as `/new` and `/compact` get separate turns. `/cancel` can stop the current turn and drop waiting messages in the topic. Its notice counts each dropped message, even when several shared a turn. A message accepted after the stop can still run.
 
-If a worker stops, another worker can take over after the lease expires. It can use a saved answer or try the turn again if it is safe to do so. If an action may have started, check its outcome before trying again.
+If a worker stops, another worker can take over after the lease expires. It can use a saved answer, wait for a runner that is still working on one, or try the turn again if it is safe to do so. If an action may have started, check its outcome before trying again.
 
 If PostgreSQL itself crashes, it keeps every message Huginn accepted, provided the server runs with `fsync` and `synchronous_commit` on, as it does by default. A turn that a worker took just before the crash and had not started yet can go back to the queue. Another worker then takes it, and the first one can no longer write anything for it.
 
