@@ -135,7 +135,7 @@
   "task.suggestion": "このタスクを引き受けましょうか？\n{title}\n\n目的：{goal}\n完了条件：{done_when}\n最終期限：{expires_at}",
   "task.summary": "最後の状況：{summary}",
   "turn_cancelled": "ご指示どおり停止しました。",
-  "turn_exhausted": "この回答の実行ステップ数の上限に達しました。続ける場合はお知らせください。",
+  "turn_exhausted": "この回答は不完全です。上限に達したか、モデルが途中で停止しました。続ける場合はお知らせください。",
   "turn_timeout": "制限時間に達しました。続ける場合はお知らせください。",
   "voice_unreadable": "音声メッセージを読み取れませんでした。テキストで送信してください。",
   "waiting.approval": "• 承認待ち（{expires_at} まで）：{text}",

@@ -63,7 +63,7 @@ _STOP_REASONS = dict[str, FinishReason](
         'pause_turn': 'stop',
         'max_tokens': 'length',
         'tool_use': 'tool_calls',
-        'refusal': 'error',
+        'refusal': 'refusal',
     },
 )
 

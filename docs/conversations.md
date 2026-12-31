@@ -57,7 +57,7 @@ Event acceptance, the idempotency reservation and the delivery plan share one tr
 | A Telegram turn failed | A system notice explains the failure and warns when some actions may already have finished. |
 | A worker stopped during a Telegram turn | Another worker can recover the turn. If it cannot finish, the chat gets a failure notice. |
 | A worker stops after Huginn accepts a card answer | A worker can take over the saved turn. If a tool may already have acted, Huginn avoids repeating the call. |
-| A turn ran out of time or steps | A system notice asking the person to continue. |
+| A turn ran out of time, steps or output tokens, or the model refused to finish | The part that was written, if any, and a system notice asking the person to continue. |
 | A reply requested over HTTP failed | The run ends as `failed` with an `error`, and its stream ends with an `error` frame. No agent message is appended. |
 | No runner or model in the agent's `use` chain could answer | A reply that says no runner can take the turn and, when known, when the first executor is back. |
 | A scheduled native turn failed for good | A system notice in its topic that names the job, and says so when some actions may already be done. |

@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 type Role = Literal['system', 'user', 'assistant', 'tool']
 type Effort = Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 type CapabilityOverrides = dict[Literal['vision', 'documents', 'cache'], bool]
-type FinishReason = Literal['stop', 'tool_calls', 'length', 'error']
+type FinishReason = Literal['stop', 'tool_calls', 'length', 'refusal', 'error']
 
 
 class LLMValue(BaseModel):

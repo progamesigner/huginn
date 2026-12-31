@@ -28,6 +28,8 @@ from lib.llm.types import (
     ToolResultSegment,
 )
 
+_FILTERED = {'SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII'}
+
 
 def build_contents(messages: tuple[Message, ...]) -> list[types.Content]:
     contents = []
@@ -191,7 +193,7 @@ class GeminiAdapter:
                 async for event in events:
                     if not event.candidates:
                         if event.prompt_feedback and event.prompt_feedback.block_reason:
-                            yield FinishChunk(reason='error')
+                            yield FinishChunk(reason='refusal')
                             finished = True
                         continue
                     candidate = event.candidates[0]
@@ -239,6 +241,8 @@ class GeminiAdapter:
                                 if reason == 'MAX_TOKENS'
                                 else ('tool_calls' if called else 'stop')
                                 if reason == 'STOP'
+                                else 'refusal'
+                                if reason in _FILTERED
                                 else 'error'
                             ),
                             tokens=event.usage_metadata.total_token_count

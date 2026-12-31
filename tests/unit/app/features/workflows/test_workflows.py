@@ -623,7 +623,7 @@ async def test_a_step_without_an_answer_fails_the_steps_after_it() -> None:
     ]
 
 
-@pytest.mark.parametrize('reason', ['error', 'length'])
+@pytest.mark.parametrize('reason', ['error', 'length', 'refusal'])
 async def test_an_answer_the_model_did_not_finish_fails_its_step(
     reason: FinishReason,
 ) -> None:

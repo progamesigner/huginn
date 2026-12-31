@@ -135,7 +135,7 @@
   "task.suggestion": "이 작업을 맡을까요?\n{title}\n\n목표: {goal}\n완료 조건: {done_when}\n최종 기한: {expires_at}",
   "task.summary": "마지막 상황: {summary}",
   "turn_cancelled": "요청에 따라 중지했습니다.",
-  "turn_exhausted": "이번 답변의 실행 단계 한도에 도달했습니다. 계속하려면 요청해 주세요.",
+  "turn_exhausted": "이번 답변은 불완전합니다. 한도에 도달했거나 모델이 도중에 멈췄습니다. 계속하려면 요청해 주세요.",
   "turn_timeout": "제한 시간에 도달했습니다. 계속하려면 요청해 주세요.",
   "voice_unreadable": "음성 메시지를 읽지 못했습니다. 텍스트로 보내 주세요.",
   "waiting.approval": "• 승인 대기({expires_at}까지): {text}",

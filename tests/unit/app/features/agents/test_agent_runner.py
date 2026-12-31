@@ -24,7 +24,7 @@ from app.features.agents.entities import (
     TurnInput,
     TurnPrompt,
 )
-from app.features.agents.exceptions import MalformedToolCallError
+from app.features.agents.exceptions import AgentError, MalformedToolCallError
 from app.features.agents.services import AgentRunner
 from app.features.agents.tooling import ToolSet
 from lib.llm import (
@@ -32,6 +32,7 @@ from lib.llm import (
     CompletionRequest,
     DocumentSegment,
     FinishChunk,
+    FinishReason,
     ImageSegment,
     Message,
     ModelCapabilities,
@@ -611,6 +612,27 @@ async def test_run_marks_incomplete_when_max_iterations_exhausted(
 
     assert output.completed is False
     assert any('max_iterations' in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize('reason', ['length', 'refusal'])
+async def test_an_answer_the_model_cut_short_is_marked_incomplete(
+    reason: FinishReason,
+) -> None:
+    llm = FakeLLM([[TextChunk(text='half'), FinishChunk(reason=reason)]])
+    runner = AgentRunner(llm, make_toolset(), ClockManager(), logger=make_logger())
+
+    output = await runner.run(make_turn(), discard())
+
+    assert output.text == 'half'
+    assert output.ending == 'exhausted'
+
+
+async def test_a_model_error_fails_the_turn() -> None:
+    llm = FakeLLM([[TextChunk(text='half'), FinishChunk(reason='error')]])
+    runner = AgentRunner(llm, make_toolset(), ClockManager(), logger=make_logger())
+
+    with pytest.raises(AgentError, match='model reported an error'):
+        await runner.run(make_turn(), discard())
 
 
 async def test_run_reports_tool_timeout_as_error_and_continues(

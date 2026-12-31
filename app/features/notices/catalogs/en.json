@@ -135,7 +135,7 @@
   "task.suggestion": "Should I take on this task?\n{title}\n\nGoal: {goal}\nDone when: {done_when}\nStops at the latest: {expires_at}",
   "task.summary": "Last known: {summary}",
   "turn_cancelled": "Stopped as asked.",
-  "turn_exhausted": "I reached the step limit for this reply. Ask me to continue.",
+  "turn_exhausted": "This reply is incomplete: I reached a limit or the model stopped early. Ask me to continue.",
   "turn_timeout": "I ran out of time. Ask me to continue.",
   "voice_unreadable": "I could not read that voice message. Please send text.",
   "waiting.approval": "• Approval, until {expires_at}: {text}",

@@ -218,6 +218,8 @@ def decode_chunk(
                 reason=(
                     'length'
                     if details is not None and details.reason == 'max_output_tokens'
+                    else 'refusal'
+                    if details is not None and details.reason == 'content_filter'
                     else 'error'
                 ),
                 tokens=response.usage.total_tokens if response.usage else None,
@@ -286,9 +288,12 @@ class OpenAIAdapter:
                 stream=True,
             )
 
-            tool_called = False
+            tool_called = finished = False
             async for event in response:
                 for piece in decode_chunk(event, tool_called):
                     if isinstance(piece, ToolCallChunk):
                         tool_called = True
+                    finished = finished or isinstance(piece, FinishChunk)
                     yield piece
+            if not finished:
+                raise ValueError('OpenAI stream ended without a finish reason')

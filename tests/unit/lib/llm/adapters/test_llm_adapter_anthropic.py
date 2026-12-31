@@ -331,14 +331,14 @@ def test_decode_event_maps_stop_reason_to_finish_chunk() -> None:
     assert list(decode_event(event)) == [FinishChunk(reason='tool_calls')]
 
 
-def test_decode_event_maps_refusal_stop_reason_to_error_finish_chunk() -> None:
+def test_decode_event_maps_refusal_stop_reason_to_refusal_finish_chunk() -> None:
     event = RawMessageDeltaEvent(
         type='message_delta',
         delta=Delta(stop_reason='refusal'),
         usage=MessageDeltaUsage(output_tokens=1),
     )
 
-    assert list(decode_event(event)) == [FinishChunk(reason='error')]
+    assert list(decode_event(event)) == [FinishChunk(reason='refusal')]
 
 
 def test_decode_event_skips_message_delta_without_stop_reason() -> None:

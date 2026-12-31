@@ -135,7 +135,7 @@
   "task.suggestion": "要我接下这个任务吗？\n{title}\n\n目标：{goal}\n完成条件：{done_when}\n最晚到：{expires_at}",
   "task.summary": "最后的进展：{summary}",
   "turn_cancelled": "已按要求停止。",
-  "turn_exhausted": "本次回答已达执行步数上限。如需继续，请告诉我。",
+  "turn_exhausted": "本次回答不完整，可能是已达上限，或模型提前停止。如需继续，请告诉我。",
   "turn_timeout": "本次执行已超时。如需继续，请告诉我。",
   "voice_unreadable": "无法识别这条语音消息，请改用文字。",
   "waiting.approval": "• 待批准（{expires_at} 前）：{text}",

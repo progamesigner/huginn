@@ -130,6 +130,7 @@ from .entities import (
     resolve_budget,
 )
 from .exceptions import (
+    AgentError,
     BudgetSpentError,
     DelegationError,
     MalformedToolCallError,
@@ -643,6 +644,8 @@ def _require_answer(draft: TurnDraft) -> None:
         raise DelegationError('subagent failed: the model reported an error')
     if draft.reason == 'length':
         raise DelegationError('subagent failed: its answer hit the output limit')
+    if draft.reason == 'refusal':
+        raise DelegationError('subagent failed: the model refused to finish')
 
 
 def _affordable(deadline: float, minimum: float) -> bool:
@@ -727,6 +730,8 @@ class AgentRunner:
                             await _consume(chunks, sink, draft)
                     if context is not None and context.depth:
                         _require_answer(draft)
+                    elif draft.reason == 'error':
+                        raise AgentError('the model reported an error')
                     tool_calls = draft.tool_calls()
 
                     # NOTE: a steer sent while the answer streamed gets one more round
@@ -741,7 +746,12 @@ class AgentRunner:
                             'Turn completed after %d iterations',
                             iteration + 1,
                         )
-                        return TurnOutput(text=draft.text, steps=(*steps, Step()))
+                        cut = draft.reason in ('length', 'refusal')
+                        return TurnOutput(
+                            text=draft.text,
+                            ending='exhausted' if cut else 'complete',
+                            steps=(*steps, Step()),
+                        )
 
                     results, step = (), Step()
                     if (

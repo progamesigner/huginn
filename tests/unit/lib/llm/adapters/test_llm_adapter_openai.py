@@ -469,14 +469,14 @@ def test_decode_chunk_maps_max_output_tokens_to_length() -> None:
     assert list(decode_chunk(event)) == [FinishChunk(reason='length')]
 
 
-def test_decode_chunk_maps_content_filter_to_error() -> None:
+def test_decode_chunk_maps_content_filter_to_refusal() -> None:
     response = Response.model_construct(
         output=[],
         incomplete_details=IncompleteDetails(reason='content_filter'),
     )
     event = ResponseIncompleteEvent.model_construct(response=response)
 
-    assert list(decode_chunk(event)) == [FinishChunk(reason='error')]
+    assert list(decode_chunk(event)) == [FinishChunk(reason='refusal')]
 
 
 def test_decode_chunk_maps_failed_response_to_error() -> None:
@@ -536,8 +536,9 @@ def _fake_client(recorded: dict[str, object]) -> Callable[..., AsyncOpenAI]:
         recorded.update(kwargs)
 
         async def stream() -> AsyncIterator[ResponseStreamEvent]:
-            for event in ():
-                yield event
+            yield ResponseCompletedEvent.model_construct(
+                response=Response.model_construct(output=[]),
+            )
 
         return stream()
 
@@ -671,6 +672,18 @@ async def test_stream_finishes_with_stop_when_no_tool_call_was_streamed() -> Non
     )
 
     assert chunks == [TextChunk(text='hi'), FinishChunk(reason='stop')]
+
+
+async def test_stream_that_stops_without_a_finish_event_is_an_error() -> None:
+    event = ResponseTextDeltaEvent.model_construct(delta='hi')
+    adapter = OpenAIAdapter(
+        _provider(),
+        HTTPClientManager(),
+        client_factory=_replaying_client((event,)),
+    )
+
+    with pytest.raises(ValueError, match='without a finish reason'):
+        await _collect(adapter, _request())
 
 
 async def test_stream_forwards_max_completion_tokens() -> None:
