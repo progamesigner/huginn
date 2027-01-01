@@ -25,11 +25,13 @@ from app.contracts.runs import (
     DELIVERY_LEASE,
     RUN_LEASE,
     TURN_LEASE,
+    BegunRun,
     QueuedTurn,
     RunClaim,
     RunOrigin,
 )
 from app.core.channels import topic_key
+from app.core.executors import executor_selection
 from app.features.conversations.providers import (
     DeliveryRepository,
     Event,
@@ -361,17 +363,16 @@ class TurnRepository:
                     or await self._failure_recorded(row)
                     or await self._acted(row, acted_in)
                 )
-                if not blocked:
-                    passed = aliased(AgentRunSteerRecord)
+                if not blocked and (begun is None or begun.status == 'failed'):
+                    # NOTE: a steer handed to a run was created there as it was consumed here
+                    handed = select(AgentRunSteerRecord.created_at).where(
+                        AgentRunSteerRecord.agent_run_id == (begun and begun.id),
+                    )
                     await self.session.execute(
                         update(AgentRunSteerRecord)
                         .where(
                             AgentRunSteerRecord.agent_run_id == row.id,
-                            ~exists().where(
-                                passed.agent_run_id == (begun.id if begun else None),
-                                passed.text == AgentRunSteerRecord.text,
-                                passed.created_at >= AgentRunSteerRecord.consumed_at,
-                            ),
+                            AgentRunSteerRecord.consumed_at.not_in(handed),
                         )
                         .values(consumed_at=None),
                     )
@@ -394,13 +395,16 @@ class TurnRepository:
         )
         if number is None:
             raise LookupError('Missing claimed turn')
-        if blocked:
-            begun = None
-        if begun is not None:
+        reached = None
+        if begun is not None and not blocked:
             begun.parent_claim = number
             await self.session.flush()
+            targets = (await self.runs._executors_for([begun.id]))[begun.id]
+            executors = tuple(executor_selection(target) for target in targets)
+            deadline = begun.created_at + timedelta(seconds=begun.timeout_s)
+            reached = BegunRun(begun.id, begun.agent, executors, deadline)
         return QueuedTurn(
-            claim=RunClaim(row.id, number, begun.id if begun else None),
+            claim=RunClaim(row.id, number, reached),
             source=source,
             prompt=row.prompt,
             origin=row.origin_scope,
@@ -588,20 +592,19 @@ class TurnRepository:
         )
 
     async def _begun(self, turn: UUID) -> AgentRunRecord | None:
-        """The turn's last runner run, if it still works on the answer or already has it."""
+        """The last run of the turn that a runner began."""
         run = await self.session.scalar(
             select(AgentRunRecord)
             .where(
                 AgentRunRecord.parent_run_id == turn,
                 AgentRunRecord.runtime_kind == 'runner',
                 AgentRunRecord.kind == TURN,
+                AgentRunRecord.attempt_count > 0,
             )
             .order_by(AgentRunRecord.created_at.desc())
             .limit(1),
         )
-        if run is None or _discussion_speaker(run):
-            return None
-        return run if run.status in ('queued', 'running', 'succeeded') else None
+        return None if run is None or _discussion_speaker(run) else run
 
     async def _family(self, run: UUID) -> list[UUID]:
         turns = (

@@ -1,3 +1,5 @@
+from uuid import UUID
+
 import pytest
 
 from app.features.agents.entities import RoutingPolicy, TurnPrompt, TurnRequest
@@ -133,7 +135,7 @@ async def test_a_correction_reaches_every_later_speaker_in_order() -> None:
         def __init__(self) -> None:
             self.next = iter([(), (RunSteer(text='move to Friday'),)])
 
-        async def take(self) -> tuple[RunSteer, ...]:
+        async def take(self, to: UUID | None = None) -> tuple[RunSteer, ...]:
             return next(self.next, ())
 
     handler, model = discussion(['Monday', 'Friday', 'confirmed', 'review', 'summary'])

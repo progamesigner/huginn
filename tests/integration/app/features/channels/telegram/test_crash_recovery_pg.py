@@ -61,7 +61,7 @@ _CONFIG = """
 version: 2
 defaults: {{model: openai/gpt-5-mini}}
 providers:
-  openai: {{adapter: openai, api_key: unused, models: [gpt-5-mini]}}
+  openai: {{adapter: openai, api_key: unused, models: [gpt-5-mini, gpt-5-nano]}}
 channels:
   {channel}:
     kind: telegram
@@ -85,6 +85,10 @@ agents:
     instructions: Work.
     use: [workstation/codex/crash]
     tools: [planner]
+  chain:
+    description: works
+    instructions: Work.
+    use: [openai/gpt-5-mini, workstation/codex/chain, openai/gpt-5-nano]
 """
 
 
@@ -109,6 +113,20 @@ class Model:
 
     async def dispose(self) -> None:
         pass
+
+
+class BusyError(Exception):
+    status_code = 429
+
+
+class Busy(Model):
+    @override
+    async def stream(
+        self,
+        request: CompletionRequest,
+    ) -> AsyncIterator[CompletionChunk]:
+        raise BusyError
+        yield
 
 
 class Life:
@@ -546,6 +564,41 @@ async def test_a_runner_that_began_answers_an_interrupted_turn(
                 assert not bot.sent
                 await second.command(2, '/cancel')
                 await eventually(second.settled)
+
+
+@pytest.mark.parametrize('limited', [False, True])
+async def test_a_takeover_goes_on_at_the_runner_the_chain_had_reached(
+    bot: Bot,
+    limited: bool,
+) -> None:
+    bot.agent = 'chain'
+    async with bot.running(Busy()) as first:
+        await first.receive(1, 'Tidy up')
+        await eventually(first.delegated)
+        taken = await first.client.post(
+            '/v1/attempts',
+            headers={'Authorization': 'Bearer runner-key'},
+            json={'executors': ['workstation/codex/chain'], 'wait': 30},
+        )
+        held = taken.json()
+        await first.die()
+
+        async with bot.running(model := Model(says('By the API.'))) as second:
+            await asyncio.sleep(1)
+            assert (bot.sent, model.requests) == ([], [])
+            await second.client.put(
+                f'/v1/attempts/{held["attempt"]["id"]}/result',
+                headers={'Authorization': f'Bearer {held["token"]}'},
+                json={'status': 'failed', 'reason': 'rate_limited', 'retry_after': 60}
+                if limited
+                else {'status': 'succeeded', 'output': {'text': 'Tidy.'}},
+            )
+            await eventually(second.settled)
+            said = [text for text, _ in await bot.heard(1 + limited)]
+            assert said[-1] == ('By the API.' if limited else 'Tidy.')
+            assert len(said) == 1 + limited
+            assert [item.model for item in model.requests] == ['gpt-5-nano'] * limited
+            assert len(await second.runs()) == 2
 
 
 async def test_an_orderly_shutdown_hands_over_unanswered_input(bot: Bot) -> None:

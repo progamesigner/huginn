@@ -41,14 +41,22 @@ DELIVERY_LEASE = timedelta(minutes=5)
 
 
 @dataclass(frozen=True, slots=True)
+class BegunRun:
+    id: UUID
+    agent: str
+    executors: tuple[ExecutorSelection, ...]
+    deadline: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class RunClaim:
     """One worker's hold on a run; only starting or taking over a run makes one."""
 
     run: UUID
     # NOTE: random steps keep a claim that a PostgreSQL crash undid from sharing its number
     number: int
-    # NOTE: the runner run a takeover found at work; the turn waits for it, once
-    begun: UUID | None = None
+    # NOTE: the runner's run the turn had reached when this worker took it over
+    begun: BegunRun | None = None
 
 
 class RunOrigin(BaseModel):
@@ -240,13 +248,14 @@ class TurnDelegateContract(ABC):
         timeout_s: int,
         claim_timeout_s: int,
         files: Sequence[RunFile] = (),
-        guidance: Callable[[], Awaitable[Sequence[RunSteer]]] | None = None,
+        guidance: Callable[[UUID], Awaitable[object]] | None = None,
         on_run: Callable[[UUID], Awaitable[None]] | None = None,
         isolated: bool = False,
         group: bool = False,
     ) -> DelegatedTurn:
-        """The runner's answer; `guidance` yields steers given to an outer run meanwhile.
+        """The runner's answer; `guidance` hands the run the steers given to an outer one.
 
+        Without `executors` it waits for the run that the claim in `origin` has begun.
         `on_run` hears the id of the run once it is queued. An `isolated` turn gets a
         workspace and session of its own, so it neither waits for the chat's nor joins it.
         In a `group` the prompt names who sent each message.
@@ -324,8 +333,12 @@ class LocalRunsContract(ABC):
         """
 
     @abstractmethod
-    async def take_steers(self, claim: RunClaim) -> Sequence[RunSteer]:
-        """The run's unread steers, oldest first, marked read as they are handed out."""
+    async def take_steers(
+        self,
+        claim: RunClaim,
+        to: UUID | None = None,
+    ) -> Sequence[RunSteer]:
+        """The run's unread steers, oldest first, marked read and copied to run `to` if given."""
 
     @abstractmethod
     async def cancelled(self, run: UUID) -> bool: ...

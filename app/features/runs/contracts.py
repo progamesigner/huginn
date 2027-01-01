@@ -93,7 +93,6 @@ class RunServiceContract(ABC):
         text: str,
         account: UUID | None = None,
         *,
-        forwarded: bool = False,
         steer_id: UUID | None = None,
     ) -> Steer: ...
 

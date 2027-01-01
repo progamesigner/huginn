@@ -1,4 +1,5 @@
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 
@@ -109,7 +110,7 @@ async def test_steering_invalidates_votes_even_if_a_speaker_passes(
                 ],
             )
 
-        async def take(self) -> tuple[RunSteer, ...]:
+        async def take(self, to: UUID | None = None) -> tuple[RunSteer, ...]:
             return next(self.next, ())
 
     handler, model = discussion(['plan', '[[agree]]', '[[pass]]', 'revised', 'summary'])

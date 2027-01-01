@@ -714,7 +714,6 @@ class RunService(RunServiceContract):
         text: str,
         account: UUID | None = None,
         *,
-        forwarded: bool = False,
         steer_id: UUID | None = None,
     ) -> Steer:
         async with self.database.transaction() as transaction:
@@ -745,8 +744,7 @@ class RunService(RunServiceContract):
                 steer_id=steer_id,
             )
             if (
-                not forwarded
-                and steer is not None
+                steer is not None
                 and existing is not None
                 and existing.run.conversation_id is not None
             ):

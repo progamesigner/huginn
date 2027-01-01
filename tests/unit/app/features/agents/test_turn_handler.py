@@ -1167,7 +1167,7 @@ class FakeDelegate(TurnDelegateContract):
         timeout_s: int,
         claim_timeout_s: int,
         files: Sequence[RunFile] = (),
-        guidance: Callable[[], Awaitable[Sequence[RunSteer]]] | None = None,
+        guidance: Callable[[UUID], Awaitable[object]] | None = None,
         on_run: Callable[[UUID], Awaitable[None]] | None = None,
         isolated: bool = False,
         group: bool = False,
@@ -1185,9 +1185,10 @@ class FakeDelegate(TurnDelegateContract):
                 'resume': resume,
                 'timeout_s': timeout_s,
                 'files': tuple(files),
-                'steers': () if guidance is None else tuple(await guidance()),
             },
         )
+        if guidance is not None:
+            await guidance(UUID(int=7))
         if isinstance(self.answer, Exception):
             raise self.answer
         return self.answer
@@ -1251,7 +1252,6 @@ async def test_a_runner_runtime_agent_answers_through_its_executor() -> None:
             'resume': False,
             'timeout_s': 60,
             'files': (),
-            'steers': (),
         },
     ]
     assert str(delegate.calls[0]['instructions']).startswith('be helpful')
@@ -1449,7 +1449,11 @@ class FakeLocalRuns(LocalRunsContract):
         return self.claim
 
     @override
-    async def take_steers(self, claim: RunClaim) -> Sequence[RunSteer]:
+    async def take_steers(
+        self,
+        claim: RunClaim,
+        to: UUID | None = None,
+    ) -> Sequence[RunSteer]:
         taken = tuple(RunSteer(text=text) for text in self.steers)
         self.steers.clear()
         return taken
@@ -1481,7 +1485,7 @@ class FakeLocalRuns(LocalRunsContract):
 
 
 class Unguided:
-    async def take(self) -> Sequence[RunSteer]:
+    async def take(self, to: UUID | None = None) -> Sequence[RunSteer]:
         return ()
 
 
@@ -1586,16 +1590,17 @@ async def test_a_guided_runner_turn_hands_its_steers_on_and_shows_its_files() ->
     store = FakeStore()
     reply = RecordingReply()
 
+    handed = list[UUID | None]()
+
     class Steers:
-        async def take(self) -> Sequence[RunSteer]:
-            return (RunSteer(text='use pg 18', account=UUID(int=9)),)
+        async def take(self, to: UUID | None = None) -> Sequence[RunSteer]:
+            handed.append(to)
+            return ()
 
     with guided(Steers()):
         await delegated_handler(store, delegate).handle(request('go'), reply)
 
-    assert delegate.calls[0]['steers'] == (
-        RunSteer(text='use pg 18', account=UUID(int=9)),
-    )
+    assert handed == [UUID(int=7)]
     assert reply.artifacts == [drawn]
 
 

@@ -1,9 +1,8 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from types import SimpleNamespace
 from typing import Literal
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
@@ -21,7 +20,6 @@ from app.features.conversations.sources.sqlalchemy import (
     EventSessionRecord,
 )
 from app.features.runs.config import RUNNERS, RunnerConfig, RunnerConfigList
-from app.features.runs.contracts import RunServiceContract
 from app.features.runs.entities import ADMIN, RunSpec
 from app.features.runs.repositories import RunRepository
 from app.features.runs.schedules import ScheduleService
@@ -31,7 +29,6 @@ from app.features.runs.sources.sqlalchemy import (
     AgentRunSteerRecord,
     TriggerScheduleRecord,
 )
-from app.features.runs.turns import TurnDelegate
 from lib.database import DatabaseContract
 from lib.guid import GUIDManager
 from tests.helpers.clock import FakeClock
@@ -91,19 +88,7 @@ async def test_forwarded_guidance_keeps_the_original_event(
     service = object.__new__(RunService)
     service.database, service.guid, service.clock = database_for(session), guid, clock
     await service.steer(ADMIN, parent.run, 'one instruction')
-    steers = await repository.take_steers(parent, clock.now())
-    runner = MagicMock(spec=RunServiceContract)
-    runner.steer = service.steer
-    runner.get = AsyncMock(
-        side_effect=[
-            SimpleNamespace(run=SimpleNamespace(finished_at=None)),
-            SimpleNamespace(run=SimpleNamespace(finished_at=clock.now())),
-        ],
-    )
-    delegate = object.__new__(TurnDelegate)
-    delegate.service = lambda: runner
-    guidance = AsyncMock(return_value=steers)
-    await delegate._finished(ADMIN, child.id, 60, guidance)
+    await repository.take_steers(parent, clock.now(), child.id)
     events = list(
         await session.scalars(
             select(EventRecord).where(

@@ -77,6 +77,7 @@ from app.features.interactions.entities import Interaction
 from app.features.interactions.providers import InteractionApprovalRecord
 from app.features.notices.providers import notice_body
 from app.features.runs.entities import (
+    ADMIN,
     SCHEDULED,
     TURN,
     AnsweringModel,
@@ -2448,7 +2449,12 @@ class RunRepository:
             .values(max_attempts=AgentRunRecord.attempt_count),
         )
 
-    async def take_steers(self, claim: RunClaim, now: datetime) -> list[RunSteer]:
+    async def take_steers(
+        self,
+        claim: RunClaim,
+        now: datetime,
+        to: UUID | None = None,
+    ) -> list[RunSteer]:
         pending = select(AgentRunSteerRecord).where(
             AgentRunSteerRecord.agent_run_id == claim.run,
             AgentRunSteerRecord.consumed_at.is_(None),
@@ -2468,6 +2474,9 @@ class RunRepository:
         )
         for record in records:
             record.consumed_at = now
+            if to is not None:
+                # NOTE: locks the run after its turn, as a takeover, a stop and a report do
+                await self.steer(ADMIN, to, record.text, record.account_id, now)
         return [
             RunSteer(text=record.text, account=record.account_id) for record in records
         ]

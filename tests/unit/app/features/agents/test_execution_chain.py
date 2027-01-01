@@ -1,12 +1,20 @@
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import override
+from uuid import UUID
 
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.runs import DelegatedTurn, ExecutorSelection, RunnerUnavailableError
+from app.contracts.runs import (
+    BegunRun,
+    DelegatedTurn,
+    ExecutorSelection,
+    RunClaim,
+    RunnerUnavailableError,
+)
 from app.features.agents.config import SubagentDefinitionConfig, SubagentsConfig
+from app.features.agents.entities import RoutingPolicy, SelectionPolicy
 from app.features.agents.services import SubagentRunner
 from lib.llm import (
     CompletionChunk,
@@ -142,6 +150,42 @@ async def test_executor_groups_keep_order_and_models_across_api_entries() -> Non
     assert all(item.max_completion_tokens == 123 for item in llm.requests)
     assert reply.fragments[-1] == 'fallback answer'
     assert sum(item.code == 'runner_handover' for item in reply.notices) == 2
+
+
+@pytest.mark.parametrize('answers', [True, False])
+async def test_a_takeover_starts_at_the_group_of_the_begun_run(answers: bool) -> None:
+    clock = FakeClock()
+    runner = ExecutorSelection(executor='workstation/codex/main')
+    delegate = FakeDelegate(
+        DelegatedTurn(text='done') if answers else RunnerUnavailableError('limited'),
+    )
+    store, llm, reply = FakeStore(), FailingModel(429), RecordingReply()
+    handler = delegated_handler(
+        store,
+        delegate,
+        llm,
+        use=('gone/first', runner, 'openai/last'),
+    )
+    taken_over = request('hello').model_copy(
+        update={
+            'policy': RoutingPolicy(selection=SelectionPolicy(fallback='other')),
+            'claim': RunClaim(
+                UUID(int=1),
+                2,
+                BegunRun(UUID(int=3), 'scout', (runner,), clock.now()),
+            ),
+        },
+    )
+    await handler.handle(taken_over, reply)
+    assert reply.routed == ['scout']
+    assert [call['executors'] for call in delegate.calls] == [()]
+    if answers:
+        assert (store.prepared, llm.requests, reply.notices) == ([], [], [])
+        assert reply.fragments == ['done']
+    else:
+        assert len(store.prepared) == 1
+        assert [item.model for item in llm.requests] == ['last']
+        assert [item.code for item in reply.notices] == ['runner_handover']
 
 
 @pytest.mark.parametrize('status', [429, 503])

@@ -117,6 +117,7 @@ from .entities import (
     CUT_OFF,
     RoutedAgent,
     RoutingContext,
+    RoutingPolicy,
     Step,
     ToolExecution,
     TranscriptExecution,
@@ -862,8 +863,9 @@ class TurnHandler(TurnServiceContract):
         context: RoutingContext,
         budget: SharedBudget | None = None,
     ) -> tuple[RoutedAgent, LLMClient | None, RunOrigin, int]:
+        begun = request.claim.begun if request.claim is not None else None
         agent = await self.router.resolve(
-            request.policy,
+            request.policy if begun is None else RoutingPolicy(agent=begun.agent),
             request.chat,
             context,
             budget,
@@ -875,7 +877,7 @@ class TurnHandler(TurnServiceContract):
         elif agent.config.use is None:
             ref = resolve_selection(None, self.defaults)
             first = f'{ref.provider}/{ref.model}'
-        if isinstance(first, str):
+        if isinstance(first, str) and begun is None:
             ref = parse_model_ref(first)
             client = self.llm.client_for(ref)
             if client is None:
@@ -1355,6 +1357,16 @@ class TurnHandler(TurnServiceContract):
         if request.discussion:
             await self._discuss(request, reply, agent)
             return
+        unavailable = RunnerUnavailableError('execution chain exhausted')
+        runner_failure = None
+        begun = request.claim.begun if request.claim is not None else None
+        if begun is not None:
+            # NOTE: a takeover goes on where the turn was; only later entries may follow
+            try:
+                await self._delegate(request, reply, agent, ())
+                return
+            except RunnerUnavailableError as error:
+                unavailable = runner_failure = error
         selection = (
             parse_model_ref(request.model) if request.model is not None else None
         )
@@ -1382,8 +1394,6 @@ class TurnHandler(TurnServiceContract):
                 resolve_agent_selection(agent.config, self.defaults),
             )
             return
-        unavailable = RunnerUnavailableError('execution chain exhausted')
-        runner_failure = None
         entries = agent.config.use or ()
         if agent.config.use is None:
             ref = resolve_selection(None, self.defaults)
@@ -1393,6 +1403,9 @@ class TurnHandler(TurnServiceContract):
             lambda entry: isinstance(entry, ExecutorSelection),
         ):
             choices = tuple(group)
+            if begun is not None:
+                begun = None if choices == begun.executors else begun
+                continue
             if delegated:
                 if request.public_group:
                     continue

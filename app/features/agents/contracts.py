@@ -55,8 +55,8 @@ class ToolResult:
 
 
 class GuidanceSource(Protocol):
-    async def take(self) -> Sequence[RunSteer]:
-        """Guidance given since the last call, oldest first; taking it consumes it."""
+    async def take(self, to: UUID | None = None) -> Sequence[RunSteer]:
+        """Guidance since the last call, oldest first, consumed here or handed to run `to`."""
         ...
 
 
@@ -85,8 +85,8 @@ class RunGuidance(GuidanceSource):
         self.claim = claim
 
     @override
-    async def take(self) -> Sequence[RunSteer]:
-        return await self.runs.take_steers(self.claim)
+    async def take(self, to: UUID | None = None) -> Sequence[RunSteer]:
+        return await self.runs.take_steers(self.claim, to)
 
 
 class TurnStream(Protocol):

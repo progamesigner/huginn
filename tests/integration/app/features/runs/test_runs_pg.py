@@ -5,6 +5,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from hashlib import sha256
 from typing import Any
 from uuid import UUID, uuid4
@@ -1246,11 +1247,6 @@ async def test_a_guided_delegated_turn_forwards_steers_and_dies_with_its_caller(
     executor = _EXECUTORS[11]
     origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat='93')
     person = uuid4()
-    steers = [[RunSteer(text='keep the API', account=person)]]
-
-    async def guidance() -> Sequence[RunSteer]:
-        return steers.pop() if steers else ()
-
     queued = list[UUID]()
 
     async def heard(run: UUID) -> None:
@@ -1268,6 +1264,9 @@ async def test_a_guided_delegated_turn_forwards_steers_and_dies_with_its_caller(
                     updated_at=live.clock.now(),
                 ),
             )
+        local = LocalRuns(h.database, GUIDManager(), live.clock)
+        claim = await local.start(origin, 'hello', source='chat', timeout_s=60)
+        await h.service.steer(ADMIN, claim.run, 'keep the API', person)
         turn = asyncio.create_task(
             h.turns.run(
                 origin,
@@ -1277,7 +1276,7 @@ async def test_a_guided_delegated_turn_forwards_steers_and_dies_with_its_caller(
                 resume=False,
                 timeout_s=60,
                 claim_timeout_s=45,
-                guidance=guidance,
+                guidance=partial(local.take_steers, claim),
                 on_run=heard,
             ),
         )
@@ -1755,7 +1754,7 @@ async def test_a_delegated_turn_that_times_out_as_its_run_succeeds_keeps_the_ans
             scope: RunScope,
             run: UUID,
             timeout_s: int,
-            guidance: Callable[[], Awaitable[Sequence[RunSteer]]] | None,
+            guidance: Callable[[UUID], Awaitable[object]] | None,
         ) -> RunDetail:
             detail = await waited(scope, run, timeout_s, guidance)
             # NOTE: the runner succeeds after the turn stopped waiting, before it cancels

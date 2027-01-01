@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import delete, func, insert, select
+from sqlalchemy import delete, event, func, insert, select
 
 from app.contracts.channels import InboundMessage
 from app.contracts.runs import (
@@ -17,6 +17,7 @@ from app.contracts.runs import (
     DelegatedTurn,
     DelegatedTurnError,
     QueuedTurn,
+    RunnerUnavailableError,
     RunOrigin,
 )
 from app.core.channels import topic_key
@@ -769,8 +770,10 @@ def _delegated(
     queue: Queue,
     turn: QueuedTurn,
     delegate: TurnDelegate | None = None,
-    harnesses: tuple[str, ...] = ('codex',),
+    harnesses: tuple[str, ...] | None = None,
 ) -> asyncio.Task[DelegatedTurn]:
+    if harnesses is None:
+        harnesses = () if turn.claim.begun else ('codex',)
     return asyncio.create_task(
         (delegate or _delegate(queue)).run(
             queue.origin.model_copy(
@@ -835,44 +838,75 @@ async def test_takeover_uses_the_answer_of_the_run_that_began(
     assert await _children(queue) == ['succeeded']
 
 
-async def test_takeover_fails_the_turn_of_a_run_that_failed(queue: Queue) -> None:
+@pytest.mark.parametrize('limited', [False, True])
+async def test_takeover_goes_on_from_a_run_that_failed(
+    queue: Queue,
+    *,
+    limited: bool,
+) -> None:
     turn, held = await _works(queue)
     await _reports(queue, held, 'failed')
-    assert (await _taken_over(queue, turn)).blocked
-
-
-@pytest.mark.parametrize('harnesses', [('codex',), ('claude', 'codex')])
-@pytest.mark.parametrize('ending', ['succeeded', 'failed'])
-@pytest.mark.parametrize('taken_over', [False, True])
-async def test_a_turn_that_delegates_again_gets_a_new_run(
-    queue: Queue,
-    harnesses: tuple[str, ...],
-    ending: AttemptStatus,
-    *,
-    taken_over: bool,
-) -> None:
+    taken = await _taken_over(queue, turn)
     delegate = _delegate(queue)
-    if taken_over:
-        turn, held = await _works(queue)
-        turn = await _taken_over(queue, turn)
-        first = _delegated(queue, turn, delegate)
-    else:
-        await queue.queue_source('telegram:')
-        claimed = await queue.take('telegram:')
-        assert claimed is not None
-        turn = claimed
-        first = _delegated(queue, turn, delegate)
-        held = await _runner_takes(queue)
-    await _reports(queue, held, ending, 'Old.')
-    await asyncio.wait({first}, timeout=10)
-    assert first.done()
-    assert (first.exception() is None) == (ending == 'succeeded')
-    second = _delegated(queue, turn, delegate, harnesses)
-    fresh = await _runner_takes(queue)
-    assert fresh.run.id != held.run.id
-    await _reports(queue, fresh, 'succeeded', 'New.')
-    async with asyncio.timeout(10):
-        assert (await second).text == 'New.'
+    if limited:
+        later = queue.clock.now() + timedelta(hours=1)
+        delegate.cooldowns.cooled = AsyncMock(
+            return_value={held.attempt.executor: later},
+        )
+    with pytest.raises(RunnerUnavailableError if limited else DelegatedTurnError):
+        await _delegated(queue, taken, delegate)
+
+
+@pytest.mark.parametrize(
+    ('ending', 'ahead'),
+    [(None, 0), ('succeeded', 0), ('failed', -60), ('failed', 60)],
+)
+async def test_takeover_rereads_only_steers_the_begun_run_never_had(
+    queue: Queue,
+    ending: AttemptStatus | None,
+    ahead: int,
+) -> None:
+    turn, held = await _works(queue)
+    await queue.service().steer(ADMIN, queue.run, 'also lint')
+    await queue.runs.take_steers(turn.claim, held.run.id)
+    if ending is not None:
+        await _reports(queue, held, ending)
+        async with queue.database.transaction() as session:
+            row = await session.get(AgentRunRecord, held.run.id)
+            assert row is not None
+            assert row.finished_at is not None
+            # NOTE: the clock of the worker that took the report may differ
+            row.finished_at += timedelta(seconds=ahead)
+        await queue.service().steer(ADMIN, queue.run, 'do not publish')
+        await queue.runs.take_steers(turn.claim)
+    taken = await _taken_over(queue, turn)
+    assert [item.text for item in await queue.runs.take_steers(taken.claim)] == (
+        ['do not publish'] if ending == 'failed' else []
+    )
+
+
+async def test_a_taken_over_turn_goes_on_to_a_new_run(queue: Queue) -> None:
+    turn, held = await _works(queue)
+    taken = await _taken_over(queue, turn)
+    delegate = _delegate(queue)
+    limited = held.attempt.executor
+
+    async def cooled(names: Iterable[str], _: datetime) -> dict[str, datetime]:
+        later = queue.clock.now() + timedelta(hours=1)
+        return {name: later for name in names if name == limited}
+
+    with patch.object(delegate.cooldowns, 'cooled', cooled):
+        first = _delegated(queue, taken, delegate)
+        await _reports(queue, held, 'failed')
+        async with asyncio.timeout(10):
+            with pytest.raises(RunnerUnavailableError):
+                await first
+        second = _delegated(queue, taken, delegate, ('claude', 'codex'))
+        fresh = await _runner_takes(queue)
+        assert fresh.run.id != held.run.id
+        await _reports(queue, fresh, 'succeeded', 'New.')
+        async with asyncio.timeout(10):
+            assert (await second).text == 'New.'
 
 
 async def _next_executor_works(queue: Queue) -> tuple[QueuedTurn, ClaimedAttempt]:
@@ -918,7 +952,7 @@ async def test_a_run_that_failed_after_takeover_leaves_no_executor_to_try(
 
     with patch.object(delegate.cooldowns, 'cooled', cooled):
         taken = await _taken_over(queue, turn)
-        answering = _delegated(queue, taken, delegate, ('claude',))
+        answering = _delegated(queue, taken, delegate)
         await asyncio.sleep(0.5)
         await _reports(queue, held, 'failed')
         async with asyncio.timeout(10):
@@ -937,8 +971,8 @@ async def test_takeover_never_goes_back_to_an_answer_before_the_last_run(
     await asyncio.wait({second}, timeout=10)
     assert isinstance(second.exception(), DelegatedTurnError)
     taken = await _taken_over(queue, turn)
-    assert taken.blocked
-    assert taken.claim.begun is None
+    assert taken.claim.begun is not None
+    assert taken.claim.begun.id == fresh.run.id
 
 
 async def test_takeover_never_waits_for_a_speaker_of_a_discussion(
@@ -1082,48 +1116,90 @@ async def test_only_a_stop_cancels_the_run_of_an_interrupted_turn(
     await _reports(queue, held, 'succeeded')
 
 
-async def test_takeover_keeps_the_time_limit_of_the_run(queue: Queue) -> None:
+@pytest.mark.parametrize('limit', [60, 1800])
+async def test_takeover_keeps_the_time_limit_of_the_run(
+    queue: Queue,
+    limit: int,
+) -> None:
     turn, held = await _works(queue)
     async with queue.database.transaction() as session:
         row = await session.get(AgentRunRecord, held.run.id)
         assert row is not None
         row.created_at -= timedelta(minutes=2)
+        row.timeout_s = limit
     answering = _delegated(queue, await _taken_over(queue, turn))
+    if limit > 120:
+        await asyncio.sleep(0.5)
+        await _reports(queue, held, 'succeeded')
     async with asyncio.timeout(10):
-        assert (await answering).ending == 'timeout'
-    assert await _children(queue) == ['cancelled']
+        ending = (await answering).ending
+    assert ending == ('complete' if limit > 120 else 'timeout')
+    assert await _children(queue) == ['succeeded' if limit > 120 else 'cancelled']
 
 
-async def test_takeover_passes_on_only_the_steers_the_run_lacks(queue: Queue) -> None:
+async def _guided(queue: Queue, *texts: str) -> tuple[QueuedTurn, ClaimedAttempt]:
+    """A chat turn whose runner has begun, and what the person has said since."""
     turn, held = await _works(queue)
-    now = queue.clock.now()
-    async with queue.database.transaction() as session:
-        session.add_all(
-            AgentRunSteerRecord(
-                id=uuid4(),
-                agent_run_id=run,
-                text=text,
-                created_at=now,
-                consumed_at=consumed,
-            )
-            for run, text, consumed in (
-                (queue.run, 'passed on', now),
-                (held.run.id, 'passed on', None),
-                (queue.run, 'taken', now),
-                (queue.run, 'waiting', None),
-            )
-        )
-    answering = _delegated(queue, await _taken_over(queue, turn))
-    await asyncio.sleep(3)
-    await _reports(queue, held, 'succeeded')
-    await answering
+    for text in texts:
+        await queue.service().steer(ADMIN, queue.run, text)
+    return await _taken_over(queue, turn), held
+
+
+async def _heard(queue: Queue, held: ClaimedAttempt) -> list[str]:
     async with queue.database.session() as session:
-        texts = await session.scalars(
-            select(AgentRunSteerRecord.text)
-            .where(AgentRunSteerRecord.agent_run_id == held.run.id)
-            .order_by(AgentRunSteerRecord.text),
-        )
-        assert list(texts) == ['passed on', 'taken', 'waiting']
+        steers = await RunRepository(session, queue.guid).pending_steers(held.run.id)
+    return [steer.text for steer in steers]
+
+
+async def test_a_steer_on_its_way_at_the_takeover_reaches_the_run_once(
+    queue: Queue,
+) -> None:
+    turn, held = await _guided(queue, 'again')
+    taken, go = asyncio.Event(), asyncio.Event()
+    take = RunGuidance.take
+
+    async def slow(source: RunGuidance, *to: UUID) -> object:
+        steers = await take(source, *to)
+        taken.set()
+        await go.wait()
+        return steers
+
+    with patch.object(RunGuidance, 'take', slow):
+        old = _delegated(queue, turn)
+        await asyncio.wait_for(taken.wait(), 10)
+    current = _delegated(queue, await _taken_over(queue, turn))
+    go.set()
+    await asyncio.sleep(3)
+    assert await _heard(queue, held) == ['again']
+    with pytest.raises(RunCancelledError):
+        await old
+    await _reports(queue, held, 'succeeded')
+    assert (await current).text == 'Fine.'
+
+
+async def test_steers_cut_off_on_their_way_all_reach_the_run_in_order(
+    queue: Queue,
+) -> None:
+    turn, held = await _guided(queue, 'again', 'wait', 'again')
+    passed = list[str]()
+
+    def dies(_: object, __: object, steer: AgentRunSteerRecord) -> None:
+        if steer.agent_run_id == held.run.id:
+            passed.append(steer.text)
+            if len(passed) == 2:
+                raise ConnectionError('this process is dead')
+
+    event.listen(AgentRunSteerRecord, 'before_insert', dies)
+    try:
+        with pytest.raises(ConnectionError):
+            await _delegated(queue, turn)
+        current = _delegated(queue, await _taken_over(queue, turn))
+        await asyncio.sleep(3)
+    finally:
+        event.remove(AgentRunSteerRecord, 'before_insert', dies)
+    assert await _heard(queue, held) == ['again', 'wait', 'again']
+    await _reports(queue, held, 'succeeded')
+    assert (await current).text == 'Fine.'
 
 
 @pytest.mark.parametrize('count', [499, 500])

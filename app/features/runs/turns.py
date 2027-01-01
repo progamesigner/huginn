@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
 from datetime import timedelta
 from typing import override
 from uuid import UUID
@@ -9,11 +10,9 @@ from app.contracts.runs import (
     DelegatedTurn,
     DelegatedTurnError,
     ExecutorTarget,
-    RunClaim,
     RunFile,
     RunnerUnavailableError,
     RunOrigin,
-    RunSteer,
     TurnDelegateContract,
 )
 from app.core.executors import executor_selection
@@ -55,7 +54,6 @@ class TurnDelegate(TurnDelegateContract):
     logger: Logger
     blobs: Callable[[], BlobServiceContract | None]
     retention: timedelta | None
-    joined: set[RunClaim]
 
     def __init__(
         self,
@@ -77,8 +75,6 @@ class TurnDelegate(TurnDelegateContract):
         self.logger = logger.bind(component='runs')
         self.blobs = blobs
         self.retention = retention
-        # NOTE: a later executor in the chain must not be handed the run that just failed
-        self.joined = set[RunClaim]()
 
     @override
     async def run(
@@ -95,7 +91,7 @@ class TurnDelegate(TurnDelegateContract):
         timeout_s: int,
         claim_timeout_s: int,
         files: Sequence[RunFile] = (),
-        guidance: Callable[[], Awaitable[Sequence[RunSteer]]] | None = None,
+        guidance: Callable[[UUID], Awaitable[object]] | None = None,
         on_run: Callable[[UUID], Awaitable[None]] | None = None,
         isolated: bool = False,
         group: bool = False,
@@ -110,14 +106,10 @@ class TurnDelegate(TurnDelegateContract):
             chat=origin.chat,
         )
         service = self.service()
-        run = None
-        claim = origin.run_claim
-        if claim is not None and claim.begun and claim not in self.joined:
-            self.joined.add(claim)
-            async with self.database.session() as session:
-                run = await session.get(AgentRunRecord, claim.begun)
-        if run is not None:
-            timeout_s -= int((self.clock.now() - run.created_at).total_seconds())
+        begun = origin.run_claim.begun if origin.run_claim is not None else None
+        if begun is not None and not executors:
+            run = begun
+            left = (begun.deadline - self.clock.now()).total_seconds()
         else:
             await self._usable(executors)
             inputs = await self._keep(origin, files)
@@ -154,10 +146,11 @@ class TurnDelegate(TurnDelegateContract):
                     notify='none',
                 ),
             )
+            left = timeout_s
         if on_run is not None:
             await on_run(run.id)
         try:
-            detail = await self._finished(scope, run.id, timeout_s, guidance)
+            detail = await self._finished(scope, run.id, left, guidance)
         except asyncio.CancelledError:
             # NOTE: another worker takes over a chat turn that still runs, and waits instead
             if not await asyncio.shield(self._continues(origin)):
@@ -211,8 +204,8 @@ class TurnDelegate(TurnDelegateContract):
         self,
         scope: RunScope,
         run: UUID,
-        timeout_s: int,
-        guidance: Callable[[], Awaitable[Sequence[RunSteer]]] | None,
+        timeout_s: float,
+        guidance: Callable[[UUID], Awaitable[object]] | None,
     ) -> RunDetail:
         """The run once it ends or `timeout_s` passes, handed the steers given meanwhile."""
         service = self.service()
@@ -224,17 +217,8 @@ class TurnDelegate(TurnDelegateContract):
             detail = await service.get(scope, run, wait=max(0.0, min(STEER_POLL, left)))
             if detail.run.finished_at is not None or left <= 0:
                 return detail
-            for steer in await guidance():
-                try:
-                    await service.steer(
-                        scope,
-                        run,
-                        steer.text,
-                        steer.account,
-                        forwarded=True,
-                    )
-                except RunConflictError:
-                    return await service.get(scope, run)
+            with suppress(RunConflictError):
+                await guidance(run)
 
     async def _continues(self, origin: RunOrigin) -> bool:
         if origin.run_claim is None or origin.discussion:

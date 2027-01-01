@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, override
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 from pydantic import Field, JsonValue
@@ -773,7 +774,7 @@ class Guidance:
     def __init__(self, *batches: Sequence[str]) -> None:
         self.batches = [list(batch) for batch in batches]
 
-    async def take(self) -> Sequence[RunSteer]:
+    async def take(self, to: UUID | None = None) -> Sequence[RunSteer]:
         batch = self.batches.pop(0) if self.batches else []
         return [RunSteer(text=text) for text in batch]
 
