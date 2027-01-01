@@ -17,6 +17,7 @@ from sqlalchemy import func, select, update
 from app.contracts.runs import (
     ANCHOR,
     DelegatedTurn,
+    DelegatedTurnError,
     RunCheckpoint,
     RunFile,
     RunFrame,
@@ -396,6 +397,53 @@ async def test_a_turn_moves_to_the_next_executor_when_the_first_is_rate_limited(
             await turn()
         assert raised.value.retry_at is not None
         assert raised.value.retry_at > live.clock.now()
+
+
+@pytest.mark.parametrize(
+    ('reports', 'limited'),
+    [
+        ([{}], False),
+        ([{'reason': 'rate_limited'}, {}], False),
+        ([{'retry_after': 0}, {'reason': 'rate_limited'}], False),
+        ([{'reason': 'rate_limited'}, {'reason': 'rate_limited'}], True),
+    ],
+)
+@pytest.mark.usefixtures('_migrated')
+async def test_only_a_turn_its_own_limits_ended_leaves_the_runner(
+    database_url: str,
+    redis_url: str,
+    reports: list[dict[str, object]],
+    *,
+    limited: bool,
+) -> None:
+    executors = [f'workstation/codex/{uuid4().hex}' for _ in range(2)]
+    origin = RunOrigin(agent='scout', actor='u', channel='doraemon', chat=uuid4().hex)
+    async with _live(database_url, redis_url) as live:
+        h = live.h
+        others = []
+        for executor in executors:
+            await h.create(executor)
+            others.append((await h.claim(executor)).json())
+        pending = asyncio.create_task(
+            h.turns.run(
+                origin,
+                executors,
+                'hello',
+                instructions=None,
+                resume=False,
+                timeout_s=60,
+                claim_timeout_s=45,
+            ),
+        )
+        for number, body in enumerate(reports):
+            rested = number and reports[0].get('reason')
+            claimed = (await h.claim(executors[1 if rested else 0], wait=30)).json()
+            if number == len(reports) - 1:
+                for other in others:
+                    await live.fail(other, reason='rate_limited')
+            await live.fail(claimed, **body)
+        with pytest.raises(RunnerUnavailableError if limited else DelegatedTurnError):
+            await asyncio.wait_for(pending, 10)
 
 
 @pytest.mark.usefixtures('_migrated')

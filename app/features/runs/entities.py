@@ -135,6 +135,8 @@ class Attempt(AppEntity):
     lease_until: Annotated[datetime, Field()]
     deadline: Annotated[datetime, Field()]
     error: Annotated[str | None, Field()] = None
+    # NOTE: v0.25 workers leave it empty, which reads as an ordinary failure
+    reason: Annotated[FailureReason | None, Field(exclude=True)] = None
     started_at: Annotated[datetime | None, Field()] = None
     finished_at: Annotated[datetime | None, Field()] = None
 

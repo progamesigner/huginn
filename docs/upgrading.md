@@ -5,6 +5,14 @@ Huginn does not keep old spellings working. A config key or HTTP route that a re
 - The config loader rejects a removed key with a message that names its replacement, and `huginn config validate` runs the same loader. Validate the config with the new version before deploying it.
 - Database changes are Alembic migrations. Apply them with the new version's code before starting it: `alembic upgrade default@head`.
 
+## From v0.25
+
+Run `alembic upgrade default@head` before rolling out the new workers. It adds
+`agent_run_attempt.reason`, and v0.25 workers can keep running. A rate limit reported
+through a v0.25 worker leaves the column empty. A new worker then reports the turn as
+failed and does not try the next entry of the agent's `use` chain. To roll back, stop the new
+workers, then run `alembic downgrade 6f7a8b9c0d25` with the new version.
+
 ## From v0.24.0
 
 Upgrade to v0.24.0 first if you run anything older. Its [upgrade guide](https://github.com/progamesigner/huginn/blob/v0.24.0/docs/upgrading.md)

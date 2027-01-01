@@ -872,6 +872,7 @@ class RunService(RunServiceContract):
                 output=output,
                 error=error,
                 retry_after=retry_after,
+                reason=reason,
                 lost=lost,
             )
             if reported is not None and reported[2] is not None:

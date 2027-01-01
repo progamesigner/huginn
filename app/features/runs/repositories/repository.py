@@ -84,6 +84,7 @@ from app.features.runs.entities import (
     Attempt,
     AttemptStatus,
     ClaimedAttempt,
+    FailureReason,
     Lease,
     Outcome,
     Run,
@@ -333,6 +334,7 @@ def _to_attempt(record: AgentRunAttemptRecord, model: str | None = None) -> Atte
         lease_until=record.lease_until,
         deadline=record.deadline_at,
         error=record.error,
+        reason=cast(FailureReason | None, record.reason),
         started_at=record.started_at,
         finished_at=record.finished_at,
     )
@@ -1455,6 +1457,7 @@ class RunRepository:
         output: JsonValue = None,
         error: str | None = None,
         retry_after: timedelta | None = None,
+        reason: FailureReason | None = None,
         lost: Literal['untouched', 'begun'] | None = None,
     ) -> tuple[Outcome, Run | None, Run | None] | None:
         """The outcome, the run if this report ended it, and the run if it changed."""
@@ -1533,6 +1536,7 @@ class RunRepository:
         record.updated_at = now
         attempt.status = status
         attempt.error = error
+        attempt.reason = reason
         attempt.finished_at = now
         ended = True
         if record.status == 'cancelled':

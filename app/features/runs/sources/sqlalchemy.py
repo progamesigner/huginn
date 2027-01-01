@@ -397,6 +397,7 @@ class AgentRunAttemptRecord(AppRecord):
     lease_until: Mapped[Annotated[datetime, mapped_column(Timestamp())]]
     deadline_at: Mapped[Annotated[datetime, mapped_column(Timestamp())]]
     error: Mapped[Annotated[str | None, mapped_column(default=None)]]
+    reason: Mapped[Annotated[str | None, mapped_column(default=None)]]
     started_at: Mapped[Annotated[datetime, mapped_column(server_default=func.now())]]
     finished_at: Mapped[
         Annotated[datetime | None, mapped_column(Timestamp(), default=None)]

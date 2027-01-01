@@ -44,6 +44,7 @@ from app.features.runs.entities import (
     ADMIN,
     AttemptStatus,
     ClaimedAttempt,
+    FailureReason,
     Lease,
     Run,
     RunSpec,
@@ -725,6 +726,7 @@ async def _reports(
     held: ClaimedAttempt,
     status: AttemptStatus,
     text: str = 'Fine.',
+    reason: FailureReason | None = None,
 ) -> None:
     async with queue.database.transaction() as session:
         await RunRepository(session, queue.guid).report(
@@ -733,6 +735,7 @@ async def _reports(
             status,
             queue.clock.now(),
             output={'text': text},
+            reason=reason,
         )
 
 
@@ -845,14 +848,12 @@ async def test_takeover_goes_on_from_a_run_that_failed(
     limited: bool,
 ) -> None:
     turn, held = await _works(queue)
-    await _reports(queue, held, 'failed')
+    reason = 'rate_limited' if limited else None
+    await _reports(queue, held, 'failed', reason=reason)
     taken = await _taken_over(queue, turn)
     delegate = _delegate(queue)
-    if limited:
-        later = queue.clock.now() + timedelta(hours=1)
-        delegate.cooldowns.cooled = AsyncMock(
-            return_value={held.attempt.executor: later},
-        )
+    later = queue.clock.now() + timedelta(hours=1)
+    delegate.cooldowns.cooled = AsyncMock(return_value={held.attempt.executor: later})
     with pytest.raises(RunnerUnavailableError if limited else DelegatedTurnError):
         await _delegated(queue, taken, delegate)
 
@@ -897,7 +898,7 @@ async def test_a_taken_over_turn_goes_on_to_a_new_run(queue: Queue) -> None:
 
     with patch.object(delegate.cooldowns, 'cooled', cooled):
         first = _delegated(queue, taken, delegate)
-        await _reports(queue, held, 'failed')
+        await _reports(queue, held, 'failed', reason='rate_limited')
         async with asyncio.timeout(10):
             with pytest.raises(RunnerUnavailableError):
                 await first

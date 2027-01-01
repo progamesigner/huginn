@@ -197,7 +197,12 @@ class TurnDelegate(TurnDelegateContract):
             return DelegatedTurn(text='', ending='cancelled', executor=executor)
         if not detail.attempts:
             raise RunnerUnavailableError(done.error or 'no runner claimed the turn')
-        await self._usable(done.executors)
+        # NOTE: an attempt that gave no reason may have acted, and a fallback would act again
+        if detail.attempts[-1].reason == 'rate_limited' and all(
+            attempt.reason for attempt in detail.attempts
+        ):
+            await self._usable(done.executors)
+            raise RunnerUnavailableError(done.error or 'every executor is rate limited')
         raise DelegatedTurnError(done.error or f'the run ended {done.status}')
 
     async def _finished(
