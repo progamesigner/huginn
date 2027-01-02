@@ -155,6 +155,7 @@ async def test_a_check_starts_while_the_chat_is_busy(bot: Bot) -> None:
         await eventually(both)
         model.free.set()
         await bot.heard(2)
+        await ended(process, 'succeeded', 'succeeded')
 
 
 async def test_a_check_cut_off_before_it_did_anything_runs_again(bot: Bot) -> None:
